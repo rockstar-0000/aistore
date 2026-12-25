@@ -80,7 +80,7 @@ ais ml get-batch [SRC ...] DST_ARCHIVE [flags]
 | Build compressed range archive        | `ais ml get-batch ais://models --template "checkpoint-{001..100}.pth" model-v2.tgz`     |
 | Extract a single file from a shard    | `ais ml get-batch ais://data/shard.tar/file.wav dataset.zip`                            |
 | Drive via JSON spec on disk           | `ais ml get-batch training.tar --spec batch.json`                                       |
-| Inline YAML spec, stream to disk      | `ais ml get-batch /tmp/out.tar --spec '{ in: [...], streaming_get: true }' --streaming` |
+| Inline YAML spec, stream to disk      | `ais ml get-batch /tmp/out.tar --spec '{ in: [...], strm: true }' --streaming` |
 
 ### Key Options
 
@@ -154,7 +154,7 @@ USAGE:
 
 OPTIONS:
    batch-size       number of cuts per output file
-   cont-on-err      Keep running archiving xaction (job) in presence of errors in any given multi-object transaction
+   cont-on-err      Continue processing after individual object failures
    cuts             path to Lhotse cuts.jsonl or cuts.jsonl.gz or cuts.jsonl.lz4
    list             Comma-separated list of object or file names, e.g.:
                     --list 'o1,o2,o3'

@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -20,6 +21,20 @@ import (
 )
 
 const ftcg = "Warning: failed to cold-GET"
+
+// keep client write error to tell it apart from backend read error
+type cwriter struct {
+	w   io.Writer
+	err error
+}
+
+func (cw *cwriter) Write(b []byte) (n int, err error) {
+	n, err = cw.w.Write(b)
+	if err != nil {
+		cw.err = err
+	}
+	return n, err
+}
 
 // stats and redundancy (compare w/ goi.txfini)
 func (goi *getOI) _fini(revert string, fullSize, txSize int64) error {
@@ -42,7 +57,7 @@ func (goi *getOI) _fini(revert string, fullSize, txSize int64) error {
 		nlog.InfoDepth(1, ftcg, "(load)", lom, err) // (unlikely)
 		return cmn.ErrGetTxBenign
 	}
-	debug.Assert(lom.Lsize() == fullSize)
+	debug.AssertFunc(func() bool { return lom.Lsize() == fullSize })
 	goi.lom.Unlock(true)
 
 	// regular get stats
@@ -91,7 +106,7 @@ func (goi *getOI) _cleanup(revert string, lmfh io.Closer, buf []byte, slab *mems
 // Streaming cold GET feature (`feat.StreamingColdGET`) puts response header on the wire _prior_
 // to finalizing in-cluster object. Use it at your own risk.
 // (under wlock)
-func (goi *getOI) coldStream(res *core.GetReaderResult) error {
+func (goi *getOI) coldStream(res *core.GetReaderResult, v *s3.Validators) error {
 	var (
 		t, lom = goi.t, goi.lom
 		revert string
@@ -105,7 +120,7 @@ func (goi *getOI) coldStream(res *core.GetReaderResult) error {
 	}
 	lmfh, err := lom.Create()
 	if err != nil {
-		cos.Close(res.R)
+		cmn.CloseRemote(res.R, lom, 4, cos.ModAIS)
 		goi._cleanup(revert, nil, nil, nil, err, "(fcreate)")
 		return err
 	}
@@ -116,28 +131,30 @@ func (goi *getOI) coldStream(res *core.GetReaderResult) error {
 		written   int64
 		buf, slab = t.gmm.AllocSize(_txsize(res.Size))
 		cksum     = cos.NewCksumHash(lom.CksumConf().Type)
-		mw        = cos.NewWriterMulti(goi.w, lmfh, cksum.H)
+		cw        = &cwriter{w: goi.w}
+		mw        = cos.NewWriterMulti(cw, lmfh, cksum.H)
 		whdr      = goi.w.Header()
 	)
 
-	// response header
-	whdr.Set(cos.HdrContentType, cos.ContentBinary)
-	cmn.ToHeader(lom.ObjAttrs(), whdr, res.Size)
-	if goi.dpq.isS3 {
-		// (expecting user to set bucket checksum = md5)
-		s3.SetS3Headers(whdr, goi.lom)
+	// response header (same as warm GET)
+	if v != nil {
+		v.FillMissing(lom)
 	}
+	goi.setwhdr(whdr, nil /*cksum*/, res.Size, v)
 
 	written, err = cos.CopyBuffer(mw, res.R, buf)
-	cos.Close(res.R)
+	cmn.CloseRemote(res.R, lom, 4, cos.ModAIS)
 
 	if err != nil {
+		if cw.err != nil && goi.isClientGone(cw.err) {
+			goi.txerr = txerrClientGone // see target.getObject for disconnect accounting
+		}
 		goi._cleanup(revert, lmfh, buf, slab, err, "(rr/wl)")
 		return cmn.ErrGetTxBenign
 	}
 	if written != res.Size {
-		errTx := goi._txerr(nil, lom.FQN, written, res.Size)
-		debug.Assert(isErrGetTxSevere(errTx), errTx)
+		errTx := goi._txerr(nil, lom.FQN, written, res.Size, true /*committed*/)
+		debug.AssertFunc(func() bool { return isErrGetTxSevere(errTx) }, errTx)
 		goi._cleanup(revert, lmfh, buf, slab, errTx, "(rr/wl)")
 		return errTx
 	}

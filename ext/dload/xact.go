@@ -1,10 +1,12 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -151,6 +153,9 @@ type (
 	}
 )
 
+// rejected handoff (see Download below)
+var errTooManyJobs = errors.New("downloader: too many concurrent jobs")
+
 // interface guard
 var (
 	_ xact.Demand    = (*Xact)(nil)
@@ -211,6 +216,18 @@ func (xld *Xact) stop() {
 	xld.Finish()
 }
 
+// The (resp, statusCode, err) contract is the same one that request.errRsp/okRsp
+// implement for the admin paths below: when statusCode >= 400 the caller writes err
+// and ignores resp - so err MUST be non-nil
+// (see ErrHTTP.init: `e.Message = err.Error()`).
+//
+// To reiterate: bad status => error MUST be non-nil.
+//
+// Note also that dispatcher.workCh is unbuffered - this is a handoff, not a queue.
+// Failing it means the dispatcher loop is not receiving: it is parked on
+// sema.TryAcquire() with 5*fs.NumAvail() jobs already in flight. Hence 429 with
+// "too many concurrent jobs" rather than anything about queue depth.
+
 func (xld *Xact) Download(job jobif) (resp any, statusCode int, err error) {
 	xld.IncPending()
 	defer xld.DecPending()
@@ -225,7 +242,10 @@ func (xld *Xact) Download(job jobif) (resp any, statusCode int, err error) {
 		case xld.dispatcher.workCh <- job:
 			return dljob.id, http.StatusOK, nil
 		case <-time.After(cmn.Rom.CplaneOperation()):
-			return "downloader job queue is full", http.StatusTooManyRequests, nil
+			job.throttler().stop() // not cleanup(): the client never received the ID
+			g.store.discardJob(dljob.id)
+			err := cmn.NewErrTooManyRequests(errTooManyJobs, http.StatusTooManyRequests)
+			return nil, http.StatusTooManyRequests, err
 		}
 	}
 }

@@ -1,11 +1,12 @@
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
 import (
-	"io"
+	"context"
 	"net/http"
 	"time"
 
@@ -22,7 +23,25 @@ import (
 
 const numBackendMetricks = 12
 
+// backend SDK client retry settings (provider-neutral)
+// - each backend converts it to its own SDK options (with few exceptions, e.g., GCS no-retry)
+// - an explicit operator setting in the SDK (env, profile) takes precedence over sdkRetryDflt
+type sdkRetry struct {
+	maxAttempts int  // including the first
+	noBackoff   bool // tests only
+}
+
+var (
+	sdkRetryDflt = sdkRetry{maxAttempts: cmn.BackendMaxAttempts}
+
+	// single attempt when:
+	// - caller retries on its own (see cmn.WithNoRetry)
+	// - reader is not seekable
+	sdkRetryNone = sdkRetry{maxAttempts: 1}
+)
+
 type base struct {
+	tstats   stats.Tracker
 	metrics  cos.StrKVs // this backend's metric names (below)
 	provider string
 }
@@ -46,6 +65,7 @@ func (b *base) init(snode *meta.Snode, tr stats.Tracker, startingUp bool) {
 	}
 
 	labels := cos.StrKVs{"backend": prefix}
+	b.tstats = tr
 	b.metrics = make(map[string]string, numBackendMetricks)
 
 	// NOTE semantics:
@@ -166,6 +186,24 @@ func (b *base) init(snode *meta.Snode, tr stats.Tracker, startingUp bool) {
 		)
 	}
 
+	// remote GET timeout (see rdl.go; not used by remote AIS)
+	// NOTE: error metric names must start with "err." (see stats.IsErrMetric)
+	if prefix != apc.RemAIS {
+		b.metrics[stats.GetTimeoutCount] = "err." + prefix + "." + stats.GetTimeoutCount
+		if regExt {
+			tr.RegExtMetric(snode,
+				b.metrics[stats.GetTimeoutCount],
+				stats.KindCounter,
+				&stats.Extra{
+					Help:    "GET: number of remote requests aborted upon read deadline (backend sending below minimum transfer rate; see timeout.send_file_time)",
+					StrName: "remote_get_timeout_count",
+					Labels:  labels,
+					VarLabs: stats.BckVlabs,
+				},
+			)
+		}
+	}
+
 	// version changed out-of-band
 	b.metrics[stats.VerChangeCount] = prefix + "." + stats.VerChangeCount
 	b.metrics[stats.VerChangeSize] = prefix + "." + stats.VerChangeSize
@@ -196,6 +234,15 @@ func (b *base) init(snode *meta.Snode, tr stats.Tracker, startingUp bool) {
 
 func (b *base) Provider() string { return b.provider }
 
+func (*base) CondWrite(*meta.Bck) bool { return false }
+
+// conditional write lost to a concurrent update (409); S3 clients may retry
+func errCondConflict(err error, status int) error {
+	herr := cmn.NewErrHTTP(nil, err, status)
+	herr.TypeCode = cmn.TcodeCondWriteConflict
+	return herr
+}
+
 func (b *base) MetricName(name string) string {
 	out, ok := b.metrics[name]
 	debug.Assert(ok && out != "", name)
@@ -206,35 +253,23 @@ func (b *base) CreateBucket(_ *meta.Bck) (int, error) {
 	return http.StatusNotImplemented, cmn.NewErrUnsupp("create", b.provider+" bucket")
 }
 
-func newErrInventory(provider string) error {
-	return cmn.NewErrUnsupp("list "+provider+" backend objects via", "bucket inventory")
-}
-
-func (b *base) GetBucketInv(*meta.Bck, *core.LsoInvCtx) (int, error) {
-	return 0, newErrInventory(b.provider)
-}
-
-func (b *base) ListObjectsInv(*meta.Bck, *apc.LsoMsg, *cmn.LsoRes, *core.LsoInvCtx) error {
-	return newErrInventory(b.provider)
-}
-
 //
 // multipart upload - default "not implemented" methods
 //
 
-func (b *base) StartMpt(*core.LOM, *http.Request) (string, int, error) {
+func (b *base) StartMpt(context.Context, *core.LOM, *http.Request) (string, int, error) {
 	return "", http.StatusNotImplemented, cmn.NewErrUnsupp("multipart upload start", b.provider)
 }
 
-func (b *base) PutMptPart(*core.LOM, io.ReadCloser, *http.Request, string, int64, int32) (string, int, error) {
+func (b *base) PutMptPart(context.Context, *core.LOM, cos.ReadOpenCloser, *http.Request, string, int64, int32) (string, int, error) {
 	return "", http.StatusNotImplemented, cmn.NewErrUnsupp("multipart upload part", b.provider)
 }
 
-func (b *base) CompleteMpt(*core.LOM, *http.Request, string, []byte, apc.MptCompletedParts) (string, string, int, error) {
+func (b *base) CompleteMpt(context.Context, *core.LOM, *http.Request, string, []byte, apc.MptCompletedParts) (string, string, int, error) {
 	return "", "", http.StatusNotImplemented, cmn.NewErrUnsupp("multipart upload complete", b.provider)
 }
 
-func (b *base) AbortMpt(*core.LOM, *http.Request, string) (int, error) {
+func (b *base) AbortMpt(context.Context, *core.LOM, *http.Request, string) (int, error) {
 	return http.StatusNotImplemented, cmn.NewErrUnsupp("multipart upload abort", b.provider)
 }
 
@@ -253,7 +288,7 @@ func calcPageSize(pageSize, maxPageSize int64) int64 {
 	return min(pageSize, maxPageSize)
 }
 
-func allocPutParams(res core.GetReaderResult, owt cmn.OWT) *core.PutParams {
+func allocPutParams(res *core.GetReaderResult, owt cmn.OWT) *core.PutParams {
 	params := core.AllocPutParams()
 	{
 		params.WorkTag = fs.WorkfileColdget
@@ -262,7 +297,23 @@ func allocPutParams(res core.GetReaderResult, owt cmn.OWT) *core.PutParams {
 		params.Cksum = res.ExpCksum
 		params.Size = res.Size
 		params.Atime = time.Now()
-		params.ColdGET = true
+		params.SkipBackend = true
 	}
 	return params
+}
+
+// Multipart operations without an explicit context retain background behavior.
+func mptContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// map non-error positive backend status below 400 (redirects, etc.) => to 400
+func backendErrStatus(status int) int {
+	if status > 0 && status < http.StatusBadRequest {
+		return http.StatusBadRequest
+	}
+	return status
 }

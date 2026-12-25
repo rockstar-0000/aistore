@@ -1,6 +1,7 @@
 // Package teb contains templates and (templated) tables to format CLI output.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package teb
 
@@ -35,7 +36,7 @@ const (
 	//
 	indent1 = "   "
 
-	ClusterSummary = indent1 + "Endpoint:\t{{.Endpoint}}\n" +
+	ClusterSummary = indent1 + "CLI Endpoint:\t{{.Endpoint}}\n" +
 		indent1 + "Proxies:\t{{FormatProxiesSumm .Smap}}\n" +
 		indent1 + "Targets:\t{{FormatTargetsSumm .Smap .NumDisks}}\n" +
 		indent1 + "Capacity:\t{{.Capacity}}\n" +
@@ -45,7 +46,7 @@ const (
 		indent1 + "Deployment:\t{{ ( Deployments .Stst) }}\n" +
 		indent1 + "Status:\t{{ ( OnlineStatus .Stst) }}\n" +
 		indent1 + "Rebalance:\t{{FormatRebalance .Stst .CluConfig}}\n" +
-		indent1 + "Authentication:\t{{if .CluConfig.Auth.Enabled}}enabled{{else}}disabled{{end}}\n" +
+		indent1 + "Authentication:\t{{if .CluConfig.Auth.ClientAuthRequired}}enabled{{else}}disabled{{end}}\n" +
 		indent1 + "Version:\t{{ ( Versions .Stst) }}\n" +
 		indent1 + "Build:\t{{ ( BuildTimes .Stst) }}\n"
 
@@ -72,11 +73,10 @@ const (
 
 	// 3-column: FEATURE | TAGS | DESCRIPTION
 	FeatTagsDescTmplHdr = "FEATURE\t TAGS\t DESCRIPTION\n"
+)
 
-	//
-	// special xactions & dsort
-	//
-
+// extensions: download
+const (
 	downloadListHdr  = "JOB ID\t XACTION\t STATUS\t ERRORS\t DESCRIPTION\n"
 	downloadListBody = "{{$value.ID}}\t " +
 		"{{$value.XactID}}\t " +
@@ -85,31 +85,10 @@ const (
 		"{{end}}\t {{$value.ErrorCnt}}\t {{$value.Description}}\n"
 	DownloadListNoHdrTmpl = "{{ range $key, $value := . }}" + downloadListBody + "{{end}}"
 	DownloadListTmpl      = downloadListHdr + DownloadListNoHdrTmpl
+)
 
-	dsortListHdr  = "JOB ID\t STATUS\t START\t FINISH\t SRC BUCKET\t DST BUCKET\t SRC SHARDS\n"
-	dsortListBody = "{{$value.ID}}\t " +
-		"{{FormatDsortStatus $value}}\t " +
-		"{{FormatStart $value.StartedTime}}\t " +
-		"{{FormatEnd $value.FinishTime}}\t " +
-		"{{FormatBckName $value.SrcBck}}\t " +
-		"{{FormatBckName $value.DstBck}}\t " +
-		"{{if (eq $value.Objs 0) }}-{{else}}{{$value.Objs}}{{end}}\n"
-	DsortListNoHdrTmpl = "{{ range $value := . }}" + dsortListBody + "{{end}}"
-	DsortListTmpl      = dsortListHdr + DsortListNoHdrTmpl
-
-	DsortListVerboseTmpl = dsortListHdr +
-		"{{ range $value := . }}" + dsortListBody +
-		indent1 + "Total Extracted Bytes:\t{{if (eq $value.Bytes 0) }}-{{else}}{{FormatBytesSig $value.Bytes 2}}{{end}}\n" +
-		indent1 + "Extraction Time:\t{{if (eq $value.ExtractedDuration 0) }}-{{else}}{{FormatDuration $value.ExtractedDuration}}{{end}}\n" +
-		indent1 + "Sorting Time:\t{{if (eq $value.SortingDuration 0) }}-{{else}}{{FormatDuration $value.SortingDuration}}{{end}}\n" +
-		indent1 + "Creation Time:\t{{if (eq $value.CreationDuration 0) }}-{{else}}{{FormatDuration $value.CreationDuration}}{{end}}\n" +
-		indent1 + "Description:\t{{$value.Metrics.Description}}\n" +
-		"{{end}}"
-
-	//
-	// ETL
-	//
-
+// ETL
+const (
 	ETLListHdr  = "NAME\t STAGE\t XACTION\t OBJECTS\n"
 	ETLListBody = "{{$value.Name}}\t {{$value.Stage}}\t {{$value.XactID}}\t " +
 		"{{if (eq $value.ObjCount 0) }}-{{else}}{{$value.ObjCount}}{{end}}\n"
@@ -120,12 +99,11 @@ const (
 	ETLObjErrorsBody      = "{{$value.ObjName}}\t {{$value.Ecode}}\t {{$value.Message}}\n"
 	ETLObjErrorsNoHdrTmpl = "{{ range $value := . }}" + ETLObjErrorsBody + "{{end}}"
 	ETLObjErrorsTmpl      = ETLObjErrorsHdr + ETLObjErrorsNoHdrTmpl
+)
 
-	//
-	// BEGIN: xactions as `nodeSnaps` ------------------------------------------------------------------------------
-	//
-
-	XactColTotals = "Total:" // total OBJECTS\t BYTES\t
+// xactions
+const (
+	XactColTotals = "Total:" // total OBJECTS\t BYTES\t (see "Total:" below)
 
 	XactBucketTmpl      = xactBucketHdr + XactNoHdrBucketTmpl
 	XactNoHdrBucketTmpl = "{{range $nodeSnaps := . }}" + xactBucketBodyAll + "{{end}}"
@@ -268,10 +246,67 @@ const (
 		"{{FormatEnd $xctn.EndTime}}\t " +
 		"{{FormatXactRunFinAbrt $xctn}}\n"
 
-	//
-	// END: xactions as `nodeSnaps` ------------------------------------------------------------------------------
-	//
+		// rebalance: tx/rx split
+	XactRebalanceTmpl      = xactRebalanceHdr + XactRebalanceNoHdrTmpl
+	XactRebalanceNoHdrTmpl = "{{range $nodeSnaps := . }}" + xactRebalanceBodyAll + "{{end}}"
 
+	xactRebalanceHdr = "NODE\t ID\t KIND\t TX OBJECTS\t TX BYTES\t RX OBJECTS\t RX BYTES\t START\t END\t STATE\n"
+
+	xactRebalanceBodyAll = "{{range $key, $xctn := $nodeSnaps.XactSnaps}}" +
+		"{{if (IsTotals $nodeSnaps.DaemonID)}}" +
+		"\t\tTotal:\t" +
+		"{{if (eq $xctn.Stats.OutObjs 0)}}-{{else}}{{$xctn.Stats.OutObjs}}{{end}}\t" +
+		"{{if (eq $xctn.Stats.OutBytes 0)}}-{{else}}{{FormatBytesSig $xctn.Stats.OutBytes 2}}{{end}}\t" +
+		"{{if (eq $xctn.Stats.InObjs 0)}}-{{else}}{{$xctn.Stats.InObjs}}{{end}}\t" +
+		"{{if (eq $xctn.Stats.InBytes 0)}}-{{else}}{{FormatBytesSig $xctn.Stats.InBytes 2}}{{FancyTotalsCheck}}{{end}}\n" +
+		"{{else}}" +
+		xactRebalanceBodyOne +
+		"{{end}}" +
+		"{{end}}"
+
+	xactRebalanceBodyOne = "{{ $nodeSnaps.DaemonID }}\t " +
+		"{{if $xctn.ID}}{{$xctn.ID}}{{else}}-{{end}}\t " +
+		"{{$xctn.Kind}}\t " +
+		"{{if (eq $xctn.Stats.OutObjs 0) }}-{{else}}{{$xctn.Stats.OutObjs}}{{end}}\t " +
+		"{{if (eq $xctn.Stats.OutBytes 0) }}-{{else}}{{FormatBytesSig $xctn.Stats.OutBytes 2}}{{end}}\t " +
+		"{{if (eq $xctn.Stats.InObjs 0) }}-{{else}}{{$xctn.Stats.InObjs}}{{end}}\t " +
+		"{{if (eq $xctn.Stats.InBytes 0) }}-{{else}}{{FormatBytesSig $xctn.Stats.InBytes 2}}{{end}}\t " +
+		"{{FormatStart $xctn.StartTime}}\t " +
+		"{{FormatEnd $xctn.EndTime}}\t " +
+		"{{FormatXactRunFinAbrt $xctn}}\n"
+
+		// list objects
+	XactListRemoteTmpl      = xactListRemoteHdr + XactListRemoteNoHdrTmpl
+	XactListRemoteNoHdrTmpl = "{{range $nodeSnaps := . }}" + xactListRemoteBodyAll + "{{end}}"
+
+	xactListRemoteHdr = "NODE\t ID\t KIND\t BUCKET\t OBJECTS\t BYTES\t TX PAGES\t RX PAGES\t START\t END\t STATE\n"
+
+	xactListRemoteBodyAll = "{{range $key, $xctn := $nodeSnaps.XactSnaps}}" +
+		"{{if (IsTotals $nodeSnaps.DaemonID)}}" +
+		"\t\tTotal:\t\t" + // tabs/spaces align totals under OBJECTS, BYTES, TX PAGES, RX PAGES
+		"{{if (eq $xctn.Stats.Objs 0)}}-{{else}}{{$xctn.Stats.Objs}}{{end}}\t" +
+		"{{if (eq $xctn.Stats.Bytes 0)}}-{{else}}{{FormatBytesSig $xctn.Stats.Bytes 2}}{{end}}\t" +
+		"{{if (eq $xctn.Stats.OutObjs 0)}}-{{else}}{{$xctn.Stats.OutObjs}}{{end}}\t" +
+		"{{if (eq $xctn.Stats.InObjs 0)}}-{{else}}{{$xctn.Stats.InObjs}}{{FancyTotalsCheck}}{{end}}\n" +
+		"{{else}}" +
+		xactListRemoteBodyOne +
+		"{{end}}" +
+		"{{end}}"
+
+	xactListRemoteBodyOne = "{{ $nodeSnaps.DaemonID }}\t " +
+		"{{if $xctn.ID}}{{$xctn.ID}}{{else}}-{{end}}\t " +
+		"{{$xctn.Kind}}\t " +
+		"{{FormatBckName $xctn.Bck}}\t " +
+		"{{if (eq $xctn.Stats.Objs 0) }}-{{else}}{{$xctn.Stats.Objs}}{{end}}\t " +
+		"{{if (eq $xctn.Stats.Bytes 0) }}-{{else}}{{FormatBytesSig $xctn.Stats.Bytes 2}}{{end}}\t " +
+		"{{if (eq $xctn.Stats.OutObjs 0) }}-{{else}}{{$xctn.Stats.OutObjs}}{{end}}\t " +
+		"{{if (eq $xctn.Stats.InObjs 0) }}-{{else}}{{$xctn.Stats.InObjs}}{{end}}\t " +
+		"{{FormatStart $xctn.StartTime}}\t " +
+		"{{FormatEnd $xctn.EndTime}}\t " +
+		"{{FormatXactRunFinAbrt $xctn}}\n"
+)
+
+const (
 	listBucketsSummHdr  = "NAME\t PRESENT\t OBJECTS\t SIZE (apparent, objects, remote)\t USAGE(%)\n"
 	ListBucketsSummBody = "{{range $k, $v := . }}" +
 		"{{FormatBckName $v.Bck}}\t {{FormatBool $v.Info.IsBckPresent}}\t " +
@@ -294,6 +329,24 @@ const (
 		"{{FormatBckName $v.Bck}}\t {{$v.ObjCount.Present}} {{$v.ObjCount.Remote}}\t " +
 		"{{FormatMAM $v.ObjSize.Min}} {{FormatMAM $v.ObjSize.Avg}} {{FormatMAM $v.ObjSize.Max}}\t " +
 		"{{FormatBytesUns $v.TotalSize.PresentObjs 2}} {{FormatBytesUns $v.TotalSize.RemoteObjs 2}}\t {{$v.UsedPct}}%\n" +
+		"{{end}}"
+
+	// bucket summary per target (see NewBsummPerTarget)
+	//nolint:dupword // SIZE and SIZE SHARE label distinct columns.
+	BsummPerTargetTmpl = "NAME\t TARGET\t OBJECTS\t OBJECT SHARE(%)\t SIZE\t SIZE SHARE(%)\t USAGE(%)\n" +
+		BsummPerTargetBody
+	BsummPerTargetBody = "{{range $v := . }}" +
+		"{{FormatBckName $v.Bck}}\t {{$v.Tname}}\t {{$v.Res.ObjCount.Present}}\t {{$v.ObjectShare}}\t " +
+		"{{FormatBytesUns $v.Res.TotalSize.PresentObjs 2}}\t {{$v.SizeShare}}\t {{$v.Res.UsedPct}}%\n" +
+		"{{end}}"
+
+	// Shard index summary templates
+	ShardSummariesTmpl = "BUCKET\t TAR OBJECTS\t TAR SIZE\t SHARDS\t SHARD SIZE\t NOT INDEXED\t ARCHIVED OBJECTS\t STALE\t INVALID\n" +
+		ShardSummariesBody
+	ShardSummariesBody = "{{range $v := . }}" +
+		"{{$v.Name}}\t {{$v.TarObjs}}\t {{FormatBytesUns $v.TarSize 2}}\t {{$v.Shards}}\t " +
+		"{{FormatBytesUns $v.ShardSize 2}}\t {{$v.NotIndexed}}\t {{$v.ArchivedObjs}}\t " +
+		"{{$v.StaleIndexes}}\t {{$v.InvalidIndexes}}\n" +
 		"{{end}}"
 
 	// For `object put` mass uploader. A caller adds to the template
@@ -325,7 +378,9 @@ USAGE:
    {{.HelpName}} {{.ArgsUsage}}
 
 See '--help' and docs/cli for details.`
+)
 
+const (
 	AuthNClusterTmpl = "CLUSTER ID\tALIAS\tURLs\n" +
 		"{{ range $clu := . }}" +
 		"{{ $clu.ID }}\t{{ $clu.Alias }}\t{{ JoinList $clu.URLs }}\n" +
@@ -335,6 +390,14 @@ See '--help' and docs/cli for details.`
 		"{{ range $role := . }}" +
 		"{{ $role.Name }}\t{{ $role.Description }}\n" +
 		"{{end}}"
+
+	WhoamiRoleTmpl = "ROLE\t  DESCRIPTION\n" +
+		"{{ range $role := . }}" +
+		"{{ $role.Name }}\t  {{ $role.Description }}\n" +
+		"{{end}}"
+	WhoamiPairTmpl   = "{{range $p := .}}{{$p.Name}}\t  {{$p.Value}}\n{{end}}"
+	WhoamiClusterHdr = "CLUSTER\t  PERMISSIONS\n"
+	WhoamiBucketHdr  = "BUCKET\t  PERMISSIONS\n"
 
 	AuthNUserTmpl = "NAME\tROLES\n" +
 		"{{ range $user := . }}" +
@@ -370,11 +433,43 @@ See '--help' and docs/cli for details.`
 		"{{ range $bck := .BucketACLs }}" +
 		"{{ FormatBckName $bck.Bck }}\t{{ FormatACL $bck.Access }}\n" +
 		"{{end}}{{end}}"
+)
 
-	// `search`
+// `search`
+const (
 	SearchTmpl = "{{ JoinListNL . }}\n"
+)
 
-	// `show mountpath`
+const (
+	NBITmpl = "BUCKET\t NAME\t SIZE\t OBJECTS\t STARTED\t FINISHED\t PREFIX\n" +
+		"{{range $v := .}}" +
+		"{{$v.Bucket}}\t " +
+		"{{$v.Name}}\t " +
+		"{{FormatBytesSig $v.Size 2}}\t " +
+		"{{if $v.Ntotal}}{{$v.Ntotal}}{{else}}-{{end}}\t " +
+		"{{FormatUnixNano $v.Started}}\t " +
+		"{{FormatUnixNano $v.Finished}}\t " +
+		"{{if $v.Prefix}}{{$v.Prefix}}{{else}}-{{end}}\n" +
+		"{{end}}"
+
+	NBITmplVerbose = "BUCKET\t NAME\t OBJECT\t SIZE\t OBJECTS\t CHUNKS\t TARGETS\t SMAP\t STARTED\t FINISHED\t PREFIX\n" +
+		"{{range $v := .}}" +
+		"{{$v.Bucket}}\t " +
+		"{{$v.Name}}\t " +
+		"{{$v.ObjName}}\t " +
+		"{{FormatBytesSig $v.Size 2}}\t " +
+		"{{if $v.Ntotal}}{{$v.Ntotal}}{{else}}-{{end}}\t " +
+		"{{if $v.Chunks}}{{$v.Chunks}}{{else}}-{{end}}\t " +
+		"{{if $v.Nat}}{{$v.Nat}}{{else}}-{{end}}\t " +
+		"{{if $v.SmapVer}}v{{$v.SmapVer}}{{else}}-{{end}}\t " +
+		"{{FormatUnixNano $v.Started}}\t " +
+		"{{FormatUnixNano $v.Finished}}\t " +
+		"{{if $v.Prefix}}{{$v.Prefix}}{{else}}-{{end}}\n" +
+		"{{end}}"
+)
+
+// 'show mountpath'
+const (
 	MpathListTmpl = "{{range $p := . }}" +
 		"{{ $p.DaemonID }}\n" +
 		"{{if and (eq (len $p.Mpl.Available) 0) (eq (len $p.Mpl.Disabled) 0)}}" +

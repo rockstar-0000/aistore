@@ -1,6 +1,7 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
 
@@ -8,13 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	ratomic "sync/atomic"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -24,6 +28,51 @@ import (
 	"github.com/NVIDIA/aistore/transport/bundle"
 	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
+)
+
+// EC shared streams: open on demand, primary requests idle close
+// =================================================
+//
+// One (singleton) Manager per target owns a single pair of transport-stream bundles (transport/bundle):
+// * reqBundle  (control)
+// * respBundle (slices/replicas/metadata)
+// The bundles are shared by every EC bucket and all three EC xaction kinds (Get, Put, Respond).
+// They are long-lived target <=> target connections, kept open only while EC is in use on this node.
+//
+// Either event opens the streams independently:
+// - primary push: ActOpenEC, sent when EC gets enabled on a bucket;
+// - local pull:   incActive(), on every EC xaction's start, plus the global-rebalance pin
+//   (see reb/globrun for OpenStreams(true)).
+// In addition, installing a Smap that changes this node's EC peer set - membership, or a
+// peer's incarnation (see meta.Smap.CompareTargets) - aborts the stale bundles and immediately
+// reopens them when there are active users (ListenSmapChanged).
+//
+// A write to an EC-enabled bucket MUST find streams open - that requirement is met
+// right here, on the data path, which is why the proxy does not pre-open per-PUT.
+//
+// Closing requires both zero active users and a full idle timeout.
+//
+// _refc - count of everything actively keeping streams up: in-flight EC xactions
+//         (incActive / notifyTerm) plus explicit pins (rebalance's OpenStreams(true)
+//         / CloseStreams(true)). _refc > 0 is a veto on closing. IsActive() ==
+//         (_refc != 0) is also the liveness bit piggy-backed onto keep-alives, so
+//         the primary can detect quiescence.
+//
+// _last - mono-time of the last activity edge: stamped on every _refc transition,
+//         up and down, and on every open. IdleTime() = now - _last is a soft
+//         hysteresis: even at _refc == 0, streams stay open until a full
+//         IdleStreamsTimeout has elapsed since the last edge - so a burst of short
+//         xactions, or the drain tail of a long one, is not reaped between ops.
+//
+// Idle closing abides by the same rule: primary-authority only. The primary decides the
+// cluster has gone EC-quiescent and sends ActCloseEC; targets accept it only if not currently
+// active (_refc == 0), then defer teardown via housekeeping. Finally, closePending is cleared
+// only on a completed close and may be disarmed (i.e, removed from HK) by a later ActOpenEC).
+// This idle policy does not apply to a changed peer set: stale streams are aborted
+// immediately as a correctness fence, regardless of _refc.
+
+const (
+	IdleStreamsTimeout = time.Minute
 )
 
 type Manager struct {
@@ -36,16 +85,22 @@ type Manager struct {
 	reqBundle  ratomic.Pointer[bundle.Streams]
 	respBundle ratomic.Pointer[bundle.Streams]
 
-	// ref count
-	_refc atomic.Int32
-
-	bundleEnabled atomic.Bool // to disable and enable on the fly
+	// stream-bundle (atomic) state
+	_last         atomic.Int64
+	mu            sync.Mutex
+	closePending  atomic.Bool
+	_refc         atomic.Int32
+	smapVer       int64 // last Smap checked for the current stream bundle
+	bundleEnabled bool
 }
 
 var (
 	ECM        *Manager
 	errSkipped = errors.New("skipped") // CT is skipped due to EC unsupported for the content type
 )
+
+// interface guard
+var _ meta.Slistener = (*Manager)(nil)
 
 func initManager() error {
 	ECM = &Manager{
@@ -54,17 +109,24 @@ func initManager() error {
 		bmd:     core.T.Bowner().Get(),
 	}
 	// EC `trnames` (ReqStreamName, RespStreamName) are constants, receive handlers static
-	if err := transport.Handle(ReqStreamName, ECM.recvRequest); err != nil {
-		return fmt.Errorf("failed to register recvRequest: %v", err)
+	// skip Rx timeout until shared-stream recovery is covered (see xact/xs/TODO.md)
+	if err := transport.Handle(ReqStreamName, ECM.recvRequest, true /*skipRxTimeout*/); err != nil {
+		return err
 	}
-	if err := transport.Handle(RespStreamName, ECM.recvResponse); err != nil {
-		return fmt.Errorf("failed to register respResponse: %v", err)
-	}
-	return nil
+	ECM.setLast()
+	return transport.Handle(RespStreamName, ECM.recvResponse, true /*skipRxTimeout*/) // install EC handler => transport demux
 }
 
 func (mgr *Manager) req() *bundle.Streams  { return mgr.reqBundle.Load() }
 func (mgr *Manager) resp() *bundle.Streams { return mgr.respBundle.Load() }
+
+func (*Manager) String() string { return "ec-manager" }
+
+func (mgr *Manager) setLast()                         { mgr._last.Store(mono.NanoTime()) }
+func (mgr *Manager) IdleTime(now int64) time.Duration { return time.Duration(now - mgr._last.Load()) }
+
+func (mgr *Manager) BeginClosePending() bool { return mgr.closePending.CAS(false, true) }
+func (mgr *Manager) EndClosePending()        { mgr.closePending.Store(false) }
 
 func (mgr *Manager) IsActive() bool { return mgr._refc.Load() != 0 }
 
@@ -80,6 +142,7 @@ func (mgr *Manager) incActive(xctn core.Xact) {
 
 func (mgr *Manager) notifyTerm(core.Notif, error, bool) {
 	rc := mgr._refc.Dec()
+	mgr.setLast()
 	debug.Assert(rc >= 0, "rc: ", rc)
 }
 
@@ -89,14 +152,68 @@ func cbReq(hdr *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
 	}
 }
 
+func (mgr *Manager) ListenSmapChanged() {
+	mgr.mu.Lock() // ----------------
+	if !mgr.bundleEnabled {
+		mgr.mu.Unlock()
+		return
+	}
+
+	smap := core.T.Sowner().Get()
+	if mgr.smapVer == smap.Version {
+		mgr.mu.Unlock()
+		return
+	}
+	req, resp, stale := mgr.bundlesStale(smap)
+	if !stale {
+		mgr.smapVer = smap.Version
+		mgr.mu.Unlock()
+		return
+	}
+
+	mgr.bundleEnabled = false
+	reopen := mgr._refc.Load() != 0
+	mgr.mu.Unlock() // ----------------
+
+	mgr.abortStale(req, resp, smap)
+
+	// Long-lived EC demand xactions survive membership changes. Keep their
+	// shared streams available, now using the already-installed current Smap.
+	if reopen {
+		mgr.OpenStreams(false /*with refc*/)
+	}
+}
+
 func (mgr *Manager) OpenStreams(withRefc bool) {
 	if withRefc {
 		mgr._refc.Inc()
 	}
-	if !mgr.bundleEnabled.CAS(false, true) {
-		return
+	mgr.setLast()
+
+retry:
+	mgr.mu.Lock()
+	smap := core.T.Sowner().Get()
+	if mgr.bundleEnabled {
+		if mgr.smapVer == smap.Version {
+			mgr.mu.Unlock()
+			return
+		}
+		req, resp, stale := mgr.bundlesStale(smap)
+		if !stale {
+			mgr.smapVer = smap.Version
+			mgr.mu.Unlock()
+			return
+		}
+
+		// Listener delivery is asynchronous. An EC operation can get here after
+		// Smap installation but before ListenSmapChanged; repair synchronously.
+		mgr.bundleEnabled = false
+		mgr.mu.Unlock()
+		mgr.abortStale(req, resp, smap)
+		goto retry
 	}
 	nlog.InfoDepth(1, core.T.String(), "ECM", apc.ActOpenEC)
+
 	var (
 		client      = transport.NewIntraDataClient()
 		config      = cmn.GCO.Get()
@@ -104,37 +221,83 @@ func (mgr *Manager) OpenStreams(withRefc bool) {
 		extraReq    = transport.Extra{
 			Parent:      &transport.Parent{SentCB: cbReq},
 			Compression: compression,
+			SbundleMult: config.EC.SbundleMult,
 			Config:      config,
+			Smap:        smap,
 		}
 	)
 	reqSbArgs := bundle.Args{
-		Multiplier: config.EC.SbundleMult,
-		Extra:      &extraReq,
-		Net:        mgr.netReq,
-		Trname:     ReqStreamName,
+		Extra:  &extraReq,
+		Net:    mgr.netReq,
+		Trname: ReqStreamName,
 	}
 	respSbArgs := bundle.Args{
-		Multiplier: config.EC.SbundleMult,
-		Trname:     RespStreamName,
-		Net:        mgr.netResp,
-		Extra:      &transport.Extra{Compression: compression, Config: config},
+		Trname: RespStreamName,
+		Net:    mgr.netResp,
+		Extra: &transport.Extra{
+			Compression: compression,
+			SbundleMult: config.EC.SbundleMult,
+			Config:      config,
+			Smap:        smap,
+		},
 	}
 
 	mgr.reqBundle.Store(bundle.New(client, reqSbArgs))
 	mgr.respBundle.Store(bundle.New(client, respSbArgs))
+
+	mgr.bundleEnabled = true
+	mgr.smapVer = smap.Version
+	mgr.mu.Unlock()
 }
 
-func (mgr *Manager) CloseStreams(justRefc bool) {
+// both bundles are constructed from the same Smap; CompareTargets covers all networks
+func (mgr *Manager) bundlesStale(current *meta.Smap) (req, resp *bundle.Streams, stale bool) {
+	req, resp = mgr.req(), mgr.resp()
+	debug.Assert(req != nil)
+	debug.Assert(resp != nil)
+	debug.Func(func() {
+		debug.Assert(req.Smap().Version == resp.Smap().Version, req.Smap().Version, " vs ", resp.Smap().Version)
+	})
+	stale = !req.Smap().CompareTargets(current)
+	return
+}
+
+func (*Manager) abortStale(req, resp *bundle.Streams, current *meta.Smap) {
+	nlog.Infof("%s ECM: EC peer set changed - aborting stale streams (Smap v%d => v%d)",
+		core.T, req.Smap().Version, current.Version)
+	req.Close(false)
+	resp.Close(false)
+}
+
+func (mgr *Manager) CloseStreams(justRefc bool) bool {
 	if justRefc {
-		mgr._refc.Dec()
-		return
+		rc := mgr._refc.Dec()
+		debug.Assert(rc >= 0, rc)
+		mgr.setLast()
+		return true
 	}
-	if !mgr.bundleEnabled.CAS(true, false) {
-		return
+
+	mgr.mu.Lock() // ----------------
+	if rc := mgr._refc.Load(); rc != 0 {
+		debug.Assert(rc > 0, rc)
+		mgr.mu.Unlock()
+		return false
 	}
+	if !mgr.bundleEnabled {
+		mgr.mu.Unlock()
+		return true
+	}
+
+	mgr.bundleEnabled = false
+	req, resp := mgr.req(), mgr.resp()
+	mgr.mu.Unlock() // ----------------
+
 	nlog.InfoDepth(1, core.T.String(), "ECM", apc.ActCloseEC)
-	mgr.req().Close(false)
-	mgr.resp().Close(false)
+	debug.Assert(req != nil)
+	debug.Assert(resp != nil)
+	req.Close(false)
+	resp.Close(false)
+	return true
 }
 
 func (mgr *Manager) NewGetXact(bck *cmn.Bck) *XactGet         { return newGetXact(bck, mgr) }
@@ -164,7 +327,12 @@ func _renewXact(bck *meta.Bck, kind string) (core.Xact, error) {
 	if rns.Err != nil {
 		return nil, rns.Err
 	}
-	return rns.Entry.Get(), nil
+
+	xctn := rns.Entry.Get()
+	if rns.IsNew() {
+		xact.GoRunW(xctn)
+	}
+	return xctn, nil
 }
 
 // A function to process command requests from other targets
@@ -201,7 +369,12 @@ func (mgr *Manager) recvRequest(hdr *transport.ObjHdr, objReader io.Reader, err 
 	}
 	bck := meta.CloneBck(&hdr.Bck)
 	if err = bck.Init(core.T.Bowner()); err != nil {
-		if _, ok := err.(*cmn.ErrRemoteBckNotFound); !ok { // is ais
+		switch {
+		case cmn.IsErrBckNotFound(err):
+			return nil // bucket deleted; keep the shared stream alive
+		case cmn.IsErrRemoteBckNotFound(err):
+			// Remote bucket may not be present in BMD; continue.
+		default:
 			nlog.Errorf("failed to init bucket %s: %v", bck.String(), err)
 			return err
 		}
@@ -234,7 +407,12 @@ func (mgr *Manager) recvResponse(hdr *transport.ObjHdr, objReader io.Reader, err
 	}
 	bck := meta.CloneBck(&hdr.Bck)
 	if err := bck.Init(core.T.Bowner()); err != nil {
-		if !cmn.IsErrRemoteBckNotFound(err) { // is ais://
+		switch {
+		case cmn.IsErrBckNotFound(err):
+			return nil // bucket deleted; keep the shared stream alive
+		case cmn.IsErrRemoteBckNotFound(err):
+			// Remote bucket may not be present in BMD; continue.
+		default:
 			nlog.Errorln(err)
 			return err
 		}
@@ -284,50 +462,55 @@ func (mgr *Manager) CleanupObject(lom *core.LOM) {
 	if !lom.ECEnabled() {
 		return
 	}
-	debug.Assert(lom.FQN != "" && lom.Mountpath().Path != "")
+	debug.AssertFunc(func() bool { return lom.FQN != "" && lom.Mountpath().Path != "" })
 	req := allocateReq(ActDelete, lom.LIF())
 	mgr.RestoreBckPutXact(lom.Bck()).cleanup(req, lom)
 }
 
-// disableBck starts to reject new EC requests, rejects pending ones
+// reject new EC requests and clear pending ones
 func (mgr *Manager) disableBck(bck *meta.Bck) {
 	mgr.RestoreBckGetXact(bck).ClearRequests()
 	mgr.RestoreBckPutXact(bck).ClearRequests()
 }
 
-// enableBck aborts xctn disable and starts to accept new EC requests
-// enableBck uses the same channel as disableBck, so order of executing them is the same as
-// order which they arrived to a target in
+// start accepting EC requests again
+// (enable and disable control messages share a channel, preserving their order)
 func (mgr *Manager) enableBck(bck *meta.Bck) {
 	mgr.RestoreBckGetXact(bck).EnableRequests()
 	mgr.RestoreBckPutXact(bck).EnableRequests()
 }
 
+// apply EC enable/disable transitions from the current BMD
 func (mgr *Manager) BMDChanged() error {
 	newBMD := core.T.Bowner().Get()
 	oldBMD := mgr.bmd
-	if newBMD.Version <= mgr.bmd.Version {
+	if newBMD.Version <= oldBMD.Version {
 		return nil
 	}
 	mgr.bmd = newBMD
 
-	// by bucket
-	newBMD.Range(nil, nil, func(nbck *meta.Bck) bool {
-		oprops, ok := oldBMD.Get(nbck)
-		if !ok {
-			if nbck.Props.EC.Enabled {
-				mgr.enableBck(nbck)
+	for provider, namespaces := range newBMD.Providers {
+		oldNamespaces := oldBMD.Providers[provider]
+		for nsUname, buckets := range namespaces {
+			oldBuckets := oldNamespaces[nsUname]
+			for name, nprops := range buckets {
+				oprops, present := oldBuckets[name]
+				if present {
+					if oprops.EC.Enabled == nprops.EC.Enabled {
+						continue
+					}
+				} else if !nprops.EC.Enabled {
+					continue
+				}
+				nbck := meta.NewBck(name, provider, cmn.ParseNsUname(nsUname), nprops)
+				if nprops.EC.Enabled {
+					mgr.enableBck(nbck)
+				} else {
+					mgr.disableBck(nbck)
+				}
 			}
-			return false
 		}
-		if !oprops.EC.Enabled && nbck.Props.EC.Enabled {
-			mgr.enableBck(nbck)
-		} else if oprops.EC.Enabled && !nbck.Props.EC.Enabled {
-			mgr.disableBck(nbck)
-		}
-
-		return false
-	})
+	}
 	return nil
 }
 
@@ -341,6 +524,8 @@ func (mgr *Manager) Recover(lom *core.LOM) error {
 	}
 
 	req := allocateReq(ActRestore, lom.LIF())
+	// restore must not replace a destination that changes after this point
+	req.baseline, _ = replicaFileInfo(lom)
 	errCh := make(chan error) // unbuffered
 	req.ErrCh = errCh
 	xctn := mgr.RestoreBckGetXact(lom.Bck())

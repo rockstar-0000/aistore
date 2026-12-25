@@ -1,7 +1,8 @@
 // Package archive: write, read, copy, append, list primitives
 // across all supported formats
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package archive
 
@@ -20,7 +21,6 @@ import (
 // NOTE: when adding/removing formats - update:
 //   - FileExtensions
 //   - allMagics
-//   - ext/dsort/shard/rw.go
 const (
 	ExtTar    = ".tar"
 	ExtTgz    = ".tgz"
@@ -65,8 +65,9 @@ var (
 
 // motivation: prevent from creating archives with non-standard extensions
 func Strict(mime, filename string) (m string, err error) {
+	var nm string
 	if mime != "" {
-		if m, err = normalize(mime); err != nil {
+		if nm, err = normalize(mime); err != nil {
 			return
 		}
 	}
@@ -74,11 +75,24 @@ func Strict(mime, filename string) (m string, err error) {
 	if err != nil || mime == "" {
 		return
 	}
-	if mime != m {
+	if !eqExt(nm, m) {
 		// user-defined (non-empty) MIME must correspond
 		err = fmt.Errorf("mime mismatch %q vs %q", mime, m)
 	}
 	return
+}
+
+// .tgz and .tar.gz name the same format
+func eqExt(ext1, ext2 string) bool {
+	switch {
+	case ext1 == ext2:
+		return true
+	case ext1 == ExtTarGz && ext2 == ExtTgz:
+		return true
+	case ext2 == ExtTarGz && ext1 == ExtTgz:
+		return true
+	}
+	return false
 }
 
 func Mime(mime, filename string) (string, error) {
@@ -90,14 +104,19 @@ func Mime(mime, filename string) (string, error) {
 
 // e.g. MIME: "application/zip"
 func normalize(mime string) (string, error) {
+	lower := strings.ToLower(mime) // media types are case-insensitive
 	switch {
-	case strings.Contains(mime, ExtTarGz[1:]): // ExtTarGz contains ExtTar
+	case strings.Contains(lower, ExtTarGz[1:]): // ExtTarGz contains ExtTar
 		return ExtTarGz, nil
-	case strings.Contains(mime, ExtTarLz4[1:]): // ditto
+	case strings.Contains(lower, ExtTarLz4[1:]): // ditto
 		return ExtTarLz4, nil
 	default:
+		// standard content types before the substring match (e.g., "application/gzip" contains "zip")
+		if ext := ExtFromContentType(lower); ext != "" {
+			return ext, nil
+		}
 		for _, ext := range FileExtensions {
-			if strings.Contains(mime, ext[1:]) {
+			if strings.Contains(lower, ext[1:]) {
 				return ext, nil
 			}
 		}
@@ -206,19 +225,6 @@ func DetectCompression(r io.ReaderAt) (string, error) {
 	}
 	// plain-text or unknown
 	return "", nil
-}
-
-// (currently, dsort only usage)
-func EqExt(ext1, ext2 string) bool {
-	switch {
-	case ext1 == ext2:
-		return true
-	case ext1 == ExtTarGz && ext2 == ExtTgz:
-		return true
-	case ext2 == ExtTarGz && ext1 == ExtTgz:
-		return true
-	}
-	return false
 }
 
 //

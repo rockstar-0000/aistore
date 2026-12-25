@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import unittest
@@ -7,8 +8,10 @@ from unittest.mock import Mock, patch, MagicMock, ANY
 from io import BytesIO
 import tarfile
 
+from aistore.sdk.batch.errors import BatchTruncatedError
 from aistore.sdk.batch.extractor.tar_stream_extractor import TarStreamExtractor
 from aistore.sdk.batch.types import MossReq, MossIn, MossOut, MossResp
+from aistore.sdk.const import GB_MISSING_FILES_DIR
 
 
 # pylint: disable=duplicate-code
@@ -74,7 +77,9 @@ class TestTarStreamExtractor(unittest.TestCase):
         self.assertEqual(moss_out.bucket, "test-bucket")
 
         # Verify tarfile was opened correctly - use ANY for BytesIO comparison
-        mock_tar_open.assert_called_once_with(fileobj=ANY, mode="r|*")
+        mock_tar_open.assert_called_once_with(
+            fileobj=ANY, mode="r|*", bufsize=64 * 1024
+        )
 
     @patch("tarfile.open")
     def test_skip_non_file_entries(self, mock_tar_open):
@@ -318,6 +323,35 @@ class TestTarStreamExtractor(unittest.TestCase):
         self.mock_response.close.assert_called_once()
 
     @patch("tarfile.open")
+    def test_rejects_extra_archive_members(self, mock_tar_open):
+        """Test archive members without corresponding metadata are rejected."""
+        mock_tar_file = MagicMock()
+        mock_tar_open.return_value.__enter__.return_value = mock_tar_file
+
+        members = [Mock(), Mock()]
+        for index, member in enumerate(members):
+            member.isfile.return_value = True
+            member.name = f"file{index}.txt"
+        mock_tar_file.__iter__.return_value = members
+
+        files = [MagicMock(), MagicMock()]
+        for file in files:
+            file.__enter__.return_value.read.return_value = b"content"
+        mock_tar_file.extractfile.side_effect = files
+
+        request = MossReq(
+            moss_in=[MossIn(obj_name="file0.txt", bck="test-bucket")],
+            output_format=".tar",
+            streaming_get=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "missing batch metadata"):
+            list(
+                self.tar_extractor.extract(
+                    self.mock_response, BytesIO(b"tar data"), request
+                )
+            )
+
+    @patch("tarfile.open")
     def test_extraction_with_archpath(self, mock_tar_open):
         """Test extraction with archpath in MossIn."""
         # Create MossReq with archpath
@@ -367,7 +401,7 @@ class TestTarStreamExtractor(unittest.TestCase):
 
     @patch("tarfile.open")
     def test_extraction_with_opaque(self, mock_tar_open):
-        """Test that opaque data flows through from MossResp."""
+        """Preserve opaque bytes in multipart and streaming metadata."""
         # Create MossReq
         moss_req = MossReq(
             moss_in=[
@@ -416,6 +450,21 @@ class TestTarStreamExtractor(unittest.TestCase):
         moss_out, _ = result[0]
         self.assertEqual(moss_out.opaque, b"user-tracking-id")
 
+        moss_req.streaming_get = True
+        for encoded, opaque in (
+            ("dXNlci1pZC0xMjM=", b"user-id-123"),
+            ("+/8=", b"\xfb\xff"),
+            (None, None),
+        ):
+            with self.subTest(opaque=opaque):
+                moss_req.moss_in[0] = moss_req.moss_in[0].model_copy(
+                    update={"opaque": encoded}
+                )
+                result = list(
+                    self.tar_extractor.extract(self.mock_response, BytesIO(), moss_req)
+                )
+                self.assertEqual(result[0][0].opaque, opaque)
+
     @patch("tarfile.open")
     def test_empty_tar_file(self, mock_tar_open):
         """Test handling of empty tar files."""
@@ -437,3 +486,94 @@ class TestTarStreamExtractor(unittest.TestCase):
         self.assertEqual(len(result), 0)
         # Verify response was closed at the end
         self.mock_response.close.assert_called_once()
+
+    @patch("tarfile.open")
+    def test_missing_entry_error_message(self, mock_open):
+        """Infer streaming errors from markers and preserve supplied server errors."""
+        request = self.moss_req
+        request.only_obj_name = False
+        request.moss_in[1] = request.moss_in[1].model_copy(
+            update={"obj_name": f"{GB_MISSING_FILES_DIR}/empty.txt"}
+        )
+        archive = mock_open.return_value.__enter__.return_value
+        names = [
+            f"{GB_MISSING_FILES_DIR}/test-bucket/missing.txt",
+            f"test-bucket/{GB_MISSING_FILES_DIR}/empty.txt",
+        ]
+        # Local shard-load failure, local file failure, and forwarded file failure.
+        request.extend(
+            [request.moss_in[0].model_copy(update={"archpath": "/file.txt"})] * 3
+        )
+        names.extend([names[0], names[0] + "/file.txt", names[0] + "//file.txt"])
+        members = [Mock() for _ in names]
+        for member, name in zip(members, names):
+            member.name = name
+            member.isfile.return_value = True
+        archive.__iter__.return_value = members
+        archive.extractfile.side_effect = lambda _: BytesIO()
+        results = list(self.tar_extractor.extract(Mock(), BytesIO(), request))
+        self.assertEqual(
+            [out.err_msg for out, _ in results],
+            ["Batch entry failed on the server", None]
+            + ["Batch entry failed on the server"] * 3,
+        )
+        request.streaming_get = False
+        metadata = MossResp(out=[out for out, _ in results])
+        for out in metadata.out:
+            if out.err_msg:
+                out.err_msg = "server error details"
+        results = list(self.tar_extractor.extract(Mock(), BytesIO(), request, metadata))
+        self.assertEqual(
+            [out.err_msg for out, _ in results],
+            ["server error details", None] + ["server error details"] * 3,
+        )
+
+    def test_truncated_at_member_boundary(self):
+        """Raise on a TAR that ends after the first of two requested entries, unless cont_on_err."""
+        archive = BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for item in self.moss_req.moss_in:
+                member = tarfile.TarInfo(f"{item.bck}/{item.obj_name}")
+                member.size = 1
+                tar.addfile(member, BytesIO(b"x"))
+        # Keep one complete header and its padded data block, without a trailer.
+        content = archive.getvalue()[: 2 * tarfile.BLOCKSIZE]
+        metadata = MossResp(
+            out=[
+                MossOut(obj_name=item.obj_name, bucket=item.bck, provider=item.provider)
+                for item in self.moss_req.moss_in
+            ]
+        )
+        strict_req = self.moss_req.model_copy(update={"cont_on_err": False})
+        for response_metadata in (
+            None,
+            metadata,
+            metadata.model_copy(update={"out": metadata.out[:1]}),
+        ):
+            with self.subTest(multipart=response_metadata is not None):
+                response = Mock()
+                result = self.tar_extractor.extract(
+                    response, BytesIO(content), strict_req, response_metadata
+                )
+                self.assertEqual(next(result)[1], b"x")
+                with self.assertRaisesRegex(BatchTruncatedError, "received 1 of 2"):
+                    next(result)
+                response.close.assert_called_once()
+
+                response = Mock()
+                result = self.tar_extractor.extract(
+                    response, BytesIO(content), strict_req, response_metadata
+                )
+                next(result)
+                result.close()
+                response.close.assert_called_once()
+
+                # cont_on_err=True is best effort: yield what arrived, do not raise
+                response = Mock()
+                result = list(
+                    self.tar_extractor.extract(
+                        response, BytesIO(content), self.moss_req, response_metadata
+                    )
+                )
+                self.assertEqual([data for _, data in result], [b"x"])
+                response.close.assert_called_once()

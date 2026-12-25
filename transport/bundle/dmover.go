@@ -1,7 +1,8 @@
 // Package bundle provides multi-streaming transport with the functionality
 // to dynamically (un)register receive endpoints, establish long-lived flows, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package bundle
 
@@ -20,6 +21,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/transport"
+	"github.com/NVIDIA/aistore/xact"
 )
 
 // Data Mover (DM): a _bundle_ of streams (this target => other target) with atomic reg, open, and broadcast help
@@ -30,33 +32,36 @@ type (
 		recv    transport.RecvObj
 		streams *Streams
 		trname  string
-		net     string // one of cmn.KnownNetworks, empty defaults to cmn.NetIntraData
+		net     string // empty defaults to cmn.NetIntraData; use cmn.NetIntraControl for ACKs and similar
 	}
+	// additional (and optional) params for new data mover instance
+	Extra struct {
+		// generic knobs { multiplier, burst, ... } from the parent xaction
+		cmn.XactConf
+		// extra
+		RecvAck          transport.RecvObj
+		Config           *cmn.Config
+		Smap             *meta.Smap // TODO: xactions to pass
+		SizePDU          int32
+		MaxHdrSize       int32
+		SkipRxTimeout    bool // opt out of read deadlines; see ../README.md#stream-lifecycle-and-read-deadlines
+		SkipGenericStats bool // if true, DM does not auto-increment In/OutObjs - caller does
+	}
+	// data mover is an easy-to-use stream bundle
 	DM struct {
-		data        bp // data
-		ack         bp // ACKs and control
-		parent      *transport.Parent
-		config      *cmn.Config
-		compression string // enum { apc.CompressNever, ... }
-		multiplier  int
-		owt         cmn.OWT
-		stage       struct {
+		parent *transport.Parent // optional: (parent xaction, term-cb, sent-cb)
+		data   bp                // data
+		ack    bp                // ACKs and control
+		Extra                    // (embed)
+		owt    cmn.OWT
+		stage  struct {
 			regmtx sync.Mutex
 			regged atomic.Bool
 			opened atomic.Bool
 			laterx atomic.Bool
+			unregg atomic.Bool // in UnregRecv
+			skipQu atomic.Bool // skip Rx quiesce in UnregRecv
 		}
-		sizePDU    int32
-		maxHdrSize int32
-	}
-	// additional (and optional) params for new data mover instance
-	Extra struct {
-		RecvAck     transport.RecvObj
-		Config      *cmn.Config
-		Compression string
-		Multiplier  int
-		SizePDU     int32
-		MaxHdrSize  int32
 	}
 )
 
@@ -66,31 +71,33 @@ type (
 // be set to `OwtMigrateRepl`; all others are expected to have `OwtPut` (see e.g, CopyBucket).
 
 func NewDM(trname string, recvCB transport.RecvObj, owt cmn.OWT, extra Extra) *DM {
-	debug.Assert(extra.Config != nil)
-	dm := &DM{config: extra.Config}
+	dm := &DM{}
 	dm.init(trname, recvCB, owt, extra)
 	return dm
 }
 
 func (dm *DM) init(trname string, recvCB transport.RecvObj, owt cmn.OWT, extra Extra) {
+	debug.Assert(extra.Config != nil)
+
 	dm.owt = owt
-	dm.multiplier = extra.Multiplier
-	dm.sizePDU, dm.maxHdrSize = extra.SizePDU, extra.MaxHdrSize
-
-	if extra.Compression == "" {
-		extra.Compression = apc.CompressNever
+	dm.Extra = extra
+	if dm.Compression == "" {
+		dm.Compression = apc.CompressNever
 	}
-	dm.compression = extra.Compression
 
+	// data
 	dm.data.trname, dm.data.recv = trname, recvCB
 	if dm.data.net == "" {
 		dm.data.net = cmn.NetIntraData
 	}
+	debug.Assert(dm.data.net == cmn.NetIntraData || dm.data.net == cmn.NetIntraControl)
 	dm.data.client = transport.NewIntraDataClient()
+
 	// ack
 	if dm.ack.net == "" {
 		dm.ack.net = cmn.NetIntraControl
 	}
+	debug.Assert(dm.ack.net == cmn.NetIntraData || dm.ack.net == cmn.NetIntraControl)
 	dm.ack.recv = extra.RecvAck
 	if !dm.useACKs() {
 		return
@@ -118,21 +125,7 @@ func (dm *DM) xctn() core.Xact {
 	return dm.parent.Xact
 }
 
-// when config changes
-func (dm *DM) Renew(trname string, recvCB transport.RecvObj, owt cmn.OWT, extra Extra) *DM {
-	dm.config = extra.Config // always refresh
-	if extra.Compression == "" {
-		extra.Compression = apc.CompressNever
-	}
-	debug.Assert(owt == dm.owt)
-	if dm.multiplier == extra.Multiplier && dm.compression == extra.Compression && dm.sizePDU == extra.SizePDU && dm.maxHdrSize == extra.MaxHdrSize {
-		return nil
-	}
-	nlog.Infoln("renew DM", dm.String(), "=> [", extra.Compression, extra.Multiplier, "]")
-	return NewDM(trname, recvCB, owt, extra)
-}
-
-// register user's receive-data (and, optionally, receive-ack) wrappers
+// RegRecv: register user's receive-data (and, optionally, receive-ack) wrappers.
 func (dm *DM) RegRecv() error {
 	dm.stage.regmtx.Lock()
 	defer dm.stage.regmtx.Unlock()
@@ -140,12 +133,12 @@ func (dm *DM) RegRecv() error {
 	if dm.stage.regged.Load() {
 		return errors.New("duplicated reg: " + dm.String())
 	}
-	if err := transport.Handle(dm.data.trname, dm.wrapRecvData); err != nil {
-		debug.Assert(err == nil, dm.String(), ": ", err)
+	if err := transport.Handle(dm.data.trname, dm.wrapRecvData, dm.SkipRxTimeout); err != nil {
 		return err
 	}
+
 	if dm.useACKs() {
-		if err := transport.Handle(dm.ack.trname, dm.wrapRecvACK); err != nil {
+		if err := transport.Handle(dm.ack.trname, dm.wrapRecvACK, dm.SkipRxTimeout); err != nil {
 			if nerr := transport.Unhandle(dm.data.trname); nerr != nil {
 				nlog.Errorln("FATAL:", err, "[ nested:", nerr, dm.String(), "]")
 				debug.AssertNoErr(nerr)
@@ -162,59 +155,84 @@ func (dm *DM) UnregRecv() {
 	if dm == nil {
 		return
 	}
-	dm.stage.regmtx.Lock()
-	defer dm.stage.regmtx.Unlock()
 
+	dm.stage.regmtx.Lock()
 	if !dm.stage.regged.Load() {
+		dm.stage.regmtx.Unlock()
 		nlog.WarningDepth(1, "duplicated unreg:", dm.String())
 		return
 	}
-	defer dm.stage.regged.Store(false)
 
-	if xctn := dm.xctn(); xctn != nil {
-		timeout := dm.config.Transport.QuiesceTime.D()
-		if xctn.IsAborted() {
-			timeout = time.Second
-		}
-		dm.quiesce(timeout)
+	// only one UnregRecv() goes through
+	if !dm.stage.unregg.CAS(false, true) {
+		dm.stage.regmtx.Unlock()
+		nlog.WarningDepth(1, "duplicated unreg:", dm.String())
+		return
 	}
+
+	xctn := dm.xctn()
+	if xctn != nil && !dm.stage.skipQu.Load() {
+		// quiesce outside locks
+		dm.stage.regmtx.Unlock()
+		timeout := dm.Config.Transport.QuiesceTime.D()
+		// on abort, give in-flight Rx one more interval if inbound has been active
+		if dm.quiesce(timeout) == core.QuiAborted && dm.stage.laterx.CAS(true, false) {
+			time.Sleep(cos.ProbingFrequency(timeout))
+		}
+		dm.stage.regmtx.Lock()
+	}
+	defer dm.stage.regmtx.Unlock()
+
 	if err := transport.Unhandle(dm.data.trname); err != nil {
-		nlog.ErrorDepth(1, "FATAL:", err, "[", dm.data.trname, dm.String(), "]")
+		nlog.ErrorDepth(1, err, "[", dm.data.trname, dm.String(), "]")
 	}
 	if dm.useACKs() {
 		if err := transport.Unhandle(dm.ack.trname); err != nil {
-			nlog.ErrorDepth(1, "FATAL:", err, "[", dm.ack.trname, dm.String(), "]")
+			nlog.ErrorDepth(1, err, "[", dm.ack.trname, dm.String(), "]")
 		}
 	}
+
+	dm.stage.regged.Store(false)
+	dm.stage.unregg.Store(false)
+	dm.stage.skipQu.Store(false)
 }
 
-func (dm *DM) IsFree() bool {
-	return !dm.stage.regged.Load()
+// all peers finished sending, each after graceful close (in-band fin)
+// UnregRecv therefore skips the Rx quiesce
+func (dm *DM) SkipRxQuiesce() {
+	dm.stage.skipQu.Store(true)
+}
+
+// `dm.stage.opened` is bracketed inside `regged`
+func (dm *DM) IsOpen() bool {
+	return dm.stage.opened.Load()
 }
 
 func (dm *DM) Open() {
+	// data
+	extra := &transport.Extra{
+		Config:      dm.Config,
+		Smap:        dm.Extra.Smap,
+		Compression: dm.XactConf.Compression,
+		XactBurst:   dm.XactConf.Burst,
+		SbundleMult: dm.XactConf.SbundleMult,
+		SizePDU:     dm.SizePDU,
+		MaxHdrSize:  dm.MaxHdrSize,
+	}
 	dataArgs := Args{
 		Net:    dm.data.net,
 		Trname: dm.data.trname,
-		Extra: &transport.Extra{
-			Compression: dm.compression,
-			Config:      dm.config,
-			SizePDU:     dm.sizePDU,
-			MaxHdrSize:  dm.maxHdrSize,
-		},
-		Ntype:        core.Targets,
-		Multiplier:   dm.multiplier,
-		ManualResync: true,
+		Extra:  extra,
 	}
 	dataArgs.Extra.Parent = dm.parent
 	dm.data.streams = New(dm.data.client, dataArgs)
+
+	// acks back (optional)
 	if dm.useACKs() {
 		ackArgs := Args{
-			Net:          dm.ack.net,
-			Trname:       dm.ack.trname,
-			Extra:        &transport.Extra{Config: dm.config},
-			Ntype:        core.Targets,
-			ManualResync: true,
+			Net:    dm.ack.net,
+			Trname: dm.ack.trname,
+			Extra:  &transport.Extra{Config: dm.Config, Smap: dm.Extra.Smap},
 		}
 		ackArgs.Extra.Parent = dm.parent
 		dm.ack.streams = New(dm.ack.client, ackArgs)
@@ -222,6 +240,13 @@ func (dm *DM) Open() {
 
 	dm.stage.opened.Store(true)
 	nlog.Infoln(dm.String(), "is open")
+}
+
+// return the version of Smap used to establish this data mover's streams
+// (callers can use it to send xaction control messages to the same set of peers)
+func (dm *DM) Smap() *meta.Smap {
+	debug.AssertFunc(func() bool { return dm.stage.opened.Load() }, "must be open")
+	return dm.data.streams.Smap()
 }
 
 func (dm *DM) String() string {
@@ -235,10 +260,10 @@ func (dm *DM) String() string {
 	if dm.data.streams == nil {
 		return "dm-" + s + "no-streams"
 	}
-	if dm.data.streams.UsePDU() {
-		return "dm-pdu-" + s + dm.data.streams.Trname()
+	if dm.data.streams.usePDU() {
+		return "dm-pdu-" + s + dm.data.streams.trname
 	}
-	return "dm-" + s + dm.data.streams.Trname()
+	return "dm-" + s + dm.data.streams.trname
 }
 
 // quiesce *local* Rx
@@ -246,28 +271,48 @@ func (dm *DM) quiesce(d time.Duration) core.QuiRes {
 	return dm.xctn().Quiesce(d, dm.quicb)
 }
 
-func (dm *DM) Close(err error) {
+// stop on abort, otherwise finish the data and ACK streams and return any failure
+func (dm *DM) Close(err error) error {
 	if dm == nil {
 		if cmn.Rom.V(5, cos.ModTransport) {
 			nlog.Warningln("Warning: DM is <nil>") // e.g., single-node cluster
 		}
-		return
+		return err
 	}
 	if !dm.stage.opened.CAS(true, false) {
-		nlog.Errorln("Warning:", dm.String(), "not open")
-		return
+		// e.g., shared on-demand xaction: TxnAbort from more than one txn
+		nlog.Warningln(dm.String(), "not open")
+		return nil
 	}
 	if err == nil {
 		if xctn := dm.xctn(); xctn != nil && xctn.IsAborted() {
 			err = xctn.AbortErr()
 		}
 	}
-	// nil: close gracefully via `fin`, otherwise abort
-	dm.data.streams.Close(err == nil)
+	var (
+		gracefully = err == nil
+		dataErr    = dm.data.streams.Close(gracefully)
+		ackErr     error
+	)
 	if dm.useACKs() {
-		dm.ack.streams.Close(err == nil)
+		ackErr = dm.ack.streams.Close(gracefully)
 	}
-	nlog.Infoln(dm.String(), err)
+	if e := errors.Join(dataErr, ackErr); e != nil {
+		// record graceful-close failure (e.g., peer never responding to FIN)
+		// (graceful == false: abort and return nil)
+		debug.Assert(gracefully)
+		if xctn := dm.xctn(); xctn != nil && !xctn.IsAborted() {
+			xctn.AddErr(e)
+		}
+		err = e
+	}
+	switch {
+	case err == nil:
+		nlog.Infoln("closed", dm.String())
+	case xact.ShouldLogAbort(err, cos.ModTransport):
+		nlog.Warningln("closed", dm.String(), "cause:", err)
+	}
+	return err
 }
 
 func (dm *DM) Abort() {
@@ -280,25 +325,35 @@ func (dm *DM) Abort() {
 }
 
 func (dm *DM) Send(obj *transport.Obj, roc cos.ReadOpenCloser, tsi *meta.Snode, xctns ...core.Xact) (err error) {
+	var (
+		isControl = obj.Hdr.IsControl()
+		size      = obj.Size() // -1 when unsized (ie., PDU mode)
+	)
 	err = dm.data.streams.Send(obj, roc, tsi)
-	if err == nil && !transport.ReservedOpcode(obj.Hdr.Opcode) {
+
+	// xaction Tx stats: data only
+	if err == nil && !isControl && !dm.SkipGenericStats && size >= 0 {
 		xctn := dm.xctn()
 		if len(xctns) > 0 {
 			xctn = xctns[0]
 		}
 		if xctn != nil {
-			xctn.OutObjsAdd(1, obj.Size())
+			xctn.OutObjsAdd(1, size)
 		}
 	}
 	return
 }
 
 func (dm *DM) ACK(hdr *transport.ObjHdr, cb transport.SentCB, tsi *meta.Snode) error {
-	return dm.ack.streams.Send(&transport.Obj{Hdr: *hdr, SentCB: cb}, nil, tsi)
+	obj := transport.AllocSend()
+	obj.Hdr, obj.SentCB = *hdr, cb
+	return dm.ack.streams.Send(obj, nil, tsi)
 }
 
 func (dm *DM) Notif(hdr *transport.ObjHdr) error {
-	return dm.ack.streams.Send(&transport.Obj{Hdr: *hdr}, nil)
+	obj := transport.AllocSend()
+	obj.Hdr = *hdr
+	return dm.ack.streams.Send(obj, nil)
 }
 
 func (dm *DM) Bcast(obj *transport.Obj, roc cos.ReadOpenCloser) error {
@@ -322,12 +377,17 @@ func (dm *DM) quicb(time.Duration /*total*/) core.QuiRes {
 }
 
 func (dm *DM) wrapRecvData(hdr *transport.ObjHdr, reader io.Reader, err error) error {
-	// NOTE: SDM special case
+	// SDM is shared between xactions (with further demux across work items).
+	// Per-xaction accounting such as InObjsAdd
+	// and `laterx` update happens after WID demux in SDM's recv callback.
+	// Skip wrapping here to avoid double-counting.
 	if dm.data.trname == SDM.trname() {
 		return dm.data.recv(hdr, reader, err)
 	}
 
-	if hdr.Bck.Name != "" && hdr.ObjName != "" && hdr.ObjAttrs.Size >= 0 {
+	// xaction Rx stats: data only
+	if !dm.SkipGenericStats && hdr.Bck.Name != "" && hdr.ObjName != "" && !hdr.IsControl() &&
+		hdr.ObjAttrs.Size >= 0 /* known size */ {
 		if xctn := dm.xctn(); xctn != nil {
 			xctn.InObjsAdd(1, hdr.ObjAttrs.Size)
 		}

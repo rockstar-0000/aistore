@@ -4,6 +4,8 @@ PYLINT_STYLE="${AISTORE_PATH}/scripts/config/.pylintrc"
 PYTHON_SDK_DIR="${AISTORE_PATH}/python"
 
 function lint_python_outside_sdk {
+    python3 -m pip install -r "${PYTHON_SDK_DIR}/aistore/lint_requirements" --quiet
+
     local fail_count=0
     files=$(find . -type f -name "*.py" ! -name "__init__.py" ! -regex "$EXTERNAL_SRC_REGEX" \
             ! -path "*/venv/*" \
@@ -30,12 +32,12 @@ function lint_python_sdk {
     return 0
 }
 
-function python_black_fix {
-  black . --quiet --force-exclude examples
+function python_format_fix {
+  ruff format --quiet "${AISTORE_PATH}"
 }
 
 function check_python_formatting {
-  if ! black . --check --diff --quiet --extend-exclude examples
+  if ! ruff format --check --diff "${AISTORE_PATH}"
   then
     printf "\nIncorrect python formatting. Run make fmt-fix to fix it.\n\n" >&2
     exit 1

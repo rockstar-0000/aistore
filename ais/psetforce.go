@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -20,6 +20,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/fs"
 )
 
 // Set new primary, including:
@@ -53,7 +54,7 @@ func (p *proxy) cluSetPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	npid := apiItems[0]
 	if npid == p.SID() {
-		debug.Assert(p.SID() == smap.Primary.ID())
+		debug.AssertFunc(func() bool { return p.SID() == smap.Primary.ID() })
 		nlog.Warningln(p.String(), "(self) is already primary, nothing to do")
 		return
 	}
@@ -65,14 +66,14 @@ func (p *proxy) cluSetPrimary(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if !cos.IsParseBool(q.Get(apc.QparamForce)) {
 			msg := fmt.Sprintf("set-primary failure ('%s' query is false):", apc.QparamForce)
-			err := &errNodeNotFound{msg: msg, id: npid, si: p.si, smap: smap}
+			err := &errNodeNotFound{si: p.si, smap: smap, msg: msg, id: npid}
 			p.writeErr(w, r, err, http.StatusNotFound)
 			return
 		}
 		newPrimaryURL := q.Get(apc.QparamPrimaryCandidate)
 		if newPrimaryURL == "" {
 			msg := fmt.Sprintf("set-primary failure ('%s' query is empty):", apc.QparamPrimaryCandidate)
-			err := &errNodeNotFound{msg: msg, id: npid, si: p.si, smap: smap}
+			err := &errNodeNotFound{si: p.si, smap: smap, msg: msg, id: npid}
 			p.writeErr(w, r, err, http.StatusNotFound)
 			return
 		}
@@ -122,35 +123,45 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	var (
 		urlPath = apc.URLPathDaeProxy.Join(npsi.ID())
 		q       = url.Values{apc.QparamPrepare: []string{"true"}}
-		args    = allocBcArgs()
+		npname  = npsi.StringEx()
 	)
-	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
 
 	cluMeta, errM := p.cluMeta(cmetaFillOpt{skipSmap: true, skipPrimeTime: true})
 	if errM != nil {
 		p.writeErr(w, r, errM)
 		return
 	}
-	args.req.Body = cos.MustMarshal(cluMeta)
-
-	npname := npsi.StringEx()
-
-	args.to = core.AllNodes
-	results := p.bcastGroup(args)
-	freeBcArgs(args)
-	for _, res := range results {
-		if res.err == nil {
-			continue
-		}
-		err := res.errorf("node %s failed to set primary %s in the prepare phase (err: %v)", res.si, npname, res.err)
-		p.writeErr(w, r, err)
-		freeBcastRes(results)
-		return
+	// settingNewPrimary blocks new publications; wait out one already in progress
+	p.owner.smap.mu.Lock()
+	smap := p.owner.smap.get()
+	p.owner.smap.mu.Unlock()
+	if smap.SoftVersion != "" {
+		cluMeta.Smap = smap
 	}
-	freeBcastRes(results)
+
+	// targets only acknowledge prepare; send cluster metadata to proxies only
+	for _, group := range []int{core.Proxies, core.Targets} {
+		args := allocBcArgs()
+		args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
+		if group == core.Proxies {
+			args.req.Body = cos.MustMarshal(cluMeta)
+		}
+		args.to, args.smap = group, smap
+		results := p.bcastGroup(args)
+		freeBcArgs(args)
+		for _, res := range results {
+			if res.err != nil {
+				err := res.errorf("node %s failed to set primary %s in the prepare phase (err: %v)", res.si, npname, res.err)
+				p.writeErr(w, r, err)
+				freeBcastRes(results)
+				return
+			}
+		}
+		freeBcastRes(results)
+	}
 
 	//
-	// (I.2) Prepare phase - local changes.
+	// (I.2) stop metasync locally before asking peers to commit the primary change
 	//
 	err := p.owner.smap.modify(&smapModifier{pre: func(_ *smapModifier, clone *smapX) error {
 		clone.Primary = npsi
@@ -163,10 +174,10 @@ func (p *proxy) _setPrimary(w http.ResponseWriter, r *http.Request, npsi *meta.S
 	// (II) Commit phase.
 	//
 	q.Set(apc.QparamPrepare, "false")
-	args = allocBcArgs()
+	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: urlPath, Query: q}
 	args.to = core.AllNodes
-	results = p.bcastGroup(args)
+	results := p.bcastGroup(args)
 	freeBcArgs(args)
 	for _, res := range results {
 		if res.err == nil {
@@ -216,7 +227,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 	// 2. the first inter-cluster network call:
 	// get and validate destination Smap, henceforth nsmap
 	nsmap, ern := p._getSmapCheckReady(nurl)
-	if ern != nil && _destinationNotReady(ern) {
+	if ern != nil && isErrNotReadyToJoin(ern) {
 		p.writeErr(w, r, ern)
 		return
 	}
@@ -279,6 +290,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 	nlog.Warningln(act, "entire cluster [", p.String(), smap.StringEx(), "] to", what, "\n\t[", npname, nsmap.StringEx(), "]")
 
 	// 4. get destination cluMeta from npsi
+	// TODO: authenticate destination metadata and preflight every source node's credential before applying it.
 	cargs := allocCargs()
 	{
 		cargs.si = npsi
@@ -311,7 +323,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 		return
 	}
 	if ncm.Smap.Version != nsmap.Version {
-		debug.Assert(ncm.Smap.Version > nsmap.Version, ncm.Smap.String(), " vs ", nsmap.String())
+		debug.Func(func() { debug.Assert(ncm.Smap.Version > nsmap.Version, ncm.Smap.String(), " vs ", nsmap.String()) })
 		p.writeErrf(w, r, "cannot %s %s(self, primary) -> %s: detected version change (%s vs %s) at the destination",
 			act, p, npname, ncm.Smap.String(), nsmap.String())
 	}
@@ -359,6 +371,7 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 		p.owner.smap.put(cm.Smap)
 		p.owner.bmd.put(cm.BMD)
 		p.owner.rmd.put(cm.RMD)
+		p.regSoftVersionHK()
 
 		p.writeErr(w, r, err)
 		return
@@ -407,12 +420,6 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 	freeCargs(cargs)
 }
 
-// TODO: introduce error code or http status code
-func _destinationNotReady(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "ready") || strings.Contains(msg, "rebalance")
-}
-
 func (p *proxy) _getSmapCheckReady(baseURL string) (smap *smapX, err error) {
 	cargs := allocCargs()
 	{
@@ -429,7 +436,7 @@ func (p *proxy) _getSmapCheckReady(baseURL string) (smap *smapX, err error) {
 	res := p.call(cargs, p.owner.smap.get())
 	if res.err != nil {
 		err = res.err
-		if !_destinationNotReady(err) {
+		if !isErrNotReadyToJoin(err) {
 			err = res.errorf("failed to get Smap from %s", baseURL)
 		}
 	} else {
@@ -566,7 +573,7 @@ func (p *proxy) msyncForceAll(w http.ResponseWriter, r *http.Request, msg *apc.A
 		victimVer = int64(v)
 	}
 
-	// 1. Smap (special care)
+	// 1. after force-join, distribute a Smap newer than both clusters' copies before sending the rest
 	nver := max(cm.Smap.Version, victimVer) + 100
 	nlog.Warningln("metasync \"bumped\" Smap", cm.Smap.Version, "=>", nver)
 	sctx := &smapModifier{
@@ -603,16 +610,21 @@ func (p *proxy) msyncForceAll(w http.ResponseWriter, r *http.Request, msg *apc.A
 // becoming
 //
 
-func (p *proxy) becomeNewPrimary(proxyIDToRemove string) {
+func (p *proxy) becomeNewPrimary(vr *VoteRecord) {
 	ctx := &smapModifier{
 		pre:   p._becomePre,
 		final: p._becomeFinal,
-		sid:   proxyIDToRemove,
+	}
+	if vr != nil {
+		ctx.sid = vr.Primary
+		ctx.voteUUID, ctx.voteVer = vr.Smap.UUID, vr.Smap.SoftVersion
 	}
 	err := p.owner.smap.modify(ctx)
 	cos.AssertNoErr(err)
+	p.regSoftVersionHK()
 }
 
+// on election or handoff, initialize primary state before publishing self as primary
 func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 	if !clone.isPresent(p.si) {
 		cos.Assertf(false, "%s must always be present in the %s", p.si, clone.pp())
@@ -626,12 +638,18 @@ func (p *proxy) _becomePre(ctx *smapModifier, clone *smapX) error {
 		p.rproxy.nodes.Delete(ctx.sid)
 	}
 
+	p.iniPrimaryState() // allocate _before_ publishing the clone that makes isPrimary(self) true
 	clone.Primary = clone.GetProxy(p.SID())
+	clone.recoverVoteVersion(ctx.voteUUID, ctx.voteVer)
+	if clone.SoftVersion != "" {
+		clone.Primary.SoftVersion = cmn.VersionAIStore
+	}
 	clone.Version += 100
 	clone.staffIC()
 	return nil
 }
 
+// after taking over, refresh cluster URLs and distribute metadata and IC ownership
 func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 	var (
 		bmd   = p.owner.bmd.get()
@@ -639,19 +657,20 @@ func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 		msg   = p.newAmsgStr(apc.ActNewPrimary, bmd)
 		pairs = []revsPair{{clone, msg}, {bmd, msg}, {rmd, msg}}
 	)
-	nlog.Infof("%s: distributing (%s, %s, %s) with newly elected or selected primary (self)", p, clone, bmd, rmd)
+	nlog.Infoln(p.String(), "distributing [", clone.String(), bmd.String(), rmd.String(), "]")
+	p.logSoftVersion(clone)
 	config, err := p.ensureConfigURLs()
 	if err != nil {
 		nlog.Errorln(err)
 	}
 	if config != nil {
 		pairs = append(pairs, revsPair{config, msg})
-		nlog.Infof("%s: plus %s", p, config)
+		nlog.Infoln("\t+", config.String())
 	}
 	etl := p.owner.etl.get()
 	if etl != nil && etl.version() > 0 {
 		pairs = append(pairs, revsPair{etl, msg})
-		nlog.Infof("%s: plus %s", p, etl)
+		nlog.Infoln("\t+", etl.String())
 	}
 	// metasync
 	debug.Assert(clone._sgl != nil)
@@ -668,6 +687,11 @@ func (p *proxy) _becomeFinal(ctx *smapModifier, clone *smapX) {
 // (primary forceJoin() calling)
 // TODO: refactor as 2PC begin--abort|commit
 func (h *htrun) daeForceJoin(w http.ResponseWriter, r *http.Request) {
+	// Both force-join phases are internal requests from the current primary.
+	smap := h.owner.smap.get()
+	if !h.ensureIntraControl(w, r, smap, true /* from primary */) {
+		return
+	}
 	// msg and query params
 	q := r.URL.Query()
 	prepare, err := cos.ParseBool(q.Get(apc.QparamPrepare))
@@ -683,17 +707,16 @@ func (h *htrun) daeForceJoin(w http.ResponseWriter, r *http.Request) {
 
 	// TODO -- FIXME: refactor two methods
 	if prepare {
-		h._prepForceJoin(w, r, msg)
+		h._prepForceJoin(w, r, msg, smap)
 	} else {
 		h._commitForceJoin(w, r, msg)
 	}
 }
 
-func (h *htrun) _prepForceJoin(w http.ResponseWriter, r *http.Request, msg *actMsgExt) {
+func (h *htrun) _prepForceJoin(w http.ResponseWriter, r *http.Request, msg *actMsgExt, smap *smapX) {
 	const tag = "prep-force-join:"
 	var (
 		senderID = r.Header.Get(apc.HdrSenderID)
-		smap     = h.owner.smap.get()
 		psi      = smap.GetNode(senderID)
 	)
 	if !smap.IsPrimary(psi) {
@@ -721,9 +744,9 @@ func (h *htrun) _prepForceJoin(w http.ResponseWriter, r *http.Request, msg *actM
 	nlog.Infoln(tag, h.String(), smap.StringEx(), "-> [", npname, nsmap.StringEx(), "]")
 }
 
-func (h *htrun) _commitForceJoin(w http.ResponseWriter, r *http.Request, msg *actMsgExt) {
-	const tag = "commit-force-join:"
+const _cfjtag = "commit-force-join:"
 
+func (h *htrun) _commitForceJoin(w http.ResponseWriter, r *http.Request, msg *actMsgExt) {
 	ncm := &cluMeta{}
 	if err := cos.MorphMarshal(msg.Value, ncm); err != nil {
 		h.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, h.si, msg.Action, msg.Value, err)
@@ -739,11 +762,20 @@ func (h *htrun) _commitForceJoin(w http.ResponseWriter, r *http.Request, msg *ac
 	// update cluMeta in mem (= destination, brute force)
 	nconfig := &ncm.Config.ClusterConfig
 	if err := cmn.GCO.Update(nconfig); err != nil {
-		err = fmt.Errorf("%s failed to update config %s: %w", tag, nconfig.String(), err)
+		err = fmt.Errorf("%s failed to update config %s: %w", _cfjtag, nconfig.String(), err)
 		debug.AssertNoErr(err)
 		h.writeErr(w, r, err)
 		return
 	}
+
+	// target to create bucket dirs (bdir) directly
+	if h.si.IsTarget() {
+		if err := h._forceCreateBdirs(ncm.BMD); err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
+	}
+
 	h.owner.bmd.put(ncm.BMD)
 	h.owner.rmd.put(ncm.RMD)
 	h.owner.smap.put(nsmap)
@@ -754,7 +786,7 @@ func (h *htrun) _commitForceJoin(w http.ResponseWriter, r *http.Request, msg *ac
 		npname             = npsi.StringEx()
 		joinURL, secondURL = npsi.ControlNet.URL, npsi.PubNet.URL
 	)
-	nlog.Infoln(tag, h.String(), "(self) ->", npname, "[", msg.String(), nsmap.StringEx(), "]")
+	nlog.Infoln(_cfjtag, h.String(), "(self) ->", npname, "[", msg.String(), nsmap.StringEx(), "]")
 
 	res := h.regTo(joinURL, npsi, apc.DefaultTimeout, nil, false /*keepalive*/)
 	eh := res.toErr()
@@ -765,17 +797,37 @@ func (h *htrun) _commitForceJoin(w http.ResponseWriter, r *http.Request, msg *ac
 	// retry once
 	if joinURL != secondURL {
 		time.Sleep(time.Second)
-		nlog.Errorln(tag, eh, "- 2nd attempt via", secondURL)
+		nlog.Errorln(_cfjtag, eh, "- 2nd attempt via", secondURL)
 		res = h.regTo(secondURL, npsi, apc.DefaultTimeout, nil, false)
 		eh = res.toErr()
 		freeCR(res)
 	}
 	if eh != nil {
-		h.writeErrf(w, r, "%s -> %s failed: %v", tag, npname, eh) // FATAL
+		h.writeErrf(w, r, "%s -> %s failed: %v", _cfjtag, npname, eh) // FATAL
 		return
 	}
 ok:
-	nlog.Infoln(tag, h.String(), "->", npname, "done")
+	nlog.Infoln(_cfjtag, h.String(), "->", npname, "done")
+}
+
+// NOTE:
+//   - bypass target's receiveBMD/applyBMD/_syncBMD sequence
+//   - create destination bucket dirs explicitly and directly
+//   - use nilbmd=true: current local BMD (if exists) belongs
+//     to the source cluster and is not _comparable_
+func (h *htrun) _forceCreateBdirs(newBMD *bucketMD) error {
+	var createErrs []error
+	newBMD.Range(nil, nil, func(bck *meta.Bck) bool {
+		if errs := fs.CreateBucket(bck.Bucket(), true /*nilbmd*/); len(errs) > 0 {
+			createErrs = append(createErrs, errs...)
+		}
+		return false
+	})
+	if len(createErrs) > 0 {
+		return fmt.Errorf("%s %s: failed to create bucket dirs: new %s: %w",
+			_cfjtag, h, newBMD, errors.Join(createErrs...))
+	}
+	return nil
 }
 
 //
@@ -814,11 +866,16 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 	}
 	if prepare {
 		var cluMeta cluMeta
-		if err := cmn.ReadJSON(w, r, &cluMeta); err != nil {
+		if err := p.readCtrlJSON(w, r, &cluMeta, cmn.MaxLargeCtrlBodySize); err != nil {
 			return
 		}
 		if err := p.recvCluMeta(&cluMeta, "set-primary", cluMeta.SI.String()); err != nil {
 			p.writeErrf(w, r, "%s: failed to receive clu-meta: %v", p, err)
+			return
+		}
+		// recvCluMeta tolerates older and equal revisions
+		if cluMeta.Smap != nil && cluMeta.Smap.higherSoftVersion(p.owner.smap.get()) {
+			p.writeErrf(w, r, "%s: cannot prepare primary change without cluster software level %s", p, cluMeta.Smap.SoftVersion)
 			return
 		}
 	}
@@ -831,7 +888,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !prepare {
-			p.becomeNewPrimary("")
+			p.becomeNewPrimary(nil)
 		}
 		return
 	}
@@ -840,7 +897,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 	smap := p.owner.smap.get()
 	psi := smap.GetProxy(proxyID)
 	if psi == nil {
-		err := &errNodeNotFound{p.si, smap, "cannot set new primary", proxyID}
+		err := &errNodeNotFound{si: p.si, smap: smap, msg: "cannot set new primary", id: proxyID}
 		p.writeErr(w, r, err)
 		return
 	}
@@ -850,6 +907,7 @@ func (p *proxy) daeSetPrimary(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// commit the handoff locally on the other proxies
 	ctx := &smapModifier{pre: func(_ *smapModifier, clone *smapX) error { clone.Primary = psi; return nil }}
 	err = p.owner.smap.modify(ctx)
 	debug.AssertNoErr(err)

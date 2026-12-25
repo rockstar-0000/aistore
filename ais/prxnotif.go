@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -76,6 +78,7 @@ type (
 	jsonNL struct {
 		Type string              `json:"type"`
 		NL   jsoniter.RawMessage `json:"nl"`
+		Err  string              `json:"err,omitempty"`
 	}
 )
 
@@ -195,6 +198,35 @@ func (*notifs) _progress(nl nl.Listener, tsi *meta.Snode, msg *core.NotifMsg) {
 	}
 }
 
+// xactSnapErr recovers an xaction error from stats fetched directly from a
+// target. This pull path can observe completion before the asynchronous
+// terminal notification arrives; both paths must preserve the same error.
+func xactSnapErr(stats any) error {
+	snap, ok := stats.(*core.Snap)
+	if !ok {
+		return nil
+	}
+	if snap.AbortErr != "" {
+		return errors.New(snap.AbortErr)
+	}
+	if snap.Err != "" {
+		return errors.New(snap.Err)
+	}
+	return nil
+}
+
+// reconcilePulledStats reconciles a direct target response with the listener.
+// The caller finalizes a done listener after this function releases its lock.
+func (n *notifs) reconcilePulledStats(nl nl.Listener, tsi *meta.Snode, stats any, finished, aborted bool) (done bool) {
+	nl.Lock()
+	if finished {
+		done = n.markFinished(nl, tsi, xactSnapErr(stats), aborted)
+	}
+	nl.SetStats(tsi.ID(), stats)
+	nl.Unlock()
+	return
+}
+
 func (n *notifs) _finished(nl nl.Listener, tsi *meta.Snode, msg *core.NotifMsg) {
 	var (
 		srcErr  error
@@ -297,24 +329,61 @@ func (n *notifs) findAll(flt nlFilter) (nls []nl.Listener) {
 	return
 }
 
+// return cmn.ErrBusy if global rebalance is currently running, `nil` otherwise
+func (n *notifs) errRebRunning(what string) error {
+	onl := true
+	flt := nlFilter{Kind: apc.ActRebalance, OnlyRunning: &onl}
+	if nl := n.find(flt); nl != nil {
+		return cmn.NewErrBusy(membershipTag, what, "rebalance["+nl.UUID()+"] is running")
+	}
+	return nil
+}
+
 func (n *notifs) size() int32 {
 	return n.nls.l.Load() + n.fin.l.Load()
 }
 
 // PRECONDITION: `nl` should be under lock.
 func (*notifs) markFinished(nl nl.Listener, tsi *meta.Snode, srcErr error, aborted bool) (done bool) {
+	if nl.HasFinished(tsi) {
+		return nl.ActiveCount() == 0 || nl.IsAborted()
+	}
 	nl.MarkFinished(tsi)
 	if aborted {
-		nl.SetAborted()
 		if srcErr == nil {
 			detail := fmt.Sprintf("%s from %s", nl, tsi.StringEx())
 			srcErr = cmn.NewErrAborted(nl.String(), detail, nil)
 		}
+		nl.SetAborted(srcErr)
 	}
 	if srcErr != nil {
 		nl.AddErr(srcErr)
 	}
 	return nl.ActiveCount() == 0 || aborted
+}
+
+// count rebalance notifiers in maintenance post-rebalance as finished: done transitioning,
+// they may be shut down and never report (see _bareMaint in ais/rebmeta);
+// return true when the listener is done
+func (n *notifs) finPostReb(nl nl.Listener, smap *smapX) (done bool) {
+	if nl.Kind() != apc.ActRebalance {
+		return false
+	}
+	var fin meta.Nodes
+	nl.Lock()
+	for sid := range nl.ActiveNotifiers() {
+		if node := smap.GetNode(sid); node != nil && node.InMaintPostReb() {
+			fin = append(fin, node)
+		}
+	}
+	for _, node := range fin {
+		done = n.markFinished(nl, node, nil /*err*/, false /*aborted*/)
+	}
+	nl.Unlock()
+	for _, node := range fin {
+		nlog.Infoln(nl.Name(), node.StringEx(), "is in maintenance post-rebalance - counting it as finished")
+	}
+	return done
 }
 
 func (n *notifs) done(nl nl.Listener) {
@@ -325,32 +394,44 @@ func (n *notifs) done(nl nl.Listener) {
 	n.fin.add(nl, false /*locked*/)
 
 	if nl.IsAborted() {
-		smap := n.p.owner.smap.get()
-		// abort via primary to eliminate redundant intra-cluster messaging-and-handling
-		// TODO: confirm & load-balance
-		doSend := true
-		if smap.Primary != nil { // nil in unit tests
-			debug.Assert(n.p.SID() != smap.Primary.ID() || smap.IsPrimary(n.p.si))
-			doSend = smap.IsPrimary(n.p.si) ||
-				!smap.IsIC(smap.Primary) // never happens but ok
-		}
-		if doSend {
-			// NOTE: we accept finished notifications even after
-			// `nl` is aborted. Handle locks carefully.
-			args := allocBcArgs()
-			args.req = abortReq(nl)
-			args.network = cmn.NetIntraControl
-			args.timeout = cmn.Rom.MaxKeepalive()
-			args.nodes = []meta.NodeMap{nl.Notifiers()}
-			args.nodeCount = len(args.nodes[0])
-			args.smap = smap
-			args.async = true
-			_ = n.p.bcastNodes(args) // args.async: result is already discarded/freed
-			freeBcArgs(args)
-		}
+		n.abortNotifiers(nl)
 	}
 	// may race vs notifs.apply (benign)
 	nl.Callback(nl, time.Now().UnixNano())
+}
+
+// abort via primary to eliminate redundant intra-cluster messaging-and-handling
+// TODO: confirm & load-balance
+func (n *notifs) abortNotifiers(nl nl.Listener) {
+	smap := n.p.owner.smap.get()
+	if !smap.IsPrimary(n.p.si) {
+		return
+	}
+
+	// skip finished notifiers; clone under lock -
+	// finished notifications are still accepted after `nl` is aborted
+	var nodes meta.NodeMap
+	nl.RLock()
+	if nl.ActiveCount() > 0 {
+		nodes = maps.Clone(nl.ActiveNotifiers())
+	}
+	nl.RUnlock()
+	if nodes == nil {
+		return
+	}
+
+	args := allocBcArgs()
+	{
+		args.req = abortReq(nl)
+		args.network = cmn.NetIntraControl
+		args.timeout = cmn.Rom.MaxKeepalive()
+		args.nodes = []meta.NodeMap{nodes}
+		args.nodeCount = len(nodes)
+		args.smap = smap
+		args.noResults = true
+	}
+	_ = n.p.bcastNodes(args) // (results already discarded)
+	freeBcArgs(args)
 }
 
 func abortReq(nl nl.Listener) cmn.HreqArgs {
@@ -360,14 +441,13 @@ func abortReq(nl nl.Listener) cmn.HreqArgs {
 		// - downloader implements abort via http.MethodDelete and uses different messaging
 		return dload.AbortReq(nl.UUID() /*job ID*/)
 	}
-	msg := apc.ActMsg{
-		Action: apc.ActXactStop,
-		Name:   cmn.ErrXactICNotifAbort.Error(),
-		Value:  xact.ArgsMsg{ID: nl.UUID() /*xid*/, Kind: nl.Kind()},
+	// T2T abort with the cause (see xact.RecvAbortXact)
+	args := cmn.HreqArgs{Method: http.MethodPost}
+	args.Path = xact.T2TCtrlPath(nl.Kind(), nl.UUID() /*xid*/, xact.NoneWID, xact.OpcodeAbortXact)
+	if err := nl.AbortErr(); err != nil {
+		args.Body = []byte(err.Error())
+		args.Header = http.Header{cos.HdrContentType: []string{cos.ContentBinary}}
 	}
-	args := cmn.HreqArgs{Method: http.MethodPut}
-	args.Body = cos.MustMarshal(msg)
-	args.Path = apc.URLPathXactions.S
 	return args
 }
 
@@ -375,14 +455,30 @@ func abortReq(nl nl.Listener) cmn.HreqArgs {
 // housekeeping
 //
 
-const maxNotifsHK = time.Second >> 2
+// soft polling budget
+const maxNotifsSweep = cos.PollSleepMedium
 
 func (n *notifs) housekeep(now int64) time.Duration {
+	if n.size() == 0 {
+		return cos.Jitter(hk.Prune2mIval, now)
+	}
+	// rearm after the sweep so slow target polls cannot overlap
+	go func() {
+		d := n.sweep(now)
+		hk.Reg(notifsName+hk.NameSuffix, n.housekeep, d)
+	}()
+	return hk.UnregInterval
+}
+
+func (n *notifs) sweep(now int64) time.Duration {
+	// nl.EndTime() is wall-clock (set via time.Now().UnixNano() in nl.Callback);
+	// the hk-supplied `now` is mono, so use wall-clock for the EndTime comparison.
+	wallNow := time.Now().UnixNano()
 	n.fin.wlockAll()
 	for i := range shimcnt {
 		for uuid, nl := range n.fin.all[i].m {
 			timeout := cos.Ternary(nl.Kind() == apc.ActList, hk.OldAgeNotifLso, hk.OldAgeNotif)
-			if time.Duration(now-nl.EndTime()) > timeout {
+			if time.Duration(wallNow-nl.EndTime()) > timeout {
 				delete(n.fin.all[i].m, uuid)
 				n.fin.l.Dec()
 			}
@@ -391,11 +487,11 @@ func (n *notifs) housekeep(now int64) time.Duration {
 	n.fin.wunlockAll()
 
 	if n.nls.l.Load() == 0 {
-		return hk.Jitter(hk.Prune2mIval, now)
+		return cos.Jitter(hk.Prune2mIval, now)
 	}
 
-	if elapsed := mono.Since(now); elapsed > maxNotifsHK {
-		return hk.Jitter(hk.Prune2mIval>>1, now)
+	if elapsed := mono.Since(now); elapsed > maxNotifsSweep {
+		return cos.Jitter(hk.Prune2mIval>>1, now)
 	}
 
 	n.tempnl = n.tempnl[:0]
@@ -414,7 +510,7 @@ func (n *notifs) housekeep(now int64) time.Duration {
 	nexthk := hk.Prune2mIval
 	for _, nl := range n.tempnl {
 		n.bcastGetStats(nl, hk.Prune2mIval)
-		if mono.Since(now) > maxNotifsHK {
+		if mono.Since(now) > maxNotifsSweep {
 			nexthk = hk.Prune2mIval >> 1
 			break
 		}
@@ -422,11 +518,15 @@ func (n *notifs) housekeep(now int64) time.Duration {
 	// cleanup temp cloned notifs
 	clear(n.tempnl)
 
-	return hk.Jitter(nexthk, now)
+	return cos.Jitter(nexthk, now)
 }
 
 // conditional: query targets iff they delayed updating
 func (n *notifs) bcastGetStats(nl nl.Listener, dur time.Duration) {
+	if n.finPostReb(nl, n.p.owner.smap.get()) {
+		n.done(nl)
+		return
+	}
 	var (
 		config           = cmn.GCO.Get()
 		progressInterval = config.Periodic.NotifTime.D()
@@ -456,12 +556,8 @@ func (n *notifs) bcastGetStats(nl nl.Listener, dur time.Duration) {
 				nlog.Errorf("%s: failed to parse stats from %s: %v", n.p, res.si.StringEx(), err)
 				continue
 			}
-			nl.Lock()
-			if finished {
-				done = done || n.markFinished(nl, res.si, nil, aborted)
-			}
-			nl.SetStats(res.si.ID(), stats)
-			nl.Unlock()
+			refreshedDone := n.reconcilePulledStats(nl, res.si, stats, finished, aborted)
+			done = done || refreshedDone
 			continue
 		}
 		// err
@@ -470,7 +566,8 @@ func (n *notifs) bcastGetStats(nl nl.Listener, dur time.Duration) {
 				// likely didn't start yet - skipping
 				continue
 			}
-			err := fmt.Errorf("%s: %s not found at %s", n.p.si, nl, res.si.StringEx())
+			err := cos.NewErrNotFoundFmt(res.si, "%s at %s", nl, res.si.StringEx())
+
 			nl.Lock()
 			done = done || n.markFinished(nl, res.si, err, true) // NOTE: not-found at one ==> all done
 			nl.Unlock()
@@ -539,15 +636,23 @@ func (n *notifs) ListenSmapChanged() {
 repeat:
 	for uuid, nl := range remnl {
 		sid := remid[uuid]
-		if nl.Kind() == apc.ActRebalance && nl.Cause() != "" { // for the cause, see ais/rebmeta
-			nlog.Infof("Warning: %s: %s is out, ignore 'smap-changed'", nl.String(), sid)
+		if node := smap.GetNode(sid); node != nil && node.InMaintPostReb() && nl.Kind() == apc.ActRebalance {
+			delete(remnl, uuid)
+			if n.finPostReb(nl, smap) {
+				n.done(nl)
+			}
+			goto repeat
+		}
+		// use case: admin-driven membership change whereby this `sid` is legally inactive
+		if nl.Kind() == apc.ActRebalance && nl.Cause() != "" && smap.GetNode(sid) != nil { // for the cause, see ais/rebmeta
+			nlog.Infof("Warning: %s: %s is inactive, ignore 'smap-changed'", nl.String(), sid)
 			delete(remnl, uuid)
 			goto repeat
 		}
-		err := &errNodeNotFound{n.p.si, smap, "abort " + nl.String() + " via 'smap-changed':", sid}
+		err := &errNodeNotFound{si: n.p.si, smap: smap, msg: "abort " + nl.String() + " via 'smap-changed':", id: sid}
 		nl.Lock()
 		nl.AddErr(err)
-		nl.SetAborted()
+		nl.SetAborted(err)
 		nl.Unlock()
 	}
 	if len(remnl) == 0 {
@@ -557,7 +662,7 @@ repeat:
 	// cleanup and callback w/ nl.Err
 	n.fin.wlockAll()
 	for uuid, nl := range remnl {
-		debug.Assert(nl.UUID() == uuid)
+		debug.AssertFunc(func() bool { return nl.UUID() == uuid })
 		n.fin.add(nl, true /*locked*/)
 	}
 	n.fin.wunlockAll()
@@ -809,7 +914,7 @@ func (l *listeners) find(flt nlFilter) (nl nl.Listener) {
 			}
 			et := listener.EndTime()
 			if ftime != 0 && et < ftime {
-				debug.Assert(listener.IsFinished())
+				debug.AssertFunc(func() bool { return listener.IsFinished() })
 				continue
 			}
 			nl = listener
@@ -848,6 +953,9 @@ func newNLMsg(nl nl.Listener) *notifListenMsg {
 func (n *notifListenMsg) MarshalJSON() (data []byte, err error) {
 	n.nl.RLock()
 	msg := jsonNL{Type: n.nl.Kind(), NL: cos.MustMarshal(n.nl)}
+	if err := n.nl.Err(); err != nil {
+		msg.Err = err.Error()
+	}
 	n.nl.RUnlock()
 	return jsoniter.Marshal(msg)
 }
@@ -857,12 +965,21 @@ func (n *notifListenMsg) UnmarshalJSON(data []byte) (err error) {
 	if err = jsoniter.Unmarshal(data, &t); err != nil {
 		return
 	}
+	// initialize non-serialized state before decoding the listener
 	if dload.IsType(t.Type) {
-		n.nl = &dload.NotifDownloadListerner{}
+		n.nl = &dload.NotifDownloadListerner{ListenerBase: *nl.NewNLB("", t.Type, "", nil, 0)}
 	} else {
-		n.nl = &xact.NotifXactListener{}
+		n.nl = &xact.NotifXactListener{ListenerBase: *nl.NewNLB("", t.Type, "", nil, 0)}
 	}
-	return jsoniter.Unmarshal(t.NL, &n.nl)
+	if err = jsoniter.Unmarshal(t.NL, n.nl); err != nil || t.Err == "" {
+		return err
+	}
+	err = errors.New(t.Err)
+	if n.nl.IsAborted() {
+		n.nl.SetAborted(err)
+	}
+	n.nl.AddErr(err)
+	return nil
 }
 
 //
@@ -887,9 +1004,9 @@ func (nf *nlFilter) match(nl nl.Listener) bool {
 	return false
 }
 
-// yet another call-retrying utility (TODO: unify)
-
+// cos.ProbingFrequency returns at least cos.PollSleepShort, so a shorter timeout permits only one attempt
 func withRetry(timeout time.Duration, cond func() bool) (ok bool) {
+	debug.Assert(timeout >= cos.PollSleepShort, "withRetry: timeout too short: ", timeout)
 	sleep := cos.ProbingFrequency(timeout)
 	for elapsed := time.Duration(0); elapsed < timeout; elapsed += sleep {
 		if ok = cond(); ok {

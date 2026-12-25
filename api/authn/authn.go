@@ -1,6 +1,7 @@
 // Package authn provides AuthN API over HTTP(S)
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package authn
 
@@ -328,4 +329,30 @@ func GetJWKS(bp api.BaseParams) (*json.RawMessage, error) {
 	var raw json.RawMessage
 	_, err := reqParams.DoReqAny(&raw)
 	return &raw, err
+}
+
+// GetPublicKey returns the public key used by the authN signer when using asymmetric key pairs (e.g. RSA)
+func GetPublicKey(bp api.BaseParams) (string, error) {
+	bp.Method = http.MethodGet
+	reqParams := api.AllocRp()
+	defer api.FreeRp(reqParams)
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = apc.URLPathPubKey.S
+	}
+	msg := &PubKeyMsg{}
+	_, err := reqParams.DoReqAny(&msg)
+	return msg.PublicKey, err
+}
+
+// RotateKey triggers key rotation when using asymmetric keys.
+func RotateKey(bp api.BaseParams) error {
+	bp.Method = http.MethodPost
+	reqParams := api.AllocRp()
+	defer api.FreeRp(reqParams)
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = apc.URLPathRotate.S
+	}
+	return reqParams.DoRequest()
 }

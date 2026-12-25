@@ -1,7 +1,8 @@
 // Package memsys provides memory management and slab/SGL allocation with io.Reader and io.Writer interfaces
 // on top of scatter-gather lists of reusable buffers.
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package memsys
 
@@ -27,15 +28,17 @@ func (r *MMSA) freeMemToOS(mingc int64, p int, forces ...bool) {
 	}
 
 	var (
-		load     = sys.MaxLoad()
-		highLoad = sys.HighLoadWM()
+		load, isExtreme = sys.CPU(false /*periodic*/)
+		highLoad        = sys.HighLoadWM()
 	)
 	if !force {
 		// too busy and not too "pressured"
 		switch {
-		case load >= float64(highLoad) && p <= PressureHigh:
+		case isExtreme && p <= PressureExtreme:
 			return
-		case load >= max(float64(highLoad>>1), 1.0) && p <= PressureModerate:
+		case load >= highLoad && p <= PressureHigh:
+			return
+		case load >= max(highLoad>>1, 1) && p <= PressureModerate:
 			return
 		}
 	}

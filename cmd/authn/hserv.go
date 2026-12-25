@@ -1,6 +1,7 @@
 // Package main contains the independent authentication server for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package main
 
@@ -8,18 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/authn"
+	"github.com/NVIDIA/aistore/cmd/authn/signing"
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 
 	jsoniter "github.com/json-iterator/go"
-	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
 type hserv struct {
@@ -49,19 +48,21 @@ func (h *hserv) failAction(w http.ResponseWriter, r *http.Request, action, what 
 	cmn.WriteErr(w, r, err, code)
 }
 
+// NOTE: all interfaces (IPv4 and IPv6)
+func _listenAddr(port string) string {
+	return ":" + port
+}
+
 // Run public server to manage users and generate tokens
 func (h *hserv) Run() error {
-	var (
-		portStr string
-		err     error
-	)
+	var err error
 
-	portStr = h.mgr.cm.GetPort()
-	nlog.Infof("Listening on %s", portStr)
+	laddr := _listenAddr(h.mgr.cm.GetPort())
+	nlog.Infoln("Listening on", laddr)
 
-	h.registerPublicHandlers()
+	h.registerHandlers()
 	h.s = &http.Server{
-		Addr:              portStr,
+		Addr:              laddr,
 		Handler:           h.mux,
 		ReadHeaderTimeout: apc.ReadHeaderTimeout,
 	}
@@ -74,16 +75,16 @@ func (h *hserv) Run() error {
 		// Retrieve and set HTTPS configuration with environment variables taking precedence
 		serverCert := h.mgr.cm.GetServerCert()
 		serverKey := h.mgr.cm.GetServerKey()
-		nlog.Infof("Starting HTTPS server on port%s", portStr)
+		nlog.Infoln("Starting HTTPS server")
 		nlog.Infof("Certificate: %s", serverCert)
 		nlog.Infof("Key: %s", serverKey)
 		err = h.s.ListenAndServeTLS(serverCert, serverKey)
 	} else {
-		nlog.Infof("Starting HTTP server on port%s", portStr)
+		nlog.Infoln("Starting HTTP server")
 		err = h.s.ListenAndServe()
 	}
 
-	if err != nil && err != http.ErrServerClosed {
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		nlog.Errorf("Server terminated with error: %v", err)
 		return err
 	}
@@ -91,20 +92,30 @@ func (h *hserv) Run() error {
 }
 
 func (h *hserv) registerHandler(path string, handler func(http.ResponseWriter, *http.Request)) {
-	h.mux.HandleFunc(path, handler)
+	// limit request bodies (all AuthN requests are client requests)
+	limited := func(w http.ResponseWriter, r *http.Request) {
+		if err := cmn.LimitCtrlBody(w, r, cmn.MaxCtrlBodySize); err != nil {
+			cmn.WriteErr(w, r, err)
+			return
+		}
+		handler(w, r)
+	}
+	h.mux.HandleFunc(path, limited)
 	if !cos.IsLastB(path, '/') {
-		h.mux.HandleFunc(path+"/", handler)
+		h.mux.HandleFunc(path+"/", limited)
 	}
 }
 
-func (h *hserv) registerPublicHandlers() {
+func (h *hserv) registerHandlers() {
 	h.registerHandler(apc.URLPathUsers.S, h.userHandler)
 	h.registerHandler(apc.URLPathTokens.S, h.tokenHandler)
 	h.registerHandler(apc.URLPathClusters.S, h.clusterHandler)
 	h.registerHandler(apc.URLPathRoles.S, h.roleHandler)
 	h.registerHandler(apc.URLPathDae.S, h.configHandler)
 	h.registerHandler(apc.URLPathOIDC.S, h.oidcConfigHandler)
-	h.registerHandler(apc.URLPathJWKS.S, h.pubKeyHandler)
+	h.registerHandler(apc.URLPathJWKS.S, h.jwksHandler)
+	h.registerHandler(apc.URLPathPubKey.S, h.pubKeyHandler)
+	h.registerHandler(apc.URLPathRotate.S, h.rotationHandler)
 }
 
 func (h *hserv) userHandler(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +183,7 @@ func (h *hserv) configHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Deletes existing token, h.k.h log out
+// Deletes existing token, a.k.a. log out
 func (h *hserv) httpRevokeToken(w http.ResponseWriter, r *http.Request) {
 	if _, err := parseURL(w, r, 0, apc.URLPathTokens.L); err != nil {
 		return
@@ -185,13 +196,14 @@ func (h *hserv) httpRevokeToken(w http.ResponseWriter, r *http.Request) {
 		cmn.WriteErrMsg(w, r, "empty token")
 		return
 	}
-	if _, err := h.mgr.tkParser.ValidateToken(r.Context(), msg.Token); err != nil {
-		cmn.WriteErr(w, r, err)
+	// signature-only: revoking an already-revoked token must remain idempotent
+	if _, err := h.mgr.validateTokenSignature(r.Context(), msg.Token); err != nil {
+		cmn.WriteErr(w, r, err, http.StatusUnauthorized)
 		return
 	}
 	code, err := h.mgr.revokeToken(msg.Token)
 	if err != nil {
-		h.failAction(w, r, "revoke token", msg.Token, err, code)
+		h.failAction(w, r, "revoke", "token", err, code)
 	}
 }
 
@@ -231,9 +243,7 @@ func (h *hserv) httpUserPut(w http.ResponseWriter, r *http.Request) {
 		userID    = apiItems[0]
 		updateReq = &authn.User{}
 	)
-	err = jsoniter.NewDecoder(r.Body).Decode(updateReq)
-	if err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err = cmn.ReadJSON(w, r, updateReq); err != nil {
 		return
 	}
 	if err = h.validateUpdatePerms(w, r, userID, updateReq); err != nil {
@@ -293,13 +303,13 @@ func (h *hserv) httpUserGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, users, "list users")
 		return
 	}
-	tk, err := h.getToken(r)
+	claims, err := h.getClaims(r)
 	if err != nil {
-		cmn.WriteErr(w, r, err, http.StatusUnauthorized)
+		cmn.WriteErr(w, r, tok.NoTokenToHTTP(r, err), http.StatusUnauthorized)
 		return
 	}
 	reqUser := items[0]
-	if !tk.IsAdmin && !tk.IsUser(reqUser) {
+	if !claims.IsAdmin && !claims.IsUser(reqUser) {
 		err := errors.New("not authorized: requires admin or self")
 		cmn.WriteErr(w, r, err, http.StatusUnauthorized)
 		return
@@ -313,15 +323,15 @@ func (h *hserv) httpUserGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, uInfo, "get user")
 }
 
-func (h *hserv) getToken(r *http.Request) (*tok.AISClaims, error) {
+func (h *hserv) getClaims(r *http.Request) (*tok.AISClaims, error) {
 	tokenHdr, err := tok.ExtractToken(r.Header)
 	if err != nil {
 		return nil, err
 	}
-	claims, err := h.mgr.tkParser.ValidateToken(r.Context(), tokenHdr.Token)
+	claims, err := h.mgr.validateToken(r.Context(), tokenHdr.Token)
 	if err != nil {
 		if errors.Is(err, tok.ErrInvalidToken) {
-			return nil, fmt.Errorf("not authorized (token expired): %q", tokenHdr.Token)
+			return nil, fmt.Errorf("not authorized: %w", err)
 		}
 		return nil, err
 	}
@@ -331,13 +341,13 @@ func (h *hserv) getToken(r *http.Request) (*tok.AISClaims, error) {
 // Checks if the request header contains valid admin credentials.
 // (admin is created at deployment time and cannot be modified via API)
 func (h *hserv) validateAdminPerms(w http.ResponseWriter, r *http.Request) error {
-	tk, err := h.getToken(r)
+	claims, err := h.getClaims(r)
 	if err != nil {
-		cmn.WriteErr(w, r, err, http.StatusUnauthorized)
+		cmn.WriteErr(w, r, tok.NoTokenToHTTP(r, err), http.StatusUnauthorized)
 		return err
 	}
-	if !tk.IsAdmin {
-		err := fmt.Errorf("not authorized: requires admin (%s)", tk)
+	if !claims.IsAdmin {
+		err := fmt.Errorf("not authorized: requires admin (%s)", claims)
 		cmn.WriteErr(w, r, err, http.StatusUnauthorized)
 		return err
 	}
@@ -345,18 +355,18 @@ func (h *hserv) validateAdminPerms(w http.ResponseWriter, r *http.Request) error
 }
 
 func (h *hserv) validateUpdatePerms(w http.ResponseWriter, r *http.Request, userID string, updateReq *authn.User) error {
-	tk, err := h.getToken(r)
+	claims, err := h.getClaims(r)
 	if err != nil {
-		cmn.WriteErr(w, r, err, http.StatusUnauthorized)
+		cmn.WriteErr(w, r, tok.NoTokenToHTTP(r, err), http.StatusUnauthorized)
 		return err
 	}
-	if tk.IsAdmin {
+	if claims.IsAdmin {
 		return nil
 	}
-	if tk.IsUser(userID) && len(updateReq.Roles) == 0 {
+	if claims.IsUser(userID) && len(updateReq.Roles) == 0 {
 		return nil
 	}
-	err = fmt.Errorf("not authorized: (%s)", tk)
+	err = fmt.Errorf("not authorized: (%s)", claims)
 	cmn.WriteErr(w, r, err, http.StatusUnauthorized)
 	return err
 }
@@ -417,7 +427,7 @@ func (h *hserv) httpSrvPost(w http.ResponseWriter, r *http.Request) {
 	if err := cmn.ReadJSON(w, r, cluConf); err != nil {
 		return
 	}
-	if code, err := h.mgr.addCluster(r.Context(), cluConf); err != nil {
+	if code, err := h.mgr.registerCluster(r.Context(), cluConf); err != nil {
 		h.failAction(w, r, "add cluster", cluConf.ID, err, code)
 	}
 }
@@ -435,7 +445,7 @@ func (h *hserv) httpSrvPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cluID := apiItems[0]
-	if code, err := h.mgr.updateCluster(cluID, cluConf); err != nil {
+	if code, err := h.mgr.updateCluster(r.Context(), cluID, cluConf); err != nil {
 		h.failAction(w, r, "update cluster", cluID, err, code)
 	}
 }
@@ -448,12 +458,12 @@ func (h *hserv) httpSrvDelete(w http.ResponseWriter, r *http.Request) {
 	if err = h.validateAdminPerms(w, r); err != nil {
 		return
 	}
-	cluID := apiItems[0]
 	if len(apiItems) == 0 {
 		err = errors.New("cluster name or ID not defined")
-		h.failAction(w, r, "delete cluster", cluID, err, http.StatusBadRequest)
+		h.failAction(w, r, "delete cluster", "undefined", err, http.StatusBadRequest)
 		return
 	}
+	cluID := apiItems[0]
 	if code, err := h.mgr.delCluster(cluID); err != nil {
 		h.failAction(w, r, "delete cluster", cluID, err, code)
 	}
@@ -462,6 +472,9 @@ func (h *hserv) httpSrvDelete(w http.ResponseWriter, r *http.Request) {
 func (h *hserv) httpSrvGet(w http.ResponseWriter, r *http.Request) {
 	apiItems, err := parseURL(w, r, 0, apc.URLPathClusters.L)
 	if err != nil {
+		return
+	}
+	if err := h.validateAdminPerms(w, r); err != nil {
 		return
 	}
 	var cluList *authn.RegisteredClusters
@@ -491,6 +504,9 @@ func (h *hserv) httpRoleGet(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	if err := h.validateAdminPerms(w, r); err != nil {
+		return
+	}
 	if len(apiItems) > 1 {
 		cmn.WriteErrMsg(w, r, "invalid request")
 		return
@@ -517,6 +533,9 @@ func (h *hserv) httpRoleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, clu := range role.ClusterACLs {
+		if clu == nil {
+			continue
+		}
 		if cInfo, ok := clus[clu.ID]; ok {
 			clu.Alias = cInfo.Alias
 		}
@@ -567,9 +586,7 @@ func (h *hserv) httpRolePut(w http.ResponseWriter, r *http.Request) {
 
 	role := apiItems[0]
 	updateReq := &authn.Role{}
-	err = jsoniter.NewDecoder(r.Body).Decode(updateReq)
-	if err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err = cmn.ReadJSON(w, r, updateReq); err != nil {
 		return
 	}
 	if h.mgr.cm.IsVerbose() {
@@ -592,12 +609,11 @@ func (h *hserv) httpConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updateCfg := &authn.ConfigToUpdate{}
-	if err := jsoniter.NewDecoder(r.Body).Decode(updateCfg); err != nil {
-		cmn.WriteErrMsg(w, r, "Invalid request")
+	if err := cmn.ReadJSON(w, r, updateCfg); err != nil {
 		return
 	}
 
-	err := h.mgr.cm.UpdateConf(updateCfg)
+	err := h.mgr.updateConf(updateCfg)
 	if err != nil {
 		cmn.WriteErr(w, r, err)
 		return
@@ -614,15 +630,7 @@ func (h *hserv) oidcConfigHandler(w http.ResponseWriter, r *http.Request) {
 		cmn.WriteErr405(w, r, http.MethodGet)
 		return
 	}
-	// Parse the URL configured for an external client to access this service
-	// Note this is most likely different from what we serve, because of port mappings, tls termination, etc.
-	base, err := h.mgr.cm.ParseExternalURL()
-	if err != nil {
-		cmn.WriteErr(w, r, fmt.Errorf("error parsing configured external URL: %v", err))
-		return
-	}
-	debug.Assert(base != nil)
-	writeJSON(w, authn.NewOIDCConfiguration(base), "get oidc configuration")
+	writeJSON(w, authn.NewOIDCConfiguration(h.mgr.cm.GetExternalURL()), "get oidc configuration")
 }
 
 func (h *hserv) pubKeyHandler(w http.ResponseWriter, r *http.Request) {
@@ -630,28 +638,49 @@ func (h *hserv) pubKeyHandler(w http.ResponseWriter, r *http.Request) {
 		cmn.WriteErr405(w, r, http.MethodGet)
 		return
 	}
-	var set jwk.Set
-	if h.mgr.cm.GetPublicKeyString() == nil {
-		set = jwk.NewSet()
-	} else {
-		set = h.mgr.cm.GetKeySet()
+	pubKey, err := h.mgr.getPubKey()
+	// Pub key always returns a value -- any error means an invalid request for this instance
+	if err != nil {
+		cmn.WriteErr(w, r, err)
+		return
 	}
-	w.Header().Set("Cache-Control", fmt.Sprintf("max-age=%d, public", h.getJWKSMaxAge()))
-	writeJSON(w, set, "get public JWKS")
+	writeJSON(w, &authn.PubKeyMsg{PublicKey: pubKey}, "get public signing key")
 }
 
-func (h *hserv) getJWKSMaxAge() int {
-	const (
-		cacheMinRefresh = 5 * time.Minute
-		cacheMaxRefresh = 720 * time.Hour
-		cacheWindow     = 10 * time.Minute
-	)
-	exp := h.mgr.cm.GetExpiry()
-	if exp == 0 {
-		return int(cacheMaxRefresh.Seconds())
+func (h *hserv) jwksHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		cmn.WriteErr405(w, r, http.MethodGet)
+		return
 	}
-	// Client should refresh "cacheWindow" before the key expiry, bounded by the reasonable age constants
-	ttr := h.mgr.cm.GetExpiry() - cacheWindow
-	maxAge := max(cacheMinRefresh, min(ttr, cacheMaxRefresh))
-	return int(maxAge.Seconds())
+	jwks, err := h.mgr.getJWKS()
+	if err != nil {
+		// Differentiate between no JWKS for this instance vs. failure cloning to return
+		status := http.StatusInternalServerError
+		if errors.Is(err, errJWKSUnavailable) {
+			status = http.StatusBadRequest
+		}
+		cmn.WriteErr(w, r, err, status)
+		return
+	}
+	w.Header().Set("Cache-Control", fmt.Sprintf("max-age=%d, public", h.mgr.getJWKSMaxAge()))
+	writeJSON(w, jwks, "get public JWKS")
+}
+
+func (h *hserv) rotationHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		cmn.WriteErr405(w, r, http.MethodPost)
+		return
+	}
+	if err := h.validateAdminPerms(w, r); err != nil {
+		return
+	}
+	err := h.mgr.rotateKey()
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errInvalidRotation) || errors.Is(err, signing.ErrExternallyProvisioned) {
+			status = http.StatusBadRequest
+		}
+		cmn.WriteErr(w, r, err, status)
+		return
+	}
 }

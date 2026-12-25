@@ -1,7 +1,9 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Import client-accessible components here to provide consistent imports via `from aistore.sdk import *`
-
-Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
 """
 
 # Clients
@@ -16,6 +18,7 @@ from aistore.sdk.bucket import Bucket
 from aistore.sdk.obj.object import Object
 from aistore.sdk.job import Job
 from aistore.sdk.etl.etl import Etl
+from aistore.sdk.batch.batch import Batch
 
 # Config objects, types and dataclasses
 from aistore.sdk.archive_config import ArchiveConfig

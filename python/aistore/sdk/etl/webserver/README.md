@@ -24,6 +24,10 @@ pip install aistore[etl]
   Pick from multi-threaded HTTP, Flask, or FastAPI (with async & WebSocket support).
 * **Direct-put optimization**
   For bucket-to-bucket jobs, send transformed objects straight to the target node (3 - 5× speedup).
+* **Direct FQN mode**
+  Set `ETL_DIRECT_FQN=true` to receive the local file path instead of bytes — zero memory allocation for large objects or tools like `ffmpeg` that read directly from disk.
+* **Streaming transforms**
+  Override `transform_stream()` instead of `transform()` for constant-memory processing — yield output chunks as they're produced instead of buffering the entire result. Ideal for workloads that build large output incrementally (e.g., multi-GB TAR archives).
 
 ---
 
@@ -47,7 +51,17 @@ For anything beyond the most basic transformation logic, the SDK webserver appro
 ## Quickstart
 
 1. **Extend a server**
-   Pick your favorite base and override `transform(data: bytes, path: str, etl_args: str) -> bytes`.
+
+   Override **one** of the two transform methods:
+
+   | Method | Signature | When to use |
+   |--------|-----------|-------------|
+   | `transform()` | `(data: bytes\|str, path, etl_args) -> bytes` | Most transforms — input buffered, output returned as bytes |
+   | `transform_stream()` | `(reader: BinaryIO, path, etl_args) -> Iterator[bytes]` | Large or incremental output — constant memory, chunks yielded as produced |
+
+   If both are overridden, `transform()` takes priority (backward compatibility). If neither is overridden, a `TypeError` is raised at init time.
+
+   **Buffered example (default):**
 
     ```python
     # echo_server.py
@@ -57,10 +71,30 @@ For anything beyond the most basic transformation logic, the SDK webserver appro
         def transform(self, data, *_):
             return data
 
-    # Create the server instance and expose the FastAPI app
     fastapi_server = EchoServerFastAPI(port=8000)
     fastapi_app = fastapi_server.app
     ```
+
+   **Streaming example (constant memory):**
+
+    ```python
+    # streaming_upper.py
+    from aistore.sdk.etl.webserver.fastapi_server import FastAPIServer
+
+    class UpperCaseStream(FastAPIServer):
+        def transform_stream(self, reader, path, etl_args):
+            """Upper-case input in 64 KB chunks — constant memory."""
+            while True:
+                chunk = reader.read(65536)
+                if not chunk:
+                    break
+                yield chunk.upper()
+
+    fastapi_server = UpperCaseStream(port=8000)
+    fastapi_app = fastapi_server.app
+    ```
+
+   > **Note:** `transform_stream()` always receives a `BinaryIO` reader, even when `ETL_DIRECT_FQN=true` (the framework opens the file for you). Set `ETL_DIRECT_FQN=true` in your container to enable direct file access for `transform()` — it receives the local file path as `str` instead of bytes.
 
 2. **Containerize**
 
@@ -79,31 +113,22 @@ For anything beyond the most basic transformation logic, the SDK webserver appro
     docker push <myrepo>/echo-etl:latest
     ```
 
-3. **Deploy in Kubernetes**
+3. **Create a runtime specification**
 
     ```yaml
-    # init_spec.yaml
-    apiVersion: v1
-    kind: Pod
-    metadata:
-      name: etl-echo
-      annotations:
-        communication_type: "hpush://"
-        wait_timeout: "5m"
-    spec:
-      containers:
-        - name: server
-          image: <myrepo>/echo-etl:latest
-          ports: [{ name: default, containerPort: 8000 }]
-          command: ["uvicorn", "echo_server:fastapi_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4", "--log-level", "info", "--ws-max-size", "17179869184", "--ws-ping-interval", "0", "--ws-ping-timeout", "86400"]
-          readinessProbe:
-            httpGet: { path: /health, port: default }
-      ```
+    # etl_spec.yaml
+    name: my-echo
+    runtime:
+      image: <myrepo>/echo-etl:latest
+      command: ["uvicorn", "echo_server:fastapi_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+    communication: hpush://
+    init_timeout: 5m
+    ```
 
 4. **Initialize & run**
 
     ```bash
-    ais etl init spec --name my-echo --spec init_spec.yaml
+    ais etl init --spec etl_spec.yaml
     ais etl bucket my-echo ais://<src-bucket> ais://<dst-bucket>
     ```
 
@@ -123,10 +148,11 @@ For anything beyond the most basic transformation logic, the SDK webserver appro
      flask_app = flask_server.app
      ```
 
-     In your `init_spec.yaml`:
+     In your `etl_spec.yaml`, set `runtime.command`:
 
      ```yaml
-     command: ["gunicorn", "echo_server:flask_app", "--bind", "0.0.0.0:8000", "--workers", "4", "--log-level", "debug"]
+     runtime:
+       command: ["gunicorn", "echo_server:flask_app", "--bind", "0.0.0.0:8000", "--workers", "4", "--log-level", "debug"]
      ```
    * **HTTP-based**
 
@@ -142,10 +168,11 @@ For anything beyond the most basic transformation logic, the SDK webserver appro
          EchoServer(port=8000).start()
      ```
 
-     In your `init_spec.yaml`:
+     In your `etl_spec.yaml`, set `runtime.command`:
 
      ```yaml
-     command: ["python", "echo_server.py"]
+     runtime:
+       command: ["python", "echo_server.py"]
      ```
   > **Note:**
   > To switch to a different webserver type, rebuild your container image and re-initialize the ETL with the new configuration.
@@ -168,6 +195,35 @@ For anything beyond the most basic transformation logic, the SDK webserver appro
 * **Audio Splitter**
   Slices audio by `from_time`/`to_time` (JSONL via `etl_args`) and bundles segments into a tar.
   [Source](https://github.com/NVIDIA/ais-etl/tree/main/transformers/NeMo/audio_split_consolidate)
+
+---
+
+## Streaming vs. Buffered Transforms
+
+| | `transform()` (buffered) | `transform_stream()` (streaming) |
+|---|---|---|
+| **Input** | `bytes` or `str` (FQN path) | `BinaryIO` reader |
+| **Output** | `bytes` (entire result) | `Iterator[bytes]` (chunked) |
+| **Memory** | O(input + output) | O(one chunk) |
+| **Best for** | Most 1:1 transforms (resize, convert, hash) | Fan-out / aggregation (JSONL -> TAR, large archive builders) |
+| **WebSocket** | Supported | Not supported (use HTTP transport) |
+| **Pipeline / direct-put** | Supported | Supported (uses `CountingIterator` for size tracking) |
+
+`HTTPMultiThreadedServer` requires `Content-Length` for PUT request bodies.
+It returns HTTP 501 and closes the connection when `Transfer-Encoding` is
+present, before either transform method runs. It does not decode chunked input.
+Use FastAPI or Flask behind a server that supports chunked requests when a
+pipeline stage sends streaming output to the next stage.
+
+**When to use streaming:**
+- Output is significantly larger than input (e.g., small manifest -> multi-GB TAR)
+- Output is composed of independent pieces that can be emitted incrementally
+- Memory is constrained and you cannot afford buffering the full result
+
+**When to use buffered (default):**
+- Most transforms — the input and output are roughly the same size
+- You need WebSocket transport
+- The transform logic requires random access to the full input
 
 ---
 

@@ -1,18 +1,22 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +32,7 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/core/mock"
+	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/docker"
@@ -39,18 +44,9 @@ import (
 )
 
 const (
-	httpBucketURL           = "http://storage.googleapis.com/minikube/"
-	httpObjectName          = "minikube-0.6.iso.sha256"
-	httpObjectURL           = httpBucketURL + httpObjectName
-	httpAnotherObjectName   = "minikube-0.7.iso.sha256"
-	httpAnotherObjectURL    = httpBucketURL + httpAnotherObjectName
-	httpObjectOutput        = "ff0f444f4a01f0ec7925e6bb0cb05e84156cff9cc8de6d03102d8b3df35693e2"
-	httpAnotherObjectOutput = "aadc8b6f5720d5a493a36e1f07f71bffb588780c76498d68cd761793d2ca344e"
-)
-
-const (
-	getOP = "GET"
-	putOP = "PUT"
+	getOP  = "GET"
+	putOP  = "PUT"
+	copyOP = "COPY"
 )
 
 func TestObjectInvalidName(t *testing.T) {
@@ -86,9 +82,27 @@ func TestObjectInvalidName(t *testing.T) {
 		{op: getOP, objName: "\\../\\../\\../\\../log/aisnode.INFO"},
 		{op: getOP, objName: "/../../../../log/aisnode.INFO"},
 		{op: getOP, objName: "/././../../../../log/aisnode.INFO"},
+
+		{op: copyOP, objName: "."},
+		{op: copyOP, objName: ".."},
+		{op: copyOP, objName: "../smth.txt"},
+		{op: copyOP, objName: "a/../../../../tmp/aisnode.INFO"},
+		{op: copyOP, objName: "../../../../../../../../../tmp/aisnode.INFO"},
+		{op: copyOP, objName: "~/.ssh/authorized_keys"},
 	}
 
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	const copySrc = "copy-source"
+	srcReader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: cos.KiB, CksumType: cos.ChecksumNone})
+	tassert.CheckFatal(t, err)
+	_, err = api.PutObject(&api.PutArgs{
+		BaseParams: baseParams,
+		Bck:        bck,
+		ObjName:    copySrc,
+		Reader:     srcReader,
+	})
+	tassert.CheckFatal(t, err)
 
 	for _, test := range tests {
 		t.Run(test.op, func(t *testing.T) {
@@ -106,11 +120,76 @@ func TestObjectInvalidName(t *testing.T) {
 			case getOP:
 				_, err := api.GetObjectWithValidation(baseParams, bck, test.objName, nil)
 				tassert.Errorf(t, err != nil, "expected error to occur (object name: %q)", test.objName)
+			case copyOP:
+				err := api.CopyObject(baseParams, &api.CopyArgs{
+					FromBck:     bck,
+					FromObjName: copySrc,
+					ToBck:       bck,
+					ToObjName:   test.objName,
+				})
+				tassert.Errorf(t, err != nil, "expected error to occur (object name: %q)", test.objName)
 			default:
 				panic(test.op)
 			}
 		})
 	}
+}
+
+func TestObjectPostNameValidation(t *testing.T) {
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: "post-name-" + trand.String(8), Provider: apc.AIS}
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	tests := []struct {
+		name, action, objName, msgName string
+		value                          any
+		status                         int
+		message                        string
+	}{
+		{name: "multipart upload", action: apc.ActMptUpload, objName: "../escape",
+			status: http.StatusBadRequest, message: `invalid object name "../escape"`},
+		{name: "multipart complete", action: apc.ActMptComplete, objName: "dir/../../escape",
+			value: apc.MptCompletedParts{}, status: http.StatusBadRequest, message: `invalid object name "dir/../../escape"`},
+		{name: "check lock", action: apc.ActCheckLock, objName: "valid/object", status: http.StatusOK},
+		{name: "blob download", action: apc.ActBlobDl, msgName: "~/escape", value: &apc.BlobMsg{},
+			status: http.StatusBadRequest, message: `invalid object name "~/escape"`},
+		{name: "promote", action: apc.ActPromote, msgName: apc.PromoteRoot + "/../escape", value: &apc.PromoteArgs{},
+			status:  http.StatusBadRequest,
+			message: `invalid promote source "/var/lib/ais/promote/../escape": must not contain '.' or '..' path elements`},
+		{name: "unsupported", action: "unsupported", status: http.StatusBadRequest, message: `invalid action "unsupported"`},
+	}
+	for _, test := range tests {
+		msg := &apc.ActMsg{Action: test.action, Name: test.msgName, Value: test.value}
+		err := postObjectAction(bp, bck, test.objName, msg)
+		if test.status == http.StatusOK {
+			tassert.CheckFatal(t, err)
+			continue
+		}
+		herr := cmn.AsErrHTTP(err)
+		tassert.Fatalf(t, herr != nil && herr.Status == test.status && herr.Message == test.message,
+			"%s: expected status %d and message %q, got %v", test.name, test.status, test.message, err)
+	}
+}
+
+func postObjectAction(bp api.BaseParams, bck cmn.Bck, objName string, msg *apc.ActMsg) error {
+	q := url.Values{}
+	bck.SetQuery(q)
+	bp.Method = http.MethodPost
+	req := api.AllocRp()
+	req.BaseParams = bp
+	req.Path = apc.URLPathObjects.Join(bck.Name)
+	if objName != "" {
+		req.Path = apc.URLPathObjects.Join(bck.Name, objName)
+	}
+	req.Query = q
+	req.Header = http.Header{cos.HdrContentType: []string{cos.ContentJSON}}
+	req.Body = cos.MustMarshal(msg)
+	err := req.DoRequest()
+	api.FreeRp(req)
+	return err
 }
 
 func TestRemoteBucketObject(t *testing.T) {
@@ -169,7 +248,17 @@ func TestRemoteBucketObject(t *testing.T) {
 					tassert.CheckFatal(t, err)
 				}
 
-				_, err = api.GetObjectWithValidation(baseParams, bck, object, nil)
+				var (
+					out  api.ObjAttrs
+					body bytes.Buffer
+				)
+				out, err = api.GetObjectWithValidation(baseParams, bck, object, &api.GetArgs{Writer: &body})
+				if test.exists && err == nil {
+					attrs := out.Attrs()
+					t.Run("versionId", func(t *testing.T) {
+						testRemoteObjectVersionID(t, baseParams, bck, object, attrs.Version(), body.Bytes())
+					})
+				}
 			default:
 				t.Fail()
 			}
@@ -186,54 +275,114 @@ func TestRemoteBucketObject(t *testing.T) {
 	}
 }
 
-func TestHttpProviderObjectGet(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true}) // NOTE: ht:// is now conditionally linked, requires 'ht' build tag
-	var (
-		proxyURL   = tools.RandomProxyURL()
-		baseParams = tools.BaseAPIParams(proxyURL)
-		hbo, _     = cmn.NewHTTPObjPath(httpObjectURL)
-		w          = bytes.NewBuffer(nil)
-		getArgs    = api.GetArgs{Writer: w}
-	)
-	t.Cleanup(func() {
-		tools.DestroyBucket(t, proxyURL, hbo.Bck)
-	})
-
-	// get using the HTTP API
-	getArgs.Query = make(url.Values, 1)
-	getArgs.Query.Set(apc.QparamOrigURL, httpObjectURL)
-	_, err := api.GetObject(baseParams, hbo.Bck, httpObjectName, &getArgs)
-
-	if err != nil && strings.Contains(err.Error(), "backend is missing in the cluster configuration") {
-		t.Skipf("test %q requires 'ht://' backend ('aisnode' build with build tag 'ht')", t.Name())
+func testRemoteObjectVersionID(t *testing.T, bp api.BaseParams, bck cmn.Bck, objName, oldVersion string, oldBody []byte) {
+	t.Helper()
+	if oldVersion == "" {
+		t.Skip("backend did not return an object version")
 	}
-
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, strings.TrimSpace(w.String()) == httpObjectOutput, "bad content (expected:%s got:%s)",
-		httpObjectOutput, w.String())
-
-	// get another object using /v1/objects/bucket-name/object-name endpoint
-	w.Reset()
-	getArgs.Query = make(url.Values, 1)
-	getArgs.Query.Set(apc.QparamOrigURL, httpAnotherObjectURL)
-	_, err = api.GetObject(baseParams, hbo.Bck, httpAnotherObjectName, &getArgs)
-	tassert.CheckFatal(t, err)
-	tassert.Fatalf(t, strings.TrimSpace(w.String()) == httpAnotherObjectOutput, "bad content (expected:%s got:%s)",
-		httpAnotherObjectOutput, w.String())
-
-	// list object should contain both the objects
-	reslist, err := api.ListObjects(baseParams, hbo.Bck, &apc.LsoMsg{}, api.ListArgs{})
-	tassert.CheckFatal(t, err)
-	tassert.Errorf(t, len(reslist.Entries) == 2, "should have exactly 2 entries in bucket")
-
-	matchCount := 0
-	for _, en := range reslist.Entries {
-		if en.Name == httpAnotherObjectName || en.Name == httpObjectName {
-			matchCount++
+	get := func(version string, latest bool) (api.ObjAttrs, []byte, error) {
+		var body bytes.Buffer
+		query := url.Values{apc.QparamVersionID: {version}}
+		if latest {
+			query.Set(apc.QparamLatestVer, "true")
+		}
+		out, err := api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &body, Query: query})
+		return out, body.Bytes(), err
+	}
+	checkMatch := func(t *testing.T, version string, latest bool, want []byte) {
+		t.Helper()
+		out, got, err := get(version, latest)
+		tassert.CheckFatal(t, err)
+		attrs := out.Attrs()
+		tassert.Fatalf(t, attrs.Version() == version, "got version %q, want %q", attrs.Version(), version)
+		tassert.Fatalf(t, bytes.Equal(got, want), "wrong payload for version %q", version)
+	}
+	checkHead := func(t *testing.T, version string, latest, present bool, status int) {
+		t.Helper()
+		args := api.HeadArgs{VersionID: version, LatestVer: latest, Silent: true}
+		op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsVersion, args)
+		tassert.Fatalf(t, api.HTTPStatus(err) == status, "HEAD version %q (latest %t): got %v, want %d",
+			version, latest, err, status)
+		if status == http.StatusOK {
+			tassert.Fatalf(t, op.Version() == version, "HEAD: got version %q, want %q", op.Version(), version)
+			tassert.Fatalf(t, op.Present == present, "HEAD: got present %t, want %t", op.Present, present)
 		}
 	}
-	tassert.Errorf(t, matchCount == 2, "objects %s and %s should be present in %s",
-		httpObjectName, httpAnotherObjectName, hbo.Bck.String())
+	props, err := api.HeadBucket(bp, bck, true /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	bck.Props = props
+	smap := tools.GetClusterMap(t, bp.URL)
+	smap.InitDigests()
+	owner, err := smap.HrwObjName2T(meta.CloneBck(&bck), objName)
+	tassert.CheckFatal(t, err)
+	before, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+
+	checkMatch(t, oldVersion, false, oldBody)
+	checkHead(t, oldVersion, false, true, http.StatusOK)
+
+	after, err := api.GetDaemonStats(bp, owner)
+	tassert.CheckFatal(t, err)
+	remote := bck.RemoteBck()
+	prefix := remote.Provider
+	if remote.IsRemoteAIS() {
+		prefix = apc.RemAIS
+	}
+	for _, op := range []string{stats.GetCount, stats.HeadCount} {
+		metric := prefix + "." + op
+		delta := tools.GetNamedStatsVal(after, metric) - tools.GetNamedStatsVal(before, metric)
+		tassert.Errorf(t, delta == 0, "warm version match: %s changed by %d on %s", metric, delta, owner.ID())
+	}
+
+	// overwrite the cached and remote copies so the first version is no longer available
+	newBody := []byte("replacement for versionId")
+	put, err := api.PutObject(&api.PutArgs{
+		BaseParams: bp, Bck: bck, ObjName: objName, Reader: readers.NewBytes(newBody), Size: uint64(len(newBody)),
+	})
+	tassert.CheckFatal(t, err)
+	attrs := put.Attrs()
+	newVersion := attrs.Version()
+	tassert.Fatalf(t, newVersion != "" && newVersion != oldVersion, "overwrite did not change version %q", oldVersion)
+
+	_, _, err = get(oldVersion, false)
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "warm GET of old version: %v", err)
+	checkMatch(t, newVersion, false, newBody)
+	checkHead(t, oldVersion, false, false, http.StatusNotImplemented)
+	checkHead(t, newVersion, false, true, http.StatusOK)
+
+	t.Run("cold", func(t *testing.T) {
+		if props.Features.IsSet(feat.DisableColdGET) {
+			t.Skip("cold GET disabled on the test bucket")
+		}
+		tassert.CheckFatal(t, api.EvictObject(bp, bck, objName))
+
+		checkHead(t, oldVersion, true, false, http.StatusNotImplemented)
+		checkHead(t, newVersion, true, false, http.StatusOK)
+		_, _, err = get(oldVersion, true)
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "cold GET of old version: %v", err)
+		_, err = api.HeadObjectV2(bp, bck, objName, apc.GetPropsName, api.HeadArgs{FltPresence: apc.FltPresentNoProps, Silent: true})
+		tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotFound, "HEAD or rejected cold GET populated the cache: %v", err)
+		checkMatch(t, newVersion, true, newBody)
+	})
+}
+
+func TestVersionIDDelayedMetadata(t *testing.T) {
+	const obj = "object"
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Versioning:  &cmn.VersionConfToSet{Enabled: apc.Ptr(true)},
+		WritePolicy: &cmn.WritePolicyConfToSet{MD: apc.Ptr(apc.WriteDelayed)},
+	}, true /*cleanup*/)
+	data := []byte("delayed metadata")
+	tools.PutObject(t, bck, obj, readers.NewBytes(data), uint64(len(data)))
+
+	_, err := api.GetObject(baseParams, bck, obj, &api.GetArgs{Query: url.Values{apc.QparamVersionID: {"unavailable"}}})
+	tassert.Fatalf(t, api.HTTPStatus(err) == http.StatusNotImplemented, "expected 501, got %v", err)
+
+	var got bytes.Buffer
+	_, err = api.GetObject(baseParams, bck, obj, &api.GetArgs{Writer: &got})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "unexpected payload %q", got.Bytes())
 }
 
 func TestAppendObject(t *testing.T) {
@@ -307,6 +456,66 @@ func TestAppendObject(t *testing.T) {
 	}
 }
 
+func TestAppendObjectChunks(t *testing.T) {
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	for _, test := range []struct {
+		name    string
+		size    int
+		limit   cos.SizeIEC
+		chunked bool
+	}{
+		{name: "disabled", size: chunkPolicyLimit + 1},
+		{name: "below-limit", size: chunkPolicyLimit - 3, limit: chunkPolicyLimit},
+		{name: "at-limit", size: chunkPolicyLimit - 2, limit: chunkPolicyLimit, chunked: true},
+		{name: "above-limit", size: chunkPolicyLimit - 1, limit: chunkPolicyLimit, chunked: true},
+		{name: "already-chunked", size: 3*int(chunkPolicySize) + 1, limit: chunkPolicyLimit, chunked: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bck := cmn.Bck{Name: "append-chunks-" + trand.String(8), Provider: apc.AIS}
+			tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+				Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumOneXxh)},
+				Chunks: &cmn.ChunksConfToSet{
+					ObjSizeLimit: apc.Ptr(test.limit), ChunkSize: apc.Ptr(cos.SizeIEC(chunkPolicySize)),
+				},
+			}, true /*cleanup*/)
+			const objName = "append"
+			data := bytes.Repeat([]byte("original"), test.size/8+1)[:test.size]
+			tools.PutObject(t, bck, objName, readers.NewBytes(data), uint64(len(data)))
+			if test.limit > 0 && test.size >= int(test.limit) {
+				checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
+			} else {
+				checkObjectMonolithic(t, bp, bck, objName)
+			}
+			var handle string
+			for _, tail := range []string{"x", "y"} {
+				var err error
+				handle, err = api.AppendObject(&api.AppendArgs{
+					BaseParams: bp, Bck: bck, Object: objName, Handle: handle,
+					Reader: readers.NewBytes([]byte(tail)),
+				})
+				tassert.CheckFatal(t, err)
+			}
+			err := api.FlushObject(&api.FlushArgs{BaseParams: bp, Bck: bck, Object: objName, Handle: handle})
+			tassert.CheckFatal(t, err)
+			data = append(data, 'x', 'y')
+			var actual bytes.Buffer
+			_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &actual})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, bytes.Equal(data, actual.Bytes()), "appended content differs: got %d bytes, expected %d", actual.Len(), len(data))
+			op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsChecksum, api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, op.Cksum.Equal(cos.NewCksum(cos.ChecksumOneXxh, cos.ChecksumB2S(data, cos.ChecksumOneXxh))),
+				"appended object checksum differs: %v", op.Cksum)
+			if test.chunked {
+				checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
+			} else {
+				checkObjectMonolithic(t, bp, bck, objName)
+			}
+		})
+	}
+}
+
 func TestCopyObject(t *testing.T) {
 	var (
 		proxyURL   = tools.RandomProxyURL(t)
@@ -356,9 +565,9 @@ func TestCopyObject(t *testing.T) {
 
 	// HEAD both source and destination to ensure existence
 	hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-	_, err = api.HeadObject(baseParams, bckFrom, objFrom, hargs)
+	_, err = api.HeadObjectV2(baseParams, bckFrom, objFrom, apc.GetPropsName, hargs)
 	tassert.CheckFatal(t, err)
-	_, err = api.HeadObject(baseParams, bckTo, objTo, hargs)
+	_, err = api.HeadObjectV2(baseParams, bckTo, objTo, apc.GetPropsName, hargs)
 	tassert.CheckFatal(t, err)
 
 	// Attempt to copy to a nonexistent bucket
@@ -377,6 +586,457 @@ func TestCopyObject(t *testing.T) {
 		status := api.HTTPStatus(err)
 		tassert.Errorf(t, status == http.StatusNotFound, "expected status %d, got %d", http.StatusNotFound, status)
 	}
+
+	t.Run("remote-noop-check", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{RequiresRemoteCluster: true})
+		bck := cmn.Bck{Name: "copy-head-" + trand.String(8), Provider: apc.AIS, Ns: cmn.Ns{UUID: tools.RemoteCluster.UUID}}
+		tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+		tools.PutObject(t, bck, objFrom, readers.NewBytes(data), uint64(len(data)))
+		smap := tools.GetClusterMap(t, proxyURL)
+		smap.InitDigests()
+		owner, err := smap.HrwObjName2T(meta.CloneBck(&bck), objFrom)
+		tassert.CheckFatal(t, err)
+		for _, test := range []struct {
+			name      string
+			content   []byte
+			wantHeads int64
+		}{
+			{name: "missing"},
+			{name: "different", content: []byte("different destination")},
+			{name: "matching", content: data, wantHeads: 1},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				dst := tools.GenerateObjectNameOnTarget(test.name+"-", bck, smap, owner)
+				if test.content != nil {
+					tools.PutObject(t, bck, dst, readers.NewBytes(test.content), uint64(len(test.content)))
+				}
+				before, err := api.GetDaemonStats(baseParams, owner)
+				tassert.CheckFatal(t, err)
+				err = api.CopyObject(baseParams, &api.CopyArgs{
+					FromBck: bck, FromObjName: objFrom, ToBck: bck, ToObjName: dst,
+				})
+				tassert.CheckFatal(t, err)
+				after, err := api.GetDaemonStats(baseParams, owner)
+				tassert.CheckFatal(t, err)
+				metric := apc.RemAIS + "." + stats.HeadCount
+				heads := tools.GetNamedStatsVal(after, metric) - tools.GetNamedStatsVal(before, metric)
+				errors := tools.GetNamedStatsVal(after, stats.ErrHeadCount) - tools.GetNamedStatsVal(before, stats.ErrHeadCount)
+				tassert.Errorf(t, heads == test.wantHeads && errors == 0,
+					"expected %d remote HEADs and no HEAD errors, got %d and %d", test.wantHeads, heads, errors)
+				var actual bytes.Buffer
+				_, err = api.GetObjectWithValidation(baseParams, bck, dst, &api.GetArgs{Writer: &actual})
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, bytes.Equal(data, actual.Bytes()), "copied content changed")
+			})
+		}
+	})
+}
+
+func TestCopyObjectConcurrentEvict(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck, Long: true})
+	const (
+		objSize = 128 * cos.KiB
+		copies  = 8
+	)
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	orig, err := api.HeadBucket(bp, cliBck, false)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		tassert.CheckError(t, setBucketChunksAndWait(bp, cliBck, &cmn.ChunksConfToSet{
+			ObjSizeLimit: apc.Ptr(orig.Chunks.ObjSizeLimit), ChunkSize: apc.Ptr(orig.Chunks.ChunkSize),
+		}))
+	})
+	for _, test := range []struct {
+		name  string
+		limit cos.SizeIEC
+	}{
+		{name: "monolithic"},
+		{name: "chunked", limit: chunkPolicyLimit},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tassert.CheckFatal(t, setBucketChunksAndWait(bp, cliBck, &cmn.ChunksConfToSet{
+				ObjSizeLimit: apc.Ptr(test.limit), ChunkSize: apc.Ptr(cos.SizeIEC(cloudMinPartSize)),
+			}))
+			m := ioContext{
+				t: t, bck: cliBck, num: 1, prefix: "copy-evict/" + trand.String(8) + "/",
+				fileSize: objSize, fixedSize: true, ordered: true,
+				chunksConf: &ioCtxChunksConf{}, skipRemoteEvict: true,
+			}
+			m.init(false)
+			t.Cleanup(func() { m.del() })
+			m.remotePuts(false /*evict*/)
+			src := m.objNames[0]
+			var expected bytes.Buffer
+			_, err := api.GetObjectWithValidation(bp, m.bck, src, &api.GetArgs{Writer: &expected})
+			tassert.CheckFatal(t, err)
+			dstBck := cmn.Bck{Name: "copy-evict-" + trand.String(8), Provider: apc.AIS}
+			tools.CreateBucket(t, proxyURL, dstBck, nil, true /*cleanup*/)
+			smap := tools.GetClusterMap(t, proxyURL)
+			smap.InitDigests()
+			owner, err := smap.HrwObjName2T(meta.CloneBck(&m.bck), src)
+			tassert.CheckFatal(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			start, results := make(chan struct{}), make(chan error, copies+1)
+			reusedDst := make(chan struct{}, 1)
+			dstNames := make([]string, 0, copies)
+			args := api.CopyArgs{FromBck: m.bck, FromObjName: src, ToBck: dstBck}
+			for i := range copies {
+				copyArgs := args
+				copyArgs.ToObjName = tools.GenerateObjectNameOnTarget(fmt.Sprintf("copy-%d-", i), dstBck, smap, owner)
+				dstNames = append(dstNames, copyArgs.ToObjName)
+				go copyObjectEvictWorker(ctx, bp, &copyArgs, false, expected.Bytes(), start, reusedDst, results)
+			}
+			go copyObjectEvictWorker(ctx, bp, &args, true, expected.Bytes(), start, reusedDst, results)
+			close(start)
+			for range copies + 1 {
+				err := <-results
+				cancel() // eviction finished, or a worker failed; drain all COPY workers
+				tassert.CheckError(t, err)
+			}
+			if t.Failed() {
+				return
+			}
+			for i, name := range append(dstNames, src) {
+				bck := dstBck
+				if i == copies {
+					bck = m.bck
+				}
+				var actual bytes.Buffer
+				_, err := api.GetObjectWithValidation(bp, bck, name, &api.GetArgs{Writer: &actual})
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, bytes.Equal(expected.Bytes(), actual.Bytes()), "%s: content changed", bck.Cname(name))
+				lock, err := api.CheckObjectLock(bp, bck, name)
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, lock == apc.LockNone, "%s: lock not released: %d", bck.Cname(name), lock)
+			}
+			if test.limit == 0 {
+				checkObjectMonolithic(t, bp, m.bck, src)
+			} else {
+				checkObjectChunked(t, bp, m.bck, src, cloudMinPartSize)
+			}
+		})
+	}
+}
+
+func copyObjectEvictWorker(ctx context.Context, bp api.BaseParams, args *api.CopyArgs, evict bool,
+	expected []byte, start <-chan struct{}, reusedDst chan struct{}, results chan<- error) {
+	<-start
+	for i := 0; ctx.Err() == nil; i++ {
+		if evict && i >= 500 {
+			// Keep evicting until a COPY has revisited an existing destination.
+			select {
+			case <-reusedDst:
+				results <- nil
+				return
+			default:
+			}
+		}
+		var err error
+		if evict {
+			err = api.EvictObject(bp, args.FromBck, args.FromObjName)
+			if err == nil {
+				var actual bytes.Buffer
+				_, err = api.GetObjectWithValidation(bp, args.FromBck, args.FromObjName, &api.GetArgs{Writer: &actual})
+				if err == nil && !bytes.Equal(expected, actual.Bytes()) {
+					err = fmt.Errorf("%s: content changed", args.FromBck.Cname(args.FromObjName))
+				}
+			}
+		} else {
+			err = api.CopyObject(bp, args)
+		}
+		if err != nil {
+			results <- fmt.Errorf("iteration=%d evict=%t: %w", i, evict, err)
+			return
+		}
+		if !evict && i == 1 {
+			// The second successful COPY has reached isNOP with a reused destination.
+			select {
+			case reusedDst <- struct{}{}:
+			default:
+			}
+		}
+	}
+	results <- nil
+}
+
+func TestCopyChunkedObjectChecksum(t *testing.T) {
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	smap := tools.GetClusterMap(t, proxyURL)
+
+	for _, test := range []struct {
+		srcCksumTy string
+		dstCksumTy string
+		parts      int
+	}{
+		{cos.ChecksumCesXxh, cos.ChecksumCesXxh, 1},
+		{cos.ChecksumCesXxh, cos.ChecksumSHA256, 1},
+		{cos.ChecksumCesXxh, cos.ChecksumNone, 1},
+		{cos.ChecksumCesXxh, cos.ChecksumCesXxh, 3},
+		{cos.ChecksumCesXxh, cos.ChecksumSHA256, 3},
+		{cos.ChecksumCesXxh, cos.ChecksumNone, 3},
+		{cos.ChecksumCRC32C, cos.ChecksumCesXxh, 1},
+		{cos.ChecksumNone, cos.ChecksumCesXxh, 3},
+	} {
+		t.Run(fmt.Sprintf("%s-to-%s/%d-parts", test.srcCksumTy, test.dstCksumTy, test.parts), func(t *testing.T) {
+			bck := cmn.Bck{Name: "copy-checksum-" + trand.String(8), Provider: apc.AIS}
+			tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+				Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(test.srcCksumTy)},
+			}, true /*cleanup*/)
+			data := append(bytes.Repeat([]byte("checksum"), 8*cos.KiB), []byte("unequal last part")...)
+			data[len(data)/2] ^= 0xff
+			const srcName = "source"
+			tassert.CheckFatal(t, tools.PutMultipartObject(bp, bck, srcName, uint64(len(data)), &tools.PutObjectsArgs{
+				Reader: readers.NewBytes(data), MultipartNumChunks: test.parts,
+			}))
+			// parallel part uploads may produce CRC32C regardless of srcCksumTy
+			srcProps, err := api.HeadObjectV2(bp, bck, srcName, apc.GetPropsChecksum, api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			srcCksum := srcProps.ObjAttrs.Checksum()
+
+			_, err = api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+				Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(test.dstCksumTy)},
+			})
+			tassert.CheckFatal(t, err)
+			dstName := tools.GenerateObjectNameForTarget(srcName, "copied-", bck, smap, true /*same target*/)
+
+			err = api.CopyObject(bp, &api.CopyArgs{FromBck: bck, FromObjName: srcName, ToBck: bck, ToObjName: dstName})
+			tassert.CheckFatal(t, err)
+
+			props, err := api.HeadObjectV2(bp, bck, dstName, apc.JoinProps(apc.GetPropsChecksum, apc.GetPropsSize), api.HeadArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, props.Size == int64(len(data)), "expected size %d, got %d", len(data), props.Size)
+			actual := props.ObjAttrs.Checksum()
+			if test.dstCksumTy == cos.ChecksumNone {
+				tassert.Errorf(t, cos.NoneC(actual), "expected no checksum, got %v", actual)
+				return
+			}
+			switch ty := srcCksum.Type(); {
+			case !cos.NoneC(srcCksum) && (ty == test.dstCksumTy || ty == cos.ChecksumCRC32C):
+				tassert.Errorf(t, srcCksum.Equal(actual), "expected source checksum %v, got %v", srcCksum, actual)
+			default:
+				tassert.Fatalf(t, actual.Type() == cos.ChecksumCRC32C, "expected combined CRC32C, got %v", actual)
+			}
+			expected := cos.NewCksum(actual.Type(), cos.ChecksumB2S(data, actual.Type()))
+			tassert.Errorf(t, expected.Equal(actual), "expected %v, got %v", expected, actual)
+		})
+	}
+}
+
+func TestCopyChunkedObjectInvalidSize(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeLocal})
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	smap := tools.GetClusterMap(t, proxyURL)
+	initMountpaths(t, proxyURL)
+
+	for _, test := range []struct {
+		checksum string
+		delta    int64
+	}{
+		{cos.ChecksumNone, -1},
+		{cos.ChecksumNone, 1},
+		{cos.ChecksumCesXxh, -1},
+		{cos.ChecksumCesXxh, 1},
+	} {
+		t.Run(fmt.Sprintf("%s/size-delta=%d", test.checksum, test.delta), func(t *testing.T) {
+			m := ioContext{
+				t:          t,
+				num:        1,
+				fileSize:   2 * cos.KiB,
+				chunksConf: &ioCtxChunksConf{numChunks: 2, multipart: true},
+			}
+			m.init(false /*bucket cleanup below*/)
+			tools.CreateBucket(t, proxyURL, m.bck, &cmn.BpropsToSet{
+				Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(test.checksum)},
+			}, true /*cleanup*/)
+			m.puts()
+			srcName := m.objNames[0]
+			chunks := m.findObjChunksOnDisk(m.bck, srcName)
+			tassert.Fatalf(t, len(chunks) == 1, "expected one extra chunk, got %v", chunks)
+			info, err := os.Stat(chunks[0])
+			tassert.CheckFatal(t, err)
+			tassert.CheckFatal(t, os.Truncate(chunks[0], info.Size()+test.delta))
+			dstName := tools.GenerateObjectNameForTarget(srcName, "copied-", m.bck, smap, true /*same target*/)
+
+			err = api.CopyObject(bp, &api.CopyArgs{FromBck: m.bck, FromObjName: srcName, ToBck: m.bck, ToObjName: dstName})
+			tassert.Errorf(t, err != nil, "expected COPY to reject a chunk with size delta %d", test.delta)
+			_, err = api.HeadObjectV2(bp, m.bck, dstName, apc.GetPropsSize, api.HeadArgs{})
+			tassert.Errorf(t, cmn.IsStatusNotFound(err), "expected no destination object, got %v", err)
+			m.validateChunksOnDisk(m.bck, dstName, 0)
+		})
+	}
+}
+
+func TestCopyObjectChunksAboveMaxMonolithicSize(t *testing.T) {
+	const (
+		maxMonoSize = int64(64 * cos.MiB)
+		objSize     = maxMonoSize + 1
+		chunkSize   = int64(16 * cos.MiB)
+		srcName     = "legacy"
+	)
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, MinTargets: 2})
+
+	// Create a temporary bucket and restore its original chunk configuration on cleanup.
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	bck := cmn.Bck{Name: "copy-hard-limit-" + trand.String(8), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	orig, err := api.HeadBucket(bp, bck, true /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		err := setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{
+			ObjSizeLimit:      apc.Ptr(orig.Chunks.ObjSizeLimit),
+			MaxMonolithicSize: apc.Ptr(orig.Chunks.MaxMonolithicSize),
+			ChunkSize:         apc.Ptr(orig.Chunks.ChunkSize),
+		})
+		tassert.CheckError(t, err)
+	})
+
+	// Disable auto-chunking and set the hard limit above objSize, so the initial PUT is monolithic.
+	err = setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{
+		ObjSizeLimit:      apc.Ptr(cos.SizeIEC(0)),
+		MaxMonolithicSize: apc.Ptr(cos.SizeIEC(2 * maxMonoSize)),
+		ChunkSize:         apc.Ptr(cos.SizeIEC(chunkSize)),
+	})
+	tassert.CheckFatal(t, err)
+
+	// PUT an object above the final hard limit and confirm its initial monolithic layout.
+	r, err := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cos.ChecksumOneXxh})
+	tassert.CheckFatal(t, err)
+	defer r.Close()
+	tools.PutObject(t, bck, srcName, r, uint64(objSize))
+
+	props := apc.JoinProps(apc.GetPropsSize, apc.GetPropsChunked)
+	src, err := api.HeadObjectV2(bp, bck, srcName, props, api.HeadArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, src.Size == objSize, "expected source size %d, got %d", objSize, src.Size)
+	tassert.Fatalf(t, src.Chunks != nil && src.Chunks.ChunkCount == 0,
+		"expected monolithic source, got %+v", src.Chunks)
+
+	// Lowering the hard limit automatically rechunks the existing source.
+	err = setBucketChunksAndWait(bp, bck, &cmn.ChunksConfToSet{
+		MaxMonolithicSize: apc.Ptr(cos.SizeIEC(maxMonoSize)),
+	})
+	tassert.CheckFatal(t, err)
+	src, err = api.HeadObjectV2(bp, bck, srcName, props, api.HeadArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, src.Chunks != nil && src.Chunks.ChunkCount > 0,
+		"expected existing source to be rechunked, got %+v", src.Chunks)
+
+	// Exercise both copy paths by selecting destination names whose HRW target is known.
+	smap := tools.GetClusterMap(t, proxyURL)
+	for _, test := range []struct {
+		name       string
+		sameTarget bool
+	}{
+		{name: "same-target", sameTarget: true},
+		{name: "cross-target"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if !test.sameTarget && smap.CountActiveTs() < 2 {
+				t.Skip("cross-target copy requires at least two active targets")
+			}
+			dstName := tools.GenerateObjectNameForTarget(srcName, test.name+"-copied", bck, smap, test.sameTarget)
+
+			// COPY is a new write and must apply the current hard limit and configured chunk size.
+			copyObjectAndCheckChunks(t, bp, bck, srcName, bck, dstName, objSize, chunkSize)
+
+			srcLock, err := api.CheckObjectLock(bp, bck, srcName)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, srcLock == apc.LockNone, "expected source to be unlocked, got lock %d", srcLock)
+			dstLock, err := api.CheckObjectLock(bp, bck, dstName)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, dstLock == apc.LockNone, "expected destination to be unlocked, got lock %d", dstLock)
+		})
+	}
+}
+
+func TestCopyObjectAutoChunks(t *testing.T) {
+	const (
+		objCount  = 10
+		objSize   = int64(64 * cos.KiB)
+		chunkSize = int64(cmn.ChunkSizeMin)
+	)
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2})
+	proxyURL := tools.RandomProxyURL(t)
+	bck := cmn.Bck{Name: "copy-object-auto-chunk-" + trand.String(8), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+		Chunks: &cmn.ChunksConfToSet{
+			ObjSizeLimit: apc.Ptr(cos.SizeIEC(0)), // disable auto-chunking
+			ChunkSize:    apc.Ptr(cos.SizeIEC(chunkSize)),
+		}}, true /*cleanup*/)
+
+	m := ioContext{
+		t: t, bck: bck, num: objCount, prefix: "copy-auto-chunk/src-",
+		fileSize: uint64(objSize), fixedSize: true, chunksConf: &ioCtxChunksConf{},
+	}
+	m.init(true /*cleanup*/)
+	m.puts()
+	t.Run("below-limit", func(t *testing.T) {
+		copyObjectsAndCheckPolicy(t, &m, objSize+cos.KiB, chunkSize, false /*chunked*/)
+	})
+	t.Run("at-limit", func(t *testing.T) {
+		copyObjectsAndCheckPolicy(t, &m, objSize, chunkSize, true /*chunked*/)
+	})
+}
+
+func copyObjectsAndCheckPolicy(t *testing.T, m *ioContext, sizeLimit, chunkSize int64, chunked bool) {
+	t.Helper()
+	bp := tools.BaseAPIParams(m.proxyURL)
+	err := setBucketChunksAndWait(bp, m.bck, &cmn.ChunksConfToSet{
+		ObjSizeLimit: apc.Ptr(cos.SizeIEC(sizeLimit)),
+	})
+	tassert.CheckFatal(t, err)
+
+	var (
+		group errgroup.Group
+		props = apc.JoinProps(apc.GetPropsSize, apc.GetPropsChunked)
+		smap  = tools.GetClusterMap(t, m.proxyURL)
+	)
+	for i, srcName := range m.objNames {
+		dstPrefix := fmt.Sprintf("%s-copy-%d-", srcName, sizeLimit)
+		dstName := tools.GenerateObjectNameForTarget(srcName, dstPrefix, m.bck, smap, i%2 == 0)
+		group.Go(func() error {
+			src, err := api.HeadObjectV2(bp, m.bck, srcName, props, api.HeadArgs{})
+			if err != nil {
+				return fmt.Errorf("head source %s: %w", m.bck.Cname(srcName), err)
+			}
+			wantCount := int(cos.DivCeil(src.Size, chunkSize))
+			if chunked && (src.Chunks == nil || src.Chunks.ChunkCount != wantCount || src.Chunks.MaxChunkSize != chunkSize) {
+				return fmt.Errorf("expected chunked source %s, got %+v", m.bck.Cname(srcName), src.Chunks)
+			}
+			if !chunked && (src.Chunks == nil || src.Chunks.ChunkCount != 0) {
+				return fmt.Errorf("expected monolithic source %s, got %+v", m.bck.Cname(srcName), src.Chunks)
+			}
+			if err := api.CopyObject(bp, &api.CopyArgs{
+				FromBck: m.bck, FromObjName: srcName, ToBck: m.bck, ToObjName: dstName,
+			}); err != nil {
+				return fmt.Errorf("copy %s to %s: %w", m.bck.Cname(srcName), m.bck.Cname(dstName), err)
+			}
+			dst, err := api.HeadObjectV2(bp, m.bck, dstName, props, api.HeadArgs{})
+			if err != nil {
+				return fmt.Errorf("head destination %s: %w", m.bck.Cname(dstName), err)
+			}
+			if dst.Size != src.Size {
+				return fmt.Errorf("%s: expected size %d, got %d", m.bck.Cname(dstName), src.Size, dst.Size)
+			}
+			if !chunked {
+				if dst.Chunks == nil || dst.Chunks.ChunkCount != 0 {
+					return fmt.Errorf("expected monolithic destination %s, got %+v", m.bck.Cname(dstName), dst.Chunks)
+				}
+				return sameObjectContent(bp, m.bck, srcName, dstName)
+			}
+			if dst.Chunks == nil || dst.Chunks.ChunkCount != wantCount || dst.Chunks.MaxChunkSize != chunkSize {
+				return fmt.Errorf("%s: expected size %d and %d chunks of up to %s, got %+v",
+					m.bck.Cname(dstName), src.Size, wantCount, cos.ToSizeIEC(chunkSize, 0), dst)
+			}
+			return sameObjectContent(bp, m.bck, srcName, dstName)
+		})
+	}
+	tassert.CheckFatal(t, group.Wait())
 }
 
 func TestSameBucketName(t *testing.T) {
@@ -444,7 +1104,7 @@ func TestSameBucketName(t *testing.T) {
 		prefetchListID, err := api.Prefetch(baseParams, bckRemote, &msg)
 		tassert.CheckFatal(t, err)
 		args := xact.ArgsMsg{ID: prefetchListID, Kind: apc.ActPrefetchObjects, Timeout: tools.RebalanceTimeout}
-		_, err = api.WaitForXactionIC(baseParams, &args)
+		err = api.WaitForXaction(baseParams, &args)
 		tassert.CheckFatal(t, err)
 	}
 
@@ -455,7 +1115,7 @@ func TestSameBucketName(t *testing.T) {
 		prefetchRangeID, err := api.Prefetch(baseParams, bckRemote, &msg)
 		tassert.CheckFatal(t, err)
 		args := xact.ArgsMsg{ID: prefetchRangeID, Kind: apc.ActPrefetchObjects, Timeout: tools.RebalanceTimeout}
-		_, err = api.WaitForXactionIC(baseParams, &args)
+		err = api.WaitForXaction(baseParams, &args)
 		tassert.CheckFatal(t, err)
 	}
 
@@ -478,7 +1138,7 @@ func TestSameBucketName(t *testing.T) {
 
 	// Wait for xaction to complete
 	args := xact.ArgsMsg{ID: evictListID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	err = api.WaitForXactionNode(baseParams, &args, xactSnapNotRunning)
+	_, err = api.WaitForSnaps(baseParams, &args, args.NotRunning())
 	tassert.CheckFatal(t, err)
 
 	// Query the xaction snaps directly to get errors
@@ -507,7 +1167,7 @@ func TestSameBucketName(t *testing.T) {
 	evictRangeID, err := api.EvictMultiObj(baseParams, bckRemote, evdRangeMsg)
 	tassert.CheckFatal(t, err)
 	args = xact.ArgsMsg{ID: evictRangeID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	tools.CreateBucket(t, proxyURL, bckLocal, nil, true /*cleanup*/)
@@ -530,9 +1190,9 @@ func TestSameBucketName(t *testing.T) {
 
 	// Check that ais bucket has 2 objects
 	tlog.Logfln("Validating that ais bucket contains %s and %s ...", fileName1, fileName2)
-	_, err = api.HeadObject(baseParams, bckLocal, fileName1, hargs)
+	_, err = api.HeadObjectV2(baseParams, bckLocal, fileName1, apc.GetPropsName, hargs)
 	tassert.CheckFatal(t, err)
-	_, err = api.HeadObject(baseParams, bckLocal, fileName2, hargs)
+	_, err = api.HeadObjectV2(baseParams, bckLocal, fileName2, apc.GetPropsName, hargs)
 	tassert.CheckFatal(t, err)
 
 	// Prefetch/Evict should work
@@ -542,14 +1202,14 @@ func TestSameBucketName(t *testing.T) {
 		prefetchListID, err := api.Prefetch(baseParams, bckRemote, &msg)
 		tassert.CheckFatal(t, err)
 		args = xact.ArgsMsg{ID: prefetchListID, Kind: apc.ActPrefetchObjects, Timeout: tools.RebalanceTimeout}
-		_, err = api.WaitForXactionIC(baseParams, &args)
+		err = api.WaitForXaction(baseParams, &args)
 		tassert.CheckFatal(t, err)
 	}
 
 	evictListID, err = api.EvictMultiObj(baseParams, bckRemote, evdListMsg)
 	tassert.CheckFatal(t, err)
 	args = xact.ArgsMsg{ID: evictListID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	// Delete from cloud bucket
@@ -557,7 +1217,7 @@ func TestSameBucketName(t *testing.T) {
 	deleteID, err := api.DeleteMultiObj(baseParams, bckRemote, evdListMsg)
 	tassert.CheckFatal(t, err)
 	args = xact.ArgsMsg{ID: deleteID, Kind: apc.ActDeleteObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	// Delete from ais bucket
@@ -565,24 +1225,29 @@ func TestSameBucketName(t *testing.T) {
 	deleteID, err = api.DeleteMultiObj(baseParams, bckLocal, evdListMsg)
 	tassert.CheckFatal(t, err)
 	args = xact.ArgsMsg{ID: deleteID, Kind: apc.ActDeleteObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
-	_, err = api.HeadObject(baseParams, bckLocal, fileName1, hargs)
-	if err == nil || !strings.Contains(err.Error(), strconv.Itoa(http.StatusNotFound)) {
-		t.Errorf("Local file %s not deleted", fileName1)
+	_, err = api.HeadObjectV2(baseParams, bckLocal, fileName1, apc.GetPropsName, hargs)
+	if err == nil {
+		t.Errorf("Object %s not deleted", fileName1)
+	} else if !isErrNotFound(err) {
+		t.Errorf("HEAD(deleted-object %q) returns a wrong error type: %v (%T)", fileName1, err, err)
 	}
-	_, err = api.HeadObject(baseParams, bckLocal, fileName2, hargs)
-	if err == nil || !strings.Contains(err.Error(), strconv.Itoa(http.StatusNotFound)) {
-		t.Errorf("Local file %s not deleted", fileName2)
+
+	_, err = api.HeadObjectV2(baseParams, bckLocal, fileName2, apc.GetPropsName, hargs)
+	if err == nil {
+		t.Errorf("Object %s not deleted", fileName2)
+	} else if status := api.HTTPStatus(err); status != http.StatusNotFound {
+		t.Errorf("HEAD(deleted-object %q): expected status 404, got %d: %v (%T)", fileName2, status, err, err)
 	}
 
 	hargsRemote := api.HeadArgs{FltPresence: apc.FltExists}
-	_, err = api.HeadObject(baseParams, bckRemote, fileName1, hargsRemote)
+	_, err = api.HeadObjectV2(baseParams, bckRemote, fileName1, apc.GetPropsName, hargsRemote)
 	if err == nil {
 		t.Errorf("remote file %s not deleted", fileName1)
 	}
-	_, err = api.HeadObject(baseParams, bckRemote, fileName2, hargsRemote)
+	_, err = api.HeadObjectV2(baseParams, bckRemote, fileName2, apc.GetPropsName, hargsRemote)
 	if err == nil {
 		t.Errorf("remote file %s not deleted", fileName2)
 	}
@@ -688,9 +1353,11 @@ func Test_SameAISAndRemoteBucketName(t *testing.T) {
 	}
 
 	// Check that cloud object is deleted
-	_, err = api.HeadObject(baseParams, bckRemote, fileName, api.HeadArgs{FltPresence: apc.FltExistsOutside})
-	if !strings.Contains(err.Error(), strconv.Itoa(http.StatusNotFound)) {
-		t.Errorf("Remote file %s not deleted", fileName)
+	_, err = api.HeadObjectV2(baseParams, bckRemote, fileName, apc.GetPropsName, api.HeadArgs{FltPresence: apc.FltExistsOutside})
+	if err == nil {
+		t.Errorf("Remote object %s not deleted", fileName)
+	} else if !isErrNotFound(err) {
+		t.Errorf("HEAD(deleted-remote-object %q) returns a wrong error type: %v (%T)", fileName, err, err)
 	}
 
 	// Set Props Object
@@ -803,28 +1470,52 @@ func Test_coldgetmd5(t *testing.T) {
 
 func TestColdGetChunked(t *testing.T) {
 	const (
-		chunkSize   = 16 * cos.MiB
-		maxMonoSize = 1 * cos.GiB
+		chunkSize = 16 * cos.MiB
+		autoLimit = 32 * cos.MiB
+		smallSize = 24 * cos.MiB
+		largeSize = 48 * cos.MiB
+		hardLimit = 64 * cos.MiB
 	)
 
 	tests := []struct {
 		name          string
 		objSize       uint64 // object size
-		sourceChunked bool   // use chunksConf when provisioning source
+		objSizeLimit  uint64 // auto-chunking threshold (zero disables)
+		maxMonoSize   uint64 // hard limit (zero uses the default)
+		multipart     bool   // explicitly upload multipart objects
+		contentSHA    bool   // regular PUT with a whole-object SHA256 header
 		evict         bool   // evict after provision
-		longOnly      bool   // run only with long tests
+		expectChunked bool
+		longOnly      bool // run only with long tests
 	}{
-		// Cold GET scenarios (evicted): chunking based on size limit
-		{name: "chunked-src-evict-exceeds", objSize: 1 * cos.GiB, sourceChunked: true, evict: true, longOnly: true},     // exceeds limit => chunks
-		{name: "chunked-src-evict-small", objSize: 48 * cos.MiB, sourceChunked: true, evict: true, longOnly: true},      // doesn't exceed => monolithic
-		{name: "monolithic-src-evict-exceeds", objSize: 1 * cos.GiB, sourceChunked: false, evict: true, longOnly: true}, // exceeds limit => chunks
-		{name: "monolithic-src-evict-small", objSize: 48 * cos.MiB, sourceChunked: false, evict: true, longOnly: true},  // doesn't exceed => monolithic
+		// max_monolithic_size only: keep large-object coverage in long tests.
+		{name: "maxmono/multipart-cold-above", objSize: hardLimit + 1, maxMonoSize: hardLimit, multipart: true, evict: true, expectChunked: true, longOnly: true},
+		{name: "maxmono/multipart-cold-below", objSize: largeSize, maxMonoSize: hardLimit, multipart: true, evict: true, longOnly: true},
+		{name: "maxmono/put-cold-above", objSize: hardLimit + 1, maxMonoSize: hardLimit, evict: true, expectChunked: true, longOnly: true},
+		{name: "maxmono/put-cold-below", objSize: largeSize, maxMonoSize: hardLimit, evict: true, longOnly: true},
+		{name: "maxmono/multipart-warm-above", objSize: hardLimit + 1, maxMonoSize: hardLimit, multipart: true, expectChunked: true, longOnly: true},
+		{name: "maxmono/multipart-warm-below", objSize: largeSize, maxMonoSize: hardLimit, multipart: true, expectChunked: true, longOnly: true},
+		{name: "maxmono/put-warm-above", objSize: hardLimit + 1, maxMonoSize: hardLimit, expectChunked: true, longOnly: true},
+		{name: "maxmono/put-warm-below", objSize: largeSize, maxMonoSize: hardLimit, longOnly: true},
 
-		// Warm GET scenarios (not evicted): object stays as provisioned
-		{name: "chunked-src-no-evict-exceeds", objSize: 1 * cos.GiB, sourceChunked: true, evict: false, longOnly: true},     // source chunked => chunks
-		{name: "chunked-src-no-evict-small", objSize: 48 * cos.MiB, sourceChunked: true, evict: false, longOnly: true},      // source chunked => chunks
-		{name: "monolithic-src-no-evict-exceeds", objSize: 1 * cos.GiB, sourceChunked: false, evict: false, longOnly: true}, // source monolithic => monolithic
-		{name: "monolithic-src-no-evict-small", objSize: 48 * cos.MiB, sourceChunked: false, evict: false, longOnly: true},  // source monolithic => monolithic
+		// objsize_limit only: use small objects so all cases run in short tests.
+		{name: "objsize/multipart-cold-below", objSize: smallSize, objSizeLimit: autoLimit, multipart: true, evict: true},
+		{name: "objsize/multipart-cold-at", objSize: autoLimit, objSizeLimit: autoLimit, multipart: true, evict: true, expectChunked: true},
+		{name: "objsize/multipart-cold-above", objSize: largeSize, objSizeLimit: autoLimit, multipart: true, evict: true, expectChunked: true},
+		{name: "objsize/put-cold-below", objSize: smallSize, objSizeLimit: autoLimit, evict: true},
+		{name: "objsize/put-cold-at", objSize: autoLimit, objSizeLimit: autoLimit, evict: true, expectChunked: true},
+		{name: "objsize/put-cold-above", objSize: largeSize, objSizeLimit: autoLimit, evict: true, expectChunked: true},
+		{name: "objsize/multipart-warm-below", objSize: smallSize, objSizeLimit: autoLimit, multipart: true, expectChunked: true},
+		{name: "objsize/multipart-warm-above", objSize: largeSize, objSizeLimit: autoLimit, multipart: true, expectChunked: true},
+		{name: "objsize/put-warm-below", objSize: smallSize, objSizeLimit: autoLimit},
+		{name: "objsize/put-warm-above", objSize: largeSize, objSizeLimit: autoLimit, expectChunked: true, contentSHA: true},
+
+		// Both limits set: cold GET follows the policy; warm GET preserves the source layout.
+		{name: "both/multipart-cold-below-soft", objSize: smallSize, objSizeLimit: autoLimit, maxMonoSize: hardLimit, multipart: true, evict: true},
+		{name: "both/put-cold-at-soft", objSize: autoLimit, objSizeLimit: autoLimit, maxMonoSize: hardLimit, evict: true, expectChunked: true},
+		{name: "both/multipart-warm-below-soft", objSize: smallSize, objSizeLimit: autoLimit, maxMonoSize: hardLimit, multipart: true, expectChunked: true},
+		{name: "both/put-warm-above-soft", objSize: largeSize, objSizeLimit: autoLimit, maxMonoSize: hardLimit, expectChunked: true},
+		{name: "both/put-cold-above-hard", objSize: hardLimit + 1, objSizeLimit: autoLimit, maxMonoSize: hardLimit, evict: true, expectChunked: true, longOnly: true},
 	}
 
 	for _, tt := range tests {
@@ -838,17 +1529,18 @@ func TestColdGetChunked(t *testing.T) {
 				t:             t,
 				bck:           cliBck,
 				num:           numObjs,
-				fileSizeRange: [2]uint64{tt.objSize + 1, tt.objSize + chunkSize - 1}, // range within chunkSize for predictable chunk count
+				fileSizeRange: [2]uint64{tt.objSize, tt.objSize},
 				prefix:        "coldget-chunked/" + tt.name + trand.String(5),
 				getErrIsFatal: true,
+				chunksConf:    &ioCtxChunksConf{},
 			}
 
 			tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: m.bck, Long: tt.longOnly})
 
 			// Configure source provisioning
-			if tt.sourceChunked {
+			if tt.multipart {
 				m.chunksConf = &ioCtxChunksConf{
-					numChunks: int(tt.objSize / chunkSize),
+					numChunks: int(cos.DivCeil(int64(tt.objSize), int64(chunkSize))),
 					multipart: true,
 				}
 			}
@@ -857,67 +1549,152 @@ func TestColdGetChunked(t *testing.T) {
 			initMountpaths(t, proxyURL)
 			baseParams := tools.BaseAPIParams(proxyURL)
 
-			// Provision objects to remote backend
-			tlog.Logfln("Provisioning %d objects (chunked=%v, size=%s, evict=%v)...", numObjs, tt.sourceChunked, cos.ToSizeIEC(int64(tt.objSize), 0), tt.evict)
-			m.remotePuts(tt.evict)
-
 			// Save original bucket props for cleanup
 			p, err := api.HeadBucket(baseParams, m.bck, false)
 			tassert.CheckFatal(t, err)
 
-			// Configure bucket chunking properties
-			_, err = api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{
-				Chunks: &cmn.ChunksConfToSet{
-					MaxMonolithicSize: apc.Ptr(cos.SizeIEC(maxMonoSize)),
-					ChunkSize:         apc.Ptr(cos.SizeIEC(chunkSize)),
-				},
+			// Configure bucket chunking properties and wait for the automatic rechunk.
+			err = setBucketChunksAndWait(baseParams, m.bck, &cmn.ChunksConfToSet{
+				ObjSizeLimit:      apc.Ptr(cos.SizeIEC(tt.objSizeLimit)),
+				MaxMonolithicSize: apc.Ptr(cos.SizeIEC(tt.maxMonoSize)),
+				ChunkSize:         apc.Ptr(cos.SizeIEC(chunkSize)),
 			})
 			tassert.CheckFatal(t, err)
 
 			t.Cleanup(func() {
-				_, err = api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{
-					Chunks: &cmn.ChunksConfToSet{
-						MaxMonolithicSize: apc.Ptr(p.Chunks.MaxMonolithicSize),
-						ChunkSize:         apc.Ptr(p.Chunks.ChunkSize),
-					},
+				err := setBucketChunksAndWait(baseParams, m.bck, &cmn.ChunksConfToSet{
+					ObjSizeLimit:      apc.Ptr(p.Chunks.ObjSizeLimit),
+					MaxMonolithicSize: apc.Ptr(p.Chunks.MaxMonolithicSize),
+					ChunkSize:         apc.Ptr(p.Chunks.ChunkSize),
 				})
 				tassert.CheckError(t, err)
 			})
 
+			// Provision objects to remote backend
+			tlog.Logfln("Provisioning %d objects (multipart=%v, size=%s, evict=%v)...", numObjs, tt.multipart, cos.ToSizeIEC(int64(tt.objSize), 0), tt.evict)
+			var wholeSHA string
+			if tt.contentSHA {
+				reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: int64(tt.objSize), CksumType: p.Cksum.Type})
+				tassert.CheckFatal(t, err)
+				h := sha256.New()
+				_, err = io.Copy(h, reader)
+				tassert.CheckFatal(t, err)
+				wholeSHA = hex.EncodeToString(h.Sum(nil))
+				_, err = reader.Seek(0, io.SeekStart)
+				tassert.CheckFatal(t, err)
+				m.objNames = append(m.objNames, m.prefix+"-sha256")
+				// Automatic parts must not validate against the whole-object digest.
+				_, err = api.PutObject(&api.PutArgs{
+					BaseParams: baseParams, Bck: m.bck, ObjName: m.objNames[0],
+					Reader: reader, Size: tt.objSize, Cksum: reader.Cksum(),
+					Header: http.Header{cos.S3HdrContentSHA256: []string{wholeSHA}},
+				})
+				tassert.CheckFatal(t, err)
+			} else {
+				m.remotePuts(false /*evict*/)
+			}
+
 			if tt.evict {
+				err = api.EvictRemoteBucket(baseParams, m.bck, true /*keepMD*/)
+				tassert.CheckFatal(t, err)
 				tlog.Logln("Performing cold GET...")
 			} else {
 				tlog.Logln("Performing warm GET...")
 			}
-			m.gets(nil, true)
+			if tt.contentSHA {
+				h := sha256.New()
+				m.gets(&api.GetArgs{Writer: h}, true)
+				tassert.Errorf(t, hex.EncodeToString(h.Sum(nil)) == wholeSHA, "automatic chunk upload changed object content")
+			} else {
+				m.gets(nil, true)
+			}
 
-			// Determine expected chunking outcome
-			// Cold GET (evicted): chunks if size > limit
-			// Warm GET (not evicted): stays as provisioned
-			expectChunked := (tt.evict && tt.objSize > maxMonoSize) || (!tt.evict && tt.sourceChunked)
-
-			// Verify chunks on disk only if expected to be chunked
-			if expectChunked {
-				tlog.Logfln("Verifying objects are chunked")
-				ls, err := api.ListObjects(baseParams, m.bck, &apc.LsoMsg{Prefix: m.prefix, Props: apc.GetPropsChunked}, api.ListArgs{})
-				tassert.CheckFatal(t, err)
-				tassert.Fatalf(t, len(ls.Entries) == m.num, "expected %d objects, got %d", m.num, len(ls.Entries))
-
-				tlog.Logfln("Verifying chunks are persisted on disk...")
-				expectedChunkCount := int(tt.objSize / chunkSize)
+			if tt.expectChunked {
+				expectedChunkSize := int64(chunkSize)
+				if tt.multipart && !tt.evict { // warm GET preserves the client multipart part size
+					expectedChunkSize = cos.DivCeil(int64(tt.objSize), int64(m.chunksConf.numChunks))
+				}
+				wantCount := int(cos.DivCeil(int64(tt.objSize), expectedChunkSize))
 				for _, objName := range m.objNames {
-					if tt.sourceChunked && !tt.evict {
-						// stay as provisioned
-						expectedChunkCount = m.chunksConf.numChunks - 1
-					}
+					checkObjectChunked(t, baseParams, m.bck, objName, expectedChunkSize)
 					chunks := m.findObjChunksOnDisk(m.bck, objName)
-					tassert.Fatalf(t, len(chunks) == expectedChunkCount, "expected %d chunk files for %s, found %d", expectedChunkCount, objName, len(chunks))
+					tassert.Fatalf(t, len(chunks) == wantCount-1,
+						"expected %d chunk files for %s, found %d", wantCount-1, objName, len(chunks))
+				}
+			} else {
+				for _, objName := range m.objNames {
+					checkObjectMonolithic(t, baseParams, m.bck, objName)
 				}
 			}
 
 			tlog.Logfln("Test case '%s' completed successfully!", tt.name)
 		})
 	}
+}
+
+func TestCopyRemoteObjectHardLimitSameTarget(t *testing.T) {
+	const (
+		chunkSize   = 16 * cos.MiB
+		maxMonoSize = 64 * cos.MiB
+		objSize     = maxMonoSize + 1
+	)
+	var (
+		proxyURL   = tools.RandomProxyURL(t)
+		baseParams = tools.BaseAPIParams(proxyURL)
+		m          = ioContext{
+			t:         t,
+			bck:       cliBck,
+			num:       1,
+			fileSize:  objSize,
+			fixedSize: true,
+			ordered:   true,
+			prefix:    "copy-remote-hard-limit/" + trand.String(5),
+		}
+	)
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: m.bck, Long: true})
+	m.init(true /*cleanup*/)
+	m.remotePuts(true /*evict*/)
+
+	orig, err := api.HeadBucket(baseParams, m.bck, true /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		err := setBucketChunksAndWait(baseParams, m.bck, &cmn.ChunksConfToSet{
+			ObjSizeLimit:      apc.Ptr(orig.Chunks.ObjSizeLimit),
+			MaxMonolithicSize: apc.Ptr(orig.Chunks.MaxMonolithicSize),
+			ChunkSize:         apc.Ptr(orig.Chunks.ChunkSize),
+		})
+		tassert.CheckError(t, err)
+	})
+	err = setBucketChunksAndWait(baseParams, m.bck, &cmn.ChunksConfToSet{
+		ObjSizeLimit:      apc.Ptr(cos.SizeIEC(0)),
+		MaxMonolithicSize: apc.Ptr(cos.SizeIEC(maxMonoSize)),
+		ChunkSize:         apc.Ptr(cos.SizeIEC(chunkSize)),
+	})
+	tassert.CheckFatal(t, err)
+
+	srcName := m.prefix + "0"
+	smap := tools.GetClusterMap(t, proxyURL)
+	// Same bucket lets the placement helper deterministically exercise the local reader-copy path.
+	dstName := tools.GenerateObjectNameForTarget(srcName, m.prefix+"copied-", m.bck, smap, true /*same target*/)
+	copyObjectAndCheckChunks(t, baseParams, m.bck, srcName, m.bck, dstName, objSize, chunkSize)
+}
+
+func copyObjectAndCheckChunks(t *testing.T, bp api.BaseParams, srcBck cmn.Bck, srcName string,
+	dstBck cmn.Bck, dstName string, objSize, chunkSize int64) {
+	err := api.CopyObject(bp, &api.CopyArgs{
+		FromBck: srcBck, FromObjName: srcName, ToBck: dstBck, ToObjName: dstName,
+	})
+	tassert.CheckFatal(t, err)
+
+	props := apc.JoinProps(apc.GetPropsChunked, apc.GetPropsSize)
+	op, err := api.HeadObjectV2(bp, dstBck, dstName, props, api.HeadArgs{FltPresence: apc.FltPresent})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, op.Size == objSize, "expected destination size %d, got %d", objSize, op.Size)
+	expected := int(cos.DivCeil(objSize, chunkSize))
+	tassert.Fatalf(t, op.Chunks != nil && op.Chunks.ChunkCount == expected,
+		"expected %d destination chunks, got %+v", expected, op.Chunks)
+	tassert.Fatalf(t, op.Chunks.MaxChunkSize == chunkSize,
+		"expected maximum chunk size %d, got %d", chunkSize, op.Chunks.MaxChunkSize)
 }
 
 func TestHeadBucket(t *testing.T) {
@@ -1324,7 +2101,7 @@ func testEvictRemoteBucket(t *testing.T, bck cmn.Bck, keepMD bool) {
 
 	// Wait for async mirroring to finish
 	flt := xact.ArgsMsg{Kind: apc.ActMakeNCopies, Bck: m.bck}
-	api.WaitForXactionIdle(baseParams, &flt)
+	api.WaitForSnapsIdle(baseParams, &flt)
 	time.Sleep(time.Second)
 
 	err = api.EvictRemoteBucket(baseParams, m.bck, keepMD)
@@ -1345,149 +2122,129 @@ func testEvictRemoteBucket(t *testing.T, bck cmn.Bck, keepMD bool) {
 
 func testEvictMultiObject(t *testing.T) {
 	var (
-		bck = cliBck
-		m   = ioContext{
-			t:        t,
-			bck:      bck,
-			num:      0, // Manual object creation
-			fileSize: cos.KiB,
-		}
+		bck        = cliBck
+		prefix     = "evict-multi/" + trand.String(12) + "/"
 		proxyURL   = tools.RandomProxyURL(t)
 		baseParams = tools.BaseAPIParams(proxyURL)
 	)
 
 	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: bck})
-	m.initAndSaveState(true /*cleanup*/)
+	m := ioContext{t: t, bck: bck, prefix: prefix}
+	t.Cleanup(func() { m.del(-1, 0) })
 
-	t.Cleanup(func() {
-		m.del()
-	})
-
-	// Different eviction scenarios
-	testObjects := map[string][]byte{
-		"obj1.txt":             []byte("obj1 content"),
-		"obj2.txt":             []byte("obj2 content"),
-		"test_prefix_1.txt":    []byte("prefix content 1"),
-		"test_prefix_2.txt":    []byte("prefix content 2"),
-		"single_obj.txt":       []byte("single content"),
-		"template_001.txt":     []byte("template content 1"),
-		"template_002.txt":     []byte("template content 2"),
-		"keepmd_test.txt":      []byte("keepmd content"),
-		"nonrec/file.txt":      []byte("nonrecursive content"),
-		"nonrec/deep/file.txt": []byte("deeper content"),
-		"nested/deep/file.txt": []byte("nested content"),
+	names := []string{
+		"obj1.txt", "obj2.txt", "test_prefix_1.txt", "test_prefix_2.txt", "single_obj.txt",
+		"template_001.txt", "template_002.txt", "keepmd_test.txt", "nonrec/file.txt",
+		"nonrec/deep/file.txt", "nested/deep/file.txt",
 	}
-
-	// PUT all test objects
-	for objName, content := range testObjects {
-		putArgs := api.PutArgs{
+	for _, name := range names {
+		_, err := api.PutObject(&api.PutArgs{
 			BaseParams: baseParams,
 			Bck:        bck,
-			ObjName:    objName,
-			Reader:     readers.NewBytes(content),
-		}
-		_, err := api.PutObject(&putArgs)
+			ObjName:    prefix + name,
+			Reader:     readers.NewBytes([]byte(name)),
+		})
 		tassert.CheckFatal(t, err)
 	}
 
-	for objName := range testObjects {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+	for _, objName := range names {
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Fatalf(t, exists, "object should be cached: %s", objName)
 	}
 
 	// Evict specific objects using list
 	tlog.Logln("Testing evict with object list...")
-	evdListMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{"obj1.txt", "obj2.txt"}}}
+	evdListMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{prefix + "obj1.txt", prefix + "obj2.txt"}}}
 	evictListID, err := api.EvictMultiObj(baseParams, bck, evdListMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 	args := xact.ArgsMsg{ID: evictListID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	for _, objName := range []string{"obj1.txt", "obj2.txt"} {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Errorf(t, !exists, "object should be evicted: %s", objName)
 	}
 
 	// Evict with prefix (template without ranges)
 	tlog.Logln("Testing evict with prefix...")
-	evdPrefixMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: "test_prefix_"}}
+	evdPrefixMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + "test_prefix_"}}
 	evictPrefixID, err := api.EvictMultiObj(baseParams, bck, evdPrefixMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 	args = xact.ArgsMsg{ID: evictPrefixID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	for _, objName := range []string{"test_prefix_1.txt", "test_prefix_2.txt"} {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Errorf(t, !exists, "object should be evicted: %s", objName)
 	}
 
 	// Single object eviction with --keep-md (equivalent)
 	tlog.Logln("Testing single object evict...")
-	evdSingleMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{"keepmd_test.txt"}}}
+	evdSingleMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: []string{prefix + "keepmd_test.txt"}}}
 	evictSingleID, err := api.EvictMultiObj(baseParams, bck, evdSingleMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 	args = xact.ArgsMsg{ID: evictSingleID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
-	exists := tools.CheckObjIsPresent(proxyURL, bck, "keepmd_test.txt")
+	exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+"keepmd_test.txt")
 	tassert.Errorf(t, !exists, "object should be evicted: keepmd_test.txt")
 
 	// Template-based eviction with brace expansion
 	tlog.Logln("Testing evict with template...")
-	evdTemplateMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: "template_{001..002}.txt"}}
+	evdTemplateMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + "template_{001..002}.txt"}}
 	evictTemplateID, err := api.EvictMultiObj(baseParams, bck, evdTemplateMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 	args = xact.ArgsMsg{ID: evictTemplateID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	for _, objName := range []string{"template_001.txt", "template_002.txt"} {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Errorf(t, !exists, "object should be evicted: %s", objName)
 	}
 
 	// Non-recursive prefix eviction
 	tlog.Logln("Testing non-recursive evict...")
 	evdNonRecMsg := &apc.EvdMsg{
-		ListRange: apc.ListRange{Template: "nonrec/"},
+		ListRange: apc.ListRange{Template: prefix + "nonrec/"},
 		NonRecurs: true,
 	}
 	evictNonRecID, err := api.EvictMultiObj(baseParams, bck, evdNonRecMsg)
 	tassert.CheckFatal(t, err)
 	args = xact.ArgsMsg{ID: evictNonRecID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 
-	exists = tools.CheckObjIsPresent(proxyURL, bck, "nonrec/file.txt")
+	exists = tools.CheckObjIsPresent(proxyURL, bck, prefix+"nonrec/file.txt")
 	tassert.Errorf(t, !exists, "direct file should be evicted: nonrec/file.txt")
-	exists = tools.CheckObjIsPresent(proxyURL, bck, "nonrec/deep/file.txt")
+	exists = tools.CheckObjIsPresent(proxyURL, bck, prefix+"nonrec/deep/file.txt")
 	tassert.Fatalf(t, exists, "deeper file should remain cached: nonrec/deep/file.txt")
 
 	// Recursive prefix eviction (default behavior)
 	tlog.Logln("Testing recursive evict...")
-	evdRecMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: "nested/"}}
+	evdRecMsg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + "nested/"}}
 	evictRecID, err := api.EvictMultiObj(baseParams, bck, evdRecMsg)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 	args = xact.ArgsMsg{ID: evictRecID, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
-	exists = tools.CheckObjIsPresent(proxyURL, bck, "nested/deep/file.txt")
+	exists = tools.CheckObjIsPresent(proxyURL, bck, prefix+"nested/deep/file.txt")
 	tassert.Errorf(t, !exists, "nested object should be evicted: nested/deep/file.txt")
 
 	// Verify remaining objects still exist
 	remainingObjects := []string{"single_obj.txt", "nonrec/deep/file.txt"}
 	for _, objName := range remainingObjects {
-		exists := tools.CheckObjIsPresent(proxyURL, bck, objName)
+		exists := tools.CheckObjIsPresent(proxyURL, bck, prefix+objName)
 		tassert.Fatalf(t, exists, "object should still be cached: %s", objName)
 	}
 
@@ -1625,9 +2382,9 @@ func executeTwoGETsForChecksumValidation(proxyURL string, bck cmn.Bck, objName s
 	switch {
 	case herr == nil:
 		t.Error("Error is nil, expected internal server error on a GET for an object")
-	case isChunked && !strings.Contains(herr.Message, "truncated"): // TODO: create a new error type for it and replace it with generic `IsErr*` check
+	case isChunked && herr.TypeCode != cmn.TcodeChunkTruncated:
 		t.Errorf("Expected chunk truncated error on a GET for a corrupted object, got [%v]", herr)
-	case !isChunked && !cos.IsErrBadCksum(herr):
+	case !isChunked && herr.TypeCode != "ErrBadCksum":
 		t.Errorf("Expected bad checksum error on a GET for a corrupted object, got [%v]", herr)
 	}
 
@@ -1637,9 +2394,9 @@ func executeTwoGETsForChecksumValidation(proxyURL string, bck cmn.Bck, objName s
 	switch {
 	case herr == nil:
 		t.Error("Error is nil, expected not found on a second GET for a corrupted object")
-	case isChunked && !strings.Contains(herr.Message, "truncated"):
+	case isChunked && herr.TypeCode != cmn.TcodeChunkTruncated:
 		t.Errorf("Expected chunk truncated error on a GET for a corrupted object, got [%v]", herr)
-	case !isChunked && !cos.IsErrNotFound(herr):
+	case !isChunked && !isErrNotFound(herr):
 		t.Errorf("Expected Not Found on a second GET for a corrupted object, got [%v]", herr)
 	}
 }
@@ -1915,24 +2672,19 @@ func resetBucketProps(t *testing.T, proxyURL string, bck cmn.Bck) {
 
 func TestPutObjectWithChecksum(t *testing.T) {
 	var (
-		proxyURL     = tools.RandomProxyURL(t)
-		baseParams   = tools.BaseAPIParams(proxyURL)
-		bck          = cliBck
-		basefileName = "mytestobj.txt"
-		objData      = []byte("I am object data")
-		badCksumVal  = "badchecksum"
+		proxyURL    = tools.RandomProxyURL(t)
+		baseParams  = tools.BaseAPIParams(proxyURL)
+		bck         = cliBck
+		prefix      = "put-checksum/" + trand.String(12) + "/"
+		objData     = []byte("I am object data")
+		badCksumVal = "badchecksum"
 	)
 
 	if bck.IsAIS() {
 		tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 	} else {
-		t.Cleanup(func() {
-			m := ioContext{
-				t:   t,
-				bck: bck,
-			}
-			m.del(-1 /*delete all*/, 0 /* lsmsg.Flags */)
-		})
+		m := ioContext{t: t, bck: bck, prefix: prefix}
+		t.Cleanup(func() { m.del(-1, 0) })
 	}
 
 	bprops, err := api.HeadBucket(baseParams, bck, false /* don't add */)
@@ -1964,7 +2716,7 @@ func TestPutObjectWithChecksum(t *testing.T) {
 		if cksumType == cos.ChecksumNone {
 			continue
 		}
-		fileName := basefileName + cksumType
+		fileName := prefix + cksumType
 		cksumValue := cos.ChecksumB2S(objData, cksumType)
 
 		putArgs.Cksum = cos.NewCksum(cksumType, badCksumVal)
@@ -1975,19 +2727,18 @@ func TestPutObjectWithChecksum(t *testing.T) {
 			t.Error("Bad checksum provided by the user, Expected an error")
 		}
 
-		_, err = api.HeadObject(baseParams, bck, fileName, api.HeadArgs{FltPresence: apc.FltExists})
-		if err == nil || !strings.Contains(err.Error(), strconv.Itoa(http.StatusNotFound)) {
+		_, err = api.HeadObjectV2(baseParams, bck, fileName, apc.GetPropsName, api.HeadArgs{FltPresence: apc.FltExists})
+		if err == nil {
 			t.Errorf("Object %s exists despite bad checksum", fileName)
+		} else if !isErrNotFound(err) {
+			t.Errorf("HEAD(non-existing-object) returns a wrong error type: %v (%T)", err, err)
 		}
 		putArgs.Cksum = cos.NewCksum(cksumType, cksumValue)
 		oah, err := api.PutObject(&putArgs)
-		if err != nil {
-			t.Errorf("Correct checksum provided, Err encountered %v", err)
-		}
-		op, err := api.HeadObject(baseParams, bck, fileName, api.HeadArgs{FltPresence: apc.FltPresent})
-		if err != nil {
-			t.Errorf("Object %s does not exist despite correct checksum", fileName)
-		}
+		tassert.CheckFatal(t, err)
+		props := apc.JoinProps(apc.GetPropsChecksum, apc.GetPropsAtime, apc.GetPropsVersion, apc.GetPropsCustom)
+		op, err := api.HeadObjectV2(baseParams, bck, fileName, props, api.HeadArgs{FltPresence: apc.FltPresent})
+		tassert.CheckFatal(t, err)
 		attrs1 := oah.Attrs()
 		attrs2 := op.ObjAttrs
 		tassert.Errorf(t, attrs1.CheckEq(&attrs2) == nil, "PUT(obj) attrs %s != %s HEAD\n", attrs1.String(), attrs2.String())
@@ -1995,35 +2746,123 @@ func TestPutObjectWithChecksum(t *testing.T) {
 }
 
 func TestMultipartUpload(t *testing.T) {
+	runProviderTests(t, testMultipartUpload)
+}
+
+func TestMultipartUploadObjectBinding(t *testing.T) {
 	var (
 		proxyURL   = tools.RandomProxyURL(t)
 		baseParams = tools.BaseAPIParams(proxyURL)
-		bck        = cmn.Bck{
-			Name:     trand.String(10),
-			Provider: apc.AIS,
-		}
-		objName = "test-multipart-object"
+		srcBck     = cmn.Bck{Name: "mpt-bind-src-" + trand.String(8), Provider: apc.AIS}
+		dstBck     = cmn.Bck{Name: "mpt-bind-dst-" + trand.String(8), Provider: apc.AIS}
+	)
+	tools.CreateBucket(t, proxyURL, srcBck, nil, true /*cleanup*/)
+	tools.CreateBucket(t, proxyURL, dstBck, nil, true /*cleanup*/)
+	smap := tools.GetClusterMap(t, proxyURL)
+	tsi, err := smap.GetRandTarget()
+	tassert.CheckFatal(t, err)
 
-		// Test data to upload in 3 parts
+	for _, test := range []struct {
+		name         string
+		requestBck   cmn.Bck
+		differentObj bool
+		wantStatus   int
+	}{
+		{name: "same-object", requestBck: srcBck, wantStatus: http.StatusOK},
+		{name: "same-bucket-different-object", requestBck: srcBck, differentObj: true, wantStatus: http.StatusNotFound},
+		{name: "different-bucket", requestBck: dstBck, differentObj: true, wantStatus: http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srcObj := tools.GenerateObjectNameOnTarget(test.name+"-src-", srcBck, smap, tsi)
+			requestObj := srcObj
+			if test.differentObj {
+				requestObj = tools.GenerateObjectNameOnTarget(test.name+"-request-", test.requestBck, smap, tsi)
+			}
+			srcArgs := api.MptArgs{Context: t.Context(), BaseParams: baseParams, Bck: srcBck, ObjName: srcObj}
+			uploadID, err := api.CreateMultipartUpload(&srcArgs)
+			tassert.CheckFatal(t, err)
+			uploadOpen := true
+			t.Cleanup(func() {
+				if uploadOpen {
+					_ = api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: srcArgs, UploadID: uploadID})
+				}
+			})
+
+			body := []byte("multipart object binding")
+			err = api.UploadPart(&api.PutPartArgs{
+				PutArgs: api.PutArgs{
+					Context: t.Context(), BaseParams: baseParams, Bck: srcBck, ObjName: srcObj,
+					Reader: readers.NewBytes(body), Size: uint64(len(body)),
+				},
+				UploadID: uploadID, PartNumber: 1,
+			})
+			tassert.CheckFatal(t, err)
+
+			requestArgs := api.MptArgs{
+				Context: t.Context(), BaseParams: baseParams, Bck: test.requestBck, ObjName: requestObj,
+			}
+			if test.wantStatus != http.StatusOK {
+				err = api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: requestArgs, UploadID: uploadID})
+				herr := cmn.AsErrHTTP(err)
+				tassert.Fatalf(t, herr != nil && herr.Status == test.wantStatus,
+					"expected abort HTTP %d for upload bound to %s/%s, got: %v",
+					test.wantStatus, srcBck.Name, srcObj, err)
+			}
+			err = api.CompleteMultipartUpload(&api.CompleteMptArgs{
+				MptArgs: requestArgs, UploadID: uploadID, PartNumbers: []int{1},
+			})
+			if test.wantStatus == http.StatusOK {
+				tassert.CheckFatal(t, err)
+				uploadOpen = false
+				return
+			}
+			herr := cmn.AsErrHTTP(err)
+			tassert.Fatalf(t, herr != nil && herr.Status == test.wantStatus,
+				"expected HTTP %d for upload bound to %s/%s, got: %v", test.wantStatus, srcBck.Name, srcObj, err)
+
+			_, err = api.HeadObjectV2(baseParams, test.requestBck, requestObj, "", api.HeadArgs{})
+			expectStatus(t, err, http.StatusNotFound)
+
+			err = api.CompleteMultipartUpload(&api.CompleteMptArgs{
+				MptArgs: srcArgs, UploadID: uploadID, PartNumbers: []int{1},
+			})
+			tassert.CheckFatal(t, err)
+			uploadOpen = false
+
+			var buf bytes.Buffer
+			_, err = api.GetObject(baseParams, srcBck, srcObj, &api.GetArgs{Writer: &buf})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, bytes.Equal(buf.Bytes(), body), "rejected completion changed the original upload's data")
+		})
+	}
+}
+
+func testMultipartUpload(t *testing.T, mbck *meta.Bck) {
+	var (
+		proxyURL   = tools.RandomProxyURL(t)
+		baseParams = tools.BaseAPIParams(proxyURL)
+		bck        = mbck.Clone()
+		objName    = "test-multipart-object-" + trand.String(8)
+
+		// Test data to upload in up to 3 parts
 		part1Data = []byte("This is the first part of the multipart upload test. ")
 		part2Data = []byte("This is the second part containing more test data. ")
 		part3Data = []byte("This is the final third part to complete the upload.")
 
-		// Complete expected content
-		expectedContent = append(append(part1Data, part2Data...), part3Data...)
-		partNumbers     = make([]int, 0, 3)
+		partNumbers = make([]int, 0, 3)
 	)
-
-	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	defer api.DeleteObject(baseParams, bck, objName)
 
 	tlog.Logfln("multipart upload: %s/%s", bck.Name, objName)
 
 	// Step 1: Create multipart upload
-	uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+	mptArgs := api.MptArgs{Context: t.Context(), BaseParams: baseParams, Bck: bck, ObjName: objName}
+	uploadID, err := api.CreateMultipartUpload(&mptArgs)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, uploadID != "", "upload ID should not be empty")
+	defer api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID})
 
-	// Step 2: Upload three parts
+	// Step 2: Upload parts
 	testParts := []struct {
 		partNum int
 		data    []byte
@@ -2032,10 +2871,15 @@ func TestMultipartUpload(t *testing.T) {
 		{2, part2Data},
 		{3, part3Data},
 	}
+	if remote := mbck.RemoteBck(); remote != nil && remote.IsCloud() {
+		testParts = testParts[:1] // cloud backends require non-final parts to be at least 5MiB
+	}
+	expectedContent := make([]byte, 0)
 
 	for _, part := range testParts {
 		putPartArgs := &api.PutPartArgs{
 			PutArgs: api.PutArgs{
+				Context:    t.Context(),
 				BaseParams: baseParams,
 				Bck:        bck,
 				ObjName:    objName,
@@ -2050,17 +2894,19 @@ func TestMultipartUpload(t *testing.T) {
 		tassert.CheckFatal(t, err)
 
 		partNumbers = append(partNumbers, part.partNum)
+		expectedContent = append(expectedContent, part.data...)
 	}
 
 	// Step 3: Complete multipart upload
-	err = api.CompleteMultipartUpload(baseParams, bck, objName, uploadID, partNumbers)
+	completeArgs := &api.CompleteMptArgs{MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers}
+	err = api.CompleteMultipartUpload(completeArgs)
 	tassert.CheckFatal(t, err)
 
 	// Step 4: Verify the uploaded object
 
 	// Check object exists
 	hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-	objAttrs, err := api.HeadObject(baseParams, bck, objName, hargs)
+	objAttrs, err := api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsSize, hargs)
 	tassert.CheckFatal(t, err)
 
 	// Verify object size matches expected content
@@ -2070,13 +2916,51 @@ func TestMultipartUpload(t *testing.T) {
 
 	// Download and verify content
 	writer := bytes.NewBuffer(nil)
-	getArgs := api.GetArgs{Writer: writer}
+	getArgs := api.GetArgs{Context: t.Context(), Writer: writer}
 	_, err = api.GetObject(baseParams, bck, objName, &getArgs)
 	tassert.CheckFatal(t, err)
 
 	downloadedContent := writer.Bytes()
 	tassert.Errorf(t, bytes.Equal(downloadedContent, expectedContent),
 		"content mismatch: expected %q, got %q", string(expectedContent), string(downloadedContent))
+}
+
+func TestMultipartUploadContextCancellation(t *testing.T) {
+	runProviderTests(t, testMultipartUploadContextCancellation)
+}
+
+func testMultipartUploadContextCancellation(t *testing.T, mbck *meta.Bck) {
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		baseArgs = tools.BaseAPIParams(proxyURL)
+		bck      = mbck.Clone()
+		objName  = "mpt-context-cancel-" + trand.String(8)
+		mptArgs  = api.MptArgs{Context: t.Context(), BaseParams: baseArgs, Bck: bck, ObjName: objName}
+	)
+
+	uploadID, err := api.CreateMultipartUpload(&mptArgs)
+	tassert.CheckFatal(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	mptArgs.Context = ctx
+
+	mptArgs.ObjName = "mpt-context-cancel-create"
+	_, err = api.CreateMultipartUpload(&mptArgs)
+	herr := cmn.AsErrHTTP(err)
+	tassert.Fatalf(t, herr != nil && herr.Message == context.Canceled.Error(), "expected canceled create, got %v", err)
+
+	mptArgs.ObjName = objName
+	err = api.CompleteMultipartUpload(&api.CompleteMptArgs{MptArgs: mptArgs, UploadID: uploadID})
+	herr = cmn.AsErrHTTP(err)
+	tassert.Fatalf(t, herr != nil && herr.Message == context.Canceled.Error(), "expected canceled complete, got %v", err)
+
+	err = api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID})
+	herr = cmn.AsErrHTTP(err)
+	tassert.Fatalf(t, herr != nil && herr.Message == context.Canceled.Error(), "expected canceled abort, got %v", err)
+
+	mptArgs.Context = t.Context()
+	tassert.CheckFatal(t, api.AbortMultipartUpload(&api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID}))
 }
 
 func TestMultipartUploadParallel(t *testing.T) {
@@ -2105,7 +2989,8 @@ func TestMultipartUploadParallel(t *testing.T) {
 	tlog.Logfln("multipart upload (parallel): %s/%s", bck.Name, objName)
 
 	// Step 1: Create multipart upload
-	uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+	mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
+	uploadID, err := api.CreateMultipartUpload(&mptArgs)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, uploadID != "", "upload ID should not be empty")
 
@@ -2150,12 +3035,13 @@ func TestMultipartUploadParallel(t *testing.T) {
 
 	// Step 3: Complete multipart upload with parts in correct order
 	partNumbers := []int{1, 2, 3, 4, 5} // Parts must be completed in correct order
-	err = api.CompleteMultipartUpload(baseParams, bck, objName, uploadID, partNumbers)
+	completeArgs := &api.CompleteMptArgs{MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers}
+	err = api.CompleteMultipartUpload(completeArgs)
 	tassert.CheckFatal(t, err)
 
 	// Step 4: Verify the uploaded object
 	hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-	objAttrs, err := api.HeadObject(baseParams, bck, objName, hargs)
+	objAttrs, err := api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsSize, hargs)
 	tassert.CheckFatal(t, err)
 
 	expectedSize := int64(len(expectedContent))
@@ -2195,7 +3081,8 @@ func TestMultipartMaxChunks(t *testing.T) {
 			numParts = core.MaxChunkCount + 100 // Exceed limit by 100
 		)
 
-		uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+		mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
+		uploadID, err := api.CreateMultipartUpload(&mptArgs)
 		tassert.CheckFatal(t, err)
 
 		err = uploadPartsInParallel(objName, uploadID, numParts, bck, miniPartData)
@@ -2210,7 +3097,8 @@ func TestMultipartMaxChunks(t *testing.T) {
 		tlog.Logfln("multipart upload correctly rejected when exceeding MaxChunkCount (%d)", core.MaxChunkCount)
 
 		// Cleanup: abort the upload
-		_ = api.AbortMultipartUpload(baseParams, bck, objName, uploadID)
+		abortArgs := &api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID}
+		_ = api.AbortMultipartUpload(abortArgs)
 	})
 
 	t.Run("equal-to-limit", func(t *testing.T) {
@@ -2219,7 +3107,8 @@ func TestMultipartMaxChunks(t *testing.T) {
 			numParts = core.MaxChunkCount // Exactly at the limit
 		)
 
-		uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+		mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
+		uploadID, err := api.CreateMultipartUpload(&mptArgs)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, uploadID != "", "upload ID should not be empty")
 
@@ -2232,14 +3121,15 @@ func TestMultipartMaxChunks(t *testing.T) {
 		for i := range numParts {
 			partNumbers[i] = i + 1
 		}
-		err = api.CompleteMultipartUpload(baseParams, bck, objName, uploadID, partNumbers)
+		completeArgs := &api.CompleteMptArgs{MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers}
+		err = api.CompleteMultipartUpload(completeArgs)
 		tassert.CheckFatal(t, err)
 
 		tlog.Logfln("multipart upload completed successfully with %d parts at MaxChunkCount", numParts)
 
 		// Verify the uploaded object
 		hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-		objAttrs, err := api.HeadObject(baseParams, bck, objName, hargs)
+		objAttrs, err := api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsSize, hargs)
 		tassert.CheckFatal(t, err)
 
 		expectedSize := int64(numParts * len(miniPartData))
@@ -2294,14 +3184,15 @@ func uploadPartsInParallel(objName, uploadID string, numParts int, bck cmn.Bck, 
 }
 
 func TestMultipartUploadAbort(t *testing.T) {
+	runProviderTests(t, testMultipartUploadAbort)
+}
+
+func testMultipartUploadAbort(t *testing.T, mbck *meta.Bck) {
 	var (
 		proxyURL   = tools.RandomProxyURL(t)
 		baseParams = tools.BaseAPIParams(proxyURL)
-		bck        = cmn.Bck{
-			Name:     trand.String(10),
-			Provider: apc.AIS,
-		}
-		objName = "test-multipart-abort-object"
+		bck        = mbck.Clone()
+		objName    = "test-multipart-abort-" + trand.String(8)
 
 		// Test data to upload in parts
 		part1Data = []byte("Part 1: This is the first part before abort. ")
@@ -2309,14 +3200,14 @@ func TestMultipartUploadAbort(t *testing.T) {
 		part3Data = []byte("Part 3: This part should fail after abort. ")
 	)
 
-	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
-
 	tlog.Logfln("multipart upload abort test: %s/%s", bck.Name, objName)
 
 	// Step 1: Create multipart upload
-	uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+	mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
+	uploadID, err := api.CreateMultipartUpload(&mptArgs)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, uploadID != "", "upload ID should not be empty")
+	abortArgs := &api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID}
 
 	// Step 2: Upload first two parts successfully
 	testParts := []struct {
@@ -2347,7 +3238,7 @@ func TestMultipartUploadAbort(t *testing.T) {
 
 	// Step 3: Abort the multipart upload
 	tlog.Logfln("aborting multipart upload with ID: %s", uploadID)
-	err = api.AbortMultipartUpload(baseParams, bck, objName, uploadID)
+	err = api.AbortMultipartUpload(abortArgs)
 	tassert.CheckFatal(t, err)
 
 	// Negative tests below
@@ -2375,7 +3266,8 @@ func TestMultipartUploadAbort(t *testing.T) {
 	// Step 5: Try to complete multipart upload after abort - should fail
 	tlog.Logfln("attempting to complete upload after abort (should fail)")
 	partNumbers := []int{1, 2}
-	err = api.CompleteMultipartUpload(baseParams, bck, objName, uploadID, partNumbers)
+	completeArgs := &api.CompleteMptArgs{MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers}
+	err = api.CompleteMultipartUpload(completeArgs)
 	tassert.Errorf(t, err != nil, "complete multipart upload after abort should fail, but succeeded")
 	if err != nil {
 		tlog.Logfln("correctly failed to complete upload after abort: %v", err)
@@ -2383,7 +3275,10 @@ func TestMultipartUploadAbort(t *testing.T) {
 
 	// Step 6: Try to abort again - should be idempotent or fail gracefully
 	tlog.Logfln("attempting to abort again (should be idempotent)")
-	err = api.AbortMultipartUpload(baseParams, bck, objName, uploadID)
+	err = api.AbortMultipartUpload(abortArgs)
+	if mbck.IsRemoteGCP() {
+		tassert.Fatalf(t, err == nil, "GCP second abort must be idempotent, got %v", err)
+	}
 	// This may succeed (idempotent) or fail gracefully, both are acceptable
 	if err != nil {
 		tlog.Logfln("second abort failed as expected: %v", err)
@@ -2394,7 +3289,7 @@ func TestMultipartUploadAbort(t *testing.T) {
 	// Step 7: Verify that no object was created
 	tlog.Logfln("verifying that object was not created after abort")
 	hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-	_, err = api.HeadObject(baseParams, bck, objName, hargs)
+	_, err = api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsName, hargs)
 	tassert.Errorf(t, err != nil, "object should not exist after abort, but HEAD succeeded")
 	if err != nil {
 		tlog.Logfln("correctly confirmed object does not exist after abort")
@@ -2402,18 +3297,20 @@ func TestMultipartUploadAbort(t *testing.T) {
 
 	// Step 8: Test abort workflow with immediate abort (no parts uploaded)
 	tlog.Logfln("testing immediate abort without uploading parts")
-	objName2 := "test-multipart-immediate-abort"
-	uploadID2, err := api.CreateMultipartUpload(baseParams, bck, objName2)
+	objName2 := "test-multipart-immediate-abort-" + trand.String(8)
+	mptArgs.ObjName = objName2
+	uploadID2, err := api.CreateMultipartUpload(&mptArgs)
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, uploadID2 != "", "upload ID should not be empty")
 
 	// Immediately abort without uploading any parts
-	err = api.AbortMultipartUpload(baseParams, bck, objName2, uploadID2)
+	abortArgs = &api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID2}
+	err = api.AbortMultipartUpload(abortArgs)
 	tassert.CheckFatal(t, err)
 	tlog.Logfln("successfully aborted upload immediately without any parts")
 
 	// Verify this object also doesn't exist
-	_, err = api.HeadObject(baseParams, bck, objName2, hargs)
+	_, err = api.HeadObjectV2(baseParams, bck, objName2, apc.GetPropsName, hargs)
 	tassert.Errorf(t, err != nil, "immediately aborted object should not exist")
 
 	tlog.Logfln("multipart upload abort test completed successfully")
@@ -2457,7 +3354,8 @@ func TestMultipartUploadAndCopyBucket(t *testing.T) {
 		createdObjects[i] = objName
 
 		// Create multipart upload
-		uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+		mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
+		uploadID, err := api.CreateMultipartUpload(&mptArgs)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, uploadID != "", "upload ID should not be empty for object %d", i)
 
@@ -2492,7 +3390,8 @@ func TestMultipartUploadAndCopyBucket(t *testing.T) {
 		}
 
 		// Complete multipart upload
-		err = api.CompleteMultipartUpload(baseParams, bck, objName, uploadID, partNumbers)
+		completeArgs := &api.CompleteMptArgs{MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers}
+		err = api.CompleteMultipartUpload(completeArgs)
 		tassert.CheckFatal(t, err)
 	}
 
@@ -2513,7 +3412,7 @@ func TestMultipartUploadAndCopyBucket(t *testing.T) {
 
 	// Wait for copy to complete
 	args := xact.ArgsMsg{ID: xid, Kind: apc.ActCopyBck, Timeout: 3 * time.Minute}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	// Step 3: Verify all objects were copied correctly
@@ -2524,7 +3423,7 @@ func TestMultipartUploadAndCopyBucket(t *testing.T) {
 
 	for i, objName := range createdObjects {
 		// Check object exists in destination
-		objAttrs, err := api.HeadObject(baseParams, dstBck, objName, hargs)
+		objAttrs, err := api.HeadObjectV2(baseParams, dstBck, objName, apc.GetPropsSize, hargs)
 		tassert.CheckFatal(t, err)
 
 		// Verify size
@@ -2546,12 +3445,6 @@ func TestMultipartUploadAndCopyBucket(t *testing.T) {
 }
 
 func TestOperationsWithRanges(t *testing.T) {
-	const (
-		objCnt  = 50 // NOTE: must by a multiple of 10
-		objSize = cos.KiB
-	)
-	proxyURL := tools.RandomProxyURL(t)
-
 	runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
 		for _, evict := range []bool{false, true} {
 			t.Run(fmt.Sprintf("evict=%t", evict), func(t *testing.T) {
@@ -2559,128 +3452,262 @@ func TestOperationsWithRanges(t *testing.T) {
 					t.Skip("operation `evict` is not applicable to AIS buckets")
 				}
 
-				var (
-					objList   = make([]string, 0, objCnt)
-					cksumType = bck.Props.Cksum.Type
-				)
+				prefix := "ranges/" + trand.String(12) + "/"
+				m := ioContext{
+					t: t, bck: bck.Clone(), num: 25, fileSize: cos.KiB,
+					fixedSize: true, ordered: true, skipRemoteEvict: true, chunksConf: &ioCtxChunksConf{},
+				}
+				m.init(false /*cleanup*/)
+				// include evicted objects in cleanup, scoped to this subtest
+				t.Cleanup(func() {
+					m.prefix = prefix
+					m.del(-1 /*all under prefix*/, 0 /*list remote*/)
+				})
+				for _, group := range []string{"a/", "b/"} {
+					m.prefix = prefix + group
+					m.puts()
+				}
 
-				for i := range objCnt / 2 {
-					objList = append(objList,
-						fmt.Sprintf("test/a-%04d", i),
-						fmt.Sprintf("test/b-%04d", i),
-					)
+				bp := tools.BaseAPIParams(m.proxyURL)
+				op, kind := api.DeleteMultiObj, apc.ActDeleteObjects
+				lsmsg := &apc.LsoMsg{Prefix: prefix, Props: apc.GetPropsName}
+				if evict {
+					op, kind = api.EvictMultiObj, apc.ActEvictObjects
+					lsmsg.Flags = apc.LsCached
 				}
-				for _, objName := range objList {
-					r, _ := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cksumType})
-					_, err := api.PutObject(&api.PutArgs{
-						BaseParams: baseParams,
-						Bck:        bck.Clone(),
-						ObjName:    objName,
-						Reader:     r,
-						Size:       objSize,
-					})
-					tassert.CheckFatal(t, err)
-				}
+				timeout := cos.Ternary(bck.IsRemote(), 40*time.Second, 10*time.Second)
 
 				tests := []struct {
-					// Title to print out while testing.
-					name string
-					// A range of objects.
-					rangeStr string
-					// Total number of objects expected to be deleted/evicted.
-					delta int
+					template string
+					removed  int
 				}{
-					{
-						"Trying to delete/evict objects with invalid prefix",
-						"file/a-{0..10}",
-						0,
-					},
-					{
-						"Trying to delete/evict objects out of range",
-						"test/a-" + fmt.Sprintf("{%d..%d}", objCnt+10, objCnt+110),
-						0,
-					},
-					{
-						fmt.Sprintf("Deleting/Evicting %d objects with prefix 'a-'", objCnt/10),
-						"test/a-" + fmt.Sprintf("{%04d..%04d}", (objCnt-objCnt/5)/2, objCnt/2),
-						objCnt / 10,
-					},
-					{
-						fmt.Sprintf("Deleting/Evicting %d objects (short range)", objCnt/5),
-						"test/b-" + fmt.Sprintf("{%04d..%04d}", 1, objCnt/5),
-						objCnt / 5,
-					},
-					{
-						"Deleting/Evicting objects with empty range",
-						"test/b-",
-						objCnt/2 - objCnt/5,
-					},
+					{"missing/a/{0..10}", 0}, // missing prefix
+					{"a/{60..160}", 0},       // beyond the last object
+					{"a/{20..25}", 5},        // includes a missing endpoint
+					{"b/{1..10}", 10},
+					{"b/", 15}, // prefix only
 				}
-
-				var (
-					totalFiles  = objCnt
-					baseParams  = tools.BaseAPIParams(proxyURL)
-					waitTimeout = 10 * time.Second
-					b           = bck.Clone()
-				)
-
-				if bck.IsRemote() {
-					waitTimeout = 40 * time.Second
-				}
-
-				for idx, test := range tests {
-					tlog.Logfln("%d. %s; range: [%s]", idx+1, test.name, test.rangeStr)
-
-					var (
-						err    error
-						xid    string
-						kind   string
-						lsmsg  = &apc.LsoMsg{Prefix: "test/"}
-						evdMsg = &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: nil, Template: test.rangeStr}}
-					)
-					if evict {
-						xid, err = api.EvictMultiObj(baseParams, b, evdMsg)
-						lsmsg.Flags = apc.LsCached
-						kind = apc.ActEvictObjects
-					} else {
-						xid, err = api.DeleteMultiObj(baseParams, b, evdMsg)
-						kind = apc.ActDeleteObjects
-					}
-					if err != nil {
-						t.Error(err)
-						continue
-					}
-
-					time.Sleep(time.Second)
-					args := xact.ArgsMsg{ID: xid, Kind: kind, Timeout: waitTimeout}
-					_, err = api.WaitForXactionIC(baseParams, &args)
+				remaining := 2 * m.num
+				for _, test := range tests {
+					msg := &apc.EvdMsg{ListRange: apc.ListRange{Template: prefix + test.template}}
+					xid, err := op(bp, m.bck, msg)
 					tassert.CheckFatal(t, err)
+					tassert.CheckFatal(t, api.WaitForXaction(bp, &xact.ArgsMsg{ID: xid, Kind: kind, Timeout: timeout}))
 
-					totalFiles -= test.delta
-					objList, err := api.ListObjects(baseParams, b, lsmsg, api.ListArgs{})
-					if err != nil {
-						t.Error(err)
-						continue
-					}
-					if len(objList.Entries) != totalFiles {
-						t.Errorf("Incorrect number of remaining objects: %d, should be %d",
-							len(objList.Entries), totalFiles)
-						continue
-					}
-
-					tlog.Logfln("  %d objects have been deleted/evicted", test.delta)
-				}
-
-				msg := &apc.LsoMsg{Prefix: "test/"}
-				lst, err := api.ListObjects(baseParams, b, msg, api.ListArgs{})
-				tassert.CheckFatal(t, err)
-
-				tlog.Logfln("Cleaning up remaining objects...")
-				for _, obj := range lst.Entries {
-					err := tools.Del(proxyURL, b, obj.Name, nil, nil, true /*silent*/)
-					tassert.CheckError(t, err)
+					remaining -= test.removed
+					lst, err := api.ListObjects(bp, m.bck, lsmsg, api.ListArgs{})
+					tassert.CheckFatal(t, err)
+					tassert.Fatalf(t, len(lst.Entries) == remaining, "%s %q: have %d objects, want %d",
+						kind, msg.Template, len(lst.Entries), remaining)
 				}
 			})
 		}
 	})
+}
+
+func TestGetClientDisconnectCount(t *testing.T) {
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: "get-disconnect-" + trand.String(8), Provider: apc.AIS}
+		m        = ioContext{
+			t:          t,
+			bck:        bck,
+			num:        10,
+			fileSize:   8 * cos.MiB, // exceed loopback socket buffering to reset mid-transfer
+			fixedSize:  true,
+			chunksConf: &ioCtxChunksConf{}, // not chunked
+		}
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	m.init(true /*cleanup*/)
+	m.puts()
+
+	smap := tools.GetClusterMap(t, proxyURL)
+	config, err := api.GetClusterConfig(bp)
+	tassert.CheckFatal(t, err)
+	statsWait := config.Periodic.StatsTime.D() + time.Second
+
+	for _, counted := range []bool{false, true} {
+		if counted {
+			_, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+				Features: apc.Ptr(feat.CountClientDisconnectStats),
+			})
+			tassert.CheckFatal(t, err)
+		} else {
+			// reset just in case
+			var nf feat.Flags
+			_, err := api.SetBucketProps(bp, bck, &cmn.BpropsToSet{
+				Features: apc.Ptr(nf),
+			})
+			tassert.CheckFatal(t, err)
+		}
+		errGetBefore, getBefore := sumGetStats(t, bp, smap)
+
+		tlog.Logfln("Count-Client-Disconnect-Stats=%t: resetting %d GETs mid-transfer", counted, m.num)
+		for _, objName := range m.objNames {
+			resetGETMidTransfer(t, bp, proxyURL, bck, objName, int64(m.fileSize))
+		}
+		tlog.Logfln("waiting %v for targets to update stats", statsWait)
+		time.Sleep(statsWait)
+
+		errGetAfter, getAfter := sumGetStats(t, bp, smap)
+		aborted := int64(m.num) - (getAfter - getBefore)
+		tassert.Fatalf(t, aborted > 0, "expected GETs to abort mid-transfer (%s: %d => %d)",
+			stats.GetCount, getBefore, getAfter)
+
+		var expected int64
+		if counted {
+			expected = aborted
+		}
+		tassert.Fatalf(t, errGetAfter-errGetBefore == expected,
+			"Count-Client-Disconnect-Stats=%t, aborted %d: expected %s to grow by %d (%d => %d)",
+			counted, aborted, stats.ErrGetCount, expected, errGetBefore, errGetAfter)
+	}
+}
+
+// sumGetStats returns ErrGetCount and GetCount summed over all targets.
+func sumGetStats(t *testing.T, bp api.BaseParams, smap *meta.Smap) (errGet, getCount int64) {
+	for _, tsi := range smap.Tmap {
+		ds, err := api.GetDaemonStats(bp, tsi)
+		tassert.CheckFatal(t, err)
+		errGet += tools.GetNamedStatsVal(ds, stats.ErrGetCount)
+		getCount += tools.GetNamedStatsVal(ds, stats.GetCount)
+	}
+	return errGet, getCount
+}
+
+// resetGETMidTransfer GETs the object directly from its target and resets
+// the TCP connection after reading the response headers.
+func resetGETMidTransfer(t *testing.T, bp api.BaseParams, proxyURL string, bck cmn.Bck, objName string, objSize int64) {
+	// Resolve the direct target GET URL via proxy redirect so this works with or
+	// without AuthN / intra-cluster request signing.
+	q := bck.AddToQuery(url.Values{})
+	proxyGetURL := strings.TrimRight(proxyURL, "/") + apc.URLPathObjects.Join(bck.Name, objName) + "?" + q.Encode()
+	noRedirectClient := *bp.Client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxyGetURL, http.NoBody)
+	tassert.CheckFatal(t, err)
+	if bp.Token != "" {
+		req.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+bp.Token)
+	}
+	redirResp, err := noRedirectClient.Do(req)
+	tassert.CheckFatal(t, err)
+	redirResp.Body.Close()
+	// 307 when signed, 301 otherwise
+	tassert.Fatalf(t, redirResp.StatusCode == http.StatusTemporaryRedirect || redirResp.StatusCode == http.StatusMovedPermanently,
+		"expected redirect status %d or %d, got %d", http.StatusTemporaryRedirect, http.StatusMovedPermanently, redirResp.StatusCode)
+	targetGetURL := redirResp.Header.Get(cos.HdrLocation)
+	tassert.Fatalf(t, targetGetURL != "", "empty redirect Location header")
+
+	var (
+		tr      *http.Transport
+		tcpConn *net.TCPConn
+	)
+	if baseTr, ok := bp.Client.Transport.(*http.Transport); ok {
+		tr = baseTr.Clone()
+	} else {
+		tr = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	tr.DisableKeepAlives = true
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(4 * cos.KiB)
+			tcpConn = tc
+		}
+		return conn, nil
+	}
+	if tr.DialTLSContext != nil {
+		origDialTLS := tr.DialTLSContext
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := origDialTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if nc, ok := conn.(interface{ NetConn() net.Conn }); ok {
+				if tc, ok := nc.NetConn().(*net.TCPConn); ok {
+					_ = tc.SetReadBuffer(4 * cos.KiB)
+					tcpConn = tc
+				}
+			}
+			return conn, nil
+		}
+	}
+	defer tr.CloseIdleConnections()
+
+	directClient := &http.Client{Transport: tr}
+	directReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, targetGetURL, http.NoBody)
+	tassert.CheckFatal(t, err)
+	if bp.Token != "" {
+		directReq.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+bp.Token)
+	}
+	resp, err := directClient.Do(directReq)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, resp.StatusCode == http.StatusOK, "expected status 200, got %d", resp.StatusCode)
+	tassert.Fatalf(t, resp.ContentLength == objSize, "expected content length %d, got %d", objSize, resp.ContentLength)
+	tassert.Fatalf(t, tcpConn != nil, "expected TCP connection to serving target")
+
+	// Reset the connection mid-transfer after reading the response headers.
+	tassert.CheckFatal(t, tcpConn.SetLinger(0))
+	tassert.CheckFatal(t, tcpConn.Close())
+	_ = resp.Body.Close()
+}
+
+func TestProxyControlBodies(t *testing.T) {
+	bp := tools.BaseAPIParams()
+	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, nil, true /*cleanup*/)
+	data := bytes.Repeat([]byte("stored-data"), 200000) // object data exceeds the default control-body limit
+	client := *bp.Client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) {
+			objName := trand.String(10)
+			_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: objName, Reader: readers.NewBytes(data)})
+			tassert.CheckFatal(t, err)
+			request := func(method string, msg apc.ActMsg, status int) {
+				t.Helper()
+				body := cos.MustMarshal(msg)
+				r, err := http.NewRequestWithContext(t.Context(), method, bp.URL+apc.URLPathObjects.Join(bck.Name, objName)+"?provider=ais", bytes.NewReader(body))
+				tassert.CheckFatal(t, err)
+				if bp.Token != "" {
+					r.Header.Set(apc.HdrAuthorization, apc.AuthenticationTypeBearer+" "+bp.Token)
+				}
+				if chunked {
+					r.ContentLength = -1
+					r.TransferEncoding = []string{"chunked"}
+				}
+				resp, err := client.Do(r)
+				tassert.CheckFatal(t, err)
+				defer resp.Body.Close()
+				got, err := io.ReadAll(resp.Body)
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, resp.StatusCode == status, "%s: expected %d, got %d: %s", method, status, resp.StatusCode, got)
+				tassert.Fatalf(t, resp.Header.Get(cos.HdrLocation) == "", "%s control request was redirected", method)
+			}
+
+			request(http.MethodPatch, apc.ActMsg{Value: cos.StrKVs{"key": "value"}}, http.StatusOK)
+			oversized := apc.ActMsg{Value: cos.StrKVs{"key": strings.Repeat("x", cmn.MaxCtrlBodySize)}}
+			request(http.MethodPatch, oversized, http.StatusRequestEntityTooLarge)
+			request(http.MethodDelete, oversized, http.StatusRequestEntityTooLarge)
+			// POST actions have the larger budget and carry no object data
+			request(http.MethodPost, apc.ActMsg{Action: apc.ActCheckLock, Value: oversized.Value}, http.StatusOK)
+
+			var got bytes.Buffer
+			_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &got})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, bytes.Equal(got.Bytes(), data), "control request changed object data")
+			request(http.MethodDelete, apc.ActMsg{}, http.StatusOK)
+			_, err = api.GetObject(bp, bck, objName, nil)
+			tassert.Fatalf(t, cmn.IsErrHTTPNotFound(err), "object was not deleted: %v", err)
+		})
+	}
 }

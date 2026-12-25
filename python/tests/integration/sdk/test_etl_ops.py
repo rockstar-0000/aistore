@@ -1,11 +1,13 @@
 #
-# Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import os
 import subprocess
 import signal
 import hashlib
+import time
 import unittest
 import pytest
 import xxhash
@@ -14,8 +16,7 @@ from requests.exceptions import ConnectionError as RequestConnectionError
 
 from aistore.sdk import Bucket
 from aistore.sdk.etl import ETLConfig
-from aistore.sdk.errors import AISError
-from aistore.sdk.etl.etl_templates import MD5, ECHO, HASH
+from aistore.sdk.errors import AISError, ETLDirectPutTransientError
 from aistore.sdk.etl.etl_const import (
     ETL_COMM_HPUSH,
     ETL_COMM_HPULL,
@@ -36,7 +37,7 @@ from tests.utils import (
 from tests.const import TEST_TIMEOUT
 
 
-# pylint: disable=unused-variable
+# pylint: disable=unused-variable,too-many-public-methods
 class TestETLOps(unittest.TestCase):
     def setUp(self) -> None:
         self.client = DEFAULT_TEST_CLIENT
@@ -171,11 +172,9 @@ class TestETLOps(unittest.TestCase):
         )
 
     @pytest.mark.etl
-    def test_init_spec_md5(self):
-        # spec
-        template = MD5.format(communication_type=ETL_COMM_HPUSH)
+    def test_init_md5(self):
         spec_etl = self.client.etl(self.etl_name)
-        spec_etl.init_spec(template=template)
+        spec_etl.init(image="aistorage/transformer_md5:latest")
 
         obj = (
             self.bucket.object(self.obj_name)
@@ -189,7 +188,7 @@ class TestETLOps(unittest.TestCase):
 
         temp_bck1 = self.client.bucket(random_string()).create()
 
-        # Transform Bucket with MD5 Template
+        # Transform bucket with MD5
         job_id = self.bucket.transform(etl_name=spec_etl.name, to_bck=temp_bck1)
         result = self.client.job(job_id).wait_for_idle(timeout=TEST_TIMEOUT)
         self.assertTrue(result.success)
@@ -205,15 +204,74 @@ class TestETLOps(unittest.TestCase):
         self.assertEqual(obj, md5_obj)
 
     @pytest.mark.etl
-    def test_init_spec_echo(self):
-        # Start ETL with ECHO template
-        template = ECHO.format(communication_type=ETL_COMM_HPUSH)
+    def test_inspect(self):
+        etl = self.client.etl(self.etl_name)
+
+        @etl.init_class()
+        class MD5Server(FastAPIServer):
+            def transform(self, data: bytes, *_args) -> bytes:
+                return hashlib.md5(data).hexdigest().encode()
+
+        original = self.bucket.object(self.obj_name).get_reader().read_all()
+
+        job_id = self.bucket.inspect(etl_name=etl.name)
+        result = self.client.job(job_id).wait_for_idle(timeout=TEST_TIMEOUT)
+        self.assertTrue(result.success)
+        self.assertEqual(
+            original, self.bucket.object(self.obj_name).get_reader().read_all()
+        )
+
+        job_id = self.bucket.objects(obj_names=[self.obj_name]).inspect(
+            etl_name=etl.name
+        )
+        result = self.client.job(job_id).wait_for_idle(timeout=TEST_TIMEOUT)
+        self.assertTrue(result.success)
+        self.assertEqual(
+            original, self.bucket.object(self.obj_name).get_reader().read_all()
+        )
+
+    @pytest.mark.etl
+    def test_inspect_reports_object_errors(self):
+        obj_names = [f"inspect-{i}" for i in range(10)]
+        for obj_name in obj_names:
+            create_and_put_object(
+                client=self.client,
+                bck=self.bucket.as_model(),
+                obj_name=obj_name,
+                obj_size=self.obj_size,
+            )
+        failed_names = set(obj_names[1::2])
+
+        etl = self.client.etl(self.etl_name)
+
+        @etl.init_class()
+        class ValidationServer(FastAPIServer):
+            def transform(self, data: bytes, path: str, _etl_args: str) -> bytes:
+                if path.rsplit("/", 1)[-1] in failed_names:
+                    raise ValueError("validation failed")
+                return data
+
+        job_id = self.bucket.objects(obj_names=obj_names).inspect(etl_name=etl.name)
+        result = self.client.job(job_id).wait_for_idle(timeout=TEST_TIMEOUT)
+        self.assertTrue(result.success)
+
+        etl_details = etl.view(job_id=job_id)
+        self.assertIsNotNone(etl_details.obj_errors)
+        error_names = sorted(e.obj_name for e in etl_details.obj_errors)
+        expected_errors = sorted(
+            f"{self.bucket.provider.value}://{self.bucket.name}/{obj_name}"
+            for obj_name in failed_names
+        )
+        self.assertEqual(error_names, expected_errors)
+
+    @pytest.mark.etl
+    def test_init_echo(self):
         echo_spec_etl = self.client.etl(self.etl_name)
-        echo_spec_etl.init_spec(template=template)
+        echo_spec_etl.init(image="aistorage/transformer_echo:latest")
 
         temp_bck2 = self.client.bucket(random_string()).create()
 
-        # Transform bucket with ECHO template
+        # Transform bucket with echo
         job_id = self.bucket.transform(
             etl_name=self.etl_name,
             to_bck=temp_bck2,
@@ -245,7 +303,7 @@ class TestETLOps(unittest.TestCase):
         num_objs = 200
         content = {}
         for i in range(num_objs):
-            obj_name = f"obj{ i }"
+            obj_name = f"obj{i}"
             _, content[obj_name] = create_and_put_object(
                 client=self.client, bck=self.bucket.as_model(), obj_name=obj_name
             )
@@ -311,9 +369,12 @@ class TestETLOps(unittest.TestCase):
         """
         Test ETL with different communication types: HPUSH, HPULL.
         """
-        template = HASH.format(communication_type=communication_type)
         spec_etl = self.client.etl(self.etl_name)
-        spec_etl.init_spec(template=template)
+        spec_etl.init(
+            image="aistorage/transformer_hash_with_args:latest",
+            comm_type=communication_type,
+            SEED_DEFAULT="0",
+        )
 
         # Function to calculate xxhash
         def calculate_xxhash(data, seed):
@@ -346,7 +407,13 @@ class TestETLOps(unittest.TestCase):
         spec_etl_details = spec_etl.view()
         self.assertIsNotNone(spec_etl_details)
         self.assertEqual(spec_etl_details.init_msg.name, self.etl_name)
-        self.assertIsNotNone(spec_etl_details.init_msg.spec)
+        self.assertEqual(
+            spec_etl_details.init_msg.communication, f"{communication_type}://"
+        )
+        self.assertEqual(
+            spec_etl_details.init_msg.runtime.image,
+            "aistorage/transformer_hash_with_args:latest",
+        )
 
         # Need to add this because of @cases decorator
         try:
@@ -599,6 +666,94 @@ class TestETLOps(unittest.TestCase):
             ).read_all()
 
     @pytest.mark.etl
+    def test_init_etl_class_direct_file_access(self):
+        """
+        Verify that direct_file_access=True causes transform() to receive the
+        object's local filesystem path as str (not bytes). The transform reads
+        the file directly and returns its content; the caller asserts the result
+        matches the original object bytes.
+        """
+        etl = self.client.etl(self.etl_name)
+
+        @etl.init_class(direct_file_access=True)
+        class DirectFileAccessServer(FastAPIServer):
+            def transform(self, data, _path, _etl_args) -> bytes:
+                if not isinstance(data, str):
+                    raise TypeError(f"Expected str filepath, got {type(data).__name__}")
+                self.logger.info("direct_file_access filepath: %s", data)
+                basename = os.path.basename(data)
+                if basename != os.path.basename(_path):
+                    raise ValueError(
+                        f"Filepath basename {basename!r} does not match "
+                        f"object name {os.path.basename(_path)!r}"
+                    )
+                with open(data, "rb") as f:
+                    return f.read()
+
+        result = (
+            self.bucket.object(self.obj_name)
+            .get_reader(etl=ETLConfig(name=self.etl_name))
+            .read_all()
+        )
+        self.assertEqual(result, bytes(self.content))
+
+    @pytest.mark.etl
+    def test_etl_503_retry_contract_error_surfaced(self):
+        """
+        ETL → AIS retry contract: when the ETL webserver bails on a transient
+        direct-put failure without trying locally, it surfaces HTTP 503 +
+        `Ais-Etl-Retry-Reason: direct-put-transient`. AIS replays the PUT
+        against the LOM-backed (replayable) source up to the soft-retry budget
+        (see `retryConnSoftErr` in `ext/etl/communicator.go`). Once the budget
+        is exhausted, the error must surface to the client.
+
+        Mechanics (per-attempt retry handling) are covered in
+        `ext/etl/comm_internal_test.go`; this test validates the contract
+        end-to-end with the FastAPI webserver and a real cluster.
+        """
+        src_bck = self.client.bucket(random_string()).create()
+        src_bck.object("obj1").get_writer().put_content(b"payload")
+
+        etl = self.client.etl(self.etl_name)
+
+        @etl.init_class()
+        class AlwaysBailServer(FastAPIServer):
+            # Every transform raises the transient direct-put error with
+            # `bail_without_local_retry=True`, which makes the FastAPI server
+            # respond with 503 + `Ais-Etl-Retry-Reason: direct-put-transient`.
+            def transform(self, data: bytes, *_args) -> bytes:
+                raise ETLDirectPutTransientError(
+                    "http://stub",
+                    RuntimeError("simulated transient bail"),
+                    bail_without_local_retry=True,
+                )
+
+        dst_bck = self.client.bucket(random_string()).create()
+        try:
+            job_id = src_bck.transform(
+                etl_name=etl.name,
+                to_bck=dst_bck,
+                cont_on_err=True,
+            )
+            result = self.client.job(job_id).wait(timeout=TEST_TIMEOUT)
+            self.assertFalse(
+                result.success,
+                "Transform should fail after the ETL retry budget is exhausted",
+            )
+            self.assertIsNotNone(result.error)
+
+            etl_details = etl.view(job_id=job_id)
+            self.assertIsNotNone(etl_details.obj_errors)
+            self.assertGreater(
+                len(etl_details.obj_errors),
+                0,
+                "Expected per-object error surfaced through etl.view()",
+            )
+        finally:
+            src_bck.delete(missing_ok=True)
+            dst_bck.delete(missing_ok=True)
+
+    @pytest.mark.etl
     def test_etl_pod_runtime_failure(self):
         etl = self.client.etl(self.etl_name)
 
@@ -624,3 +779,95 @@ class TestETLOps(unittest.TestCase):
             self.assertEqual(ls[0].id, self.etl_name, "ETL name does not match")
 
         assert_with_retries(assertion_fn)
+
+    @pytest.mark.etl
+    def test_etl_obj_timeout(self):
+        """
+        Verify obj_timeout behavior with a slow transformer (5-second artificial delay).
+
+        Case 1 — obj_timeout shorter than delay (2s < 5s):
+            The target gives up after one attempt; the error message must contain "timeout".
+
+        Case 2 — obj_timeout longer than delay (30s > 5s):
+            The transform completes successfully and returns the expected data.
+        """
+        delay_secs = 5
+
+        class SlowServer(FastAPIServer):
+            def transform(self, data: bytes, *_args) -> bytes:
+                time.sleep(delay_secs)
+                return data
+
+        # --- Case 1: obj_timeout fires before transform finishes ---
+        etl = self.client.etl(self.etl_name)
+
+        @etl.init_class(obj_timeout="2s")
+        class SlowServerTimeout(SlowServer):
+            pass
+
+        with self.assertRaises((AISError, Exception)) as ctx:
+            self.bucket.object(self.obj_name).get_reader(
+                etl=ETLConfig(name=etl.name)
+            ).read_all()
+
+        self.assertIn(
+            "timeout",
+            str(ctx.exception).lower(),
+            f"Expected a timeout error, got: {ctx.exception}",
+        )
+
+        self.client.etl(self.etl_name).stop()
+        self.client.etl(self.etl_name).delete()
+
+        # --- Case 2: obj_timeout is generous enough — transform completes ---
+        etl_name_ok = "etl-" + random_string(5)
+        etl_ok = self.client.etl(etl_name_ok)
+
+        @etl_ok.init_class(obj_timeout="30s")
+        class SlowServerOK(SlowServer):
+            pass
+
+        try:
+            result = (
+                self.bucket.object(self.obj_name)
+                .get_reader(etl=ETLConfig(name=etl_ok.name))
+                .read_all()
+            )
+            self.assertEqual(result, bytes(self.content))
+        finally:
+            etl_ok.stop()
+            etl_ok.delete()
+
+    @pytest.mark.etl
+    def test_etl_logs(self):
+        """Test that Etl.logs() returns logs from running ETL pods, including init-time logs."""
+        init_msg = "EchoServer initialized successfully"
+        etl = self.client.etl(self.etl_name)
+
+        @etl.init_class()
+        class EchoServer(FastAPIServer):
+            def __init__(self):
+                super().__init__()
+                self.logger.info(init_msg)
+
+            def transform(self, data: bytes, *_args) -> bytes:
+                return data
+
+        # Fetch logs from all targets
+        logs = etl.logs()
+        self.assertIsInstance(logs, list)
+        self.assertGreater(len(logs), 0)
+
+        for entry in logs:
+            self.assertTrue(entry.target_id)
+            self.assertIsInstance(entry.logs, str)
+
+        # Verify init-time log message is captured
+        all_logs = "\n".join(entry.logs for entry in logs)
+        self.assertIn(init_msg, all_logs)
+
+        # Fetch logs from a specific target
+        target_id = logs[0].target_id
+        single = etl.logs(target_id=target_id)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single[0].target_id, target_id)

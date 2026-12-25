@@ -1,11 +1,13 @@
 #
-# Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
-from typing import List, Optional, Tuple, Union
+from types import TracebackType
+from typing import List, Optional, Tuple, Type, Union
 import os
 import warnings
-from urllib3 import Retry
 
+from aistore.sdk.enums import Colocation
 from aistore.sdk.bucket import Bucket
 from aistore.sdk.provider import Provider
 from aistore.sdk.const import (
@@ -14,8 +16,16 @@ from aistore.sdk.const import (
     AIS_CONNECT_TIMEOUT,
     AIS_MAX_CONN_POOL,
     EXT_TAR,
+    NS_URL_PREFIXES,
+    HTTP_METHOD_GET,
+    URL_PATH_DAEMON,
+    QPARAM_WHAT,
+    WHAT_SOFTWARE_VERSION,
+    STATUS_FORBIDDEN,
+    STATUS_BAD_REQUEST,
 )
 from aistore.sdk.cluster import Cluster
+from aistore.sdk.client_state import ClientState
 from aistore.sdk.dsort import Dsort
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.session_manager import SessionManager
@@ -24,7 +34,7 @@ from aistore.sdk.job import Job
 from aistore.sdk.etl.etl import Etl
 from aistore.sdk.utils import parse_url
 from aistore.sdk.obj.object import Object
-from aistore.sdk.errors import InvalidURLException
+from aistore.sdk.errors import AISError, InvalidURLException
 from aistore.sdk.retry_config import RetryConfig
 from aistore.sdk.batch.batch import Batch
 
@@ -35,7 +45,8 @@ class Client:
 
     Args:
         endpoint (str): AIStore endpoint.
-        skip_verify (bool, optional): If True, skip SSL certificate verification. Defaults to False.
+        skip_verify (bool, optional): If True, skip SSL certificate verification. If False (default),
+            the 'AIS_SKIP_VERIFY_CRT' (or legacy 'AIS_SKIP_VERIFY') environment variable is also checked.
         ca_cert (str, optional): Path to a CA certificate file for SSL verification. If not provided,
             the 'AIS_CLIENT_CA' environment variable will be used. Defaults to None.
         client_cert (Union[str, Tuple[str, str], None], optional): Path to a client certificate PEM file
@@ -50,7 +61,6 @@ class Client:
               If env var is set to `0`, that specific timeout is disabled. Defaults to `(3, 20)` if not set.
         retry_config (RetryConfig, optional): Defines retry behavior for HTTP and network failures.
             If not provided, the default retry configuration (`RetryConfig.default()`) is used.
-        retry (urllib3.Retry, optional): [Deprecated] Retry configuration from urllib3. Use `retry_config` instead.
         token (str, optional): Authorization token. If not provided, the 'AIS_AUTHN_TOKEN' environment variable
             will be used. Defaults to None.
         max_pool_size (int, optional): Maximum number of connections per host in the connection pool.
@@ -190,37 +200,19 @@ class Client:
         client_cert: Optional[Union[str, Tuple[str, str]]] = None,
         timeout: Optional[Union[float, Tuple[float, float]]] = None,
         retry_config: Optional[RetryConfig] = None,
-        retry: Optional[Retry] = None,  # deprecated
         token: Optional[str] = None,
         max_pool_size: Optional[int] = None,
     ):
-        # Use `retry_config` (RetryConfig) if provided; otherwise, fall back to the deprecated `retry` (urllib3.Retry)
-        if retry_config is not None:
-            self.retry_config = retry_config
-        elif retry is not None:
-            warnings.warn(
-                "'retry' is deprecated and will be removed in a future release. "
-                "Use 'retry_config' instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            self.retry_config = RetryConfig.default()
-            self.retry_config.http_retry = retry
-        else:
-            self.retry_config = RetryConfig.default()
-
-        if skip_verify:
-            warnings.warn(
-                "Skipping SSL certificate verification is insecure. "
-                "Use a valid SSL certificate instead.",
-                UserWarning,
-            )
+        self._state = ClientState()
+        self.retry_config = (
+            retry_config if retry_config is not None else RetryConfig.default()
+        )
 
         # Resolve configuration values: params > env_vars > defaults
         timeout = self._resolve_timeout(timeout)
         max_pool_size = self._resolve_max_pool_size(max_pool_size)
 
-        session_manager = SessionManager(
+        self._session_manager = SessionManager(
             retry=self.retry_config.http_retry,
             ca_cert=ca_cert,
             client_cert=client_cert,
@@ -232,13 +224,117 @@ class Client:
         if not token:
             token = os.environ.get(AIS_AUTHN_TOKEN)
 
-        self._request_client = RequestClient(
-            endpoint=endpoint,
-            session_manager=session_manager,
-            timeout=timeout,
-            token=token,
-            retry_config=self.retry_config,
-        )
+        try:
+            self._request_client = RequestClient(
+                endpoint=endpoint,
+                session_manager=self._session_manager,
+                timeout=timeout,
+                token=token,
+                retry_config=self.retry_config,
+                client_state=self._state,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def closed(self) -> bool:
+        """Return whether this client is closed."""
+        return self._state.closed
+
+    @property
+    def version(self) -> Optional[str]:
+        """Return the AIS cluster version if cached."""
+        return self._state.ais_version
+
+    def initialize(self) -> None:
+        """
+        Initialize this client for use with the configured AIS endpoint.
+
+        This optional call makes network requests using the configured connection
+        settings. Creating a Client does not make network requests; entering its
+        context calls initialize() automatically.
+
+        Once state is cached, later calls reuse it. If discovery is unsupported
+        (HTTP 400) or access is denied (HTTP 403), the client remains usable without
+        that state. Call initialize() again to retry. Other errors are raised to
+        the caller.
+
+        Cached state does not track cluster upgrades. Create and initialize a new
+        Client after an upgrade to fetch updated state.
+        """
+        self._state.ensure_open()
+        if self._state.ais_version is not None:
+            return
+
+        try:
+            response = self._request_client.request(
+                HTTP_METHOD_GET,
+                path=URL_PATH_DAEMON,
+                params={QPARAM_WHAT: WHAT_SOFTWARE_VERSION},
+            )
+        except AISError as err:
+            if err.status_code not in (STATUS_BAD_REQUEST, STATUS_FORBIDDEN):
+                raise
+        else:
+            version = response.text.strip()
+            if not version:
+                raise ValueError("AIS endpoint returned an empty software version.")
+            self._state.ais_version = version
+
+    def __enter__(self) -> "Client":
+        """
+        Initialize this client and enter the context.
+
+        If initialization fails, close the client before propagating the error.
+
+        Returns:
+            Client: This client instance, bound to the context's ``as`` variable.
+
+        Raises:
+            ClientClosedError: The client has already been closed.
+            ValueError: The endpoint returns an empty software version.
+            requests.RequestException: The initialization request fails.
+            AISError: The cluster rejects initialization, except HTTP 400 or 403
+                during state discovery.
+        """
+        try:
+            self.initialize()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+    ) -> None:
+        """
+        Close this client when leaving the context, including on exceptions.
+
+        Args:
+            exc_type (Optional[Type[BaseException]]): Type of the exception raised
+                in the context, or None if the context completed normally.
+            exc_value (Optional[BaseException]): Exception raised in the context,
+                or None if the context completed normally.
+            traceback (Optional[TracebackType]): Traceback of the exception raised
+                in the context, or None if the context completed normally.
+        """
+        self.close()
+
+    def close(self) -> None:
+        """
+        Close this process's HTTP session and release its connection pools.
+
+        Repeated calls are harmless. Handles, properties, and cached data remain
+        accessible, but requests through this client or its handles raise
+        ClientClosedError. Finish active requests and close streaming responses
+        before closing; close does not wait for them.
+        """
+        self._state.mark_closed()
+        self._session_manager.close()
 
     def bucket(
         self,
@@ -306,6 +402,9 @@ class Client:
 
     def dsort(self, dsort_id: str = ""):
         """
+        Deprecated: dSort was removed in AIStore 5.3. This factory and the dSort
+        SDK will be removed in a future release. Creating a handle emits DeprecationWarning.
+
         Factory constructor for dSort object.
         Contains APIs related to AIStore dSort operations.
         Does not make any HTTP request, only instantiates a dSort object.
@@ -317,28 +416,6 @@ class Client:
             dSort object created
         """
         return Dsort(client=self._request_client, dsort_id=dsort_id)
-
-    def fetch_object_by_url(self, url: str) -> Object:
-        """
-        Deprecated: Use `get_object_from_url` instead.
-
-        Creates an Object instance from a URL.
-
-        This method does not make any HTTP requests.
-
-        Args:
-            url (str): Full URL of the object (e.g., "ais://bucket1/file.txt")
-
-        Returns:
-            Object: The object constructed from the specified URL
-        """
-        warnings.warn(
-            "The 'fetch_object_by_url' method is deprecated and will be removed in a future release. "
-            "Please use 'get_object_from_url' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.get_object_from_url(url)
 
     def get_object_from_url(self, url: str) -> Object:
         """
@@ -359,6 +436,9 @@ class Client:
             provider, bck_name, obj_name = parse_url(url)
             if not provider or not bck_name or not obj_name:
                 raise InvalidURLException(url)
+            # Namespaced URLs ("ais://@uuid#ns/bucket/object") are not supported
+            if bck_name.startswith(NS_URL_PREFIXES):
+                raise InvalidURLException(url)
             return self.bucket(bck_name, provider=provider).object(obj_name)
         except InvalidURLException as err:
             raise err
@@ -371,6 +451,7 @@ class Client:
         cont_on_err: bool = True,
         only_obj_name: bool = False,
         streaming_get: bool = True,
+        colocation: Colocation = Colocation.NONE,
     ):
         """
         Factory constructor for Get-Batch API (MOSS - Multi-Object Streaming Service).
@@ -391,6 +472,14 @@ class Client:
             cont_on_err (bool): Continue on errors (missing files under __404__/). Defaults to True
             only_obj_name (bool): Use only obj name in archive path. Defaults to False
             streaming_get (bool): Stream resulting archive prior to finalizing it in memory. Defaults to True
+            colocation (Colocation): Colocation hint for optimization. Defaults to Colocation.NONE.
+                - Colocation.NONE: no optimization - suitable for uniformly distributed data
+                - Colocation.TARGET_AWARE: target-aware - objects are collocated on few targets
+                - Colocation.TARGET_AND_SHARD_AWARE: implies TARGET_AWARE; also enables archive handle
+                  reuse when multiple archpaths come from the same shard (not yet implemented)
+
+        Raises:
+            NotImplementedError: If colocation is Colocation.TARGET_AND_SHARD_AWARE.
 
         Returns:
             Batch: Batch object for building and executing Get-Batch requests
@@ -417,4 +506,5 @@ class Client:
             cont_on_err,
             only_obj_name,
             streaming_get,
+            colocation,
         )

@@ -1,17 +1,25 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -23,128 +31,179 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
+
+	onexxh "github.com/OneOfOne/xxhash"
 )
 
 const (
 	iniCapUploads = 8
+	prefixUfestID = "~mpt-"
 )
 
 type (
 	up struct {
-		u   *core.Ufest
-		rmd map[string]string
+		u        *core.Ufest
+		metadata map[string]string // start-mpt metadata (nil when resumed)
 	}
 	ups struct {
 		t *target
-		m map[string]up
+		m map[string]up // keyed by the client-facing upload ID
 		sync.RWMutex
 	}
 	partArgs struct {
-		req      *http.Request
-		reader   io.ReadCloser
-		lom      *core.LOM
-		manifest *core.Ufest
-		chunk    *core.Uchunk
-		fh       io.WriteCloser
-		uploadID string
-		partNum  int
-		size     int64 // take precedence over req.ContentLength
-		isS3     bool
-		coldGET  bool
+		ctx         context.Context // independent of per-part request headers
+		req         *http.Request
+		reader      io.ReadCloser
+		lom         *core.LOM
+		manifest    *core.Ufest
+		chunk       *core.Uchunk
+		fh          io.WriteCloser
+		uploadID    string
+		partNum     int
+		size        int64 // take precedence over req.ContentLength
+		isS3        bool
+		skipBackend bool
 	}
 	completeArgs struct {
-		r        *http.Request
-		lom      *core.LOM
-		uploadID string
-		body     []byte
-		parts    apc.MptCompletedParts
-		isS3     bool
-		coldGET  bool
-		locked   bool // true if the LOM is already locked by the caller
+		r           *http.Request
+		lom         *core.LOM
+		uploadID    string
+		body        []byte
+		parts       apc.MptCompletedParts
+		isS3        bool
+		skipBackend bool
+		locked      bool // true if the LOM is already locked by the caller
+		// out
+		backendCompleted bool
+		uploadClosed     bool
+	}
+	// partCksums holds checksum state for a single part upload
+	partCksums struct {
+		crc32c  *cos.CksumHash // always computed for local/remote-AIS (for combination)
+		md5     *cos.CksumHash // S3 ETag compatibility
+		sha256  *cos.CksumHash // S3 content-SHA256 header validation
+		partSHA string         // expected SHA256 from request header
+		inOrder bool           // true if this part uses streaming checksum
 	}
 )
 
-func (ups *ups) init(id string, lom *core.LOM, rmd map[string]string) error {
-	manifest, err := core.NewUfest(id, lom, false /*must-exist*/)
+// map client-facing upload ID to chunk-manifest ID:
+// - return the upload ID as is when valid and dot-free (all AIS-generated IDs)
+// - otherwise (e.g., Amazon S3 IDs: too long, may contain dots) return prefix + hex(xxhash)
+func ufestID(uploadID string) string {
+	if !strings.HasPrefix(uploadID, prefixUfestID) && strings.IndexByte(uploadID, '.') < 0 &&
+		cos.ValidateManifestID(uploadID) == nil {
+		return uploadID
+	}
+	var (
+		buf [len(prefixUfestID) + 2*cos.SizeofI64]byte
+		b8  [cos.SizeofI64]byte
+	)
+	binary.BigEndian.PutUint64(b8[:], onexxh.Checksum64S(cos.UnsafeB(uploadID), cos.MLCG32))
+	copy(buf[:], prefixUfestID)
+	hex.Encode(buf[len(prefixUfestID):], b8[:])
+	return string(buf[:])
+}
+
+func (ups *ups) init(id string, lom *core.LOM) error {
+	manifest, err := core.NewUfest(ufestID(id), lom, false /*must-exist*/)
 	if err != nil {
 		return err
 	}
+	// Initialize streaming checksum for bucket-configured type
+	manifest.InitStreamingChecksum(lom.CksumType())
+	// snapshot the initiating LOM, including encoded remote metadata (see _start)
+	metadata := maps.Clone(lom.GetCustomMD())
 	ups.Lock()
-	if ups.m == nil {
-		ups.m = make(map[string]up, iniCapUploads)
-	}
-	err = ups._add(id, manifest, rmd)
+	err = ups._add(id, manifest, metadata)
 	ups.Unlock()
 	return err
 }
 
-func (ups *ups) _add(id string, manifest *core.Ufest, rmd map[string]string) (err error) {
-	debug.Assert(manifest.Lom() != nil)
+func (ups *ups) _add(id string, manifest *core.Ufest, metadata map[string]string) (err error) {
+	debug.AssertFunc(func() bool { return manifest.Lom() != nil })
 	if _, ok := ups.m[id]; ok {
 		err = fmt.Errorf("duplicated upload ID: %q", id)
 		debug.AssertNoErr(err)
 		return
 	}
-	ups.m[id] = up{manifest, rmd}
+	if ups.m == nil {
+		ups.m = make(map[string]up, iniCapUploads)
+	}
+	ups.m[id] = up{manifest, metadata}
 	return
 }
 
-// NOTE:
+// - check and make sure that upload is bound to the requested bucket/object
+// - return start-mpt metadata (snapshot taken at start)
 // - if not in memory may try to load from persistence given feat.ResumeInterruptedMPU
-// - and, if successful, will return remoteMeta = nil
+// - and, if successful, will return metadata = nil
 // TODO:
-// - consider deriving remoteMeta from lom.GetCustomMD() vs the risk of getting out of sync with remote
+// - resumed uploads lose start-mpt metadata (not persisted with the partial manifest)
 // - consider adding stats counter mpu.resume_partial_count
-func (ups *ups) get(id string, lom *core.LOM) (manifest *core.Ufest, remoteMeta map[string]string) {
+func (ups *ups) get(id string, lom *core.LOM) (manifest *core.Ufest, metadata map[string]string) {
 	ups.RLock()
 	up, ok := ups.m[id]
 	ups.RUnlock()
 	if ok {
 		manifest = up.u
-		remoteMeta = up.rmd
-		debug.Assert(id == manifest.ID())
-		return
+		if !lom.Has(manifest) {
+			return nil, nil
+		}
+		return manifest, up.metadata
 	}
 	if !lom.IsFeatureSet(feat.ResumeInterruptedMPU) {
 		return
 	}
-	manifest, _ = ups.loadPartial(id, lom, true)
+	manifest, _ = ups.loadPartial(id, lom)
 	return
 }
 
-// NOTE: must be called with ups and lom both unlocked
-func (ups *ups) loadPartial(id string, lom *core.LOM, add bool) (manifest *core.Ufest, err error) {
-	debug.Assert(lom.IsLocked() == apc.LockNone, "expecting not locked: ", lom.Cname())
-
-	manifest, err = core.NewUfest(id, lom, true /*must-exist*/)
-	if err != nil {
-		return nil, err
-	}
-
+// load and register a partial manifest
+// - call without holding the upload registry or lom lock
+func (ups *ups) loadPartial(id string, lom *core.LOM) (*core.Ufest, error) {
 	lom.Lock(false)
 	defer lom.Unlock(false)
-	if err = manifest.LoadPartial(lom); err != nil {
-		return nil, err
-	}
+	saved := *lom // the registry outlives the pooled part-request LOM
+	manifest, err := _loadPartial(id, &saved)
 
-	if add {
-		ups.Lock()
-		if _, ok := ups.m[id]; !ok {
-			ups._add(id, manifest, nil /*remote metadata*/)
+	ups.Lock()
+	up, ok := ups.m[id]
+	if !ok && err == nil {
+		ups._add(id, manifest, nil /*start-mpt metadata not persisted*/)
+	}
+	ups.Unlock()
+	if ok {
+		// another request registered the upload while we were loading it
+		if !lom.Has(up.u) {
+			return nil, cos.NewErrNotFound(lom, id)
 		}
-		ups.Unlock()
+		return up.u, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	return manifest, nil
 }
 
-func (ups *ups) toSlice() (all []*core.Ufest) {
-	ups.RLock()
-	all = make([]*core.Ufest, 0, len(ups.m))
-	for _, up := range ups.m {
-		all = append(all, up.u)
+// NOTE: must be called with lom locked
+func _loadPartial(id string, lom *core.LOM) (*core.Ufest, error) {
+	manifest, err := core.NewUfest(ufestID(id), lom, true /*must-exist*/)
+	if err != nil {
+		return nil, err
 	}
-	ups.RUnlock()
-	return
+	err = manifest.LoadPartial(lom)
+	if cos.IsNotExist(err) && strings.IndexByte(id, '.') >= 0 {
+		// fallback: an older (dotted) partial manifest on disk
+		if legacy, e := core.NewUfest(id, lom, true /*must-exist*/); e == nil {
+			manifest = legacy
+			err = manifest.LoadPartial(lom)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return manifest, nil
 }
 
 func (ups *ups) del(id string) {
@@ -157,15 +216,22 @@ func (ups *ups) del(id string) {
 // backend operations - encapsulate IsRemoteS3/IsRemoteOCI pattern
 //
 
-func (*ups) encodeRemoteMetadata(lom *core.LOM, metadata map[string]string) (md map[string]string) {
+func (*ups) setRemoteMetadata(lom *core.LOM, metadata map[string]string) {
+	var md map[string]string
 	bck := lom.Bck()
-	if bck.IsRemoteS3() {
+	switch {
+	case bck.IsRemoteS3():
 		md = cmn.BackendHelpers.Amazon.EncodeMetadata(metadata)
-	} else {
-		debug.Assert(bck.IsRemoteOCI())
-		md = cmn.BackendHelpers.OCI.EncodeMetadata(metadata)
+	case bck.IsRemoteOCI():
+		md = cmn.BackendHelpers.Amazon.EncodeMetadata(metadata)
+	case bck.IsRemoteGCP():
+		md = cmn.BackendHelpers.Google.EncodeMetadata(metadata)
+	default:
+		return
 	}
-	return
+	for k, v := range md {
+		lom.SetCustomKey(k, v)
+	}
 }
 
 //
@@ -184,8 +250,9 @@ func (*ups) parsePartNum(s string) (int32, error) {
 	}
 }
 
-// (under manifest lock)
-func validateChecksumEtag(lom *core.LOM, manifest *core.Ufest, parts apc.MptCompletedParts, isS3 bool) (string, error) {
+// validate manifest + parts; optionally compute S3 MPU ETag
+// must be called under manifest lock; does NOT touch LOM or reread data
+func validatePartsEtag(lom *core.LOM, manifest *core.Ufest, parts apc.MptCompletedParts, isS3 bool) (etag string, err error) {
 	if err := manifest.Check(true /*completed*/); err != nil {
 		return "", err
 	}
@@ -193,23 +260,12 @@ func validateChecksumEtag(lom *core.LOM, manifest *core.Ufest, parts apc.MptComp
 		return "", err
 	}
 
-	var (
-		cksumH    *cos.CksumHash
-		bck       = lom.Bck()
-		remote    = bck.IsRemoteS3() || bck.IsRemoteOCI()
-		cksumType = lom.CksumType()
-	)
-	// always bucket policy (and see [convention] below)
-	if cksumType != cos.ChecksumNone {
-		cksumH = cos.NewCksumHash(cksumType)
-		if err := manifest.ComputeWholeChecksum(cksumH); err != nil {
-			return "", err
-		}
-		lom.SetCksum(&cksumH.Cksum)
-	}
+	// NOTE:
+	// ETag is only needed for S3-compat MPU on local buckets.
+	// For cloud buckets, backend is authoritative (and returns its own ETag).
 
-	if remote /*computed by remote*/ || !isS3 /*native caller*/ {
-		return "" /*etag*/, nil
+	if !isS3 || lom.Bck().IsCloud() {
+		return "", nil
 	}
 	return manifest.ETagS3()
 }
@@ -252,30 +308,54 @@ slow: // slow path (same +sort)
 // upload API verbs: (start | putPart | complete | abort)
 //
 
-func (ups *ups) start(r *http.Request, lom *core.LOM, coldGET bool) (uploadID string, err error) {
-	uploadID, metadata, err := ups._start(r, lom, coldGET)
+func (ups *ups) start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadID string, err error) {
+	uploadID, err = ups._start(r, lom, skipBackend)
 	if err != nil {
 		return
 	}
-	return uploadID, ups.init(uploadID, lom, metadata)
+	if err := apc.ValidateOpaqueID("backend multipart upload ID", uploadID); err != nil {
+		return "", err
+	}
+	return uploadID, ups.init(uploadID, lom)
 }
 
-func (ups *ups) _start(r *http.Request, lom *core.LOM, coldGET bool) (uploadID string, metadata map[string]string, err error) {
+func (ups *ups) _start(r *http.Request, lom *core.LOM, skipBackend bool) (uploadID string, err error) {
 	bck := lom.Bck()
-	if bck.IsRemote() && !coldGET {
-		// coldGET implies no need to write to backend
-		switch {
-		case bck.IsRemoteS3():
-			metadata = cmn.BackendHelpers.Amazon.DecodeMetadata(r.Header)
-		case bck.IsRemoteOCI():
-			metadata = cmn.BackendHelpers.OCI.DecodeMetadata(r.Header)
+	if bck.IsRemote() && !skipBackend {
+		var metadata map[string]string
+		if r != nil { // user metadata comes from client requests only (not copy, promote, etc.)
+			switch {
+			case bck.IsRemoteS3():
+				metadata = cmn.BackendHelpers.Amazon.DecodeMetadata(r.Header)
+			case bck.IsRemoteOCI():
+				metadata = cmn.BackendHelpers.OCI.DecodeMetadata(r.Header)
+				for k, v := range cmn.BackendHelpers.Amazon.DecodeMetadata(r.Header) {
+					if metadata == nil {
+						metadata = make(map[string]string)
+					}
+					metadata[k] = v
+				}
+			case bck.IsRemoteGCP():
+				metadata = cmn.BackendHelpers.Google.DecodeMetadata(r.Header)
+			}
 		}
-		uploadID, _, err = ups.t.Backend(bck).StartMpt(lom, r)
+		ups.setRemoteMetadata(lom, metadata)
+		if err := cmn.CheckCustMD(lom.GetCustomMD()); err != nil {
+			return "", fmt.Errorf("%s: %w", lom.Cname(), err)
+		}
+
+		uploadID, _, err = ups.t.Backend(bck).StartMpt(mptRequestContext(r), lom, r)
+		if err == nil {
+			// forward explicit GCP default (see above), then normalize local metadata
+			if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+				lom.ObjAttrs().SetContentType(v)
+			}
+		}
 	} else {
 		uploadID = cos.GenUUID()
 	}
 
-	return uploadID, metadata, err
+	return uploadID, err
 }
 
 func (ups *ups) putPart(args *partArgs) (etag string, ecode int, err error) {
@@ -313,48 +393,29 @@ func (ups *ups) putPart(args *partArgs) (etag string, ecode int, err error) {
 
 func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 	var (
-		lom          = args.lom
-		req          = args.req
-		reader       = args.reader
-		rsize        = args.size
-		cksumSHA     *cos.CksumHash
-		cksumH       = &cos.CksumHash{}
-		remote       = lom.Bck().IsRemote()
-		writers      = make([]io.Writer, 0, 3)
-		startTime    = mono.NanoTime()
-		partSHA      string
-		checkPartSHA bool
+		ctx       = args.ctx
+		lom       = args.lom
+		reader    = args.reader
+		rsize     = args.size
+		startTime = mono.NanoTime()
 	)
-	writers = append(writers, args.fh)
-	if req != nil {
-		partSHA = req.Header.Get(cos.S3HdrContentSHA256)
-		checkPartSHA = partSHA != "" && partSHA != cos.S3UnsignedPayload
+
+	if ctx == nil {
+		ctx = mptRequestContext(args.req)
 	}
-	if checkPartSHA {
-		cksumSHA = cos.NewCksumHash(cos.ChecksumSHA256)
-		writers = append(writers, cksumSHA.H)
-	}
-	if !remote {
-		if args.isS3 {
-			// NOTE [convention] for chunks `isS3` overrides bucket-configured checksum always requiring MD5
-			cksumH = cos.NewCksumHash(cos.ChecksumMD5)
-			writers = append(writers, cksumH.H)
-		} else if ty := lom.CksumType(); ty != cos.ChecksumNone {
-			debug.Assert(!checkPartSHA)
-			cksumH = cos.NewCksumHash(ty)
-			writers = append(writers, cksumH.H)
-		}
-	}
+
+	// Initialize checksums and get writers
+	pc, writers := initPartChecksums(args)
 
 	if rsize <= 0 {
 		return "", http.StatusBadRequest, fmt.Errorf("%s: put-part invalid size (%d)", lom.Cname(), rsize)
 	}
 
 	// write
-	// for remote buckets, use SGL buffering when memory is available;
-	// fall back to TeeReader to avoid high memory usage under pressure
+	// for remote buckets, use SGL buffering when memory is available
 	var (
 		backend          core.Backend
+		remote           = lom.Bck().IsRemote()
 		uploadID         = args.uploadID
 		expectedSize     int64
 		remotePutLatency int64
@@ -362,45 +423,55 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		mw               = cos.IniWriterMulti(writers...)
 	)
 	switch {
-	case !remote || args.coldGET:
+	case !remote || args.skipBackend:
 		// no need to write to backend
 		buf, slab := t.gmm.AllocSize(rsize)
 		expectedSize, err = io.CopyBuffer(mw, reader, buf)
 		slab.Free(buf)
-	case lom.Bck().IsRemoteAzure():
-		backend = t.Backend(lom.Bck())
-		sgl := t.gmm.NewSGL(rsize)
-		mw.Append(sgl)
-		expectedSize, err = io.Copy(mw, reader)
-
-		if err == nil {
-			// NOTE: Azure backend requires io.ReadSeekCloser for the `PutMptPart` method
-			seekableReader := memsys.NewReader(sgl)
-			remoteStart := mono.NanoTime()
-			etag, ecode, err = backend.PutMptPart(lom, seekableReader, req, uploadID, expectedSize, int32(args.partNum))
-			remotePutLatency = mono.SinceNano(remoteStart)
-		}
-		sgl.Free()
 	case t.gmm.Pressure() < memsys.PressureHigh:
 		// write 1) locally + sgl + checksums; 2) write sgl => backend
 		backend = t.Backend(lom.Bck())
 		sgl := t.gmm.NewSGL(rsize)
 		mw.Append(sgl)
 		expectedSize, err = io.Copy(mw, reader)
+		// NOTE: memsys reader wrapper required:
+		// - Azure: seekable (io.ReadSeekCloser) for SDK's seek-based retry
+		// - remote AIS: retriable (cos.ReadOpenCloser) for DoWithRetry (reader.Open() on retry)
+		// - guarded: the transport may still be reading the body when PutMptPart returns
+		rdr := memsys.NewGuardReader(sgl)
 		if err == nil {
 			remoteStart := mono.NanoTime()
-			etag, ecode, err = backend.PutMptPart(lom, sgl, req, uploadID, expectedSize, int32(args.partNum))
+			etag, ecode, err = backend.PutMptPart(ctx, lom, rdr, args.req, uploadID, expectedSize, int32(args.partNum))
 			remotePutLatency = mono.SinceNano(remoteStart)
 		}
-		sgl.Free()
+		rdr.Free() // not sgl.Free
 	default:
-		// utilize TeeReader to simultaneously write => backend
+		// high memory pressure
+		time.Sleep(cos.PollSleepLong) // throttle
+		if a := t.gmm.Pressure(); a >= memsys.PressureExtreme {
+			s := cos.Ternary(a == memsys.PressureExtreme, "extreme memory pressure", "OOM")
+			e := fmt.Errorf("%s: rejecting put-part [upload %q, part-num %d] => %s", s, uploadID, args.partNum, lom.Cname())
+			err = cmn.NewErrTooManyRequests(e, http.StatusTooManyRequests)
+			ecode = http.StatusTooManyRequests
+			break
+		}
+
 		backend = t.Backend(lom.Bck())
-		expectedSize = rsize
-		tr := io.NopCloser(io.TeeReader(reader, mw))
-		remoteStart := mono.NanoTime()
-		etag, ecode, err = backend.PutMptPart(lom, tr, req, uploadID, expectedSize, int32(args.partNum))
-		remotePutLatency = mono.SinceNano(remoteStart)
+		sgl := t.gmm.NewSGL(rsize)
+		mw.Append(sgl)
+		expectedSize, err = io.Copy(mw, reader)
+		rdr := memsys.NewGuardReader(sgl)
+		if err == nil {
+			remoteStart := mono.NanoTime()
+			etag, ecode, err = backend.PutMptPart(ctx, lom, rdr, args.req, uploadID, expectedSize, int32(args.partNum))
+			remotePutLatency = mono.SinceNano(remoteStart)
+		}
+		rdr.Free() // not sgl.Free (ditto)
+	}
+
+	// Release streaming checksum lock
+	if pc.inOrder {
+		args.manifest.StreamWriteDone()
 	}
 
 	// validate, finalize
@@ -412,6 +483,13 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		err = fmt.Errorf("%s: part %d size mismatch (%d vs %d)", lom.Cname(), args.partNum, size, expectedSize)
 		ecode = http.StatusBadRequest
 	}
+	// read vs declared part size, either direction:
+	// - short: source ended early (e.g., truncated remote read via poi.chunk)
+	// - long: client body exceeds its declared size (aws-chunked: x-amz-decoded-content-length)
+	if err == nil && expectedSize != rsize {
+		err = fmt.Errorf("%s: part %d: read %d bytes, expected %d", lom.Cname(), args.partNum, expectedSize, rsize)
+		ecode = cos.Ternary(args.req != nil, http.StatusBadRequest, http.StatusInternalServerError)
+	}
 	if err != nil {
 		if ecode == 0 {
 			ecode = http.StatusInternalServerError
@@ -419,38 +497,12 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 		return "", ecode, err
 	}
 
-	// finalize (note: expecting the part's remote etag to be md5 checksum)
-	if checkPartSHA {
-		cksumSHA.Finalize()
-		recvSHA := cos.NewCksum(cos.ChecksumSHA256, partSHA)
-		if !cksumSHA.Equal(recvSHA) {
-			detail := fmt.Sprintf("part %d", args.partNum)
-			err = cos.NewErrDataCksum(&cksumSHA.Cksum, recvSHA, detail)
-			return "", http.StatusBadRequest, err
-		}
+	// finalize checksums (validate SHA256, store CRC32C and MD5)
+	etag, err = pc.finalize(chunk, args.partNum, etag)
+	if err != nil {
+		return "", http.StatusBadRequest, err
 	}
-
 	chunk.SetETag(etag)
-	if cksumH.H != nil {
-		if args.isS3 {
-			debug.Assert(cksumH.Ty() == cos.ChecksumMD5) // see [convention] above
-			chunk.MD5 = cksumH.H.Sum(nil)
-			debug.Assert(len(chunk.MD5) == cos.LenMD5Hash, len(chunk.MD5))
-
-			// derive etag from chunk MD5 but only when backend didn’t return the former
-			if etag == "" {
-				etag = cmn.MD5ToQuotedETag(chunk.MD5)
-			}
-		} else {
-			// NOTE: not populating chunk.MD5 even if bucket-configured checksum is md5
-			debug.Assert(!checkPartSHA)
-			cksumH.Finalize()
-			chunk.SetCksum(&cksumH.Cksum)
-		}
-	}
-	if checkPartSHA {
-		chunk.SetCksum(&cksumSHA.Cksum)
-	}
 
 	if err := args.manifest.Add(chunk, size, int64(args.partNum)); err != nil {
 		return "", http.StatusInternalServerError, err
@@ -475,29 +527,51 @@ func (ups *ups) _put(args *partArgs) (etag string, ecode int, err error) {
 	return etag, ecode, nil
 }
 
+// failed local completion has closed (retired) the upload - neither retry nor abort applies
+func (args *completeArgs) closedErr(err error) error {
+	debug.Assert(args.uploadClosed)
+	if args.backendCompleted {
+		return fmt.Errorf("upload %q completed on the backend but failed locally: %w", args.uploadID, err)
+	}
+	return fmt.Errorf("upload %q failed to complete locally; start a new upload: %w", args.uploadID, err)
+}
+
 func (ups *ups) complete(args *completeArgs) (string, int, error) {
+	args.backendCompleted = false
+	args.uploadClosed = false
 	var (
 		lom      = args.lom
 		uploadID = args.uploadID
 		t        = ups.t
 	)
-	manifest, remoteMeta := ups.get(uploadID, lom)
+	manifest, metadata := ups.get(uploadID, lom)
 	if manifest == nil {
 		return "", http.StatusNotFound, cos.NewErrNotFound(lom, uploadID)
 	}
 
-	// validate/enforce parts, compute whole-object checksum and etag
+	// 1. validate/enforce parts, compute etag
 	manifest.Lock()
-	etag, err := validateChecksumEtag(lom, manifest, args.parts, args.isS3)
+	etag, err := validatePartsEtag(lom, manifest, args.parts, args.isS3)
 	manifest.Unlock()
+
 	if err != nil {
 		return "", http.StatusBadRequest, err
 	}
 
-	// call remote
+	// 2. whole-object checksum (bucket-configured streaming or CRC32C)
+	cksum, err := manifest.WholeChecksum()
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+
+	for k, v := range metadata {
+		lom.SetCustomKey(k, v)
+	}
+
+	// 3. complete remote
 	remote := lom.Bck().IsRemote()
-	if remote && !args.coldGET { // coldGET implies no need to write to backend
-		// NOTE: only OCI, AWS and GCP backends require ETag in the part list
+	if remote && !args.skipBackend { // skipBackend implies no need to write to backend
+		// only OCI, AWS and GCP backends require ETag in the parts list
 		if lom.Bck().IsRemoteS3() || lom.Bck().IsRemoteOCI() || lom.Bck().IsRemoteGCP() {
 			for i := range args.parts {
 				if args.parts[i].ETag == "" {
@@ -507,41 +581,48 @@ func (ups *ups) complete(args *completeArgs) (string, int, error) {
 				}
 			}
 		}
-
+		// do
 		tag, ecode, err := ups._completeRemote(args.r, lom, uploadID, args.body, args.parts)
 		if err != nil {
 			return "", ecode, err
 		}
 		etag = tag
+		args.backendCompleted = true
 	}
 
-	if remote && remoteMeta != nil {
-		md := ups.encodeRemoteMetadata(lom, remoteMeta)
-		for k, v := range md {
-			lom.SetCustomKey(k, v)
-		}
-	}
 	if etag != "" {
 		lom.SetCustomKey(cmn.ETag, cmn.UnquoteCEV(etag))
 	}
-	// atomically flip: persist manifest, mark chunked, persist main
-	// NOTE: coldGET implies the LOM's lock has been promoted to wlock
-	debug.Assertf(!args.locked || lom.IsLocked() == apc.LockWrite, "expecting wlock, have %d", lom.IsLocked())
-	if err = lom.CompleteUfest(manifest, args.locked); err != nil {
-		nlog.Errorf("upload %q: failed to complete %s locally: %v", uploadID, lom.Cname(), err)
+
+	lom.SetCksum(cksum)
+
+	// 4. complete local (with referential integrity across all edges)
+	err = lom.CompleteUfest(manifest, args.locked)
+	ups.del(uploadID)
+	args.uploadClosed = true
+
+	vlabs := xvlabs(lom.Bck())
+	if err != nil {
+		if manifest.Completed() {
+			// the same upload has been completed by a concurrent caller (idempotence)
+			return cmn.QuoteETag(etag), 0, nil
+		}
+		nlog.Errorf("upload %q: failed to complete %s locally (backend completed: %t): %v",
+			uploadID, lom.Cname(), args.backendCompleted, err)
+		if args.backendCompleted {
+			t.statsT.IncWith(t.Backend(lom.Bck()).MetricName(stats.PutCount), vlabs)
+		}
 		return "", http.StatusInternalServerError, err
 	}
-
-	ups.del(uploadID)
 
 	if cmn.Rom.V(4, cos.ModAIS) {
 		nlog.Infoln(uploadID, "completed")
 	}
 
-	// stats (note that size is already counted via putPart)
-	vlabs := xvlabs(lom.Bck())
+	// 5. stats
+	// (the size is already counted via putPart)
 	t.statsT.IncWith(stats.PutCount, vlabs)
-	if remote {
+	if args.backendCompleted {
 		t.statsT.IncWith(t.Backend(lom.Bck()).MetricName(stats.PutCount), vlabs)
 	}
 
@@ -555,7 +636,9 @@ func (ups *ups) _completeRemote(r *http.Request, lom *core.LOM, uploadID string,
 		provider = bck.Provider
 	)
 
-	version, etag, ecode, err = ups.t.Backend(bck).CompleteMpt(lom, r, uploadID, body, partList)
+	// Finish backend completion despite client cancellation so local finalization can follow.
+	ctx := context.WithoutCancel(mptRequestContext(r))
+	version, etag, ecode, err = ups.t.Backend(bck).CompleteMpt(ctx, lom, r, uploadID, body, partList)
 	if err != nil {
 		return "", ecode, err
 	}
@@ -567,49 +650,150 @@ func (ups *ups) _completeRemote(r *http.Request, lom *core.LOM, uploadID string,
 	return etag, ecode, nil
 }
 
-func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string) (int, error) {
-	if err := cos.ValidateManifestID(uploadID); err != nil {
-		return http.StatusBadRequest, err
+// MPU callers retain local state on backend failure (to maybe retry)
+// internal PUT/copy:
+// - `force` - proceed to abort locally even if backend abort fails
+// - `locked` - caller already holds the lom write lock
+func (ups *ups) abort(r *http.Request, lom *core.LOM, uploadID string, force, skipBackend, locked bool) (int, error) {
+	if uploadID == "" {
+		return http.StatusBadRequest, errors.New("empty multipart upload ID")
 	}
-	if lom.Bck().IsRemote() {
-		ecode, err := ups.t.Backend(lom.Bck()).AbortMpt(lom, r, uploadID)
+	remote := lom.Bck().IsRemote() && !skipBackend
+	if remote {
+		ctx := mptRequestContext(r)
+		if force {
+			// Preserve best-effort internal cleanup after request cancellation.
+			ctx = context.Background()
+		}
+		ecode, err := ups.t.Backend(lom.Bck()).AbortMpt(ctx, lom, r, uploadID)
 
-		if err == nil || ecode == http.StatusNotFound {
-			if e := ups._abort(uploadID, lom); e != nil && !cos.IsNotExist(e) {
+		if force || err == nil || ecode == http.StatusNotFound {
+			if e := ups._abort(uploadID, lom, locked); e != nil && !cos.IsNotExist(e) {
 				nlog.Warningln("failed to abort: [", uploadID, lom.Cname(), e, "]")
 			}
+		}
+		if force && err != nil && ecode != http.StatusNotFound {
+			nlog.Warningln("failed to abort backend upload: [", uploadID, lom.Cname(), err, "]")
 		}
 		return ecode, err
 	}
 
-	if err := ups._abort(uploadID, lom); err != nil {
+	if err := ups._abort(uploadID, lom, locked); err != nil {
 		if cos.IsNotExist(err) {
 			return http.StatusNotFound, err
+		}
+		if force {
+			nlog.Warningln("failed to abort: [", uploadID, lom.Cname(), err, "]")
 		}
 		return http.StatusInternalServerError, err
 	}
 	return 0, nil
 }
 
-func (ups *ups) _abort(id string, lom *core.LOM) error {
-	var (
-		manifest *core.Ufest
-	)
+func (ups *ups) _abort(id string, lom *core.LOM, locked bool) error {
+	// exclude partial reload from registry removal through disk cleanup
+	if !locked {
+		lom.Lock(true)
+		defer lom.Unlock(true)
+	}
+	debug.Func(func() { debug.Assert(lom.IsLocked() == apc.LockWrite, lom.Cname()) })
+
 	ups.Lock()
 	up, ok := ups.m[id]
-	if !ok {
+	if ok && !lom.Has(up.u) {
 		ups.Unlock()
-		m, err := ups.loadPartial(id, lom, false /*add*/)
-		if err != nil {
+		return cos.NewErrNotFound(lom, id)
+	}
+	delete(ups.m, id)
+	ups.Unlock()
+
+	manifest := up.u
+	if !ok {
+		var err error
+		if manifest, err = _loadPartial(id, lom); err != nil {
 			return err // may be a wrapped NotFound
 		}
-		manifest = m
-	} else {
-		manifest = up.u
-		delete(ups.m, id)
-		ups.Unlock()
 	}
-
+	if manifest.Completed() {
+		return cos.NewErrNotFound(lom, id)
+	}
 	manifest.Abort(lom)
 	return nil
+}
+
+// An internal chunk carries context without carrying the whole-object headers.
+func mptRequestContext(r *http.Request) context.Context {
+	if r != nil {
+		return r.Context()
+	}
+	return context.Background()
+}
+
+//
+// part checksums
+//
+
+// initPartChecksums determines which checksums to compute and returns writers for them.
+// Checksum strategy:
+// - Always compute CRC32C for chunk combination (cheap, can be combined without re-reading)
+// - If parts arrive in-order, also compute streaming bucket-configured checksum
+func initPartChecksums(args *partArgs) (pc partCksums, w []io.Writer) {
+	w = make([]io.Writer, 0, 4)
+	w = append(w, args.fh)
+
+	// S3 content-SHA256 header validation
+	if args.req != nil {
+		pc.partSHA = args.req.Header.Get(cos.S3HdrContentSHA256)
+		if pc.partSHA != "" && pc.partSHA != cos.S3UnsignedPayload {
+			pc.sha256 = cos.NewCksumHash(cos.ChecksumSHA256)
+			w = append(w, pc.sha256.H)
+		}
+	}
+
+	// Always compute CRC32C for chunk combination
+	pc.crc32c = cos.NewCksumHash(cos.ChecksumCRC32C)
+	w = append(w, pc.crc32c.H)
+
+	// Check if part arrives in-order for streaming bucket-configured checksum
+	var streamWriter hash.Hash
+	pc.inOrder, streamWriter = args.manifest.CheckInOrder(args.partNum)
+	if streamWriter != nil {
+		w = append(w, streamWriter)
+	}
+
+	// S3 also needs MD5 for ETag compatibility
+	if args.isS3 {
+		pc.md5 = cos.NewCksumHash(cos.ChecksumMD5)
+		w = append(w, pc.md5.H)
+	}
+
+	return pc, w
+}
+
+// finalize validates and stores checksums in the chunk
+func (pc *partCksums) finalize(chunk *core.Uchunk, partNum int, etag string) (string, error) {
+	// Validate SHA256 if provided in request header
+	if pc.sha256 != nil {
+		pc.sha256.Finalize()
+		expected := cos.NewCksum(cos.ChecksumSHA256, pc.partSHA)
+		if !pc.sha256.Equal(expected) {
+			return "", cos.NewErrDataCksum(&pc.sha256.Cksum, expected, fmt.Sprintf("part %d", partNum))
+		}
+	}
+
+	// Store CRC32C in chunk for combination
+	if pc.crc32c != nil {
+		pc.crc32c.Finalize()
+		chunk.SetCksum(&pc.crc32c.Cksum)
+	}
+
+	// Store the part MD5; generate an S3 ETag only if none was supplied.
+	if pc.md5 != nil {
+		chunk.MD5 = pc.md5.H.Sum(nil)
+		debug.Assert(len(chunk.MD5) == cos.LenMD5Hash, len(chunk.MD5))
+		if etag == "" {
+			etag = cmn.MD5ToQuotedETag(chunk.MD5)
+		}
+	}
+	return etag, nil
 }

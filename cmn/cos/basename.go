@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -10,7 +11,7 @@ import (
 	"strings"
 )
 
-// See also: cmn/archive/mime.go & ext/dsort/shard/record.go
+// See also: cmn/archive/mime.go
 
 // e.g.: "/aaa/bbb/ccc.tar.gz" => ".tar.gz", while "/aaa/bb.b/ccctargz"  => ""
 func Ext(path string) (ext string) {

@@ -1,6 +1,7 @@
 // Package aisloader
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 
 package aisloader
@@ -19,7 +20,6 @@ import (
 	"github.com/NVIDIA/aistore/bench/tools/aisloader/stats"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
-	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
@@ -50,6 +50,7 @@ const (
 	opUpdateExisting // {GET followed by PUT(same name, same size)} combo
 	opPutMultipart   // multipart upload operation
 	opGetBatch       // get-batch
+	opGetMpdStream   // multipart download stream
 )
 
 type (
@@ -63,6 +64,8 @@ type (
 		latencies *httpLatencies
 		op        int
 		size      int64
+		readOff   int64 // read range offset (when -readlen > 0)
+		objSize   int64 // object size from GET Content-Range (-readoff=random); 0 if absent
 		start     int64
 		end       int64
 		startPut  int64 // PUT in `opUpdateExisting`
@@ -89,6 +92,9 @@ func postNewWorkOrder() (err error) {
 	case runParams.getBatchSize > 0:
 		// when GET becomes GET(batch)
 		op = opGetBatch
+	case runParams.mpdStreamPct > 0 && shouldUsePercentage(runParams.mpdStreamPct):
+		// when a percentage of GETs becomes MPD stream
+		op = opGetMpdStream
 	case runParams.updateExistingPct > 0 && shouldUsePercentage(runParams.updateExistingPct):
 		// when a percentage of GET(foo) is followed up by PUT(foo)
 		op = opUpdateExisting
@@ -103,15 +109,25 @@ func postNewWorkOrder() (err error) {
 		wo, err = newMultipartWorkOrder()
 	case opGet, opUpdateExisting:
 		wo, err = newGetWorkOrder(op)
-	default:
-		debug.Assert(op == opGetBatch, op)
+	case opGetMpdStream:
+		wo, err = newMpdStreamWorkOrder()
+	case opGetBatch:
 		wo, err = newGetBatchWorkOrder()
 	}
-
-	if err == nil {
-		workCh <- wo
+	if err != nil {
+		return err
 	}
-	return err
+
+	if runParams.numEpochs > 0 {
+		switch op {
+		case opGet, opGetMpdStream:
+			epochReadsPosted++
+		case opGetBatch:
+			epochReadsPosted += int64(len(wo.moss.In))
+		}
+	}
+	workCh <- wo
+	return nil
 }
 
 func completeWorkOrder(wo *workOrder, terminating bool) {
@@ -147,12 +163,17 @@ func completeWorkOrder(wo *workOrder, terminating bool) {
 
 	switch wo.op {
 	case opUpdateExisting:
-		elapsed = time.Duration(wo.startPut - wo.start)
-		debug.Assert(elapsed >= 0)
+		if wo.startPut != 0 {
+			elapsed = time.Duration(wo.startPut - wo.start)
+			debug.Assert(elapsed >= 0)
+		}
 		fallthrough
 	case opGet:
 		getPending--
 		intervalStats.statsd.Get.AddPending(getPending)
+		if runParams.readOffRandom && wo.objSize > 0 {
+			objSizes[wo.objName] = wo.objSize
+		}
 		if wo.err != nil {
 			fmt.Fprintln(os.Stderr, "GET failed:", wo.err)
 			intervalStats.statsd.Get.AddErr()
@@ -173,8 +194,11 @@ func completeWorkOrder(wo *workOrder, terminating bool) {
 		intervalStats.statsd.Put.AddPending(putPending)
 		if wo.err == nil {
 			if wo.op != opUpdateExisting {
+				if putNames != nil {
+					putNames = append(putNames, wo.objName)
+				}
 				if !stopping.Load() {
-					objnameGetter.Add(wo.objName)
+					addObjName(wo)
 				}
 			}
 			intervalStats.put.Add(wo.size, elapsed)
@@ -217,8 +241,11 @@ func completeWorkOrder(wo *workOrder, terminating bool) {
 		putPending--
 		intervalStats.statsd.Put.AddPending(putPending)
 		if wo.err == nil {
+			if putNames != nil {
+				putNames = append(putNames, wo.objName)
+			}
 			if !stopping.Load() {
-				objnameGetter.Add(wo.objName)
+				addObjName(wo)
 			}
 			intervalStats.putMPU.Add(wo.size, elapsed)
 			intervalStats.statsd.Put.Add(wo.size, elapsed)
@@ -228,6 +255,18 @@ func completeWorkOrder(wo *workOrder, terminating bool) {
 			intervalStats.statsd.Put.AddErr()
 		}
 		// No SGL cleanup needed for multipart operations
+
+	case opGetMpdStream:
+		mpdStreamPending--
+		intervalStats.statsd.GetMpdStream.AddPending(mpdStreamPending)
+		if wo.err == nil {
+			intervalStats.getMpdStream.Add(wo.size, elapsed)
+			intervalStats.statsd.GetMpdStream.Add(wo.size, elapsed)
+		} else {
+			fmt.Fprintln(os.Stderr, "MPD stream failed:", wo.err)
+			intervalStats.getMpdStream.AddErr()
+			intervalStats.statsd.GetMpdStream.AddErr()
+		}
 
 	case opGetBatch:
 		getBatchPending--
@@ -245,6 +284,13 @@ func completeWorkOrder(wo *workOrder, terminating bool) {
 
 	default:
 		debug.Assert(false, wo.op)
+	}
+}
+
+func addObjName(wo *workOrder) {
+	objnameGetter.Add(wo.objName)
+	if runParams.readOffRandom {
+		objSizes[wo.objName] = wo.size
 	}
 }
 
@@ -283,16 +329,7 @@ func doPut(wo *workOrder) {
 		return
 	}
 
-	url := runParams.proxyURL
-	if runParams.randomProxy {
-		debug.Assert(!isDirectS3())
-		psi, err := runParams.smap.GetRandProxy(false /*excl. primary*/)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "PUT(wo) err:", err, wo.String())
-			os.Exit(1)
-		}
-		url = psi.URL(cmn.NetPublic)
-	}
+	url := getProxyURL("PUT", wo.String())
 	if !traceHTTPSig.Load() {
 		if isDirectS3() {
 			wo.err = s3put(runParams.bck, wo.objName, r)
@@ -300,7 +337,7 @@ func doPut(wo *workOrder) {
 			wo.err = put(url, runParams.bck, wo.objName, r.Cksum(), r)
 		}
 	} else {
-		debug.Assert(!isDirectS3())
+		debug.AssertFunc(func() bool { return !isDirectS3() })
 		wo.latencies = new(httpLatencies)
 		wo.err = putWithTrace(url, runParams.bck, wo.objName, wo.latencies, r.Cksum(), r)
 	}
@@ -311,34 +348,12 @@ func doPut(wo *workOrder) {
 }
 
 func doMultipart(wo *workOrder) {
-	var url = runParams.proxyURL
-
-	if runParams.randomProxy {
-		debug.Assert(!isDirectS3())
-		psi, err := runParams.smap.GetRandProxy(false /*excl. primary*/)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "Multipart PUT(wo) err:", err, wo.String())
-			os.Exit(1)
-		}
-		url = psi.URL(cmn.NetPublic)
-	}
-
+	url := getProxyURL("Multipart PUT", wo.String())
 	wo.err = putMultipart(url, runParams.bck, wo.objName, wo.size, runParams.multipartChunks, wo.cksumType)
 }
 
 func doGet(wo *workOrder) {
-	var (
-		url = runParams.proxyURL
-	)
-	if runParams.randomProxy {
-		debug.Assert(!isDirectS3())
-		psi, err := runParams.smap.GetRandProxy(false /*excl. primary*/)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "GET(wo) err:", err, wo.String())
-			os.Exit(1)
-		}
-		url = psi.URL(cmn.NetPublic)
-	}
+	url := getProxyURL("GET", wo.String())
 	if !traceHTTPSig.Load() {
 		if isDirectS3() {
 			wo.size, wo.err = s3getDiscard(runParams.bck, wo.objName)
@@ -346,25 +361,14 @@ func doGet(wo *workOrder) {
 			wo.size, wo.err = getDiscard(url, wo, runParams)
 		}
 	} else {
-		debug.Assert(!isDirectS3())
+		debug.AssertFunc(func() bool { return !isDirectS3() })
 		wo.latencies = new(httpLatencies)
 		wo.size, wo.err = getTraceDiscard(url, wo, runParams)
 	}
 }
 
 func doGetBatch(wo *workOrder) {
-	var url = runParams.proxyURL
-
-	if runParams.randomProxy {
-		debug.Assert(!isDirectS3())
-		psi, err := runParams.smap.GetRandProxy(false /*excl. primary*/)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "GetBatch(wo):", err, wo.String())
-			os.Exit(1)
-		}
-		url = psi.URL(cmn.NetPublic)
-	}
-
+	url := getProxyURL("GetBatch", wo.String())
 	// build GetBatch request from wo.batch
 	// (earlier objnameGetter.PickBatch())
 	debug.Assert(wo.moss != nil && len(wo.moss.In) > 0)
@@ -376,7 +380,12 @@ func doGetBatch(wo *workOrder) {
 	wo.size, wo.err = getBatchDiscard(url, runParams.bck, wo.moss)
 }
 
-func worker(wos <-chan *workOrder, results chan<- *workOrder, wg *sync.WaitGroup, numGets *atomic.Int64) {
+func doGetMpdStream(wo *workOrder) {
+	url := getProxyURL("GET(MPD stream)", wo.String())
+	wo.size, wo.err = getMpdStreamDiscard(url, wo, runParams)
+}
+
+func worker(wos <-chan *workOrder, results chan<- *workOrder, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	for {
@@ -392,12 +401,10 @@ func worker(wos <-chan *workOrder, results chan<- *workOrder, wg *sync.WaitGroup
 			doPut(wo)
 		case opGet:
 			doGet(wo)
-			numGets.Inc()
 		case opUpdateExisting:
 			// TODO: fix latency stats
 			doGet(wo)
 			if wo.err == nil {
-				numGets.Inc()
 				wo.startPut = mono.NanoTime()
 				doPut(wo)
 			}
@@ -405,6 +412,8 @@ func worker(wos <-chan *workOrder, results chan<- *workOrder, wg *sync.WaitGroup
 			doMultipart(wo)
 		case opGetBatch:
 			doGetBatch(wo)
+		case opGetMpdStream:
+			doGetMpdStream(wo)
 		default:
 			debug.Assert(false, wo.op)
 		}
@@ -502,6 +511,12 @@ func newGetWorkOrder(op int) (*workOrder, error) {
 	wo := allocWO(op)
 	name := objnameGetter.Pick()
 	wo.objName, wo.archpath = decodeArchName(name)
+	wo.readOff = runParams.readOff
+	if runParams.readOffRandom {
+		if size, readLen := objSizes[wo.objName], runParams.readLen; size > readLen {
+			wo.readOff = readOffRnd.Int64N(size - readLen + 1)
+		}
+	}
 
 	return wo, nil
 }
@@ -514,10 +529,14 @@ func newGetBatchWorkOrder() (*workOrder, error) {
 	}
 
 	getBatchPending++
-	wo := allocGetBatchWO(runParams.getBatchSize)
+	batchSize := runParams.getBatchSize
+	if runParams.numEpochs > 0 {
+		batchSize = int(min(int64(batchSize), runParams.epochReadLimit-epochReadsPosted))
+	}
+	wo := allocGetBatchWO(batchSize)
 
 	var i int
-	objnameGetter.IterBatch(runParams.getBatchSize, func(name string) bool {
+	objnameGetter.IterBatch(batchSize, func(name string) bool {
 		wo.moss.In[i].ObjName, wo.moss.In[i].ArchPath = decodeArchName(name)
 		i++
 		return true
@@ -526,6 +545,34 @@ func newGetBatchWorkOrder() (*workOrder, error) {
 	wo.moss.ContinueOnErr = runParams.continueOnErr
 
 	return wo, nil
+}
+
+func newMpdStreamWorkOrder() (*workOrder, error) {
+	if objnameGetter.Len() == 0 {
+		return nil, errors.New("no objects in bucket")
+	}
+
+	mpdStreamPending++
+	wo := allocWO(opGetMpdStream)
+	name := objnameGetter.Pick()
+	wo.objName, wo.archpath = decodeArchName(name)
+
+	return wo, nil
+}
+
+// getProxyURL returns the proxy URL for I/O; when randomProxy is set, picks a random gateway.
+func getProxyURL(opLabel, woStr string) string {
+	url := runParams.proxyURL
+	if runParams.randomProxy {
+		debug.AssertFunc(func() bool { return !isDirectS3() })
+		psi, err := runParams.smap.GetRandProxy(false /*excl. primary*/)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, opLabel+"(wo) err:", err, woStr)
+			os.Exit(1)
+		}
+		url = psi.URL(cmn.NetPublic)
+	}
+	return url
 }
 
 func (wo *workOrder) String() string {
@@ -544,6 +591,8 @@ func (wo *workOrder) String() string {
 		if wo.moss != nil && len(wo.moss.In) > 0 {
 			s = ", batch " + strconv.Itoa(len(wo.moss.In))
 		}
+	case opGetMpdStream:
+		opName = "GET-MPDSTREAM"
 	}
 	cname := runParams.bck.Cname(wo.objName)
 	if wo.start == 0 {
@@ -570,21 +619,24 @@ func shouldUsePercentage(pct int) bool {
 // within bucket conversions: {objname[, archpath]} <=> FQN
 //
 
-const archSep = '\x00'
+const (
+	archSepB = '\x00'
+	archSepS = "\x00"
+)
 
 func encodeArchName(objName, archpath string) string {
 	if archpath == "" {
 		return objName
 	}
-	debug.Assert(!strings.ContainsRune(objName, archSep))
-	debug.Assert(!strings.ContainsRune(archpath, archSep))
-	return objName + string(archSep) + archpath
+	debug.AssertFunc(func() bool { return !strings.ContainsRune(objName, archSepB) })
+	debug.AssertFunc(func() bool { return !strings.ContainsRune(archpath, archSepB) })
+	return objName + archSepS + archpath
 }
 
 func decodeArchName(s string) (objName, archpath string) {
-	i := strings.IndexByte(s, archSep)
-	if i < 0 {
+	before, after, ok := strings.Cut(s, archSepS)
+	if !ok {
 		return s, ""
 	}
-	return s[:i], s[i+1:]
+	return before, after
 }

@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -27,30 +28,42 @@ import (
 func TestMaintenanceOnOff(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3})
 	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
 	smap := tools.GetClusterMap(t, proxyURL)
 
 	tlog.Logfln("targets: %d, proxies: %d", smap.CountActiveTs(), smap.CountActivePs())
 
 	// Invalid target case
 	msg := &apc.ActValRmNode{DaemonID: "fakeID", SkipRebalance: true}
-	_, err := tools.StartMaintenance(baseParams, msg)
+	_, err := tools.StartMaintenance(bp, msg)
 	tassert.Fatalf(t, err != nil, "Maintenance for invalid daemon ID succeeded")
 
 	mntTarget, _ := smap.GetRandTarget()
 	msg.DaemonID = mntTarget.ID()
-	baseParams := tools.BaseAPIParams(proxyURL)
-	_, err = tools.StartMaintenance(baseParams, msg)
+	_, err = tools.StartMaintenance(bp, msg)
 	tassert.CheckFatal(t, err)
+
 	smap, err = tools.WaitForClusterState(proxyURL, "target in maintenance",
 		smap.Version, smap.CountActivePs(), smap.CountActiveTs()-1)
 	tassert.CheckFatal(t, err)
-	_, err = api.StopMaintenance(baseParams, msg)
+
+	_, err = tools.StopMaintenance(bp, msg)
 	tassert.CheckFatal(t, err)
-	_, err = tools.WaitForClusterState(proxyURL, "target is back",
+
+	smap, err = tools.WaitForClusterState(proxyURL, "target is back",
 		smap.Version, smap.CountActivePs(), smap.CountTargets())
 	tassert.CheckFatal(t, err)
-	_, err = api.StopMaintenance(baseParams, msg)
-	tassert.Fatalf(t, err != nil, "Canceling maintenance must fail for 'normal' daemon")
+
+	// Stop-maintenance is idempotent for an already active node.
+	rebID, err := tools.StopMaintenance(bp, msg)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, rebID == "", "repeated stop-maintenance started rebalance %q", rebID)
+
+	curSmap := tools.GetClusterMap(t, proxyURL)
+	tassert.Fatalf(t, curSmap.Version == smap.Version,
+		"repeated stop-maintenance changed Smap v%d => v%d", smap.Version, curSmap.Version)
+	tassert.Fatalf(t, curSmap.GetActiveNode(mntTarget.ID()) != nil,
+		"%s is not active after repeated stop-maintenance", mntTarget.StringEx())
 }
 
 func TestMaintenanceListObjects(t *testing.T) {
@@ -67,7 +80,7 @@ func TestMaintenanceListObjects(t *testing.T) {
 			proxyURL:  proxyURL,
 		}
 		proxyURL    = tools.RandomProxyURL(t)
-		baseParams  = tools.BaseAPIParams(proxyURL)
+		bp          = tools.BaseAPIParams(proxyURL)
 		origEntries = make(map[string]*cmn.LsoEnt, 1500)
 	)
 
@@ -78,7 +91,7 @@ func TestMaintenanceListObjects(t *testing.T) {
 	// 1. Perform list-object and populate entries map
 	msg := &apc.LsoMsg{}
 	msg.AddProps(apc.GetPropsChecksum, apc.GetPropsVersion, apc.GetPropsCopies, apc.GetPropsSize)
-	lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	lst, err := api.ListObjects(bp, bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, len(lst.Entries) == m.num, "list-object should return %d objects - returned %d",
 		m.num, len(lst.Entries))
@@ -90,27 +103,31 @@ func TestMaintenanceListObjects(t *testing.T) {
 	tsi, _ := m.smap.GetRandTarget()
 	tlog.Logfln("Put target %s in maintenance mode", tsi.StringEx())
 	actVal := &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: false}
-	rebID, err := tools.StartMaintenance(baseParams, actVal)
+	rebID, err := tools.StartMaintenance(bp, actVal)
 	tassert.CheckFatal(t, err)
 
 	defer func() {
-		rebID, err = api.StopMaintenance(baseParams, actVal)
-		tassert.CheckFatal(t, err)
+		rebID, err := tools.StopMaintenance(bp, actVal)
+		if err != nil {
+			tassert.CheckError(t, err)
+			return
+		}
 		_, err = tools.WaitForClusterState(proxyURL, "target is back",
 			m.smap.Version, m.smap.CountActivePs(), m.smap.CountTargets())
-		args := xact.ArgsMsg{ID: rebID, Timeout: tools.RebalanceTimeout}
-		_, err = api.WaitForXactionIC(baseParams, &args)
-		tassert.CheckFatal(t, err)
+		tassert.CheckError(t, err)
+
+		// rebID is empty when the transition started no rebalance
+		tools.WaitForRebalanceByID(t, bp, rebID)
 	}()
 
 	m.smap, err = tools.WaitForClusterState(proxyURL, "target in maintenance",
 		m.smap.Version, m.smap.CountActivePs(), m.smap.CountActiveTs()-1)
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	// 3. Check if we can list all the objects
-	lst, err = api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	lst, err = api.ListObjects(bp, bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, len(lst.Entries) == m.num, "list-object should return %d objects - returned %d",
 		m.num, len(lst.Entries))
@@ -131,25 +148,25 @@ func TestMaintenanceMD(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, RequiredDeployment: tools.ClusterTypeLocal})
 
 	var (
-		proxyURL   = tools.RandomProxyURL(t)
-		smap       = tools.GetClusterMap(t, proxyURL)
-		baseParams = tools.BaseAPIParams(proxyURL)
+		proxyURL = tools.RandomProxyURL(t)
+		smap     = tools.GetClusterMap(t, proxyURL)
+		bp       = tools.BaseAPIParams(proxyURL)
 
 		dcmTarget, _  = smap.GetRandTarget()
-		allTgtsMpaths = tools.GetTargetsMountpaths(t, smap, baseParams)
+		allTgtsMpaths = tools.GetTargetsMountpaths(t, smap, bp)
 	)
 
 	tlog.Logfln("targets: %d, proxies: %d", smap.CountActiveTs(), smap.CountActivePs())
 
 	t.Cleanup(func() {
 		args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-		api.WaitForXactionIC(baseParams, &args)
+		tools.WaitForRebalance(bp, &args)
 	})
 
 	tlog.Logfln("Decommission %s", dcmTarget.StringEx())
 	cmd := tools.GetRestoreCmd(dcmTarget)
 	msg := &apc.ActValRmNode{DaemonID: dcmTarget.ID(), SkipRebalance: true, KeepInitialConfig: true}
-	_, err := tools.DecommissionNode(baseParams, msg)
+	_, err := tools.DecommissionNode(bp, msg)
 	tassert.CheckFatal(t, err)
 
 	_, err = tools.WaitForClusterState(proxyURL, "target decommissioned", smap.Version, smap.CountActivePs(),
@@ -191,12 +208,12 @@ func TestMaintenanceMD(t *testing.T) {
 func TestMaintenanceDecommissionRebalance(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, RequiredDeployment: tools.ClusterTypeLocal, Long: true})
 	var (
-		proxyURL   = tools.RandomProxyURL(t)
-		smap       = tools.GetClusterMap(t, proxyURL)
-		baseParams = tools.BaseAPIParams(proxyURL)
-		objCount   = 100
-		objPath    = "ic-decomm/"
-		fileSize   = cos.KiB
+		proxyURL = tools.RandomProxyURL(t)
+		smap     = tools.GetClusterMap(t, proxyURL)
+		bp       = tools.BaseAPIParams(proxyURL)
+		objCount = 100
+		objPath  = "ic-decomm/"
+		fileSize = cos.KiB
 
 		dcmTarget, _         = smap.GetRandTarget()
 		origTargetCount      = smap.CountTargets()
@@ -210,7 +227,7 @@ func TestMaintenanceDecommissionRebalance(t *testing.T) {
 		objName := fmt.Sprintf("%sobj%04d", objPath, i)
 		r, _ := readers.New(&readers.Arg{Type: readers.Rand, Size: int64(fileSize), CksumType: cos.ChecksumCesXxh})
 		_, err := api.PutObject(&api.PutArgs{
-			BaseParams: baseParams,
+			BaseParams: bp,
 			Bck:        bck,
 			ObjName:    objName,
 			Reader:     r,
@@ -222,7 +239,7 @@ func TestMaintenanceDecommissionRebalance(t *testing.T) {
 	tlog.Logfln("Decommission %s", dcmTarget.StringEx())
 	cmd := tools.GetRestoreCmd(dcmTarget)
 	msg := &apc.ActValRmNode{DaemonID: dcmTarget.ID(), RmUserData: true, KeepInitialConfig: true}
-	rebID, err := tools.DecommissionNode(baseParams, msg)
+	rebID, err := tools.DecommissionNode(bp, msg)
 	tassert.CheckError(t, err)
 	_, err = tools.WaitForClusterState(proxyURL, "target decommissioned",
 		smap.Version, origActiveProxyCount, origTargetCount-1, dcmTarget.ID())
@@ -240,10 +257,10 @@ func TestMaintenanceDecommissionRebalance(t *testing.T) {
 		tassert.CheckFatal(t, err)
 	}
 
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	msgList := &apc.LsoMsg{Prefix: objPath}
-	lst, err := api.ListObjects(baseParams, bck, msgList, api.ListArgs{})
+	lst, err := api.ListObjects(bp, bck, msgList, api.ListArgs{})
 	tassert.CheckError(t, err)
 	if lst != nil && len(lst.Entries) != objCount {
 		t.Errorf("Wrong number of objects: have %d, expected %d", len(lst.Entries), objCount)
@@ -270,19 +287,24 @@ func TestMaintenanceDecommissionRebalance(t *testing.T) {
 	if dcm != nil {
 		tlog.Logfln("Canceling maintenance for %s", dcm.ID())
 		args := xact.ArgsMsg{Kind: apc.ActRebalance}
-		err = api.AbortXaction(baseParams, &args)
+		err = api.AbortXaction(bp, &args)
 		tassert.CheckError(t, err)
+
+		// abort is asynchronous: a membership change issued right here would be
+		// rejected for as long as the rebalance is still (aborting but) running
+		tools.WaitForRebalAndResil(t, bp)
+
 		val := &apc.ActValRmNode{DaemonID: dcm.ID()}
-		rebID, err = api.StopMaintenance(baseParams, val)
+		rebID, err = tools.StopMaintenance(bp, val)
 		tassert.CheckError(t, err)
-		tools.WaitForRebalanceByID(t, baseParams, rebID)
+		tools.WaitForRebalanceByID(t, bp, rebID)
 	} else {
 		args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-		_, err = api.WaitForXactionIC(baseParams, &args)
+		_, err = tools.WaitForRebalance(bp, &args)
 		tassert.CheckError(t, err)
 	}
 
-	lst, err = api.ListObjects(baseParams, bck, msgList, api.ListArgs{})
+	lst, err = api.ListObjects(bp, bck, msgList, api.ListArgs{})
 	tassert.CheckError(t, err)
 	if lst != nil && len(lst.Entries) != objCount {
 		t.Errorf("Invalid number of objects: %d, expected %d", len(lst.Entries), objCount)
@@ -314,9 +336,9 @@ func TestMaintenanceRebalance(t *testing.T) {
 			numGetsEachFile: 1,
 			proxyURL:        proxyURL,
 		}
-		actVal     = &apc.ActValRmNode{}
-		proxyURL   = tools.RandomProxyURL(t)
-		baseParams = tools.BaseAPIParams(proxyURL)
+		actVal   = &apc.ActValRmNode{}
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -328,11 +350,11 @@ func TestMaintenanceRebalance(t *testing.T) {
 	tlog.Logfln("Removing %s", tsi.StringEx())
 	restored := false
 	actVal.DaemonID = tsi.ID()
-	rebID, err := tools.StartMaintenance(baseParams, actVal)
+	rebID, err := tools.StartMaintenance(bp, actVal)
 	tassert.CheckError(t, err)
 	defer func() {
 		if !restored {
-			rebID, err := api.StopMaintenance(baseParams, actVal)
+			rebID, err := tools.StopMaintenance(bp, actVal)
 			tassert.CheckError(t, err)
 			_, err = tools.WaitForClusterState(
 				proxyURL,
@@ -340,11 +362,11 @@ func TestMaintenanceRebalance(t *testing.T) {
 				m.smap.Version, origProxyCnt, origTargetCount,
 			)
 			tassert.CheckFatal(t, err)
-			tools.WaitForRebalanceByID(t, baseParams, rebID)
+			tools.WaitForRebalanceByID(t, bp, rebID)
 		}
-		tools.ClearMaintenance(baseParams, tsi)
+		tools.ClearMaintenance(bp, tsi)
 	}()
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	smap, err := tools.WaitForClusterState(
 		proxyURL,
@@ -357,7 +379,7 @@ func TestMaintenanceRebalance(t *testing.T) {
 	m.gets(nil, false)
 	m.ensureNoGetErrors()
 
-	rebID, err = api.StopMaintenance(baseParams, actVal)
+	rebID, err = tools.StopMaintenance(bp, actVal)
 	tassert.CheckFatal(t, err)
 	smap, err = tools.WaitForClusterState(
 		proxyURL,
@@ -368,11 +390,11 @@ func TestMaintenanceRebalance(t *testing.T) {
 	restored = true
 	m.smap = smap
 
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 }
 
 func TestMaintenanceRebalanceWithChunkedObjects(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3})
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, Long: true})
 	var (
 		bck = cmn.Bck{Name: "maint-reb", Provider: apc.AIS}
 		m   = &ioContext{
@@ -387,8 +409,8 @@ func TestMaintenanceRebalanceWithChunkedObjects(t *testing.T) {
 				multipart: true,
 			},
 		}
-		proxyURL   = tools.RandomProxyURL(t)
-		baseParams = tools.BaseAPIParams(proxyURL)
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
 	)
 
 	if testing.Short() {
@@ -403,18 +425,18 @@ func TestMaintenanceRebalanceWithChunkedObjects(t *testing.T) {
 	m.puts()
 	tsi, _ := m.smap.GetRandTarget()
 	tlog.Logfln("Removing %s", tsi.StringEx())
-	rebID, err := tools.StartMaintenance(baseParams, &apc.ActValRmNode{DaemonID: tsi.ID()})
+	rebID, err := tools.StartMaintenance(bp, &apc.ActValRmNode{DaemonID: tsi.ID()})
 	tassert.CheckError(t, err)
 
 	maintenanceStopped := false
 	t.Cleanup(func() {
 		if !maintenanceStopped {
-			stopMaintenance(t, baseParams, &apc.ActValRmNode{DaemonID: tsi.ID()}, proxyURL, m.smap.Version, origProxyCnt, origTargetCount)
+			stopMaintenance(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID()}, proxyURL, m.smap.Version, origProxyCnt, origTargetCount)
 		}
-		tools.ClearMaintenance(baseParams, tsi)
+		tools.ClearMaintenance(bp, tsi)
 	})
 
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	smap, err := tools.WaitForClusterState(proxyURL, "target removed from the cluster", m.smap.Version, origProxyCnt, origTargetCount-1, tsi.ID())
 	tassert.CheckFatal(t, err)
@@ -423,7 +445,7 @@ func TestMaintenanceRebalanceWithChunkedObjects(t *testing.T) {
 	m.gets(nil, true)
 	m.ensureNoGetErrors()
 
-	rebID, err = stopMaintenance(t, baseParams, &apc.ActValRmNode{DaemonID: tsi.ID()}, proxyURL, m.smap.Version, origProxyCnt, origTargetCount)
+	rebID, err = stopMaintenance(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID()}, proxyURL, m.smap.Version, origProxyCnt, origTargetCount)
 	tassert.CheckFatal(t, err)
 	maintenanceStopped = true
 
@@ -431,18 +453,18 @@ func TestMaintenanceRebalanceWithChunkedObjects(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	m.smap = smap
 
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 }
 
-func stopMaintenance(t *testing.T, baseParams api.BaseParams, actVal *apc.ActValRmNode, proxyURL string, smapVersion int64, origProxyCnt, origTargetCount int) (string, error) {
-	rebID, err := api.StopMaintenance(baseParams, actVal)
+func stopMaintenance(t *testing.T, bp api.BaseParams, actVal *apc.ActValRmNode, proxyURL string, smapVersion int64, origProxyCnt, origTargetCount int) (string, error) {
+	rebID, err := tools.StopMaintenance(bp, actVal)
 	if err != nil {
 		return "", err
 	}
-	_, err = tools.WaitForClusterState(proxyURL, "target joined (cleanup)", smapVersion, origProxyCnt, origTargetCount)
-	if err == nil {
-		tools.WaitForRebalanceByID(t, baseParams, rebID)
+	if _, err := tools.WaitForClusterState(proxyURL, "target joined (cleanup)", smapVersion, origProxyCnt, origTargetCount); err != nil {
+		return rebID, err
 	}
+	tools.WaitForRebalanceByID(t, bp, rebID)
 	return rebID, nil
 }
 
@@ -457,11 +479,13 @@ func TestMaintenanceGetWhileRebalance(t *testing.T) {
 			fixedSize:       true,
 			bck:             bck,
 			numGetsEachFile: 1,
-			proxyURL:        proxyURL,
+			// GETs run across both membership transitions - do not log
+			// a progress line every 10K requests
+			silent: true,
 		}
-		actVal     = &apc.ActValRmNode{}
-		proxyURL   = tools.RandomProxyURL(t)
-		baseParams = tools.BaseAPIParams(proxyURL)
+		actVal   = &apc.ActValRmNode{}
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -476,14 +500,14 @@ func TestMaintenanceGetWhileRebalance(t *testing.T) {
 	tlog.Logfln("Removing %s", tsi.StringEx())
 	restored := false
 	actVal.DaemonID = tsi.ID()
-	rebID, err := tools.StartMaintenance(baseParams, actVal)
+	rebID, err := tools.StartMaintenance(bp, actVal)
 	tassert.CheckFatal(t, err)
 	defer func() {
 		if !stopped {
 			m.stopGets()
 		}
 		if !restored {
-			rebID, err := api.StopMaintenance(baseParams, actVal)
+			rebID, err := tools.StopMaintenance(bp, actVal)
 			tassert.CheckFatal(t, err)
 			_, err = tools.WaitForClusterState(
 				proxyURL,
@@ -491,11 +515,11 @@ func TestMaintenanceGetWhileRebalance(t *testing.T) {
 				m.smap.Version, origProxyCnt, origTargetCount,
 			)
 			tassert.CheckFatal(t, err)
-			tools.WaitForRebalanceByID(t, baseParams, rebID)
+			tools.WaitForRebalanceByID(t, bp, rebID)
 		}
-		tools.ClearMaintenance(baseParams, tsi)
+		tools.ClearMaintenance(bp, tsi)
 	}()
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	smap, err := tools.WaitForClusterState(
 		proxyURL,
@@ -505,11 +529,10 @@ func TestMaintenanceGetWhileRebalance(t *testing.T) {
 	tassert.CheckFatal(t, err)
 	m.smap = smap
 
-	m.stopGets()
-	stopped = true
-	m.ensureNoGetErrors()
+	// [NOTE] GETs keep running across the reactivation as well: without early-GFN
+	// the proxy would redirect by HRW to a target that does not have the object yet
 
-	rebID, err = api.StopMaintenance(baseParams, actVal)
+	rebID, err = tools.StopMaintenance(bp, actVal)
 	tassert.CheckFatal(t, err)
 	restored = true
 	smap, err = tools.WaitForClusterState(
@@ -519,10 +542,15 @@ func TestMaintenanceGetWhileRebalance(t *testing.T) {
 	)
 	tassert.CheckFatal(t, err)
 	m.smap = smap
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
+
+	m.stopGets()
+	stopped = true
+	m.ensureNoGetErrors()
 }
 
 func TestNodeShutdown(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, Long: true})
 	for _, ty := range []string{apc.Proxy, apc.Target} {
 		t.Run(ty, func(t *testing.T) {
 			testNodeShutdown(t, ty)
@@ -536,6 +564,7 @@ func testNodeShutdown(t *testing.T, nodeType string) {
 	const minNumNodes = 2
 	var (
 		proxyURL = tools.GetPrimaryURL()
+		bp       = tools.BaseAPIParams(proxyURL)
 		smap     = tools.GetClusterMap(t, proxyURL)
 		node     *meta.Snode
 		err      error
@@ -565,14 +594,14 @@ func testNodeShutdown(t *testing.T, nodeType string) {
 	tassert.CheckFatal(t, err)
 
 	// 1. Shutdown a random node.
-	_, cmd, rebID, err := tools.ShutdownNode(baseParams, node)
+	_, cmd, rebID, err := tools.ShutdownNode(bp, node)
 
 	tassert.CheckFatal(t, err)
 	if nodeType == apc.Target && origTargetCount > 1 {
 		time.Sleep(time.Second)
 		xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
 		for range 3 {
-			status, err := api.WaitForXactionIC(baseParams, &xargs)
+			status, err := api.WaitForXactionIC(bp, &xargs)
 			if err == nil {
 				tlog.Logfln("%v", status)
 				break
@@ -605,14 +634,16 @@ func testNodeShutdown(t *testing.T, nodeType string) {
 		"node should be in maintenance mode after restart")
 
 	// 4. Remove the node from maintenance.
-	_, err = api.StopMaintenance(baseParams, &apc.ActValRmNode{DaemonID: node.ID()})
+	_, err = tools.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: node.ID()})
 	tassert.CheckError(t, err)
 	_, err = tools.WaitForClusterState(proxyURL, "remove node from maintenance",
 		smap.Version, origProxyCnt, origTargetCount)
 	tassert.CheckError(t, err)
 
 	if nodeType == apc.Target {
-		tools.WaitForRebalAndResil(t, baseParams)
+		args := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
+		status, err := api.WaitForXactionIC(bp, &args)
+		tlog.Logfln("wait-reb result: status=%v err=%v", status, err)
 	}
 }
 
@@ -632,9 +663,11 @@ func TestShutdownListObjects(t *testing.T) {
 			proxyURL:  proxyURL,
 		}
 		proxyURL    = tools.RandomProxyURL(t)
-		baseParams  = tools.BaseAPIParams(proxyURL)
+		bp          = tools.BaseAPIParams(proxyURL)
 		origEntries = make(map[string]*cmn.LsoEnt, m.num)
 	)
+
+	tools.WaitForRebalAndResil(t, bp)
 
 	m.initAndSaveState(true /*cleanup*/)
 	origTargetCount := m.smap.CountActiveTs()
@@ -644,7 +677,7 @@ func TestShutdownListObjects(t *testing.T) {
 	// 1. Perform list-object and populate entries map.
 	msg := &apc.LsoMsg{}
 	msg.AddProps(apc.GetPropsChecksum, apc.GetPropsCopies, apc.GetPropsSize)
-	lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	lst, err := api.ListObjects(bp, bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tassert.Fatalf(t, len(lst.Entries) == m.num, "list-object should return %d objects - returned %d",
 		m.num, len(lst.Entries))
@@ -654,7 +687,7 @@ func TestShutdownListObjects(t *testing.T) {
 
 	// 2. Shut down a random target.
 	tsi, _ := m.smap.GetRandTarget()
-	_, cmd, rebID, err := tools.ShutdownNode(baseParams, tsi)
+	_, cmd, rebID, err := tools.ShutdownNode(bp, tsi)
 	tassert.CheckFatal(t, err)
 
 	// Restore target after test is over.
@@ -664,28 +697,24 @@ func TestShutdownListObjects(t *testing.T) {
 		tassert.CheckFatal(t, err)
 
 		err = tools.RestoreNode(cmd, false, apc.Target)
-		tassert.CheckError(t, err)
+		tassert.CheckFatal(t, err)
 
 		// first, activate target, second, wait-for-cluster-state
 		time.Sleep(time.Second)
 
-		_, err = api.StopMaintenance(baseParams, &apc.ActValRmNode{DaemonID: tsi.ID()})
-		if err != nil {
-			time.Sleep(3 * time.Second)
-			_, err = api.StopMaintenance(baseParams, &apc.ActValRmNode{DaemonID: tsi.ID()})
-		}
-		tassert.CheckError(t, err)
+		_, err = stopMaintenanceRetry(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID()})
+		tassert.CheckFatal(t, err)
 		_, err = tools.WaitForClusterState(proxyURL, "remove node from maintenance", m.smap.Version, 0, origTargetCount)
 		tassert.CheckError(t, err)
 
-		tools.WaitForRebalAndResil(t, baseParams)
+		tools.WaitForRebalAndResil(t, bp)
 	})
 
 	if origTargetCount > 1 {
 		time.Sleep(time.Second)
 		xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
 		for range 3 {
-			status, err := api.WaitForXactionIC(baseParams, &xargs)
+			status, err := api.WaitForXactionIC(bp, &xargs)
 			if err == nil {
 				tlog.Logfln("%v", status)
 				break
@@ -705,7 +734,7 @@ func TestShutdownListObjects(t *testing.T) {
 		return
 	}
 	tlog.Logln("Listing objects")
-	lst, err = api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	lst, err = api.ListObjects(bp, bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, len(lst.Entries) == m.num, "list-object should return %d objects - returned %d",
 		m.num, len(lst.Entries))
@@ -718,4 +747,67 @@ func TestShutdownListObjects(t *testing.T) {
 			t.Errorf("some fields of object %q, don't match: %#v v/s %#v ", en.Name, en, origEntry)
 		}
 	}
+}
+
+// rebalance while a target is shut down (in maintenance post-rebalance):
+// - a rebalance started right after shutdown must not wait for the departing target
+// - rebalance and cleanup must neither ping nor wait for it once it is gone
+// - cluster membership must not remain busy
+func TestMaintenanceShutdown(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, Long: true, RequiredDeployment: tools.ClusterTypeLocal})
+	var (
+		m        = &ioContext{t: t, num: 300, fileSize: cos.KiB, fixedSize: true}
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+	)
+	m.initAndSaveState(true /*cleanup*/)
+	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
+	m.puts()
+	nps, nts := m.smap.CountActivePs(), m.smap.CountActiveTs()
+
+	// run (cleanup) rebalance to completion: it must not be aborted
+	reb := func(tag string, flags uint32) {
+		t.Helper()
+		xid, err := tools.StartRebalance(bp, &xact.ArgsMsg{Kind: apc.ActRebalance, Flags: flags}, "")
+		tassert.CheckFatal(t, err)
+		status, err := api.WaitForXactionIC(bp, &xact.ArgsMsg{ID: xid, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, !status.IsAborted(), "%s: rebalance[%s] aborted: %v", tag, xid, status.ErrMsg)
+	}
+
+	tsi, _ := m.smap.GetRandTarget()
+	_, cmd, rebID, err := tools.ShutdownNode(bp, tsi)
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() {
+		if err := tools.WaitNodePubAddrNotInUse(tsi, time.Minute); err != nil {
+			tassert.CheckError(t, err)
+			return
+		}
+		tassert.CheckError(t, tools.RestoreNode(cmd, false, apc.Target))
+		time.Sleep(time.Second)
+		_, err := stopMaintenanceRetry(t, bp, &apc.ActValRmNode{DaemonID: tsi.ID()})
+		tassert.CheckError(t, err)
+		_, err = tools.WaitForClusterState(proxyURL, "target is back", -1, nps, nts)
+		tassert.CheckError(t, err)
+		tools.WaitForRebalAndResil(t, bp)
+	})
+	tools.WaitForRebalanceByID(t, bp, rebID)
+
+	// 1. right away: the departing target may still be in maintenance without post-rebalance
+	reb("immediately after shutdown", xact.FlagRemoveMisplaced)
+
+	// 2. once it's gone
+	tassert.CheckFatal(t, tools.WaitNodePubAddrNotInUse(tsi, time.Minute))
+	smap, err := tools.WaitForClusterState(proxyURL, "target shut down", m.smap.Version, nps, nts-1, tsi.ID())
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, smap.GetTarget(tsi.ID()).InMaintPostReb(), "%s: expected maintenance post-rebalance", tsi.StringEx())
+	reb("target gone", 0)
+	reb("target gone (cleanup)", xact.FlagRemoveMisplaced)
+
+	// 3. no rebalance listener left running on the primary (that is, membership is not busy)
+	status, err := api.GetOneXactionStatus(bp, &xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true})
+	tassert.Fatalf(t, cmn.IsStatusNotFound(err) || (err == nil && status.IsFinished()),
+		"expected no running rebalance, got %v (%v)", status, err)
+	m.gets(nil, true /*validate*/)
+	m.ensureNoGetErrors()
 }

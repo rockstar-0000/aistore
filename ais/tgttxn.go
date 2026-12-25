@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -30,8 +31,60 @@ import (
 	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
 
+	onexxh "github.com/OneOfOne/xxhash"
 	jsoniter "github.com/json-iterator/go"
 )
+
+// Target-side 2PC ("/v1/txn") overview
+//
+// This source implements the target half of AIS 2-phase commit used for bucket-
+// and cluster-wide control-plane operations (create/destroy bucket, set props,
+// rename, copy/transform, EC encode, inventory, etc.).
+//
+// 1) Lifecycle
+//   Begin2PC:
+//     - Validate request and acquire any required bucket NLP lock(s)
+//       (exclusive Lock or shared RLock; sometimes multiple buckets).
+//     - Create a txn object and call t.txns.begin(txn, nlps...).
+//       IMPORTANT: after txns.begin succeeds, txns owns the locks and is solely
+//       responsible for unlocking them via txns.term()/txns.wait()/GC abort.
+//       Pre-begin failures (e.g., xreg.Renew* error) must unlock locally.
+//   Commit2PC:
+//     - Locate txn via t.txns.find(TxnUUID).
+//     - Either:
+//       (a) wait for metasync convergence: t.txns.wait(txn, netwTO, hostTO)
+//           which blocks until commitAfter rendezvous marks txn as done;
+//           wait() calls txns.term(..., Commit|Abort) internally,
+//           releasing NLP locks; OR
+//       (b) do not wait: explicitly call t.txns.term(TxnUUID, Commit2PC)
+//           (release locks immediately at commit time).
+//     - Start the long-running xaction (if any) after the transaction is closed.
+//       NLP locks are intended to protect 2PC coordination / metadata convergence,
+//       not to be held for the entire duration of the xaction.
+//   Abort2PC:
+//     - Always call t.txns.term(TxnUUID, Abort2PC). This unlocks NLP locks and,
+//       for some txn types, additionally signals the associated xaction via TxnAbort.
+//
+// 2) Locking model
+//   - Bucket NLP locks protect the 2PC coordination window only:
+//       * metadata validation
+//       * metasync convergence
+//       * commit decision
+//   - NLP locks are NOT held for the duration of the resulting xaction.
+//     Long-running work (copy, EC encode, inventory, etc.) is protected by
+//     xaction-level coexistence rules (xreg.LimitedCoexistence), not by NLP.
+//
+// 3) Cleanup
+//   - the main `txnHandler` performs "cleanup on error" (actTxnCleanup)
+//     only when the current request handler returns an error.
+//     On success, txnHandler returns immediately, so successful actions MUST
+//     close their transaction explicitly (term) or via wait().
+//   - If Begin2PC passed NLP locks into txns.begin, and Commit2PC neither calls
+//     txns.wait() nor txns.term(), the txn stays in txns.m and bucket NLP lock(s)
+//     remain held until GC aborts the orphan. This can block subsequent operations
+//     (e.g., eviction/destroy that needs an exclusive lock) and cause timeouts.
+//   - Housekeeper GC may eventually abort and unlock orphaned txns, but relying on
+//     it is incorrect: it is a safety net, not the normal completion path.
 
 const actTxnCleanup = "cleanup" // in addition to (apc.Begin2PC, ...)
 
@@ -67,7 +120,7 @@ func (t *target) txnHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	xactRecord := xact.Table[msg.Action]
 	onlyPrimary := xactRecord.Metasync
-	if !t.ensureIntraControl(w, r, onlyPrimary) {
+	if !t.ensureIntraControl(w, r, nil /*smap*/, onlyPrimary) {
 		return
 	}
 	apiItems, err := t.parseURL(w, r, apc.URLPathTxn.L, 0, true)
@@ -86,11 +139,9 @@ func (t *target) txnHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch phase {
-	case apc.Begin2PC, apc.Abort2PC, apc.Commit2PC:
-	default:
-		debug.Assert(false, phase)
-		t.writeErrAct(w, r, phase+" (expecting begin|abort|commit)")
+	if err := apc.Validate2PC(phase); err != nil {
+		debug.AssertNoErr(err)
+		t.writeErr(w, r, err)
 		return
 	}
 
@@ -99,12 +150,6 @@ func (t *target) txnHandler(w http.ResponseWriter, r *http.Request) {
 		t.writeErr(w, r, err)
 		return
 	}
-
-	/* DEBUG
-	if c.bck != nil {
-		_ = xreg.RenewBucketXact(apc.ActGetBatch, c.bck, xreg.Args{UUID: cos.GenUUID()})
-	}
-	*/
 
 	var xid string
 	switch msg.Action {
@@ -154,13 +199,15 @@ func (t *target) txnHandler(w http.ResponseWriter, r *http.Request) {
 		xid, err = t.ecEncode(c)
 	case apc.ActArchive:
 		xid, err = t.createArchMultiObj(c)
-	case apc.ActStartMaintenance, apc.ActDecommissionNode, apc.ActShutdownNode:
-		err = t.beginRm(c)
+	case apc.ActStartMaintenance, apc.ActStopMaintenance, apc.ActDecommissionNode, apc.ActShutdownNode:
+		err = t.checkRebCoexistence(c)
 	case apc.ActDestroyBck, apc.ActEvictRemoteBck:
 		err = t.destroyBucket(c)
 	case apc.ActPromote:
 		hdr := w.Header()
 		xid, err = t.promote(c, hdr)
+	case apc.ActCreateNBI:
+		xid, err = t.createNBI(c)
 	case apc.ActETLInline:
 		hdr := w.Header()
 		xid, err = t.initETL(c, hdr)
@@ -171,7 +218,7 @@ func (t *target) txnHandler(w http.ResponseWriter, r *http.Request) {
 		if xid != "" {
 			w.Header().Set(apc.HdrXactionID, xid)
 		}
-		return
+		return // ---------------------->
 	}
 
 	// cleanup on error
@@ -231,7 +278,7 @@ func (t *target) _commitCreateDestroy(c *txnSrv) (err error) {
 	// (compare with httpbckdelete/ActEvictRemoteBck)
 	if c.msg.Action == apc.ActEvictRemoteBck {
 		xid := c.uuid
-		debug.Assert(strings.HasPrefix(xid, prefixEvictRmmdXid), xid)
+		debug.AssertFunc(func() bool { return strings.HasPrefix(xid, xact.PrefixEvictRemoveID) }, xid)
 		_ = xreg.RenewEvictDelete(xid, apc.ActEvictRemoteBck, c.bck, nil)
 	}
 
@@ -328,7 +375,13 @@ func (t *target) validateMakeNCopies(bck *meta.Bck, msg *actMsgExt) (curCopies, 
 func (t *target) setBprops(c *txnSrv) (string, error) {
 	switch c.phase {
 	case apc.Begin2PC:
+		nlp := newBckNLP(c.bck)
+		if !nlp.TryLock(c.timeout.netw / 2) {
+			return "", cmn.NewErrBusy("bucket", c.bck.Cname(""))
+		}
+
 		if err := c.bck.Init(t.owner.bmd); err != nil {
+			nlp.Unlock()
 			return "", err
 		}
 		var (
@@ -336,11 +389,17 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 			err    error
 		)
 		if nprops, err = t.validateNprops(c.bck, c.msg); err != nil {
+			nlp.Unlock()
 			return "", err
 		}
-		nlp := newBckNLP(c.bck)
-		if !nlp.TryLock(c.timeout.netw / 2) {
-			return "", cmn.NewErrBusy("bucket", c.bck.Cname(""))
+		if nprops.Chunks.NeedsRechunk(&c.bck.Props.Chunks) {
+			// TODO: prepare and register rechunk here (as TCB does), store it on txnSetBucketProps,
+			// and abort it with the transaction. Commit currently creates the xaction after BMD becomes
+			// authoritative, so a failure can leave updated props without a queryable job.
+			if err := t.checkRechunk(c.bck); err != nil {
+				nlp.Unlock()
+				return "", err
+			}
 		}
 		txn := newTxnSetBucketProps(c, nprops)
 		if err := t.txns.begin(txn, nlp); err != nil {
@@ -363,7 +422,10 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 		if err = t.txns.wait(txn, c.timeout.netw, c.timeout.host); err != nil {
 			return "", cmn.NewErrFailedTo(t, "commit", txn, err)
 		}
-		// TODO: add `_reChunks` xaction here, triggered by `chunks` field in `BpropsToSet`
+		// re-init: new BMD may have arrived after the above (rechunk, re-mirror, and re-EC start with c.bck.Props)
+		if err := c.bck.Init(t.owner.bmd); err != nil {
+			return "", err
+		}
 		if _reMirror(bprops, nprops) {
 			n := int(nprops.Mirror.Copies)
 			rns := xreg.RenewBckMakeNCopies(c.bck, c.uuid, "mnc-setprops", n)
@@ -396,6 +458,13 @@ func (t *target) setBprops(c *txnSrv) (string, error) {
 				xid = "" // not supporting multiple..
 			}
 		}
+		if nprops.Chunks.NeedsRechunk(&bprops.Chunks) {
+			// (unlikely)
+			if c.bck.Props.Chunks.ChunkedFrom() != nprops.Chunks.ChunkedFrom() {
+				return "", cmn.NewErrBusy(apc.ActRechunk, c.bck.Cname(""), "chunking threshold changed after commit")
+			}
+			return t.runRechunk(c.uuid, c.bck, &apc.RechunkMsg{ContinueOnError: true, MonolithicOnly: true})
+		}
 		return xid, nil
 	}
 	return "", nil
@@ -423,6 +492,9 @@ func (t *target) validateNprops(bck *meta.Bck, msg *actMsgExt) (nprops *cmn.Bpro
 		}
 	}
 	if !nprops.EC.Enabled && bck.Props.EC.Enabled {
+		err = nil
+	}
+	if nprops.LRU.Enabled && !bck.Props.LRU.Enabled {
 		err = nil
 	}
 	return
@@ -496,7 +568,7 @@ func (t *target) renameBucket(c *txnSrv) (string, error) {
 			return "", rns.Err // must not happen at commit time
 		}
 		xctn := rns.Entry.Get()
-		debug.Assert(xctn.ID() == txnRenB.xbmv.ID())
+		debug.AssertFunc(func() bool { return xctn.ID() == txnRenB.xbmv.ID() })
 
 		c.addNotif(xctn) // notify upon completion
 		xact.GoRunW(xctn)
@@ -610,7 +682,7 @@ func (t *target) tcb(c *txnSrv, msg *apc.TCBMsg, disableDM bool) (string, error)
 		}
 		xctn := rns.Entry.Get()
 		xid := xctn.ID()
-		debug.Assert(xid == txnTcb.xtcb.ID())
+		debug.AssertFunc(func() bool { return xid == txnTcb.xtcb.ID() })
 		c.addNotif(xctn) // notify upon completion
 		xact.GoRunW(xctn)
 		return xid, nil
@@ -627,7 +699,7 @@ func (t *target) _tcbBegin(c *txnSrv, msg *apc.TCBMsg, disableDM bool) error {
 	if !nlpFrom.TryRLock(c.timeout.netw / 4) {
 		return cmn.NewErrBusy("bucket", bckFrom.Cname(""))
 	}
-	if !msg.DryRun && !bckFrom.Equal(bckTo, true, true) {
+	if !msg.DryRun && !bckFrom.Equal(bckTo, true /*same BID*/, true) {
 		nlpTo = newBckNLP(bckTo)
 		if !nlpTo.TryLock(c.timeout.netw / 4) {
 			nlpFrom.Unlock()
@@ -683,6 +755,9 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		if err := bckFrom.Validate(); err != nil {
 			return xid, err
 		}
+		if err := xact.ValidateNumWorkers(msg.NumWorkers); err != nil {
+			return xid, err
+		}
 		cs := fs.Cap()
 		if err := cs.Err(); err != nil {
 			return xid, err
@@ -694,9 +769,13 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		if _, present := bmd.Get(bckFrom); !present {
 			return xid, cmn.NewErrAisBckNotFound(bckFrom.Bucket())
 		}
+		ptime, err := c.ptime()
+		if err != nil {
+			return xid, err
+		}
 		// begin
 		custom := &xreg.TCOArgs{BckFrom: bckFrom, BckTo: bckTo, Msg: &msg.TCOMsg, DisableDM: disableDM}
-		rns := xreg.RenewTCObjs(c.msg.Action /*kind*/, custom)
+		rns := xreg.RenewTCObjs(c.msg.Action /*kind*/, custom, ptime)
 		if rns.Err != nil {
 			nlog.Errorf("%s: %q %+v %v", t, c.uuid, c.msg, rns.Err)
 			return xid, rns.Err
@@ -704,6 +783,9 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		xctn := rns.Entry.Get()
 		xid = xctn.ID()
 
+		if rns.IsNew() {
+			xact.GoRunW(xctn)
+		}
 		xtco := xctn.(*xs.XactTCO)
 
 		debug.Assert(msg.TxnUUID == "" || msg.TxnUUID == c.uuid) // (ref050724)
@@ -712,18 +794,12 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		if err := t.txns.begin(txn); err != nil {
 			return xid, err
 		}
-		xtco.BeginMsg(msg)
-	case apc.Abort2PC:
-		txn, err := t.txns.find(c.uuid)
-		if err == nil {
-			txnTco := txn.(*txnTCObjs)
-			// if _this_ transaction initiated _that_ on-demand
-			if xtco := txnTco.xtco; xtco != nil && xtco.ID() == c.uuid {
-				xid = xtco.ID()
-				xtco.Abort(nil)
-			}
+		if err := xtco.BeginMsg(msg); err != nil {
 			t.txns.term(c.uuid, apc.Abort2PC)
+			return xid, err
 		}
+	case apc.Abort2PC:
+		t.txns.term(c.uuid, apc.Abort2PC)
 	case apc.Commit2PC:
 		if err := c.bck.Init(t.owner.bmd); err != nil {
 			return xid, err
@@ -736,7 +812,6 @@ func (t *target) tcobjs(c *txnSrv, msg *cmn.TCOMsg, disableDM bool) (xid string,
 		var done bool
 		if c.query.Get(apc.QparamWaitMetasync) != "" {
 			if err = t.txns.wait(txn, c.timeout.netw, c.timeout.host); err != nil {
-				txnTco.xtco.TxnAbort(err)
 				return "", cmn.NewErrFailedTo(t, "commit", txn, err)
 			}
 			done = true
@@ -832,7 +907,7 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 		if err := bckTo.Validate(); err != nil {
 			return xid, err
 		}
-		if !bckFrom.Equal(bckTo, false, false) {
+		if !bckFrom.Equal(bckTo, false /*same BID*/, false) {
 			if err := bckFrom.Validate(); err != nil {
 				return xid, err
 			}
@@ -852,7 +927,12 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 			return xid, err
 		}
 
-		rns := xreg.RenewPutArchive(bckFrom, bckTo)
+		ptime, err := c.ptime()
+		if err != nil {
+			return xid, err
+		}
+
+		rns := xreg.RenewPutArchive(bckFrom, bckTo, ptime)
 		if rns.Err != nil {
 			nlog.Errorf("%s: %q %+v %v", t, c.uuid, archMsg, rns.Err)
 			return xid, rns.Err
@@ -860,15 +940,18 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 		xctn := rns.Entry.Get()
 		xid = xctn.ID()
 
+		if rns.IsNew() {
+			xact.GoRunW(xctn)
+		}
+
 		xarch := xctn.(*xs.XactArch)
 		// finalize the message and begin local transaction
 		archMsg.TxnUUID = c.uuid
 		archMsg.FromBckName = bckFrom.Name
 		archlom := core.AllocLOM(archMsg.ArchName)
 		if err := xarch.BeginMsg(archMsg, archlom); err != nil {
-			// NOTE: unexpected and unlikely - aborting
 			core.FreeLOM(archlom)
-			xarch.Abort(err)
+			xarch.TxnAbort(c.uuid, err)
 			return "", err
 		}
 		txn := newTxnArchMultiObj(c, bckFrom, xarch, archMsg)
@@ -876,16 +959,7 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 			return xid, err
 		}
 	case apc.Abort2PC:
-		txn, err := t.txns.find(c.uuid)
-		if err == nil {
-			txnArch := txn.(*txnArchMultiObj)
-			// if _this_ transaction initiated _that_ on-demand
-			if xarch := txnArch.xarch; xarch != nil && xarch.ID() == c.uuid {
-				xid = xarch.ID()
-				xarch.Abort(nil)
-			}
-			t.txns.term(c.uuid, apc.Abort2PC)
-		}
+		t.txns.term(c.uuid, apc.Abort2PC)
 	case apc.Commit2PC:
 		if err := c.bck.Init(t.owner.bmd); err != nil {
 			return xid, err
@@ -903,16 +977,12 @@ func (t *target) createArchMultiObj(c *txnSrv) (string /*xaction uuid*/, error) 
 }
 
 //
-// begin (maintenance -- decommission -- shutdown) via p.beginRmTarget
+// distributed preflight before a node lifecycle action triggers global rebalance
 //
 
-func (t *target) beginRm(c *txnSrv) error {
-	var opts apc.ActValRmNode
+func (t *target) checkRebCoexistence(c *txnSrv) error {
 	if c.phase != apc.Begin2PC {
 		return fmt.Errorf("%s: expecting begin phase, got %q", t, c.phase)
-	}
-	if err := cos.MorphMarshal(c.msg.Value, &opts); err != nil {
-		return fmt.Errorf(cmn.FmtErrMorphUnmarshal, t, c.msg.Action, c.msg.Value, err)
 	}
 	return xreg.LimitedCoexistence(t.si, nil, c.msg.Action)
 }
@@ -943,6 +1013,10 @@ func (t *target) destroyBucket(c *txnSrv) error {
 	return nil
 }
 
+//
+// promote: files to objects
+//
+
 func (t *target) promote(c *txnSrv, hdr http.Header) (string, error) {
 	switch c.phase {
 	case apc.Begin2PC:
@@ -958,15 +1032,24 @@ func (t *target) promote(c *txnSrv, hdr http.Header) (string, error) {
 			err = fmt.Errorf(cmn.FmtErrMorphUnmarshal, t, c.msg.Action, c.msg.Value, err)
 			return "", err
 		}
-		if strings.Contains(prmMsg.ObjName, "../") || strings.Contains(prmMsg.ObjName, "~/") {
-			return "", fmt.Errorf("invalid object name or prefix %q", prmMsg.ObjName)
+		srcFQN, err := apc.ValidatePromote(c.msg.Name, prmMsg)
+		if err != nil {
+			return "", err
 		}
-		srcFQN := c.msg.Name
-		finfo, err := os.Stat(srcFQN)
+		prmMsg.SrcFQN = srcFQN
+		srcRoot, err := os.OpenRoot(apc.PromoteRoot)
+		if err != nil {
+			return "", fmt.Errorf("%s: cannot open promote root %q: %w", t, apc.PromoteRoot, err)
+		}
+		defer srcRoot.Close()
+		finfo, err := fs.StatNoSymlinks(srcRoot, srcFQN)
 		if err != nil {
 			return "", err
 		}
 		if !finfo.IsDir() {
+			if !finfo.Mode().IsRegular() {
+				return "", apc.NewErrInvalidPromoteSource(srcFQN, "not a regular file")
+			}
 			txn := newTxnPromote(c, prmMsg, []string{srcFQN}, "" /*dirFQN*/, 1)
 			if err := t.txns.begin(txn); err != nil {
 				return "", err
@@ -976,11 +1059,11 @@ func (t *target) promote(c *txnSrv, hdr http.Header) (string, error) {
 		}
 
 		// directory
-		fqns, totalN, cksumVal, err := prmScan(srcFQN, prmMsg)
+		fqns, totalN, cksumVal, err := prmScan(prmMsg, srcRoot)
+		if err != nil {
+			return "", err
+		}
 		if totalN == 0 {
-			if err != nil {
-				return "", err
-			}
 			return "", fmt.Errorf("%s: directory %q is empty", t, srcFQN)
 		}
 		txn := newTxnPromote(c, prmMsg, fqns, srcFQN /*dir*/, totalN)
@@ -1035,7 +1118,7 @@ func (t *target) promote(c *txnSrv, hdr http.Header) (string, error) {
 }
 
 // scan and, optionally, auto-detect file-share
-func prmScan(dirFQN string, prmMsg *apc.PromoteArgs) (fqns []string, totalN int, _ string, err error) {
+func prmScan(prmMsg *apc.PromoteArgs, srcRoot *os.Root) (fqns []string, totalN int, _ string, err error) {
 	var (
 		cksum      *cos.CksumHash
 		autoDetect = !prmMsg.SrcIsNotFshare || !cmn.Rom.Features().IsSet(feat.DontAutoDetectFshare)
@@ -1059,12 +1142,7 @@ func prmScan(dirFQN string, prmMsg *apc.PromoteArgs) (fqns []string, totalN int,
 	if autoDetect {
 		cksum = cos.NewCksumHash(cos.ChecksumCesXxh)
 	}
-	if prmMsg.Recursive {
-		opts := &fs.WalkOpts{Dir: dirFQN, Callback: cb, Sorted: true}
-		err = fs.Walk(opts)
-	} else {
-		err = fs.WalkDir(dirFQN, cb)
-	}
+	err = fs.WalkRoot(srcRoot, prmMsg.SrcFQN, prmMsg.Recursive, cb)
 
 	if err != nil || totalN == 0 || !autoDetect {
 		return fqns, totalN, "", err
@@ -1076,8 +1154,14 @@ func prmScan(dirFQN string, prmMsg *apc.PromoteArgs) (fqns []string, totalN int,
 
 // synchronously wo/ xaction
 func (t *target) prmNumFiles(c *txnSrv, txnPrm *txnPromote, confirmedFshare bool) error {
+	srcRoot, err := os.OpenRoot(apc.PromoteRoot)
+	if err != nil {
+		return err
+	}
+	defer srcRoot.Close()
 	smap := t.owner.smap.Get()
 	config := cmn.GCO.Get()
+	ubuf := c.bck.MakeUname("", true /*with extra cap*/)
 	for _, fqn := range txnPrm.fqns {
 		objName, err := xs.PrmObjName(fqn, txnPrm.dirFQN, txnPrm.msg.ObjName)
 		if err != nil {
@@ -1085,7 +1169,8 @@ func (t *target) prmNumFiles(c *txnSrv, txnPrm *txnPromote, confirmedFshare bool
 		}
 		// file share == true: promote only the part of the txnPrm.fqns that "lands" locally
 		if confirmedFshare {
-			si, err := smap.HrwName2T(c.bck.MakeUname(objName))
+			uname := append(ubuf, objName...) //nolint:gocritic // reusing ubuf - intentionally not assigning
+			si, err := smap.HrwObjHash2T(c.bck, onexxh.Checksum64S(uname, cos.MLCG32))
 			if err != nil {
 				return err
 			}
@@ -1094,8 +1179,9 @@ func (t *target) prmNumFiles(c *txnSrv, txnPrm *txnPromote, confirmedFshare bool
 			}
 		}
 		params := core.PromoteParams{
-			Bck:    c.bck,
-			Config: config,
+			Bck:     c.bck,
+			Config:  config,
+			SrcRoot: srcRoot,
 			PromoteArgs: apc.PromoteArgs{
 				SrcFQN:       fqn,
 				ObjName:      objName,
@@ -1110,8 +1196,126 @@ func (t *target) prmNumFiles(c *txnSrv, txnPrm *txnPromote, confirmedFshare bool
 	return nil
 }
 
+//
+// create bucket inventory
+//
+
+func (t *target) createNBI(c *txnSrv) (string, error) {
+	switch c.phase {
+	case apc.Begin2PC:
+		if err := c.bck.Init(t.owner.bmd); err != nil {
+			return "", err
+		}
+		if !c.bck.IsRemote() {
+			return "", errRemoteOnlyNBI(c.bck)
+		}
+
+		// only one (create-inventory, bucket) at a time
+		flt := xreg.Flt{Kind: apc.ActCreateNBI, Bck: c.bck}
+		entry := xreg.GetRunning(&flt)
+		if entry != nil {
+			return "", cmn.NewErrLimitedCoexistence(t.String(), entry.Get().String(), apc.ActCreateNBI, c.bck.Cname(""))
+		}
+
+		cs := fs.Cap()
+		if err := cs.Err(); err != nil {
+			return "", err
+		}
+
+		// control msg
+		cimsg := &apc.CreateNBIMsg{}
+		if err := cos.MorphMarshal(c.msg.Value, cimsg); err != nil {
+			return "", fmt.Errorf(cmn.FmtErrMorphUnmarshal, t, c.msg.Action, c.msg.Value, err)
+		}
+		if err := cimsg.SetValidate(); err != nil {
+			return "", err
+		}
+
+		if cimsg.Name != "" {
+			if err := cos.CheckAlphaPlus(cimsg.Name, "inventory name"); err != nil {
+				return "", err
+			}
+		} else {
+			cimsg.Name = c.uuid
+		}
+		cimsg.LsoMsg.NormalizeNameSizeDflt()
+
+		// rlock the bucket for 2pc duration
+		nlp := newBckNLP(c.bck)
+		if !nlp.TryRLock(c.timeout.netw / 2) {
+			return "", cmn.NewErrBusy("bucket", c.bck.Cname(""))
+		}
+
+		// NOTE 4.3 limitation: single inventory per bucket
+		nbis, errN := fs.CollectNBI(c.bck.Bucket())
+		if errN != nil {
+			nlp.Unlock()
+			nlog.Errorln("failed to collect bucket inventories:", errN)
+			return "", errN
+		}
+		if len(nbis) > 0 && !cimsg.Force {
+			const (
+				hint = "(only one inventory per bucket is supported, use CLI '--force' or 'CreateNBIMsg.Force' to override)"
+			)
+			nlp.Unlock()
+			return "", fmt.Errorf("inventory for bucket %s already exists: %v\n%s", c.bck.Cname(""), nbis.Names(), hint)
+		}
+
+		// xaction early (DM)
+		rns := xreg.RenewNBI(c.bck, c.uuid, cimsg)
+		if rns.Err != nil {
+			nlp.Unlock()
+			nlog.Errorf("%s: create %s inventory %q: %v", t, c.bck.Cname(""), cimsg.Name, rns.Err)
+			return "", rns.Err
+		}
+		xinv := rns.Entry.Get().(*xs.XactNBI)
+
+		txn := newTxnCreateNBI(c, cimsg, xinv)
+		if err := t.txns.begin(txn, nlp); err != nil {
+			xinv.Abort(err)
+			return "", err
+		}
+	case apc.Abort2PC:
+		txn, err := t.txns.find(c.uuid)
+		if err == nil {
+			txnInv := txn.(*txnCreateNBI)
+			if xinv := txnInv.xinv; xinv != nil && xinv.ID() == c.uuid {
+				xinv.Abort(nil)
+			}
+			t.txns.term(c.uuid, apc.Abort2PC)
+		}
+	case apc.Commit2PC:
+		txn, err := t.txns.find(c.uuid)
+		if err != nil {
+			return "", err
+		}
+		txnInv, ok := txn.(*txnCreateNBI)
+		debug.Assert(ok)
+
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Infof("%s: create-inventory %s name=%q prefix=%q props=%q", t, c.bck.Cname(""), txnInv.msg.Name, txnInv.msg.Prefix, txnInv.msg.Props)
+		}
+
+		// remove existing inventories
+		// TODO: a partial commit failure mixes the old and new inventory
+		if txnInv.msg.Force {
+			if err := rmNBI(c.msg.Action, c.bck, "" /*all*/); err != nil {
+				txnInv.xinv.Abort(err)
+				return "", cmn.NewErrFailedTo(t, "commit", txnInv, err) // (txnHandler cleanup)
+			}
+		}
+
+		t.txns.term(c.uuid, apc.Commit2PC)
+
+		c.addNotif(txnInv.xinv) // notify upon completion
+		xact.GoRunW(txnInv.xinv)
+		return c.uuid, nil
+	}
+	return "", nil
+}
+
 /////////
-// ETL //
+// ETL
 /////////
 
 func (t *target) initETL(c *txnSrv, hdr http.Header) (string, error) {
@@ -1223,6 +1427,24 @@ func (c *txnSrv) init(r *http.Request, bucket string) (err error) {
 	}
 	c.query = query // operation-specific values, if any
 	return err
+}
+
+// the proxy's ptime (QparamUnixTime) is same value for all targets in one bcast
+// tco and archive derive their xid from it (see xreg.GenBEID)
+// NOTE: txnCln.bcast always sets it (except Abort2PC) - missing or bad value is a bug
+func (c *txnSrv) ptime() (uint64, error) {
+	s := c.query.Get(apc.QparamUnixTime)
+	if s == "" {
+		return 0, fmt.Errorf("missing %q", apc.QparamUnixTime)
+	}
+	ns, err := s2UnixNano(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %q %q: %v", apc.QparamUnixTime, s, err)
+	}
+	if ns <= 0 {
+		return 0, fmt.Errorf("invalid %q %q: non-positive", apc.QparamUnixTime, s)
+	}
+	return uint64(ns), nil
 }
 
 func (c *txnSrv) addNotif(xctn core.Xact) {

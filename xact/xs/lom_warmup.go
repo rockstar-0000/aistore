@@ -1,17 +1,17 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -66,13 +66,24 @@ func (*llcFactory) WhenPrevIsRunning(xreg.Renewable) (xreg.WPR, error) { return 
 func newXactLLC(uuid string, bck *meta.Bck) (r *xactLLC) {
 	r = &xactLLC{}
 	mpopts := &mpather.JgroupOpts{
+		Parent:   r,
 		CTs:      []string{fs.ObjCT},
-		VisitObj: func(*core.LOM, []byte) error { return nil },
-		DoLoad:   mpather.Load,
+		VisitObj: r.visitObj,
 	}
 	mpopts.Bck.Copy(bck.Bucket())
 	r.BckJog.Init(uuid, apc.ActLoadLomCache, bck, mpopts, cmn.GCO.Get())
 	return
+}
+
+// cache HRW replicas only (lookups never reach the other mountpaths)
+func (*xactLLC) visitObj(lom *core.LOM, _ []byte) error {
+	if err := lom.Load(lom.IsHRW() /*cache it*/, false /*locked*/); err != nil {
+		if cos.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *xactLLC) Run(*sync.WaitGroup) {
@@ -90,10 +101,10 @@ func (r *xactLLC) CtlMsg() string {
 	if nv == 0 {
 		return ""
 	}
-	var sb strings.Builder
-	sb.Grow(16)
+	var sb cos.SB
+	sb.Init(16)
 	sb.WriteString(", visited:")
-	sb.WriteString(strconv.FormatInt(nv, 10))
+	sb.WriteInt64(nv)
 	return sb.String()
 }
 

@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import pytest
 
@@ -46,9 +47,8 @@ class TestAuthNClient(AuthNTestBase):
 
         self.authn_client.logout()
         self.assertIsNone(self.authn_client.client.token)
-        with self.assertRaises(AISError) as context:
-            client.cluster().get_info()
-        self.assertIn("revoked", context.exception.message)
+        # Token revocation reaches the cluster asynchronously
+        self._assert_ais_error(client.cluster().get_info, message="revoked", retry=True)
 
     @pytest.mark.authn
     def test_create_bucket_without_token(self):

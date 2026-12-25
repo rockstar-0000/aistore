@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from __future__ import annotations
@@ -20,15 +21,19 @@ from aistore.sdk.etl import ETLConfig
 from aistore.sdk.const import (
     ACT_COPY_BCK,
     ACT_CREATE_BCK,
+    ACT_CREATE_NBI,
     ACT_DESTROY_BCK,
+    ACT_DESTROY_NBI,
     ACT_ETL_BCK,
     ACT_EVICT_REMOTE_BCK,
     ACT_LIST,
     ACT_MOVE_BCK,
+    ACT_SHOW_NBI,
     ACT_SUMMARY_BCK,
     HEADER_ACCEPT,
     HEADER_BUCKET_PROPS,
     HEADER_BUCKET_SUMM,
+    HEADER_INV_NAME,
     HEADER_XACTION_ID,
     HTTP_METHOD_DELETE,
     HTTP_METHOD_GET,
@@ -56,6 +61,7 @@ from aistore.sdk.errors import (
     InvalidBckProvider,
     ErrBckAlreadyExists,
     ErrBckNotFound,
+    ErrRemoteBckNotFound,
     UnexpectedHTTPStatusCode,
 )
 from aistore.sdk.multiobj import ObjectGroup, ObjectRange
@@ -72,6 +78,8 @@ from aistore.sdk.types import (
     TransformBckMsg,
     TCBckMsg,
     ListObjectsMsg,
+    CreateNBIMsg,
+    NBIInfo,
 )
 from aistore.sdk.list_object_flag import ListObjectFlag
 from aistore.sdk.utils import validate_directory, get_file_size
@@ -154,7 +162,7 @@ class Bucket(AISSource):
             yield self.object(entry.name).get_url(etl=etl)
 
     def list_all_objects_iter(
-        self, prefix: str = "", props: str = "name,size"
+        self, prefix: str = "", props: str = "name,size", start_after: str = ""
     ) -> Iterable[Object]:
         """
         Implementation of the abstract method from AISSource that provides an iterator
@@ -164,12 +172,23 @@ class Bucket(AISSource):
             prefix (str, optional): Limit objects selected by a given string prefix
             props (str, optional): Comma-separated list of object properties to return. Default value is "name,size".
                 Properties: "name", "size", "atime", "version", "checksum", "target_url", "copies".
+            start_after (str, optional): List objects whose names are strictly greater than this
+                value (exclusive marker). Supported for native AIS buckets. AIStore v5.3 and later also support
+                general-purpose S3 and Google Cloud Storage buckets.
 
-        Yields:
-            Object: Objects matching the prefix with the specified properties.
+        Returns:
+            Iterable[Object]: Objects matching the prefix with the specified properties.
+
+        Raises:
+            aistore.sdk.errors.AISError: AIStore rejects the request. Unsupported `start_after`
+                is reported when iteration requests the first page.
         """
-        for entry in self.list_objects_iter(prefix=prefix, props=props):
-            yield self.object(entry.name, entry.generate_object_props())
+        return (
+            self.object(entry.name, entry.generate_object_props())
+            for entry in self.list_objects_iter(
+                prefix=prefix, props=props, start_after=start_after
+            )
+        )
 
     def create(self, exist_ok=False):
         """
@@ -183,7 +202,7 @@ class Bucket(AISSource):
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             aistore.sdk.errors.InvalidBckProvider: Invalid bucket provider for requested operation
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -210,7 +229,7 @@ class Bucket(AISSource):
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             aistore.sdk.errors.InvalidBckProvider: Invalid bucket provider for requested operation
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -218,7 +237,9 @@ class Bucket(AISSource):
         self._verify_ais_bucket()
         try:
             self.make_request(HTTP_METHOD_DELETE, ACT_DESTROY_BCK)
-        except ErrBckNotFound as err:
+        except (ErrBckNotFound, ErrRemoteBckNotFound) as err:
+            # A bucket in a remote cluster's namespace reports the remote form,
+            # and ErrRemoteBckNotFound is not a subclass of ErrBckNotFound.
             if not missing_ok:
                 raise err
 
@@ -238,7 +259,7 @@ class Bucket(AISSource):
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             aistore.sdk.errors.InvalidBckProvider: Invalid bucket provider for requested operation
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -265,7 +286,7 @@ class Bucket(AISSource):
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             aistore.sdk.errors.InvalidBckProvider: Invalid bucket provider for requested operation
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -285,7 +306,7 @@ class Bucket(AISSource):
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -317,7 +338,7 @@ class Bucket(AISSource):
         Raises:
             UnexpectedHTTPStatusCode: If the response status code is not as expected
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -402,7 +423,7 @@ class Bucket(AISSource):
         Raises:
             UnexpectedHTTPStatusCode: If the response status code is not as expected
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -509,7 +530,7 @@ class Bucket(AISSource):
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -543,6 +564,8 @@ class Bucket(AISSource):
         continuation_token: str = "",
         flags: Optional[List[ListObjectFlag]] = None,
         target: str = "",
+        inventory_name: str = "",
+        start_after: str = "",
     ) -> BucketList:
         """
         Returns a structure that contains a page of objects, job ID, and continuation token (to read the next page, if
@@ -560,22 +583,42 @@ class Bucket(AISSource):
                 Defaults to "0" - return maximum number of objects.
             uuid (str, optional): Job ID, required to get the next page of objects
             continuation_token (str, optional): Marks the object to start reading the next page
-            flags (List[ListObjectFlag], optional): Optional list of ListObjectFlag enums to include as flags in the
-             request
-            target(str, optional): Only list objects on this specific target node
+            flags (List[ListObjectFlag], optional): Optional list of ListObjectFlag enums to include
+                as flags in the request.
+                `ListObjectFlag.IN_ARCH_ONLY` requires AIStore v5.3 or later and cannot be combined
+                with `inventory_name` or `ListObjectFlag.NBI`.
+            target (str, optional): Only list objects on this specific target node.
+            inventory_name (str, optional): Name of a native bucket inventory (NBI) to list from.
+                Lists objects from the named inventory snapshot instead of querying the remote
+                backend. Requires a previously created inventory (see `create_inventory`).
+                Alternatively, to list without specifying a name pass
+                `flags=[ListObjectFlag.NBI]` (valid only when exactly one inventory exists).
+            start_after (str, optional): List objects whose names are strictly greater than this
+                value (exclusive marker). Useful for sharding a flat bucket across parallel
+                listers. Applied to the first page only; subsequent pages continue via the
+                server-issued continuation token. Supported for native AIS buckets. AIStore v5.3 and later
+                also support general-purpose S3 buckets, Google Cloud Storage buckets, and inventory listings.
+                Cannot be combined with `ListObjectFlag.DIFF`.
 
         Returns:
             BucketList: the page of objects in the bucket and the continuation token to get the next page
             Empty continuation token marks the final page of the object list
 
         Raises:
-            aistore.sdk.errors.AISError: All other types of errors with AIStore
+            aistore.sdk.errors.AISError: AIStore rejects the request, including unsupported
+                use of `start_after`.
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
         """
+        flags = list(flags) if flags else []
+        headers = {HEADER_ACCEPT: MSGPACK_CONTENT_TYPE}
+
+        if inventory_name:
+            flags.append(ListObjectFlag.NBI)
+            headers[HEADER_INV_NAME] = inventory_name
 
         value = ListObjectsMsg(
             prefix=prefix,
@@ -583,15 +626,16 @@ class Bucket(AISSource):
             uuid=uuid,
             props=props,
             continuation_token=continuation_token,
-            flags=[] if flags is None else flags,
+            flags=flags,
             target=target,
+            start_after=start_after,
         ).as_dict()
         action = ActionMsg(action=ACT_LIST, value=value).model_dump()
 
         bucket_list = self.client.request_deserialize(
             HTTP_METHOD_GET,
-            path=f"{URL_PATH_BUCKETS}/{ self.name }",
-            headers={HEADER_ACCEPT: MSGPACK_CONTENT_TYPE},
+            path=f"{URL_PATH_BUCKETS}/{self.name}",
+            headers=headers,
             res_model=BucketList,
             json=action,
             params=self.qparam,
@@ -608,6 +652,8 @@ class Bucket(AISSource):
         page_size: int = 0,
         flags: Optional[List[ListObjectFlag]] = None,
         target: str = "",
+        inventory_name: str = "",
+        start_after: str = "",
     ) -> ObjectIterator:
         """
         Returns an iterator for all objects in bucket
@@ -623,16 +669,25 @@ class Bucket(AISSource):
                 NOTE: If "page_size" is greater than a backend maximum, the backend maximum objects are returned.
                 Defaults to "0" - return maximum number objects
             flags (List[ListObjectFlag], optional): Optional list of ListObjectFlag enums to include as flags in the
-             request
-            target(str, optional): Only list objects on this specific target node
+             request. `ListObjectFlag.IN_ARCH_ONLY` requires AIStore v5.3 or later and cannot be
+             combined with `inventory_name` or `ListObjectFlag.NBI`.
+            target (str, optional): Only list objects on this specific target node
+            inventory_name (str, optional): Name of a native bucket inventory (NBI) to list from.
+                See `list_objects` for details.
+            start_after (str, optional): List objects whose names are strictly greater than this
+                value (exclusive marker). Applied to the first page only.
+                Supported for native AIS buckets. AIStore v5.3 and later also support general-purpose S3
+                buckets, Google Cloud Storage buckets, and inventory listings.
+                Cannot be combined with `ListObjectFlag.DIFF`.
 
         Returns:
             ObjectIterator: object iterator
 
         Raises:
-            aistore.sdk.errors.AISError: All other types of errors with AIStore
+            aistore.sdk.errors.AISError: AIStore rejects the request. Unsupported `start_after`
+                is reported when iteration requests the first page.
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -647,6 +702,9 @@ class Bucket(AISSource):
                 continuation_token=token,
                 flags=flags,
                 target=target,
+                inventory_name=inventory_name,
+                # `start_after` seeds the first page only; later pages resume via the token.
+                start_after=start_after if token == "" else "",
             )
 
         return ObjectIterator(fetch_objects)
@@ -658,6 +716,8 @@ class Bucket(AISSource):
         page_size: int = 0,
         flags: Optional[List[ListObjectFlag]] = None,
         target: str = "",
+        inventory_name: str = "",
+        start_after: str = "",
     ) -> List[BucketEntry]:
         """
         Returns a list of all objects in bucket
@@ -673,23 +733,32 @@ class Bucket(AISSource):
                 NOTE: If "page_size" is greater than a backend maximum, the backend maximum objects are returned.
                 Defaults to "0" - return maximum number objects
             flags (List[ListObjectFlag], optional): Optional list of ListObjectFlag enums to include as flags in the
-             request
-            target(str, optional): Only list objects on this specific target node
+             request. `ListObjectFlag.IN_ARCH_ONLY` requires AIStore v5.3 or later and cannot be
+             combined with `inventory_name` or `ListObjectFlag.NBI`.
+            target (str, optional): Only list objects on this specific target node
+            inventory_name (str, optional): Name of a native bucket inventory (NBI) to list from.
+                See `list_objects` for details.
+            start_after (str, optional): List objects whose names are strictly greater than this
+                value (exclusive marker). Applied to the first page only.
+                Supported for native AIS buckets. AIStore v5.3 and later also support general-purpose S3
+                buckets, Google Cloud Storage buckets, and inventory listings.
+                Cannot be combined with `ListObjectFlag.DIFF`.
 
         Returns:
             List[BucketEntry]: list of objects in bucket
 
         Raises:
-            aistore.sdk.errors.AISError: All other types of errors with AIStore
+            aistore.sdk.errors.AISError: AIStore rejects the request, including unsupported
+                use of `start_after`.
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
         """
         uuid = ""
         continuation_token = ""
-        obj_list = None
+        obj_list = []
 
         while True:
             resp = self.list_objects(
@@ -700,15 +769,94 @@ class Bucket(AISSource):
                 continuation_token=continuation_token,
                 flags=flags,
                 target=target,
+                inventory_name=inventory_name,
+                # `start_after` seeds the first page only; later pages resume via the token.
+                start_after=start_after if continuation_token == "" else "",
             )
-            if obj_list:
-                obj_list = obj_list + resp.entries
-            obj_list = obj_list or resp.entries
+            obj_list.extend(resp.entries)
             if resp.continuation_token == "":
                 break
             continuation_token = resp.continuation_token
             uuid = resp.uuid
         return obj_list
+
+    # ======================== Native Bucket Inventory (NBI) ========================
+
+    def create_inventory(
+        self,
+        name: str = "",
+        prefix: str = "",
+        props: str = "",
+        names_per_chunk: int = 0,
+        force: bool = False,
+    ) -> str:
+        """
+        Create a native bucket inventory (NBI) — a pre-computed snapshot of the
+        bucket's object listing stored as chunked inventory files.
+
+        Args:
+            name (str, optional): Inventory name (must be unique per bucket).
+                Auto-generated if empty.
+            prefix (str, optional): Only inventory objects matching this prefix.
+            props (str, optional): Comma-separated object properties to include.
+                Default: "name,size,cached" (see Go `createNBIHandler`).
+            names_per_chunk (int, optional): Number of object names per inventory
+                chunk. 0 means use the server default.
+                See Go `api/apc/nbi.go`: `MinInvNamesPerChunk` (2),
+                `DfltInvNamesPerChunk` (20K), `MaxInvNamesPerChunk` (640K).
+            force (bool, optional): If True, remove any existing inventories
+                for this bucket before creating a new one.
+
+        Returns:
+            str: Job ID (xaction ID) for monitoring the inventory creation.
+        """
+        msg = CreateNBIMsg(
+            name=name,
+            prefix=prefix,
+            props=props,
+            names_per_chunk=names_per_chunk,
+            force=force,
+        )
+        resp = self.make_request(
+            HTTP_METHOD_POST,
+            action=ACT_CREATE_NBI,
+            value=msg.as_dict(),
+        )
+        return resp.text
+
+    def destroy_inventory(self, name: str = "") -> None:
+        """
+        Destroy a native bucket inventory. If no name is specified,
+        destroys all inventories for this bucket.
+
+        Args:
+            name (str, optional): Inventory name to destroy. If empty,
+                all inventories for this bucket are destroyed.
+        """
+        self.make_request(
+            HTTP_METHOD_DELETE,
+            action=ACT_DESTROY_NBI,
+            name=name,
+        )
+
+    def show_inventory(self, name: str = "") -> Dict[str, NBIInfo]:
+        """
+        Show native bucket inventory metadata.
+
+        Args:
+            name (str, optional): Inventory name to query. If empty,
+                returns all inventories for this bucket.
+
+        Returns:
+            Dict[str, NBIInfo]: Mapping of inventory object name to its metadata.
+        """
+        resp = self.make_request(
+            HTTP_METHOD_GET,
+            action=ACT_SHOW_NBI,
+            name=name,
+        )
+        data = resp.json()
+        return {k: NBIInfo(**v) for k, v in data.items()}
 
     def list_archive(
         self,
@@ -747,9 +895,13 @@ class Bucket(AISSource):
             flags=[ListObjectFlag.ARCH_DIR],
         )
 
-        if include_archive_obj:
-            return entries
-        return [e for e in entries if e.name != archive_obj_name]
+        inside = archive_obj_name + "/"
+        return [
+            e
+            for e in entries
+            if e.name.startswith(inside)
+            or (include_archive_obj and e.name == archive_obj_name)
+        ]
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     def transform(
@@ -816,6 +968,42 @@ class Bucket(AISSource):
             HTTP_METHOD_POST, ACT_ETL_BCK, value=value, params=params
         ).text
 
+    def inspect(
+        self,
+        etl_name: str,
+        timeout: str = DEFAULT_ETL_TIMEOUT,
+        prefix_filter: str = "",
+        latest: bool = False,
+        num_workers: Optional[int] = None,
+        etl_pipeline: Optional[List[str]] = None,
+    ) -> str:
+        """
+        Inspect each object with the specified ETL transformation for validation
+        or other custom checks.
+
+        Args:
+            etl_name (str): Name of the ETL to run.
+            timeout (str, optional): ETL request timeout.
+            prefix_filter (str, optional): Only inspect objects with this prefix.
+            latest (bool, optional): Use the latest remote object version.
+            num_workers (Optional[int], optional): Number of workers per target.
+            etl_pipeline (Optional[List[str]], optional): Ordered ETL pipeline.
+
+        Returns:
+            Job ID (as str) that can be used to check the status of the operation.
+        """
+        return self.transform(
+            etl_name=etl_name,
+            to_bck=self,
+            timeout=timeout,
+            prefix_filter=prefix_filter,
+            latest=latest,
+            dry_run=True,
+            num_workers=num_workers,
+            cont_on_err=True,
+            etl_pipeline=etl_pipeline,
+        )
+
     def put_files(
         self,
         path: Union[str, Path],
@@ -847,7 +1035,7 @@ class Bucket(AISSource):
         Raises:
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.ReadTimeout: Timed out waiting response from AIStore
             ValueError: The path provided is not a valid directory
         """
@@ -859,27 +1047,29 @@ class Bucket(AISSource):
         dry_run_prefix = "Dry-run enabled. Proposed action:" if dry_run else ""
 
         logger = logging.getLogger(f"{__name__}.put_files")
-        logger.disabled = not verbose
+        log_uploads = verbose and logger.isEnabledFor(logging.INFO)
         for file in file_iterator:
             if not file.is_file() or not str(file.name).startswith(prefix_filter):
                 continue
             obj_name = self._get_uploaded_obj_name(file, path, basename, prepend)
             if not dry_run:
                 self.object(obj_name).get_writer().put_file(str(file))
-            logger.info(
-                "%s File '%s' uploaded as object '%s' with size %s",
-                dry_run_prefix,
-                file,
-                obj_name,
-                get_file_size(file),
-            )
+            if log_uploads:
+                logger.info(
+                    "%s File '%s' uploaded as object '%s' with size %s",
+                    dry_run_prefix,
+                    file,
+                    obj_name,
+                    get_file_size(file),
+                )
             obj_names.append(obj_name)
-        logger.info(
-            "%s Specified files from %s uploaded to bucket %s",
-            dry_run_prefix,
-            path,
-            f"{self.provider}://{self.name}",
-        )
+        if log_uploads:
+            logger.info(
+                "%s Specified files from %s uploaded to bucket %s",
+                dry_run_prefix,
+                path,
+                f"{self.provider}://{self.name}",
+            )
         return obj_names
 
     @staticmethod
@@ -900,7 +1090,7 @@ class Bucket(AISSource):
 
         Args:
             obj_name (str): Name of object
-            props (ObjectProps, optional): Properties of the object, as updated by head(), optionally pre-initialized.
+            props (ObjectProps, optional): Properties of the object, optionally pre-initialized.
 
         Returns:
             The object created.
@@ -943,6 +1133,7 @@ class Bucket(AISSource):
         action: str,
         value: Optional[Dict] = None,
         params: Optional[Dict] = None,
+        name: str = "",
     ) -> requests.Response:
         """
         Use the bucket's client to make a request to the bucket endpoint on the AIS server
@@ -952,6 +1143,7 @@ class Bucket(AISSource):
             action (str): Action string used to create an ActionMsg to pass to the server
             value (dict, optional): Additional value parameter to pass in the ActionMsg
             params (dict, optional): Optional parameters to pass in the request
+            name (str, optional): Name parameter to pass in the ActionMsg
 
         Returns:
             Response from the server
@@ -962,7 +1154,7 @@ class Bucket(AISSource):
                 "Bucket requires a client to use functions. Try defining a client and accessing this bucket with "
                 "client.bucket()"
             )
-        json_val = ActionMsg(action=action, value=value).model_dump()
+        json_val = ActionMsg(action=action, value=value, name=name).model_dump()
         return self._client.request(
             method,
             path=f"{URL_PATH_BUCKETS}/{self.name}",

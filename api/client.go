@@ -1,6 +1,7 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
@@ -25,11 +26,9 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
-const (
-	errNilCksum     = "nil checksum"
-	errNilCksumType = "checksum is empty (checksum type %q) - cannot validate"
-)
+const errNilCksumType = "checksum is empty (checksum type %q) - cannot validate"
 
+// request
 type (
 	BaseParams struct {
 		Client *http.Client
@@ -55,22 +54,28 @@ type (
 		// amsg, lsmsg etc.
 		Body []byte
 
+		ctx context.Context
+
 		// mem-pool (when cos.HdrContentType = cos.ContentMsgPack)
 		buf []byte
 	}
 )
 
+// response
 type (
 	reqResp struct {
 		client *http.Client
 		req    *http.Request
 		resp   *http.Response
+		iter   int // 0-based
 	}
 	wrappedResp struct {
 		*http.Response
-		n int64 // number bytes read from `resp.Body`
+		n int64 // num bytes read from `resp.Body`
 	}
 )
+
+var errNilCksum = errors.New("nil checksum")
 
 // HTTPStatus returns HTTP status or (-1) for non-HTTP error.
 func HTTPStatus(err error) int {
@@ -196,20 +201,30 @@ func (reqParams *ReqParams) doReader() (io.ReadCloser, int64, error) {
 	return resp.Body, resp.ContentLength, nil
 }
 
-// makes HTTP request, retries on connection-refused and reset errors, and returns the response
+// common/generic: used by all do*() methods above
 func (reqParams *ReqParams) do() (resp *http.Response, err error) {
-	var reqBody io.Reader
+	// request body
+	var body io.Reader
 	if reqParams.Body != nil {
-		reqBody = bytes.NewBuffer(reqParams.Body)
+		body = bytes.NewReader(reqParams.Body)
 	}
-	urlPath := reqParams.BaseParams.URL + reqParams.Path
-	req, errR := http.NewRequestWithContext(context.Background(), reqParams.BaseParams.Method, urlPath, reqBody)
+
+	// http request
+	ctx := reqParams.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		urlPath   = reqParams.BaseParams.URL + reqParams.Path
+		req, errR = http.NewRequestWithContext(ctx, reqParams.BaseParams.Method, urlPath, body)
+	)
 	if errR != nil {
-		return nil, fmt.Errorf("failed to create http request: %w", errR)
+		return nil, fmt.Errorf(cmn.FmtErrNewHTTPReq, reqParams.BaseParams.Method, urlPath, errR)
 	}
 	reqParams.setRequestOptParams(req)
 	SetAuxHeaders(req, &reqParams.BaseParams)
 
+	// do w/ retry
 	var (
 		rr   = reqResp{client: reqParams.BaseParams.Client, req: req}
 		args = &cmn.RetryArgs{
@@ -224,18 +239,24 @@ func (reqParams *ReqParams) do() (resp *http.Response, err error) {
 	_, err = args.Do()
 	resp = rr.resp
 
+	// handle response
 	if err == nil {
 		return resp, nil
 	}
 	if resp != nil {
+		if rr.resp.Body != nil {
+			cos.DrainReader(rr.resp.Body)
+			rr.resp.Body.Close()
+		}
 		herr := cmn.NewErrHTTP(req, err, resp.StatusCode)
 		herr.Method, herr.URLPath = reqParams.BaseParams.Method, reqParams.Path
+		herr.SetCause(err)
 		return nil, herr
 	}
-	if uerr, ok := err.(*url.Error); ok {
-		err = uerr.Unwrap()
-		herr := cmn.NewErrHTTP(req, err, 0)
+	if uerr, ok := errors.AsType[*url.Error](err); ok {
+		herr := cmn.NewErrHTTP(req, uerr.Unwrap(), 0)
 		herr.Method, herr.URLPath = reqParams.BaseParams.Method, reqParams.Path
+		herr.SetCause(uerr)
 		return nil, herr
 	}
 	return nil, err
@@ -276,7 +297,8 @@ func (reqParams *ReqParams) readAny(resp *http.Response, out any) (err error) {
 	if code := resp.StatusCode; code != http.StatusOK && code != http.StatusPartialContent {
 		return
 	}
-	// json or msgpack
+
+	// json or msgpack (strict either/or)
 	if resp.Header.Get(cos.HdrContentType) == cos.ContentMsgPack {
 		debug.Assert(cap(reqParams.buf) > cos.KiB) // caller must allocate
 		r := msgp.NewReaderBuf(resp.Body, reqParams.buf)
@@ -284,6 +306,7 @@ func (reqParams *ReqParams) readAny(resp *http.Response, out any) (err error) {
 	} else {
 		err = jsoniter.NewDecoder(resp.Body).Decode(out)
 	}
+
 	if err != nil {
 		err = fmt.Errorf("unexpected: failed to decode response: %w -> %T", err, out)
 	}
@@ -294,7 +317,7 @@ func (reqParams *ReqParams) readStr(resp *http.Response, out *string) error {
 	if err := reqParams.checkResp(resp); err != nil {
 		return err
 	}
-	b, err := cos.ReadAllN(resp.Body, resp.ContentLength)
+	b, err := cmn.ReadAllN(resp.Body, resp.ContentLength)
 	if err != nil {
 		return fmt.Errorf("failed to read response: %w", err)
 	}
@@ -336,7 +359,7 @@ func (reqParams *ReqParams) readValidate(resp *http.Response, w io.Writer) (*wra
 	}
 	if cksum == nil {
 		if cksumType == "" {
-			return nil, errors.New(errNilCksum) // e.g., after fast-appending to a TAR
+			return nil, errNilCksum // e.g., after fast-appending to a TAR
 		}
 		return nil, fmt.Errorf(errNilCksumType, cksumType)
 	}
@@ -350,49 +373,7 @@ func (reqParams *ReqParams) readValidate(resp *http.Response, w io.Writer) (*wra
 }
 
 func (reqParams *ReqParams) checkResp(resp *http.Response) error {
-	if resp.StatusCode < http.StatusBadRequest {
-		return nil
-	}
-	if reqParams.BaseParams.Method == http.MethodHead {
-		// "A response to a HEAD method should not have a body."
-		if msg := resp.Header.Get(apc.HdrError); msg != "" {
-			return &cmn.ErrHTTP{
-				TypeCode: cmn.TypeCodeHTTPErr(msg),
-				Message:  msg,
-				Status:   resp.StatusCode,
-				Method:   reqParams.BaseParams.Method,
-				URLPath:  reqParams.Path,
-			}
-		}
-	}
-
-	b, _ := cos.ReadAllN(resp.Body, resp.ContentLength)
-	if len(b) == 0 {
-		if resp.StatusCode == http.StatusServiceUnavailable {
-			msg := fmt.Sprintf("[%s]: starting up, please try again later...", http.StatusText(http.StatusServiceUnavailable))
-			return &cmn.ErrHTTP{Message: msg, Status: resp.StatusCode}
-		}
-		return &cmn.ErrHTTP{
-			Message: "failed to execute " + reqParams.BaseParams.Method + " request",
-			Status:  resp.StatusCode,
-			Method:  reqParams.BaseParams.Method,
-			URLPath: reqParams.Path,
-		}
-	}
-
-	herr := &cmn.ErrHTTP{}
-	if err := jsoniter.Unmarshal(b, herr); err == nil {
-		return herr
-	}
-	// otherwise, recreate
-	msg := string(b)
-	return &cmn.ErrHTTP{
-		TypeCode: cmn.TypeCodeHTTPErr(msg),
-		Message:  msg,
-		Status:   resp.StatusCode,
-		Method:   reqParams.BaseParams.Method,
-		URLPath:  reqParams.Path,
-	}
+	return cmn.CheckResp(resp, reqParams.BaseParams.Method, reqParams.Path)
 }
 
 // read multipart content, as per:
@@ -427,7 +408,7 @@ func (reqParams *ReqParams) readMultipart(out any, writer io.Writer) (int, error
 		return 0, fmt.Errorf("missing metadata part: %w", err)
 	}
 
-	debug.Assert(part1.FormName() == apc.MossMetaPart, part1.FormName(), " vs ", apc.MossMetaPart)
+	debug.Func(func() { debug.Assert(part1.FormName() == apc.MossMetaPart, part1.FormName(), " vs ", apc.MossMetaPart) })
 
 	err = jsoniter.NewDecoder(part1).Decode(out)
 	if err != nil {
@@ -445,7 +426,7 @@ func (reqParams *ReqParams) readMultipart(out any, writer io.Writer) (int, error
 	// the part's filename is also available via part2.Header.Get("Content-Disposition")
 	// and may look as follows (e.g.):
 	// form-data; name="archive"; filename="get-batch[YhwQiOpRb]"
-	debug.Assert(part2.FormName() == apc.MossDataPart, part2.FormName(), " vs ", apc.MossDataPart)
+	debug.Func(func() { debug.Assert(part2.FormName() == apc.MossDataPart, part2.FormName(), " vs ", apc.MossDataPart) })
 
 	n, err := io.Copy(writer, part2)
 	part2.Close()
@@ -461,7 +442,29 @@ func (reqParams *ReqParams) readMultipart(out any, writer io.Writer) (int, error
 /////////////
 
 func (rr *reqResp) call() (status int, err error) {
+	if rr.resp != nil && rr.resp.Body != nil {
+		cos.DrainReader(rr.resp.Body)
+		rr.resp.Body.Close()
+		rr.resp.Body = nil
+	}
+
+	// ref: stdlib http.NewRequestWithContext
+	// (quote):
+	//	   "If body is of type [*bytes.Buffer], [*bytes.Reader], or
+	//	   [*strings.Reader], the returned request's ContentLength is set to its
+	//	   exact value (instead of -1), GetBody is populated (so 307 and 308
+	//	   redirects can replay the body), and Body is set to [NoBody] if the
+	//	   ContentLength is 0."
+	if rr.req.GetBody != nil && rr.iter > 0 {
+		rc, err := rr.req.GetBody()
+		if err != nil {
+			return 0, err
+		}
+		rr.req.Body = rc
+	}
+
 	rr.resp, err = rr.client.Do(rr.req) //nolint:bodyclose // closed by a caller
+	rr.iter++
 	if rr.resp != nil {
 		status = rr.resp.StatusCode
 	}

@@ -1,6 +1,7 @@
 // Package reb provides global cluster-wide rebalance upon adding/removing storage nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package reb
 
@@ -25,10 +26,9 @@ import (
 )
 
 type (
-	syncCallback func(tsi *meta.Snode, rargs *rebArgs) (ok bool)
+	syncCallback func(tsi *meta.Snode, rargs *rargs) (ok bool)
 
 	Status struct {
-		Targets     meta.Nodes `json:"targets"`             // targets I'm waiting for ACKs from
 		SmapVersion int64      `json:"smap_version,string"` // current Smap version (via smapOwner)
 		RebVersion  int64      `json:"reb_version,string"`  // Smap version of *this* rebalancing op
 		RebID       int64      `json:"reb_id,string"`       // rebalance ID
@@ -44,13 +44,14 @@ type (
 ////////////////////////////////////////////
 
 // main method
-func bcast(rargs *rebArgs, cb syncCallback) (errCnt int) {
+func bcast(rargs *rargs, cb syncCallback) (errCnt int) {
 	var (
 		cnt atomic.Int32
-		wg  = cos.NewLimitedWaitGroup(sys.MaxParallelism(), len(rargs.smap.Tmap))
+		wg  = cos.NewClusterWaitGroup(sys.NumCPU(), len(rargs.smap.Tmap))
 	)
 	for _, tsi := range rargs.smap.Tmap {
-		if tsi.ID() == core.T.SID() {
+		// skip targets in maintenance post-rebalance: done transitioning (and may be shut down)
+		if tsi.ID() == core.T.SID() || tsi.InMaintPostReb() {
 			continue
 		}
 		wg.Add(1)
@@ -66,7 +67,7 @@ func bcast(rargs *rebArgs, cb syncCallback) (errCnt int) {
 }
 
 // pingTarget checks if target is running (type syncCallback)
-func _pingTarget(tsi *meta.Snode, rargs *rebArgs) (ok bool) {
+func _pingTarget(tsi *meta.Snode, rargs *rargs) (ok bool) {
 	const retries = 4
 	var (
 		ver   = rargs.smap.Version
@@ -97,90 +98,84 @@ func _pingTarget(tsi *meta.Snode, rargs *rebArgs) (ok bool) {
 }
 
 // wait for target to get ready to receive objects (type syncCallback)
-func (reb *Reb) rxReady(tsi *meta.Snode, rargs *rebArgs) bool /*ready*/ {
+func (reb *Reb) rxReady(tsi *meta.Snode, rargs *rargs) bool /*ready*/ {
 	var (
 		curwt time.Duration
 		sleep = cmn.Rom.CplaneOperation() * 2
-		maxwt = rargs.config.Rebalance.DestRetryTime.D() + rargs.config.Rebalance.DestRetryTime.D()/2
+		retry = rargs.config.Rebalance.DestRetryTime.D()
+		// allow for the peer's runtime handoff plus metasync skew, pingall, and startup
+		maxwt = max(retry+retry/2, cmn.RebHandoffMax+cmn.RebHandoffMax/2)
 		xreb  = rargs.xreb
 	)
-	for curwt < maxwt {
-		if reb.stages.isInStage(tsi, rebStageTraverse) {
+	for {
+		if rargs.stages.isInStage(tsi, rebStageTraverse) {
 			// do not request the node stage if it has sent stage notification
 			return true
 		}
 		status, ok := reb.checkStage(tsi, rargs, rebStageTraverse)
 		if ok {
-			debug.Assertf(status.Running, "%s: not running: [ tid=%s abrted=%t stage=%d reb-id=%d vs my %s ]",
-				core.T.String(), tsi.ID(), status.Aborted, status.Stage, status.RebID, xreb.ID())
+			debug.Func(func() {
+				debug.Assertf(status.Running || status.Stage >= rebStageFin,
+					"%s: not running: [ tid=%s abrted=%t stage=%d reb-id=%d vs my %s ]",
+					core.T.String(), tsi.ID(), status.Aborted, status.Stage, status.RebID, xreb.ID())
+			})
 
-			debug.Assert(xact.RebID2S(status.RebID) == xreb.ID(), "xid: ", status.RebID, " vs ", xreb.ID())
+			debug.Func(func() {
+				debug.Assert(xact.RebID2S(status.RebID) == xreb.ID(), "xid: ", status.RebID, " vs ", xreb.ID())
+			})
 			return true
 		}
 		if xreb.IsAborted() {
 			return false
 		}
-		if err := xreb.AbortedAfter(sleep); err != nil {
+		if curwt >= maxwt {
+			break
+		}
+		wait := min(sleep, maxwt-curwt)
+		if err := xreb.AbortedAfter(wait); err != nil {
 			return false
 		}
-		curwt += sleep
+		curwt += wait
 	}
-	tname := tsi.StringEx()
-	nlog.Errorln(rargs.logHdr, "timed out waiting for", tname, "to reach", stages[rebStageTraverse], "stage")
+	// cannot ascertain peer readiness - abort this generation cluster-wide
+	err := fmt.Errorf("%s: timed out (%v) waiting for %s to reach %s stage", rargs.logHdr, maxwt, tsi.StringEx(), stages[rebStageTraverse])
+	nlog.Errorln(err)
+	rargs.abortAll(err)
 	return false
 }
 
-// wait for the target to reach `rebStageFin` (i.e., finish traversing and sending)
-// if the target that has reached rebStageWaitAck but not yet in the rebStageFin stage,
-// separately check whether it is waiting for my ACKs
-func (reb *Reb) waitAcksExtended(tsi *meta.Snode, rargs *rebArgs) (ok bool) {
+// wait for `tsi` to finish traversal/sending submission
+// rebStagePostTraverse is a post-traverse (post-Tx) barrier
+func (reb *Reb) waitPostTraverse(tsi *meta.Snode, rargs *rargs) (ok bool) {
 	var (
-		curwt      time.Duration
-		status     *Status
-		sleep      = rargs.config.Timeout.CplaneOperation.D()
-		maxwt      = rargs.config.Rebalance.DestRetryTime.D()
-		sleepRetry = cmn.KeepaliveRetryDuration(rargs.config)
-		xreb       = rargs.xreb
+		curwt time.Duration
+		sleep = rargs.config.Timeout.CplaneOperation.D()
+		maxwt = rargs.config.Rebalance.DestRetryTime.D()
+		xreb  = rargs.xreb
 	)
-	debug.Assertf(reb.rebID() == xreb.RebID(), "%s (rebID=%d) vs %s", rargs.logHdr, reb.rebID(), xreb)
+	debug.Func(func() {
+		debug.Assertf(reb.rebID() == xreb.RebID(), "%s (rebID=%d) vs %s", rargs.logHdr, reb.rebID(), xreb)
+	})
 
 	for curwt < maxwt {
 		if err := xreb.AbortedAfter(sleep); err != nil {
-			nlog.Infof("%s: abort wack (%v)", rargs.logHdr, err)
+			nlog.Infof("%s: abort %s (%v)", rargs.logHdr, stages[rebStagePostTraverse], err)
 			return false
 		}
-		if reb.stages.isInStage(tsi, rebStageFin) {
-			return true // tsi stage=<fin>
+		if rargs.stages.isInStage(tsi, rebStagePostTraverse) {
+			return true
 		}
-		// otherwise, inquire status and check the stage
 		curwt += sleep
-		if status, ok = reb.checkStage(tsi, rargs, rebStageFin); ok || status == nil {
-			return ok
+		if _, ok = reb.checkStage(tsi, rargs, rebStagePostTraverse); ok {
+			return true
 		}
 		if err := xreb.AbortErr(); err != nil {
-			nlog.Infof("%s: abort wack (%v)", rargs.logHdr, err)
+			nlog.Infof("%s: abort %s (%v)", rargs.logHdr, stages[rebStagePostTraverse], err)
 			return false
 		}
-		//
-		// tsi in rebStageWaitAck
-		//
-		var w4me bool // true: this target is waiting for ACKs from me
-		for _, si := range status.Targets {
-			if si.ID() == core.T.SID() {
-				nlog.Infof("%s: keep wack <= %s[%s]", rargs.logHdr, tsi.StringEx(), stages[status.Stage])
-				w4me = true
-				break
-			}
-		}
-		if !w4me {
-			nlog.Infof("%s: %s[%s] ok (not waiting for me)", rargs.logHdr, tsi.StringEx(), stages[status.Stage])
-			return true // Ok
-		}
-		time.Sleep(sleepRetry)
-		curwt += sleepRetry
 	}
 
-	nlog.Errorf("%s: timed out waiting for %s to reach %s", rargs.logHdr, tsi.StringEx(), stages[rebStageFin])
+	nlog.Errorf("%s: timed out waiting for %s to reach %s", rargs.logHdr, tsi.StringEx(), stages[rebStagePostTraverse])
 	return false
 }
 
@@ -188,7 +183,7 @@ func (reb *Reb) waitAcksExtended(tsi *meta.Snode, rargs *rebArgs) (ok bool) {
 // returns:
 // - `Status` or nil
 // - OK iff the desiredStage has been reached
-func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rebArgs, desiredStage uint32) (status *Status, ok bool) {
+func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rargs, desiredStage uint32) (status *Status, ok bool) {
 	var (
 		sleepRetry = cmn.KeepaliveRetryDuration(rargs.config)
 		query      = url.Values{apc.QparamRebStatus: []string{"true"}}
@@ -198,7 +193,9 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rebArgs, desiredStage uint32)
 	if xreb == nil || xreb.IsAborted() {
 		return nil, false
 	}
-	debug.Assertf(reb.rebID() == xreb.RebID(), "%s (rebID=%d) vs %s", rargs.logHdr, reb.rebID(), xreb)
+	debug.Func(func() {
+		debug.Assertf(reb.rebID() == xreb.RebID(), "%s (rebID=%d) vs %s", rargs.logHdr, reb.rebID(), xreb)
+	})
 	body, code, err := core.T.Health(tsi, apc.DefaultTimeout, query)
 	if err != nil {
 		if errAborted := xreb.AbortedAfter(sleepRetry); errAborted != nil {
@@ -210,7 +207,14 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rebArgs, desiredStage uint32)
 	if err != nil {
 		ctx := fmt.Sprintf("health(%s) failure: %v(%d)", tname, err, code)
 		err = cmn.NewErrAborted(xreb.Name(), ctx, err)
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
+		return nil, false
+	}
+
+	// liveness-only 200 (no body): the peer is up but not admitting this sender (self)
+	if len(body) == 0 {
+		err := fmt.Errorf("%s: %s alive but not admitting - aborting", rargs.logHdr, tname)
+		rargs.abortAll(err)
 		return nil, false
 	}
 
@@ -218,23 +222,28 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rebArgs, desiredStage uint32)
 	err = jsoniter.Unmarshal(body, status)
 	if err != nil {
 		err = fmt.Errorf(cmn.FmtErrUnmarshal, rargs.logHdr, "reb status from "+tname, cos.BHead(body), err)
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
 		return nil, false
 	}
 	//
 	// enforce global RebID
 	//
 	otherXid := xact.RebID2S(status.RebID)
-	if status.RebID > reb.rebID() {
+	if status.RebID > rargs.id {
 		err := cmn.NewErrAborted(xreb.Name(), rargs.logHdr, errors.New(tname+" runs newer "+otherXid))
-		reb.abortAll(err, rargs.xreb)
+		rargs.abortAll(err)
 		return status, false
 	}
+
+	if status.RebID == 0 && !status.Running {
+		nlog.Warningf("%s: %s[%s, v%d] starting up - joining", rargs.logHdr, tname, otherXid, status.RebVersion)
+	}
+
 	if xreb.IsAborted() {
 		return status, false
 	}
 	// keep waiting
-	if status.RebID < reb.rebID() {
+	if status.RebID < rargs.id {
 		var what = "runs"
 		if !status.Running {
 			what = "transitioning(?) from"
@@ -243,10 +252,9 @@ func (reb *Reb) checkStage(tsi *meta.Snode, rargs *rebArgs, desiredStage uint32)
 		return status, false
 	}
 	// other target aborted same ID (do not call `reb.abortAll` - no need)
-	if status.RebID == reb.rebID() && status.Aborted {
+	if status.RebID == rargs.id && status.Aborted {
 		err := cmn.NewErrAborted(xreb.Name(), rargs.logHdr, fmt.Errorf("status 'aborted' from %s", tname))
 		xreb.Abort(err)
-		reb.lazydel.stop()
 		return status, false
 	}
 	if status.Stage >= desiredStage {

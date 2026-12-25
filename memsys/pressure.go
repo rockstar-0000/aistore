@@ -1,14 +1,16 @@
 // Package memsys provides memory management and slab/SGL allocation with io.Reader and io.Writer interfaces
 // on top of scatter-gather lists of reusable buffers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package memsys
 
 import (
-	"strconv"
-	"strings"
+	"time"
 
+	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/sys"
 )
@@ -125,13 +127,24 @@ func (r *MMSA) Pressure(mems ...*sys.MemStat) int {
 	ncrit := r.swap.crit.Load()
 	switch {
 	case ncrit > 2:
-		nlog.ErrorDepth(1, FmtErrExtreme, "[ ncrit", ncrit, "]")
+		if _sparseLog() {
+			nlog.ErrorDepth(1, FmtErrExtreme, "swap-crit:", ncrit, "cnt:", logPressCnt.Load())
+		}
 		return OOM
-	case ncrit > 1 || mem.ActualFree <= r.MinFree:
-		nlog.ErrorDepth(1, FmtErrExtreme, "[ ncrit", ncrit, "actual", mem.ActualFree, "min", r.MinFree, "]")
+	case ncrit > 1:
+		if _sparseLog() {
+			nlog.ErrorDepth(1, FmtErrExtreme, "swap-crit:", ncrit, "actual:", mem.ActualFree, "min:", r.MinFree, "cnt:", logPressCnt.Load())
+		}
+		return PressureExtreme
+	case mem.ActualFree <= r.MinFree:
+		if _sparseLog() {
+			nlog.ErrorDepth(1, FmtErrExtreme, "actual:", mem.ActualFree, "min:", r.MinFree, "cnt:", logPressCnt.Load())
+		}
 		return PressureExtreme
 	case ncrit > 0:
-		nlog.WarningDepth(1, fmtErrHigh, "[ ncrit", ncrit, "]")
+		if _sparseLog() {
+			nlog.WarningDepth(1, fmtErrHigh, "swap-crit:", ncrit)
+		}
 		return PressureHigh
 	case free <= r.MinFree:
 		return PressureHigh
@@ -147,14 +160,35 @@ func (r *MMSA) Pressure(mems ...*sys.MemStat) int {
 	return p
 }
 
-func (r *MMSA) _p2s(sb *strings.Builder, mem *sys.MemStat) {
+// rate-limit pressure logging
+func _sparseLog() bool {
+	const minInterval = int64(10 * time.Second)
+	var (
+		now  = mono.NanoTime()
+		last = logPressLast.Load()
+	)
+	if now-last < minInterval {
+		return false
+	}
+
+	var (
+		cnt = logPressCnt.Inc()
+	)
+	if !cos.Sparse(cnt) {
+		return false
+	}
+	logPressLast.Store(now)
+	return true
+}
+
+func (r *MMSA) pressure2s(sb *cos.SB, mem *sys.MemStat) {
 	sb.WriteString("pressure '")
 	p := r.Pressure(mem)
 	sb.WriteString(memPressureText[p])
 	sb.WriteString("'")
 	if crit := r.swap.crit.Load(); crit > 0 {
 		sb.WriteString(", swapping(")
-		sb.WriteString(strconv.Itoa(int(crit)))
-		sb.WriteByte(')')
+		sb.WriteInt(int(crit))
+		sb.WriteUint8(')')
 	}
 }

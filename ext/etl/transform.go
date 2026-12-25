@@ -1,6 +1,9 @@
+//go:build etl
+
 // Package etl provides utilities to initialize and use transformation pods.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package etl
 
@@ -44,8 +47,8 @@ const (
 //
 // ETL:
 //     Refers to Extract-Transform-Load, which allows a user to do transformation
-//     of the objects. Transformation is defined by an ETL spec, which is a K8s
-//     yaml spec file. The operations of an ETL are executed on the ETL container.
+//     of the objects. Transformation is defined by an ETL runtime spec. The
+//     operations of an ETL are executed on the ETL container.
 //
 // ETL container:
 //     The user's K8s pod which runs the container doing the transformation of
@@ -80,7 +83,7 @@ const (
 // * Recreating an ETL container with the same name will delete all running
 //   containers with the same name.
 
-// (common for both `InitSpec` and `ETLSpec` flows)
+// Init initializes the ETL runtime on this target.
 func Init(msg InitMsg, xid, secret string) (core.Xact, PodInfo, error) {
 	config := cmn.GCO.Get()
 	podInfo, xctn, err := start(msg, xid, secret, config)
@@ -349,7 +352,7 @@ func PodMetrics(etlName string) (*CPUMemUsed, error) {
 	if err == nil {
 		return &CPUMemUsed{TargetID: core.T.SID(), CPU: cpuUsed, Mem: memUsed}, nil
 	}
-	if cos.IsErrNotFound(err) {
+	if cos.IsNotExist(err) {
 		return nil, err
 	}
 	if metricsErr := client.CheckMetricsAvailability(); metricsErr != nil {

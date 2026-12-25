@@ -1,10 +1,12 @@
 // Package space_test is a unit test for the package.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package space_test
 
 import (
+	"context"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -64,9 +66,9 @@ var _ = Describe("AIStore content cleanup tests", func() {
 		}
 
 		// init fs package
-		fs.TestNew(mock.NewIOS())
+		fs.NewTestMFS(mock.NewIOS())
 		for _, mpath := range mpaths {
-			_, err := fs.Add(mpath, "daeID")
+			_, err := fs.AddTestMpath(mpath, "daeID")
 			Expect(err).NotTo(HaveOccurred())
 		}
 
@@ -74,6 +76,16 @@ var _ = Describe("AIStore content cleanup tests", func() {
 		bck = cmn.Bck{Name: bucketName, Provider: apc.AIS, Ns: cmn.NsGlobal}
 
 		// mock BMD, mock target
+		sysNBI := meta.SysBckNBI()
+		sysNBI.Props = &cmn.Bprops{
+			Cksum:  cmn.CksumConf{Type: cos.ChecksumNone},
+			Access: apc.AccessAll,
+		}
+		sysShardIdx := meta.SysBckShardIdx()
+		sysShardIdx.Props = &cmn.Bprops{
+			Cksum:  cmn.CksumConf{Type: cos.ChecksumNone},
+			Access: apc.AccessAll,
+		}
 		bmd := mock.NewBaseBownerMock(
 			meta.NewBck(
 				bucketName, apc.AIS, cmn.NsGlobal,
@@ -84,8 +96,12 @@ var _ = Describe("AIStore content cleanup tests", func() {
 					BID:    0xa7b8c1d2,
 				},
 			),
+			sysNBI,
+			sysShardIdx,
 		)
 		core.T = mock.NewTarget(bmd)
+		tm := core.T.(*mock.TargetMock)
+		tm.SO = &tstSowner{smap: &meta.Smap{Tmap: meta.NodeMap{tm.SID(): tm.Snode()}}}
 
 		// cluster config
 		config := cmn.GCO.BeginUpdate()
@@ -97,7 +113,7 @@ var _ = Describe("AIStore content cleanup tests", func() {
 
 		// x-cleanup
 		xcln := &space.XactCln{}
-		xcln.InitBase(cos.GenUUID(), apc.ActStoreCleanup, nil)
+		xcln.InitBase(context.Background(), cos.GenUUID(), apc.ActStoreCleanup, nil)
 		ini = &space.IniCln{
 			Xaction: xcln,
 			StatsT:  mock.NewStatsTracker(),
@@ -139,6 +155,50 @@ var _ = Describe("AIStore content cleanup tests", func() {
 			// Verify misplaced object was removed
 			Expect(wrongFQN).NotTo(BeAnExistingFile())
 		})
+
+		DescribeTable("migrated objects that the cluster-HRW peer has",
+			func(flags uint32, batch int64, overwrite, kept bool) {
+				smap := &meta.Smap{Version: 1, Tmap: meta.NodeMap{
+					"peer": &meta.Snode{DaeID: "peer", DaeType: apc.Target, IDDigest: 0xfeedface},
+				}}
+				tm := core.T.(*mock.TargetMock)
+				tm.SO = &tstSowner{smap: smap}
+
+				// two objects on their local HRW mountpaths (one head-batch request)
+				oldTime := now.Add(-3 * time.Hour)
+				fqns := make([]string, 0, 2)
+				for _, objName := range []string{"migrated-1.txt", "migrated-2.txt"} {
+					lom := &core.LOM{ObjName: objName}
+					Expect(lom.InitCmnBck(&bck)).NotTo(HaveOccurred())
+					createTestLOM(lom.FQN, 1024, oldTime)
+					Expect(os.Chtimes(lom.FQN, oldTime, oldTime)).NotTo(HaveOccurred())
+					fqns = append(fqns, lom.FQN)
+				}
+
+				if overwrite {
+					core.T = &tstOverwrite{TargetMock: tm, fqns: fqns}
+				}
+				if batch > 0 {
+					config := cmn.GCO.BeginUpdate()
+					config.Space.BatchSize = batch
+					cmn.GCO.CommitUpdate(config)
+				}
+				ini.Args.Flags |= flags
+				space.RunCleanup(ini)
+
+				for _, fqn := range fqns {
+					if kept {
+						Expect(fqn).To(BeAnExistingFile())
+					} else {
+						Expect(fqn).NotTo(BeAnExistingFile())
+					}
+				}
+			},
+			Entry("removed", uint32(0), int64(0), false, false),
+			Entry("removed in a full batch (peerReply)", uint32(0), int64(2), false, false),
+			Entry("kept with --keep-misplaced", uint32(xact.FlagKeepMisplaced), int64(0), false, true),
+			Entry("kept if overwritten after the peer check", uint32(0), int64(0), true, true),
+		)
 
 		It("should respect --keep-misplaced flag", func() {
 			// Create misplaced object (old enough for removal)
@@ -321,7 +381,6 @@ var _ = Describe("AIStore content cleanup tests", func() {
 		})
 
 		It("should remove old objects with corrupted metadata", func() {
-			const xattrLOM = "user.ais.lom"
 			avail := fs.GetAvail()
 			mi := avail[mpaths[0]]
 
@@ -330,7 +389,7 @@ var _ = Describe("AIStore content cleanup tests", func() {
 			createTestLOM(fqn, 2000, old)
 
 			// Corrupt object metadata
-			err := fs.SetXattr(fqn, xattrLOM, []byte{0x00, 0xFF, 0x13, 0x37})
+			err := fs.SetXattr(fqn, fs.XattrLOM, []byte{0x00, 0xFF, 0x13, 0x37})
 			Expect(err).NotTo(HaveOccurred())
 
 			err = os.Chtimes(fqn, old, old)
@@ -441,6 +500,169 @@ var _ = Describe("AIStore content cleanup tests", func() {
 		})
 	})
 
+	Describe("System bucket cleanup", func() {
+		It("keeps shard-index content when the source object still references it", func() {
+			old := now.Add(-3 * time.Hour)
+			src := core.AllocLOM("archives/live.tar")
+			defer core.FreeLOM(src)
+
+			Expect(src.InitCmnBck(&bck)).NotTo(HaveOccurred())
+			createTestLOM(src.FQN, 1024, old)
+			Expect(src.Load(false, false)).NotTo(HaveOccurred())
+
+			src.Lock(true)
+			src.SetShardIdx(true)
+			Expect(persist(src)).NotTo(HaveOccurred())
+			src.Unlock(true)
+
+			Expect(os.Chtimes(src.FQN, old, old)).NotTo(HaveOccurred())
+
+			sysBck := cmn.Bck(*meta.SysBckShardIdx())
+			idxName := string(bck.MakeUname(src.ObjName + core.IdxSuffix))
+			idxFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, idxName)
+			createTestFile(idxFQN, 128)
+			Expect(os.Chtimes(idxFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(idxFQN).To(BeAnExistingFile())
+		})
+
+		It("keeps shard-index content while the source object is busy", func() {
+			old := now.Add(-3 * time.Hour)
+			src := core.AllocLOM("archives/busy.tar")
+			defer core.FreeLOM(src)
+
+			Expect(src.InitCmnBck(&bck)).NotTo(HaveOccurred())
+			createTestLOM(src.FQN, 1024, old)
+			Expect(src.Load(false, false)).NotTo(HaveOccurred())
+
+			src.Lock(true)
+			src.SetShardIdx(true)
+			Expect(persist(src)).NotTo(HaveOccurred())
+			src.Unlock(true)
+
+			Expect(os.Chtimes(src.FQN, old, old)).NotTo(HaveOccurred())
+
+			sysBck := cmn.Bck(*meta.SysBckShardIdx())
+			idxName := string(bck.MakeUname(src.ObjName + core.IdxSuffix))
+			idxFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, idxName)
+			createTestFile(idxFQN, 128)
+			Expect(os.Chtimes(idxFQN, old, old)).NotTo(HaveOccurred())
+
+			src.Lock(true)
+			defer src.Unlock(true)
+
+			space.RunCleanup(ini)
+
+			Expect(idxFQN).To(BeAnExistingFile())
+		})
+
+		It("keeps shard-index content when source metadata cannot be loaded", func() {
+			old := now.Add(-3 * time.Hour)
+			src := core.AllocLOM("archives/bad-meta.tar")
+			defer core.FreeLOM(src)
+
+			Expect(src.InitCmnBck(&bck)).NotTo(HaveOccurred())
+			createTestFile(src.FQN, 1024)
+			Expect(os.Chtimes(src.FQN, old, old)).NotTo(HaveOccurred())
+
+			sysBck := cmn.Bck(*meta.SysBckShardIdx())
+			idxName := string(bck.MakeUname(src.ObjName + core.IdxSuffix))
+			idxFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, idxName)
+			createTestFile(idxFQN, 128)
+			Expect(os.Chtimes(idxFQN, old, old)).NotTo(HaveOccurred())
+
+			ini.Args.Buckets = []cmn.Bck{sysBck}
+			space.RunCleanup(ini)
+
+			Expect(idxFQN).To(BeAnExistingFile())
+		})
+
+		It("removes shard-index content when the source object is missing", func() {
+			old := now.Add(-3 * time.Hour)
+			sysBck := cmn.Bck(*meta.SysBckShardIdx())
+			idxName := string(bck.MakeUname("archives/missing.tar" + core.IdxSuffix))
+			idxFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, idxName)
+			createTestFile(idxFQN, 128)
+			Expect(os.Chtimes(idxFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(idxFQN).NotTo(BeAnExistingFile())
+		})
+
+		It("removes shard-index content when it cannot be associated with a source", func() {
+			old := now.Add(-3 * time.Hour)
+			sysBck := cmn.Bck(*meta.SysBckShardIdx())
+			idxFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, "not-a-uname.idx")
+			createTestFile(idxFQN, 128)
+			Expect(os.Chtimes(idxFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(idxFQN).NotTo(BeAnExistingFile())
+		})
+
+		It("removes shard-index content when the source object does not reference it", func() {
+			old := now.Add(-3 * time.Hour)
+			src := core.AllocLOM("archives/not-indexed.tar")
+			defer core.FreeLOM(src)
+
+			Expect(src.InitCmnBck(&bck)).NotTo(HaveOccurred())
+			createTestLOM(src.FQN, 1024, old)
+			Expect(os.Chtimes(src.FQN, old, old)).NotTo(HaveOccurred())
+
+			sysBck := cmn.Bck(*meta.SysBckShardIdx())
+			idxName := string(bck.MakeUname(src.ObjName + core.IdxSuffix))
+			idxFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, idxName)
+			createTestFile(idxFQN, 128)
+			Expect(os.Chtimes(idxFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(idxFQN).NotTo(BeAnExistingFile())
+		})
+
+		It("keeps NBI content while the source bucket exists", func() {
+			old := now.Add(-3 * time.Hour)
+			sysBck := cmn.Bck(*meta.SysBckNBI())
+			nbiName := string(bck.MakeUname("inventory-live"))
+			nbiFQN := fs.GetAvail()[mpaths[0]].MakePathFQN(&sysBck, fs.ObjCT, nbiName)
+			createTestFile(nbiFQN, 128)
+			Expect(os.Chtimes(nbiFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(nbiFQN).To(BeAnExistingFile())
+		})
+
+		It("removes NBI content when the source bucket is missing", func() {
+			old := now.Add(-3 * time.Hour)
+			goneBck := cmn.Bck{Name: "gone-bucket", Provider: apc.AIS, Ns: cmn.NsGlobal}
+			sysBck := cmn.Bck(*meta.SysBckNBI())
+			mi := fs.GetAvail()[mpaths[0]]
+			nbiName := string(goneBck.MakeUname("inventory-stale"))
+			uploadID := "cleanupUpload1"
+			fqns := []string{
+				mi.MakePathFQN(&sysBck, fs.ObjCT, nbiName),
+				fs.CSM.Gen(nbiName, fs.ChunkCT, &sysBck, mi, uploadID, "1"),
+				fs.CSM.Gen(nbiName, fs.ChunkMetaCT, &sysBck, mi),
+				fs.CSM.Gen(nbiName, fs.ChunkMetaCT, &sysBck, mi, uploadID),
+			}
+			for _, fqn := range fqns {
+				createTestFile(fqn, 128)
+				Expect(os.Chtimes(fqn, old, old)).NotTo(HaveOccurred())
+			}
+
+			space.RunCleanup(ini)
+
+			for _, fqn := range fqns {
+				Expect(fqn).NotTo(BeAnExistingFile())
+			}
+		})
+	})
+
 	It("removes old orphan chunk with no partial or completed manifest", func() {
 		objName := "cleanup/orphan-no-manifest.bin"
 		lom := &core.LOM{ObjName: objName}
@@ -468,35 +690,15 @@ var _ = Describe("AIStore content cleanup tests", func() {
 	})
 
 	It("removes stray chunk with mismatched uploadID while keeping completed manifest (HRW-correct)", func() {
-		objName := "cleanup/completed-vs-stray.bin"
-		lom := core.AllocLOM(objName)
-		Expect(lom.InitCmnBck(&bck)).NotTo(HaveOccurred())
+		lom, u2 := makeChunkedLOM(&bck, "cleanup/completed-vs-stray.bin")
 		defer core.FreeLOM(lom)
-
-		u2, err := core.NewUfest("", lom, false /*mustExist*/)
-		Expect(err).NotTo(HaveOccurred())
-
-		const (
-			chunkSize = 64 * cos.KiB
-			numChunks = 3
-		)
-		for part := 1; part <= numChunks; part++ {
-			ch, err := u2.NewChunk(part, lom)
-			Expect(err).NotTo(HaveOccurred())
-			createTestChunk(ch.Path(), chunkSize, nil)
-			Expect(u2.Add(ch, chunkSize, int64(part))).NotTo(HaveOccurred())
-		}
-		err = lom.CompleteUfest(u2, false)
-		Expect(err).NotTo(HaveOccurred())
 
 		uu, err := core.NewUfest("", lom, true /* must-exist */)
 		Expect(err).NotTo(HaveOccurred())
-
 		lom.Lock(false)
 		err = uu.LoadCompleted(lom)
 		lom.Unlock(false)
 		Expect(err).NotTo(HaveOccurred())
-
 		Expect(uu.ID()).To(Equal(u2.ID())) // the completed ID should equal the one we just wrote
 
 		// create a stray chunk under a different uploadid (u1) ---
@@ -505,13 +707,14 @@ var _ = Describe("AIStore content cleanup tests", func() {
 
 		Expect(u1.ID()).NotTo(Equal(u2.ID()))
 
+		const strayChunkSize = 64 * cos.KiB
 		stray, err := u1.NewChunk(1, lom)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cos.CreateDir(filepath.Dir(stray.Path()))).NotTo(HaveOccurred())
-		createTestChunk(stray.Path(), chunkSize, nil)
+		createTestChunk(stray.Path(), strayChunkSize, nil)
 
 		// make the stray chunk legitimate/discoverable
-		Expect(u1.Add(stray, chunkSize, 1)).NotTo(HaveOccurred())
+		Expect(u1.Add(stray, strayChunkSize, 1)).NotTo(HaveOccurred())
 		// persist a partial for u1; current cleanup removes it too
 		err = u1.StorePartial(lom, true)
 		Expect(err).NotTo(HaveOccurred())
@@ -534,7 +737,6 @@ var _ = Describe("AIStore content cleanup tests", func() {
 		// assert: stray chunk is removed
 		Expect(stray.Path()).NotTo(BeAnExistingFile())
 
-		// assert: partial manifest is removed
 		Expect(partialFQN).NotTo(BeAnExistingFile())
 
 		// completed must exist
@@ -547,6 +749,98 @@ var _ = Describe("AIStore content cleanup tests", func() {
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(uu2.ID()).To(Equal(u2.ID()))
+	})
+
+	Describe("chunk manifest cleanup", func() {
+		old := time.Now().Add(-3 * time.Hour)
+
+		DescribeTable("keeps completed manifest of a chunked LOM",
+			func(objName string) {
+				lom, u := makeChunkedLOM(&bck, objName)
+				defer core.FreeLOM(lom)
+
+				completedFQN := lom.GenFQN(fs.ChunkMetaCT)
+				Expect(os.Chtimes(completedFQN, old, old)).NotTo(HaveOccurred())
+				Expect(os.Chtimes(lom.FQN, old, old)).NotTo(HaveOccurred())
+
+				space.RunCleanup(ini)
+
+				Expect(completedFQN).To(BeAnExistingFile())
+				reload, err := core.NewUfest("", lom, true /*mustExist*/)
+				Expect(err).NotTo(HaveOccurred())
+				lom.Lock(false)
+				Expect(reload.LoadCompleted(lom)).NotTo(HaveOccurred())
+				lom.Unlock(false)
+				Expect(reload.ID()).To(Equal(u.ID()))
+			},
+			Entry(".tar extension", "regress/audio_21.tar"),
+			Entry(".json extension", "configs/cluster.json"),
+			Entry("suffix shape collides with uploadID", "regress/foo.r4kzG8GMfA"),
+		)
+
+		It("keeps completed manifest when source metadata cannot be loaded", func() {
+			lom, _ := makeChunkedLOM(&bck, "regress/source-meta-unreadable.tar")
+			defer core.FreeLOM(lom)
+
+			completedFQN := lom.GenFQN(fs.ChunkMetaCT)
+			Expect(fs.SetXattr(lom.FQN, fs.XattrLOM, []byte{0x00, 0xff, 0x13, 0x37})).NotTo(HaveOccurred())
+			Expect(os.Chtimes(completedFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(completedFQN).To(BeAnExistingFile())
+			Expect(lom.FQN).To(BeAnExistingFile())
+		})
+
+		It("removes stale partial manifest of an absent LOM", func() {
+			lom := core.AllocLOM("regress/parent-obj")
+			defer core.FreeLOM(lom)
+			Expect(lom.InitCmnBck(&bck)).NotTo(HaveOccurred())
+
+			u, err := core.NewUfest("", lom, false /*mustExist*/)
+			Expect(err).NotTo(HaveOccurred())
+			ch, err := u.NewChunk(1, lom)
+			Expect(err).NotTo(HaveOccurred())
+			createTestChunk(ch.Path(), 64*cos.KiB, nil)
+			Expect(u.Add(ch, 64*cos.KiB, 1)).NotTo(HaveOccurred())
+			Expect(u.StorePartial(lom, false)).NotTo(HaveOccurred())
+
+			partialFQN := lom.GenFQN(fs.ChunkMetaCT, u.ID())
+			Expect(partialFQN).To(BeAnExistingFile())
+			Expect(os.Chtimes(partialFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(partialFQN).NotTo(BeAnExistingFile())
+		})
+
+		It("removes orphan completed manifest when LOM is absent", func() {
+			mi := fs.GetAvail()[mpaths[0]]
+			orphanFQN := filepath.Join(mi.MakePathCT(&bck, fs.ChunkMetaCT), "ghost", "audio_21.tar")
+			createTestFile(orphanFQN, 256)
+			Expect(os.Chtimes(orphanFQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(orphanFQN).NotTo(BeAnExistingFile())
+		})
+
+		It("removes orphan manifest of a monolithic LOM without touching the LOM", func() {
+			lom := core.AllocLOM("regress/monolithic.tar")
+			defer core.FreeLOM(lom)
+			Expect(lom.InitCmnBck(&bck)).NotTo(HaveOccurred())
+			createTestLOM(lom.FQN, 1024)
+
+			orphanFQN := lom.GenFQN(fs.ChunkMetaCT)
+			createTestFile(orphanFQN, 256)
+			Expect(os.Chtimes(orphanFQN, old, old)).NotTo(HaveOccurred())
+			Expect(os.Chtimes(lom.FQN, old, old)).NotTo(HaveOccurred())
+
+			space.RunCleanup(ini)
+
+			Expect(orphanFQN).NotTo(BeAnExistingFile())
+			Expect(lom.FQN).To(BeAnExistingFile())
+		})
 	})
 
 	It("should remove files with malformed FQNs", func() {
@@ -786,6 +1080,8 @@ func createTestLOM(fqn string, size int, atime ...time.Time) {
 		lom.SetAtimeUnix(atime[0].UnixNano())
 	}
 
+	lom.Lock(true)
+	defer lom.Unlock(true)
 	Expect(persist(lom)).NotTo(HaveOccurred())
 }
 
@@ -812,6 +1108,32 @@ func persist(lom *core.LOM) error {
 	return lom.Persist()
 }
 
+// RunCleanup and the head-batcher call only Get
+type tstSowner struct {
+	meta.Sowner
+	smap *meta.Smap
+}
+
+func (o *tstSowner) Get() *meta.Smap { return o.smap }
+
+type tstOverwrite struct {
+	*mock.TargetMock
+	fqns []string
+}
+
+func (t *tstOverwrite) HeadBatchT2T(req *cmn.HdbReq, tsi *meta.Snode) (*apc.HdbResp, error) {
+	defer GinkgoRecover()
+	for _, fqn := range t.fqns {
+		createTestFile(fqn, 1024)
+		lom := newBasicLom(fqn, 1024)
+		lom.SetVersion("2")
+		lom.Lock(true)
+		Expect(persist(lom)).NotTo(HaveOccurred())
+		lom.Unlock(true)
+	}
+	return t.TargetMock.HeadBatchT2T(req, tsi)
+}
+
 func findOtherMpath(mi *fs.Mountpath) *fs.Mountpath {
 	avail := fs.GetAvail()
 	Expect(len(avail)).To(BeNumerically(">=", 2))
@@ -823,6 +1145,26 @@ func findOtherMpath(mi *fs.Mountpath) *fs.Mountpath {
 	}
 	Fail("No other mountpath found")
 	return nil
+}
+
+func makeChunkedLOM(bck *cmn.Bck, objName string) (*core.LOM, *core.Ufest) {
+	const (
+		chunkSize = 64 * cos.KiB
+		numChunks = 3
+	)
+	lom := core.AllocLOM(objName)
+	Expect(lom.InitCmnBck(bck)).NotTo(HaveOccurred())
+
+	u, err := core.NewUfest("", lom, false /*mustExist*/)
+	Expect(err).NotTo(HaveOccurred())
+	for part := 1; part <= numChunks; part++ {
+		ch, err := u.NewChunk(part, lom)
+		Expect(err).NotTo(HaveOccurred())
+		createTestChunk(ch.Path(), chunkSize, nil)
+		Expect(u.Add(ch, chunkSize, int64(part))).NotTo(HaveOccurred())
+	}
+	Expect(lom.CompleteUfest(u, false)).NotTo(HaveOccurred())
+	return lom, u
 }
 
 func createTestChunk(fqn string, size int, xxhash io.Writer) {

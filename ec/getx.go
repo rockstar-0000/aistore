@@ -1,6 +1,7 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
-* Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
 
@@ -65,19 +66,18 @@ func (*getFactory) New(_ xreg.Args, bck *meta.Bck) xreg.Renewable {
 	return p
 }
 
+// construct apc.ActECGet xaction (EC manager runs it via _renewXact => xact.GoRunW)
 func (p *getFactory) Start() error {
 	xec := ECM.NewGetXact(p.Bck.Bucket())
 	xec.DemandBase.Init(cos.GenUUID(), p.Kind(), p.Bck, 0 /*use default*/)
 	p.xctn = xec
-
-	xact.GoRunW(xec)
 	return nil
 }
 func (*getFactory) Kind() string     { return apc.ActECGet }
 func (p *getFactory) Get() core.Xact { return p.xctn }
 
 func (p *getFactory) WhenPrevIsRunning(xprev xreg.Renewable) (xreg.WPR, error) {
-	debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) // xreg.usePrev() must've returned true
+	debug.Func(func() { debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) }) // xreg.usePrev() must've returned true
 	return xreg.WprUse, nil
 }
 
@@ -126,6 +126,16 @@ func (r *XactGet) dispatchResp(iReq intraReq, hdr *transport.ObjHdr, bck *meta.B
 			r.AddErr(err, 0)
 			return
 		}
+		if iReq.meta != nil {
+			if writer.sliceID != 0 && (writer.sliceID != iReq.meta.SliceID || writer.generation != iReq.meta.Generation) {
+				writer.rxErr = fmt.Errorf("%s: expected slice %d generation %d, received slice %d generation %d",
+					hdr.Cname(), writer.sliceID, displayGen(writer.generation), iReq.meta.SliceID, displayGen(iReq.meta.Generation))
+				r.AddErr(writer.rxErr, 0)
+				writer.twg.Done()
+				return // caller drains the response; do not read it into the requested slice
+			}
+			writer.generation = iReq.meta.Generation
+		}
 		if err := _writerReceive(writer, iReq.exists, objAttrs, reader); err != nil {
 			errN := fmt.Errorf("%s: failed to read %s replica: %w", core.T, bck.Cname(objName), err)
 			r.AddErr(errN, 0)
@@ -142,7 +152,7 @@ func (r *XactGet) dispatchResp(iReq intraReq, hdr *transport.ObjHdr, bck *meta.B
 func (r *XactGet) newGetJogger(mpath string) *getJogger {
 	var (
 		client *http.Client
-		cargs  = cmn.TransportArgs{Timeout: r.config.Client.Timeout.D()}
+		cargs  = cmn.TransportArgs{ClientTimeout: r.config.Client.Timeout.D()}
 	)
 	if r.config.Net.HTTP.UseHTTPS {
 		client = cmn.NewIntraClientTLS(cargs, r.config)
@@ -153,7 +163,7 @@ func (r *XactGet) newGetJogger(mpath string) *getJogger {
 		parent: r,
 		mpath:  mpath,
 		client: client,
-		workCh: make(chan *request, max(getxBurstSize, r.config.EC.Burst)),
+		workCh: make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
 	}
 	j.stopCh.Init()
 	return j

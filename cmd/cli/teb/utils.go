@@ -1,11 +1,14 @@
 // Package teb contains templates and (templated) tables to format CLI output.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package teb
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -18,7 +21,6 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
-	"github.com/NVIDIA/aistore/ext/dsort"
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/stats"
 )
@@ -43,8 +45,8 @@ type (
 		ExtendedURLs bool
 	}
 	StatsAndStatusHelper struct {
-		Pmap StstMap
-		Tmap StstMap
+		Pmap NodeStatusMap
+		Tmap NodeStatusMap
 	}
 	StatusHelper struct {
 		Smap      *meta.Smap
@@ -63,7 +65,35 @@ type (
 		Props  *cmn.Bprops
 		Info   *cmn.BsummResult
 	}
+	// bucket summary: one row per (bucket, target)
+	BsummPerTargetHelper struct {
+		Bck         cmn.Bck
+		Tname       string
+		Res         *apc.BsummResult
+		ObjectShare string
+		SizeShare   string
+	}
 )
+
+// flatten per-target results sorted by bucket, then target ID
+func NewBsummPerTarget(summaries cmn.AllBsummResults) []BsummPerTargetHelper {
+	rows := make([]BsummPerTargetHelper, 0, 8)
+	for _, summ := range summaries {
+		for _, tid := range slices.Sorted(maps.Keys(summ.Targets)) {
+			res := summ.Targets[tid]
+			objectShare, sizeShare := "-", "-"
+			if summ.ObjCount.Present > 0 {
+				objectShare = strconv.FormatFloat(float64(res.ObjCount.Present)*100/float64(summ.ObjCount.Present), 'f', 1, 64)
+			}
+			if summ.TotalSize.PresentObjs > 0 {
+				sizeShare = strconv.FormatFloat(float64(res.TotalSize.PresentObjs)*100/float64(summ.TotalSize.PresentObjs), 'f', 1, 64)
+			}
+			rows = append(rows, BsummPerTargetHelper{Bck: summ.Bck, Tname: meta.Tname(tid), Res: res,
+				ObjectShare: objectShare, SizeShare: sizeShare})
+		}
+	}
+	return rows
+}
 
 var (
 	// for extensions and override, see also:
@@ -78,9 +108,9 @@ var (
 		"FormatMAM":            func(u int64) string { return fmt.Sprintf("%-10s", FmtSize(u, cos.UnitsIEC, 2)) },
 		"FormatMilli":          func(dur cos.Duration) string { return fmtMilli(dur, cos.UnitsIEC) },
 		"FormatDuration":       FormatDuration,
+		"FormatUnixNano":       fmtUnixNano,
 		"FormatStart":          FmtTime,
 		"FormatEnd":            FmtTime,
-		"FormatDsortStatus":    dsortJobInfoStatus,
 		"FormatLsObjStatus":    fmtLsObjStatus,
 		"FormatLsObjIsCached":  fmtLsObjIsCached,
 		"FormatObjCustom":      fmtObjCustom,
@@ -150,9 +180,9 @@ func calcCap(ds *stats.NodeStatus) (total uint64) {
 	return total
 }
 
-////////////////////////
+//////////////////////////
 // StatsAndStatusHelper //
-////////////////////////
+//////////////////////////
 
 // for all stats.NodeStatus structs: select specific field and append to the returned slice
 // (using the corresponding jtags here for no particular reason)
@@ -160,14 +190,25 @@ func (h *StatsAndStatusHelper) onlineStatus() []string { return h.toSlice("statu
 func (h *StatsAndStatusHelper) deployments() []string  { return h.toSlice("deployment") }
 func (h *StatsAndStatusHelper) versions() []string     { return h.toSlice("ais_version") }
 func (h *StatsAndStatusHelper) buildTimes() []string   { return h.toSlice("build_time") }
-func (h *StatsAndStatusHelper) rebalance() []string    { return h.toSlice("rebalance_snap") }
 func (h *StatsAndStatusHelper) pods() []string         { return h.toSlice("k8s_pod_name") }
+
+func (h *StatsAndStatusHelper) rebalance() []string {
+	set := cos.NewStrSet()
+	for _, m := range []NodeStatusMap{h.Pmap, h.Tmap} {
+		for _, s := range m {
+			if v := fmtRebStatus(s.RebSnap); v != unknownVal {
+				set.Add(v)
+			}
+		}
+	}
+	return set.ToSlice()
+}
 
 // internal helper for the methods above
 func (h *StatsAndStatusHelper) toSlice(jtag string) []string {
 	if jtag == "status" {
 		counts := make(map[string]int, 2)
-		for _, m := range []StstMap{h.Pmap, h.Tmap} {
+		for _, m := range []NodeStatusMap{h.Pmap, h.Tmap} {
 			for _, s := range m {
 				status := s.Status
 				if status == "" {
@@ -188,7 +229,7 @@ func (h *StatsAndStatusHelper) toSlice(jtag string) []string {
 
 	// all other tags
 	set := cos.NewStrSet()
-	for _, m := range []StstMap{h.Pmap, h.Tmap} {
+	for _, m := range []NodeStatusMap{h.Pmap, h.Tmap} {
 		for _, s := range m {
 			switch jtag {
 			case "deployment":
@@ -221,7 +262,7 @@ func (h *StatsAndStatusHelper) toSlice(jtag string) []string {
 	return res
 }
 
-func (m StstMap) allStateFlagsOK() bool {
+func (m NodeStatusMap) allStateFlagsOK() bool {
 	for _, ds := range m {
 		if !ds.Cluster.Flags.IsOK() {
 			return false
@@ -238,11 +279,51 @@ func FmtBool(t bool) string {
 	return "no"
 }
 
+// list-objects: decode for display (see cmn.CustomMD2S)
 func fmtObjCustom(custom string) string {
-	if custom != "" {
+	if custom == "" {
+		return NotSetVal
+	}
+	md := make(cos.StrKVs, 8)
+	cmn.S2CustomMD(md, custom, "")
+	if len(md) == 0 {
 		return custom
 	}
-	return NotSetVal
+	return FmtCustomMD(md)
+}
+
+// display only: standard keys first (compare with cmn.CustomMD2S), the rest sorted;
+// values as is - no percent-encoding
+func FmtCustomMD(md cos.StrKVs) string {
+	std := [...]string{cmn.SourceObjMD, cmn.ETag, cmn.LsoLastModified, cos.HdrLastModified, cmn.CRC32CObjMD, cmn.MD5ObjMD, cmn.VersionObjMD}
+	keys := make([]string, 0, len(md))
+	for k := range md {
+		if k != cmn.OrigFntl && !slices.Contains(std[:], k) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+
+	var sb strings.Builder
+	sb.WriteByte('[')
+	add := func(k, v string) {
+		if sb.Len() > 1 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(k)
+		sb.WriteByte(':')
+		sb.WriteString(v)
+	}
+	for _, k := range std {
+		if v, ok := md[k]; ok {
+			add(k, v)
+		}
+	}
+	for _, k := range keys {
+		add(k, md[k])
+	}
+	sb.WriteByte(']')
+	return sb.String()
 }
 
 // FmtCopies formats an int to a string, where 0 becomes "-"
@@ -266,6 +347,10 @@ func FmtEC(gen int64, data, parity int, isCopy bool) string {
 		info += "[encoded]"
 	}
 	return info
+}
+
+func FmtChunked(count int, maxSize int64) string {
+	return fmt.Sprintf("%d chunks / %s", count, cos.IEC(maxSize, 2))
 }
 
 func fmtDaemonID(id string, smap *meta.Smap, daeStatus string) (snamePlus string) {
@@ -304,7 +389,7 @@ func fmtStatusSID(id string, smap *meta.Smap, daeStatus string) (snamePlus, stat
 		return
 	}
 	if smap.NonElectable(si) {
-		debug.Assert(si.IsProxy())
+		debug.AssertFunc(func() bool { return si.IsProxy() })
 		snamePlus += nonElectableSuffix
 		return
 	}
@@ -482,7 +567,7 @@ func fmtEntryNameDAC(val string, flags uint16) string {
 		// see related fmtIsChunked() below
 		return val
 	case flags&apc.EntryIsDir == apc.EntryIsDir:
-		debug.Assert(cos.IsLastB(val, '/'), val)
+		debug.AssertFunc(func() bool { return cos.IsLastB(val, '/') }, val)
 		return fgreen(val)
 	default:
 		return val
@@ -496,19 +581,6 @@ func fmtIsChunked(flags uint16) string {
 		return FmtBool(true) // (compare with CACHED column)
 	}
 	return ""
-}
-
-func dsortJobInfoStatus(j *dsort.JobInfo) string {
-	switch {
-	case j.Aborted:
-		return "Aborted"
-	case j.Archived:
-		return "Archived"
-	case j.FinishTime.IsZero():
-		return "Running"
-	default:
-		return "Finished"
-	}
 }
 
 //
@@ -604,4 +676,11 @@ func FmtDateTime(t time.Time) (s string) {
 		return
 	}
 	return cos.FormatTime(t, time.Stamp)
+}
+
+func fmtUnixNano(v int64) string {
+	if v == 0 {
+		return "-"
+	}
+	return time.Unix(0, v).UTC().Format(time.RFC3339)
 }

@@ -1,20 +1,20 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
-	"encoding/binary"
+	"fmt"
 	"io"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
@@ -23,7 +23,6 @@ import (
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/fs"
-	"github.com/NVIDIA/aistore/fs/mpather"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/transport"
@@ -42,40 +41,26 @@ type (
 		xctn *XactTCB
 		kind string
 	}
-	tcbworker struct {
-		r *XactTCB
-	}
 	XactTCB struct {
-		// function: copy/transform
-		copier
-		// function: etl
-		transform etl.Session // used for aborting websocket connections
-		// args
-		args *xreg.TCBArgs
-		dm   *bundle.DM
-		nam  string
-		// function: sync
-		prune prune
-		// copying parallelism
-		nwp struct {
-			workCh   chan core.LIF
-			stopCh   *cos.StopCh
-			workers  []tcbworker
-			wg       sync.WaitGroup
-			chanFull cos.ChanFull
-		}
-		// function: coordinate finish, abort, progress
-		sntl sentinel
-		// mountpath joggers
-		xact.BckJog
-		// details
-		owt cmn.OWT
+		copier                  // function: copy/transform
+		transform etl.Session   // etl: used for aborting websocket connections
+		args      *xreg.TCBArgs // args
+		dm        *bundle.DM
+		nam       string
+		ctlmsg    string
+		prune     prune    // function: sync
+		sntl      sentinel // function: coordinate finish, abort, progress
+		copyErr   atomic.Int64
+
+		xact.BckJogRunner // mountpath joggers + managed worker pool
+		owt               cmn.OWT
 	}
 )
 
 // interface guard
 var (
 	_ core.Xact      = (*XactTCB)(nil)
+	_ xact.Peer      = (*XactTCB)(nil)
 	_ xreg.Renewable = (*tcbFactory)(nil)
 )
 
@@ -92,26 +77,40 @@ func (p *tcbFactory) Start() error {
 	if err != nil {
 		return err
 	}
+	_ = xctn.CtlMsg()
 	p.xctn = xctn
 	return nil
 }
 
 func newXactTCB(uuid, kind string, args *xreg.TCBArgs) (*XactTCB, error) {
 	var (
-		smap      = core.T.Sowner().Get()
-		nat       = smap.CountActiveTs()
-		config    = cmn.GCO.Get()
-		slab, err = core.T.PageMM().GetSlab(memsys.MaxPageSlabSize) // estimate
-		r         = &XactTCB{args: args}
-		msg       = args.Msg
+		smap   = core.T.Sowner().Get()
+		nat    = smap.CountActiveTs()
+		config = cmn.GCO.Get()
+		r      = &XactTCB{args: args}
+		msg    = args.Msg
 	)
-	debug.AssertNoErr(err)
 
-	r.init(uuid, kind, slab, config, smap, nat)
+	if err := xact.ValidateNumWorkers(msg.NumWorkers); err != nil {
+		return nil, err
+	}
+
+	// `NwpNone` means: no additional workers; joggers only (copy/transform happens in joggers);
+	// msg.NumWorkers == 0 triggers system tune-up (media + load) default.
+	numWorkers := msg.NumWorkers
+	if nat <= 1 || msg.DryRun { // TODO: absorb `nat` resolution and num-worker tuning into `TuneNumWorkers`
+		// single-node: no DM, no sentinels; dry-run: joggers-only for correct accounting
+		numWorkers = xact.NwpNone
+	}
+
+	if err := r.init(uuid, kind, config, smap, nat, numWorkers); err != nil {
+		return nil, err
+	}
 
 	r.owt = cmn.OwtCopy
 	if kind == apc.ActETLBck {
 		r.owt = cmn.OwtTransform
+		var err error
 		r.copier.getROC, r.copier.xetl, r.transform, err = etl.GetOfflineTransform(args.Msg.Transform.Name, r)
 		if err != nil {
 			return nil, err
@@ -130,40 +129,9 @@ func newXactTCB(uuid, kind string, args *xreg.TCBArgs) (*XactTCB, error) {
 		return r, nil // ---->
 	}
 
-	// - unlike tco and other lrit-based xactions,
-	//   tcb - via xact.BckJog - employs conventional mountpath joggers;
-	// - `nwpNone` (serial execution) not supported;
-	// - num-workers cannot be less than the number of mountpaths (and joggers)
-	// - not using any workers - is the supported default.
-
-	if msg.NumWorkers > 0 {
-		var (
-			l = fs.NumAvail()
-			n = max(msg.NumWorkers, l)
-		)
-		numWorkers, err := clampNumWorkers(r.Name(), n, l)
-		if err != nil {
-			return nil, err
-		}
-		if n != numWorkers {
-			nlog.Warningln(r.Name(), "throttle num-workers:", numWorkers, "[ from", n, "]")
-		}
-		if numWorkers >= l {
-			// delegate intra-cluster copying/transforming to additional workers;
-			// run them in parallel with traversing joggers;
-			r._iniNwp(numWorkers)
-		} else {
-			nlog.Warningln(r.Name(), "workers: 0 (ignoring ", msg.NumWorkers, "under load)")
-		}
-	}
-
-	// TODO: Revisit `r.args.DisableDM` — consider removing it.
-	// Previously, if the ETL transformer supported direct put, we skipped initializing the data mover
-	// to avoid unnecessary setup, since transformed objects were directly delivered to targets.
-	// We used `r.args.DisableDM` (derived from the ETL’s `directPut` flag) to skip DM initialization,
-	// which also bypassed the multi-worker setup below.
-	// But now that sentinels requires the data mover to broadcast control messages, DM is always required.
+	// TODO: revisit DisableDM for ETL direct put
 	if r.args.DisableDM {
+		r.sntl.init(r, &r.Base, nil /*dm*/, r.Config, smap, nat) // T2T abort only
 		return r, nil
 	}
 
@@ -173,25 +141,12 @@ func newXactTCB(uuid, kind string, args *xreg.TCBArgs) (*XactTCB, error) {
 	if kind == apc.ActETLBck {
 		sizePDU = memsys.DefaultBufSize // `transport` to generate PDU-based traffic
 	}
-	if err := r.newDM(sizePDU); err != nil {
+	if err := r.newDM(sizePDU, smap); err != nil {
 		return nil, err
 	}
 
-	// sentinels, to coordinate finishing, aborting, and progress;
-	// use DM to communicate sentinel opcodes (transport.OpcDone, transport.OpcAbort, ...)
-	r.sntl.init(r, smap, nat)
+	r.sntl.init(r, &r.Base, r.dm, r.Config, smap, nat)
 	return r, nil
-}
-
-func (r *XactTCB) _iniNwp(numWorkers int) {
-	r.nwp.workers = make([]tcbworker, 0, numWorkers)
-	for range numWorkers {
-		r.nwp.workers = append(r.nwp.workers, tcbworker{r})
-	}
-	chsize := cos.ClampInt(numWorkers*nwpBurstMult, r.Config.TCB.Burst, nwpBurstMax)
-	r.nwp.workCh = make(chan core.LIF, chsize)
-	r.nwp.stopCh = cos.NewStopCh()
-	nlog.Infoln(r.Name(), "workers:", numWorkers)
 }
 
 func (p *tcbFactory) Kind() string   { return p.kind }
@@ -211,22 +166,22 @@ func (p *tcbFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, 
 // XactTCB copies one bucket _into_ another with or without transformation
 /////////////
 
-func (r *XactTCB) newDM(sizePDU int32) error {
+func (r *XactTCB) newDM(sizePDU int32, smap *meta.Smap) error {
 	const trname = "tcb-"
 	config := r.BckJog.Config
-	dmExtra := bundle.Extra{
-		RecvAck:     nil, // no ACKs
-		Config:      config,
-		Compression: config.TCB.Compression,
-		Multiplier:  config.TCB.SbundleMult,
-		SizePDU:     sizePDU,
+	extra := bundle.Extra{
+		RecvAck:  nil, // no ACKs
+		Config:   config,
+		Smap:     smap,
+		XactConf: config.TCB.XactConf,
+		SizePDU:  sizePDU,
 	}
 	// in re cmn.OwtPut: see comment inside _recv()
-	dm := bundle.NewDM(trname+r.ID(), r.recv, r.owt, dmExtra)
+	dm := bundle.NewDM(trname+r.ID(), r.recv, r.owt, extra)
+	dm.SetXact(r)
 	if err := dm.RegRecv(); err != nil {
 		return err
 	}
-	dm.SetXact(r)
 	r.dm = dm
 
 	return nil
@@ -246,30 +201,29 @@ func (r *XactTCB) TxnAbort(err error) {
 	r.Base.Finish()
 }
 
-func (r *XactTCB) init(uuid, kind string, slab *memsys.Slab, config *cmn.Config, smap *meta.Smap, nat int) {
+func (r *XactTCB) init(uuid, kind string, config *cmn.Config, smap *meta.Smap, nat, numWorkers int) error {
 	var (
-		args   = r.args
-		msg    = r.args.Msg
-		mpopts = &mpather.JgroupOpts{
-			CTs:      []string{fs.ObjCT},
-			VisitObj: r.do,
-			Prefix:   msg.Prefix,
-			Slab:     slab,
-			DoLoad:   mpather.Load,
-			RW:       true,
+		args = r.args
+		msg  = r.args.Msg
+		opts = xact.BckJogRunnerOpts{
+			CbObj:      r.do,
+			WalkBck:    args.BckFrom,
+			Prefix:     msg.Prefix,
+			RW:         true,
+			NumWorkers: numWorkers,
+			Burst:      config.TCB.Burst,
 		}
 	)
-	mpopts.Bck.Copy(args.BckFrom.Bucket())
-
-	// init base
-	r.BckJog.Init(uuid, kind, args.BckTo, mpopts, config)
+	if err := r.BckJogRunner.Init(uuid, kind, args.BckTo, opts, config); err != nil {
+		return err
+	}
 
 	// xname
 	fromCname := args.BckFrom.Cname(msg.Prefix)
 	toCname := args.BckTo.Cname(msg.Prepend)
-	r._name(fromCname, toCname, r.BckJog.NumJoggers())
+	r._name(fromCname, toCname, r.NumJoggers())
 
-	r.rate.init(args.BckFrom, args.BckTo, nat)
+	r.rate.init(args.BckFrom, args.BckTo, nat, r.ChanAbort())
 
 	if msg.Sync {
 		debug.Assert(msg.Prepend == "", msg.Prepend) // validated (cli, P)
@@ -294,62 +248,54 @@ func (r *XactTCB) init(uuid, kind string, slab *memsys.Slab, config *cmn.Config,
 		stats.VlabBucket: args.BckFrom.Cname(""),
 		stats.VlabXkind:  r.Kind(),
 	}
+	return nil
 }
 
 // sub-routine that does the core copy bucket logic; doesn't include the Finish() call and abort check
 func (r *XactTCB) run(wg *sync.WaitGroup) {
+	if r.sntl.nat > 1 {
+		go bcastOnAbort(&r.Base, r.sntl.smap)
+	}
+
 	// make sure `nat` hasn't changed between Start and now (highly unlikely)
 	if r.dm != nil {
 		smap := core.T.Sowner().Get()
-		if err := r.sntl.checkSmap(smap, nil); err != nil {
+		if err := r.sntl.checkSmap(smap); err != nil {
+			r.SetClusterAbort() // every target detects the membership change
 			r.Abort(err)
 			wg.Done()
 			return
 		}
 
-		r.dm.SetXact(r)
 		r.dm.Open()
 	}
 	wg.Done()
 
-	for _, worker := range r.nwp.workers {
-		buf, slab := core.T.PageMM().Alloc()
-		r.nwp.wg.Add(1)
-		go worker.run(buf, slab)
-	}
-
-	// run
-	r.BckJog.Run()
+	// BckJogRunner.Run() launches workers (if any) then starts mountpath joggers
+	r.BckJogRunner.Run()
 	if r.args.Msg.Sync {
 		r.prune.run() // the 2nd jgroup
 	}
 	nlog.Infoln(core.T.String(), "run:", r.Name())
 
-	errJog := r.BckJog.Wait()
+	// BckJogRunner.Wait() joins joggers then drains and closes the worker pool
+	errJog := r.BckJogRunner.Wait()
 	if errJog != nil && !r.IsAborted() {
 		nlog.Warningln(r.Name(), errJog, "- benign?")
 	}
 
-	if r.nwp.workers != nil {
-		// at this point, we are done with all do() calls on the workers
-		close(r.nwp.workCh)
-		r.nwp.wg.Wait()
-	}
-
 	if r.dm != nil {
-		abortErr := r.AbortErr()
-		r.sntl.bcast("", r.dm, abortErr) // broadcast: done | abort
-		if abortErr == nil {             // done
+		// drain outbound streams before notifying peers; keep receiving until all peers are done
+		if err := r.dm.Close(r.AbortErr()); err != nil {
+			r.Abort(err)
+		} else if !r.IsAborted() {
+			r.sntl.txDone.Store(true)
+			r.BcastCtrl(r.sntl.smap, "", xact.OpcodeDone, nil)
 			r.sntl.initLast(mono.NanoTime())
-			qui := r.Base.Quiesce(r.qival(), r.qcb) // when done: wait for others
-			if qui == core.QuiAborted {
-				err := r.AbortErr()
-				debug.Assert(err != nil)
-				r.sntl.bcast("", r.dm, err) // broadcast: abort
+			if r.Base.Quiesce(r.sntl.qival(), r.sntl.qcb) == core.QuiDone {
+				r.dm.SkipRxQuiesce()
 			}
 		}
-		// close
-		r.dm.Close(r.AbortErr())
 		r.dm.UnregRecv()
 	}
 	if r.args.Msg.Sync {
@@ -368,76 +314,51 @@ func (r *XactTCB) run(wg *sync.WaitGroup) {
 func (r *XactTCB) Run(wg *sync.WaitGroup) {
 	r.run(wg)
 	r.Finish()
-
-	if a := r.nwp.chanFull.Load(); a > 0 {
-		nlog.Warningln(r.Name(), "work channel full (final)", a)
-	}
-}
-
-func (r *XactTCB) qival() time.Duration {
-	return cos.ClampDuration(r.Config.Timeout.MaxHostBusy.D(), 10*time.Second, time.Minute)
-}
-
-func (r *XactTCB) qcb(tot time.Duration) core.QuiRes {
-	nwait := r.sntl.pend.n.Load()
-	if nwait > 0 {
-		// have "pending" targets
-		progressTimeout := max(r.Config.Timeout.SendFile.D(), time.Minute)
-		return r.sntl.qcb(r.dm, tot, r.qival(), progressTimeout, r.ErrCnt())
-	}
-	return core.QuiDone
 }
 
 func (r *XactTCB) do(lom *core.LOM, buf []byte) error {
-	if r.nwp.workers == nil {
-		args := r.args // TCBArgs
-		a, err := r.copier.prepare(lom, args.BckTo, args.Msg, r.Config, buf, r.owt)
-		if err != nil {
-			return err
-		}
-
-		err = r.copier.do(a, lom, r.dm)
-		if err == nil && args.Msg.Sync {
-			r.prune.filter.Insert(cos.UnsafeB(lom.Uname()))
+	// Note: the subsequent coi.do call takes the LOM lock at the actual data-I/O boundary
+	if err := lom.Load(false /*cache*/, false /*locked*/); err != nil {
+		if cos.IsNotExist(err) {
+			return nil
 		}
 		return err
 	}
-
-	l, c := len(r.nwp.workCh), cap(r.nwp.workCh)
-	r.nwp.chanFull.Check(l, c)
-
-	r.nwp.workCh <- lom.LIF()
-
+	if lom.IsCopy() {
+		return nil
+	}
+	args := r.args // TCBArgs
+	a, err := r.copier.prepare(lom, args.BckTo, args.Msg, r.Config, buf, r.owt)
+	if err != nil {
+		return err
+	}
+	if err := r.copier.do(a, lom, r.dm); err != nil {
+		// Do not add to the filter if there was an error (e.g., "not found"),
+		// so that prune can recognize and delete destination objects whose sources have been removed.
+		r.copyErr.Inc()
+		return err
+	}
+	if args.Msg.Sync {
+		// Only successfully copied objects are added to the filter.
+		// Objects NOT in the filter will be checked against the source;
+		// if source doesn't exist, prune deletes them from the destination.
+		r.prune.filter.Insert(cos.UnsafeB(lom.Uname()))
+	}
 	return nil
 }
 
 // NOTE: strict(est) error handling: abort on any of the errors below
 func (r *XactTCB) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 	if err != nil && !cos.IsOkEOF(err) {
-		nlog.Errorln(err)
+		r.AddErr(err, 5, cos.ModXs) // logged by transport (compare w/ archive)
 		return err
 	}
 
-	// control
 	if hdr.Opcode != 0 {
-		switch hdr.Opcode {
-		case transport.OpcDone:
-			r.sntl.rxDone(hdr)
-		case transport.OpcAbort:
-			r.sntl.rxAbort(hdr)
-		case transport.OpcRequest:
-			o := transport.AllocSend()
-			o.Hdr.Opcode = transport.OpcResponse
-			b := make([]byte, cos.SizeofI64)
-			binary.BigEndian.PutUint64(b, uint64(r.BckJog.NumVisits())) // report progress
-			o.Hdr.Opaque = b
-			r.dm.Bcast(o, nil) // TODO: consider limiting this broadcast to only quiescing (waiting) targets
-		case transport.OpcResponse:
-			r.sntl.rxProgress(hdr) // handle response: progress by others
-		default:
-			return abortOpcode(r, hdr.Opcode)
+		if hdr.Opcode == transport.OpcDone {
+			return abortInbandDone(r, hdr.SID)
 		}
-		return nil
+		return abortOpcode(r, hdr.Opcode)
 	}
 
 	// data
@@ -473,33 +394,36 @@ func (r *XactTCB) _recv(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LO
 	erp := core.T.PutObject(lom, params)
 	core.FreePutParams(params)
 	if erp != nil {
-		r.AddErr(erp, 0)
+		if cmn.IsErrSlowSendingPeer(erp) {
+			r.AddErr(erp, 5, cos.ModXs) // logged (sparsely) by transport
+		} else {
+			r.AddErr(erp, 0)
+		}
 		return erp // NOTE: non-nil signals transport to terminate
 	}
 
 	return nil
 }
 
-func (r *XactTCB) Abort(err error) bool {
-	if !r.Base.Abort(err) { // already aborted?
-		return false
+// as xact.Peer
+func (r *XactTCB) RecvCtrl(wid, sid, opcode string, body []byte) error {
+	if opcode != xact.OpcodeDone || wid != xact.NoneWID || len(body) != 0 || r.dm == nil {
+		return fmt.Errorf("%s: unexpected T2T control [%q, %q, body=%d, dm=%t]", r.Name(), wid, opcode, len(body), r.dm != nil)
 	}
-	if r.nwp.stopCh != nil {
-		debug.Assert(r.nwp.workers != nil)
-		r.nwp.stopCh.Close()
-	}
-	return true
+	return r.sntl.recvDone(sid)
 }
+
+func (r *XactTCB) StatusFlags() xact.StatusFlags { return r.sntl.statusFlags() }
 
 func (r *XactTCB) Args() *xreg.TCBArgs { return r.args }
 
 func (r *XactTCB) _name(fromCname, toCname string, numJoggers int) {
-	var sb strings.Builder
-	sb.Grow(80)
+	var sb cos.SB
+	sb.Init(80)
 	sb.WriteString(r.Base.Cname())
 	sb.WriteString("-p") // as in: "parallelism"
-	sb.WriteString(strconv.Itoa(numJoggers))
-	sb.WriteByte('-')
+	sb.WriteInt(numJoggers)
+	sb.WriteUint8('-')
 	sb.WriteString(fromCname)
 	sb.WriteString("=>")
 	sb.WriteString(toCname)
@@ -514,11 +438,45 @@ func (r *XactTCB) FromTo() (*meta.Bck, *meta.Bck) {
 	return r.args.BckFrom, r.args.BckTo
 }
 
-func (r *XactTCB) CtlMsg() string { return r.formatCtlMsg(false) }
+func (r *XactTCB) CtlMsg() string {
+	msg := r.ctlmsg
+	if msg == "" {
+		msg = r.formatCtlMsg(false)
+		r.ctlmsg = msg
+	}
+	if msg == "" {
+		return ""
+	}
+
+	var sb cos.SB
+	sb.Init(len(msg) + ctlMsgBufSize)
+	sb.WriteString(msg)
+	sb.WriteString("; ")
+	sb.WriteString(core.T.String())
+	sb.WriteString(": job:[ visited:")
+	sb.WriteInt64(r.NumVisits())
+	sb.WriteString(" locally-processed:")
+	sb.WriteInt64(r.Objs())
+	sb.WriteString(" sent:")
+	sb.WriteInt64(r.OutObjs())
+	sb.WriteString(" received:")
+	sb.WriteInt64(r.InObjs())
+	sb.WriteString(" copy-err:")
+	sb.WriteInt64(r.copyErr.Load())
+	sb.WriteString(" chan-full:")
+	sb.WriteInt64(r.WorkChanFull())
+	sb.WriteString(" pruned:")
+	sb.WriteInt64(r.prune.pruned.Load())
+	sb.WriteUint8(']')
+	return sb.String()
+}
 
 func (r *XactTCB) formatCtlMsg(rename bool) string {
+	if r.args == nil || r.args.Msg == nil || r.args.BckFrom == nil || r.args.BckTo == nil {
+		return ""
+	}
 	var (
-		sb        strings.Builder
+		sb        cos.SB
 		msg       = r.args.Msg
 		fromCname = r.args.BckFrom.Cname(msg.Prefix)
 		toCname   = r.args.BckTo.Cname(msg.Prepend)
@@ -526,77 +484,23 @@ func (r *XactTCB) formatCtlMsg(rename bool) string {
 	)
 	switch {
 	case rename:
-		tag = "mv: "
+		tag = "mv "
 	case r.Kind() == apc.ActETLBck:
-		tag = "etl: "
+		tag = "etl "
 	default:
-		tag = "cp: "
+		tag = "cp "
 	}
 
-	sb.Grow(80)
+	sb.Init(ctlMsgBufSize)
 	msg.Str(&sb, fromCname, toCname, tag)
 	return sb.String()
 }
 
 func (r *XactTCB) Snap() (snap *core.Snap) {
 	snap = r.Base.NewSnap(r)
-	snap.Pack(fs.NumAvail(), len(r.nwp.workers), r.nwp.chanFull.Load())
+	snap.Pack(fs.NumAvail(), r.BckJogRunner.NumWorkers(), r.BckJogRunner.WorkChanFull())
 
 	f, t := r.FromTo()
 	snap.SrcBck, snap.DstBck = f.Clone(), t.Clone()
 	return
-}
-
-///////////////
-// tcbworker //
-///////////////
-
-func (worker *tcbworker) run(buf []byte, slab *memsys.Slab) {
-	p := &worker.r.nwp
-outer:
-	for {
-		select {
-		case lif, ok := <-p.workCh:
-			if !ok {
-				break outer
-			}
-			if aborted := worker.do(lif, buf); aborted {
-				break outer
-			}
-		case <-p.stopCh.Listen():
-			break outer
-		}
-	}
-	p.wg.Done()
-	slab.Free(buf)
-}
-
-func (worker *tcbworker) do(lif core.LIF, buf []byte) bool {
-	var (
-		r    = worker.r
-		args = r.args // TCBArgs
-	)
-	lom, err := lif.LOM()
-	if err != nil {
-		nlog.Warningln(r.Name(), lif.Name(), err)
-		r.Abort(err)
-		return true
-	}
-
-	a, err := r.copier.prepare(lom, args.BckTo, args.Msg, r.Config, buf, r.owt)
-	if err != nil {
-		return true
-	}
-	if err := r.copier.do(a, lom, r.dm); err != nil {
-		// Do not add to the filter if there was an error (e.g., "not found"),
-		// so that prune can recognize and delete destination objects whose sources have been removed.
-		return r.IsAborted()
-	}
-	if args.Msg.Sync {
-		// Only successfully copied objects are added to the filter.
-		// Objects NOT in the filter will be checked against the source
-		// if source doesn't exist, prune deletes them from the destination.
-		r.prune.filter.Insert(cos.UnsafeB(lom.Uname()))
-	}
-	return false
 }

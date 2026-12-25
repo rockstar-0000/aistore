@@ -1,12 +1,13 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package core
 
 import (
 	"fmt"
-	"strings"
+	"maps"
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -41,12 +42,17 @@ func (lom *LOM) PreInit(fqn string) error {
 		return err
 	}
 	debug.Assert(parsed.ContentType == fs.ObjCT)
-	lom.HrwFQN = &hrwFQN
-	lom.FQN = fqn
+	lom.setHRW(hrwFQN == fqn)
+	lom.FQN, lom.origFQN = fqn, ""
 	lom.mi = parsed.Mountpath
 	lom.digest = parsed.Digest
 	lom.ObjName = parsed.ObjName
 	lom.bck = *(*meta.Bck)(&parsed.Bck)
+	if fs.IsShortFntl(lom.ObjName) {
+		_ = lom.resolveName() // load distinguishes literal and unresolved names
+	} else {
+		lom.shortenFQN()
+	}
 	return nil
 }
 
@@ -54,7 +60,7 @@ func (lom *LOM) PostInit() error {
 	if err := lom.bck.InitFast(T.Bowner()); err != nil {
 		return err
 	}
-	uname := lom.bck.MakeUname(lom.ObjName)
+	uname := lom.bck.MakeUname(lom.ObjName) // (a resolved short name is logical by now)
 	lom.md.uname = cos.UnsafeSptr(uname)
 	return nil
 }
@@ -71,16 +77,27 @@ func (lom *LOM) InitFQN(fqn string, expbck *cmn.Bck) error {
 	return lom.PostInit()
 }
 
-func (lom *LOM) InitCT(ct *CT) {
+func (lom *LOM) InitCT(ct *CT) error {
 	debug.Assert(ct.contentType == fs.ObjCT)
-	debug.Assert(ct.bck.Props != nil, ct.bck.String()+" must be initialized")
-	lom.FQN = ct.fqn
-	lom.HrwFQN = ct.hrwFQN
+	debug.Func(func() { debug.Assert(ct.bck.Props != nil, ct.bck.String()+" must be initialized") })
+	lom.FQN, lom.origFQN = ct.fqn, ""
+	lom.setHRW(ct.isHRW)
 	lom.mi = ct.mi
 	lom.digest = ct.digest
 	lom.ObjName = ct.objName
 	lom.bck = *ct.bck
+	if fs.IsShortFntl(lom.ObjName) {
+		if err := lom.resolveName(); err != nil || lom.origFQN != "" {
+			return err
+		}
+	} else if fs.IsFntl(lom.ObjName) {
+		// a CT built from a logical name already has its physical FQN
+		if ofqn := lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName); ofqn != lom.FQN {
+			lom.origFQN = ofqn
+		}
+	}
 	lom.md.uname = ct.UnamePtr()
+	return nil
 }
 
 func (lom *LOM) InitCmnBck(bck *cmn.Bck) (err error) {
@@ -98,25 +115,37 @@ func (lom *LOM) InitBck(bck *meta.Bck) (err error) {
 	if err != nil {
 		return
 	}
+	lom.origFQN = ""
 	lom.FQN = lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-	lom.HrwFQN = &lom.FQN
+	lom.shortenFQN()
+	lom.setHRW(true)
 	return
+}
+
+// Reset prepares a locked LOM for cold GET after confirming local absence:
+// discard loaded metadata, preserving identity, placement, and physical FQN.
+func (lom *LOM) Reset() {
+	// Keep the only md state established by InitBck; its other state is outside md.
+	lom.md = lmeta{
+		uname: lom.md.uname,           // lock/cache identity set by InitBck
+		flags: lom.md.flags & lmflHRW, // placement bit set by InitBck via setHRW(true)
+	}
 }
 
 func (lom *LOM) String() string {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = 2 + len(lom.bck.Name) + 1 + len(lom.ObjName) + 4
 	)
-	sb.Grow(l)
+	sb.Init(l)
 	sb.WriteString("o[")
 	sb.WriteString(lom.bck.Name)
-	sb.WriteByte('/')
+	sb.WriteUint8('/')
 	sb.WriteString(lom.ObjName)
 	if !lom.loaded() {
 		sb.WriteString("(-)")
 	}
-	sb.WriteByte(']')
+	sb.WriteUint8(']')
 	return sb.String()
 }
 
@@ -124,14 +153,17 @@ func (lom *LOM) String() string {
 // NOTE: cloned lom.bid() == 0 is possible - copying/transforming scenarios
 func (lom *LOM) CloneTo(fqn string) *LOM {
 	clone := lom.Clone()
-	clone.FQN = fqn
+	clone.FQN, clone.origFQN = fqn, ""
 	clone.md.copies = nil
 	return clone
 }
 
+// custom MD: deep-copy unless shared with lcache (in which case, copy on write - see OwnCustomMD)
 func (lom *LOM) Clone() *LOM {
 	clone := AllocLOM("")
 	*clone = *lom
-	clone.md = lom.md
+	if !lom.md.haslmfl(lmflSharedCustom) {
+		clone.md.CustomMD = maps.Clone(lom.md.CustomMD)
+	}
 	return clone
 }

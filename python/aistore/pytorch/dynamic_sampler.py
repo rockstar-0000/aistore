@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Dynamic Batch Sampler for Dynamic Batch Sizing
 
@@ -5,8 +9,6 @@ In scenarios where memory is a constraint, the DynamicBatchSampler
 can be used to generate mini-batches that fit within a memory constraint
 so that there is a guarantee that each batch fits within memory
 while attempting to fit the maximum number of samples in each batch.
-
-Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
 """
 
 from logging import getLogger
@@ -24,6 +26,10 @@ class DynamicBatchSampler(torch.utils.data.Sampler):
     """
 
     Dynamically adds samples to mini-batch up to a maximum batch size.
+
+    This sampler does not implement ``__len__``; calling ``len(sampler)``
+    or ``len(DataLoader(..., batch_sampler=sampler))`` raises ``TypeError``.
+    Use ``num_samples()`` to get the total number of samples in the source list.
 
     NOTE: Using this sampler with AISBaseMapDatasets that use ObjectGroups
     in their ais_source_lists will be slower than using it with Buckets as
@@ -70,17 +76,16 @@ class DynamicBatchSampler(torch.utils.data.Sampler):
         batch = []
 
         if self._shuffle:
-            self._indices = list(
-                torch.randperm(len(self))
-            )  # randomized list of indices
+            self._indices = torch.randperm(len(self._samples_list)).tolist()
 
         # Get sample size for each index, check if there is space in the batch, and yield batches whenever full
         # Calculate spaces in batch non-preemptively
         index = self._get_next_index(-1)
         while index < len(self._samples_list):
             sample = self._samples_list[index]
+            sample_size = sample.props_cached.size
 
-            if sample.props_cached.size == 0:
+            if sample_size == 0:
                 logger.warning(
                     "Sample %s cannot be processed as it has a size of 0 bytes",
                     sample.name,
@@ -88,27 +93,26 @@ class DynamicBatchSampler(torch.utils.data.Sampler):
                 index = self._get_next_index(index)
                 continue
 
-            if sample.props_cached.size > self._max_batch_size:
+            if sample_size > self._max_batch_size:
                 if self._allow_oversized_samples is True:
                     yield [index]
                 else:
                     logger.warning(
                         "Sample %s cannot be processed as it is larger than the max batch size: %d bytes > %d bytes",
                         sample.name,
-                        sample.props_cached.size,
+                        sample_size,
                         self._max_batch_size,
                     )
 
                 index = self._get_next_index(index)
                 continue
 
-            if total_mem + sample.props_cached.size < self._max_batch_size:
+            if total_mem + sample_size < self._max_batch_size:
                 batch.append(index)
                 index = self._get_next_index(index)
-                total_mem += sample.props_cached.size
+                total_mem += sample_size
             else:
-
-                if total_mem + sample.props_cached.size == self._max_batch_size:
+                if total_mem + sample_size == self._max_batch_size:
                     batch.append(index)
                     index = self._get_next_index(index)
 
@@ -124,9 +128,10 @@ class DynamicBatchSampler(torch.utils.data.Sampler):
         ):
             yield batch
 
-    def __len__(self) -> int:
+    def num_samples(self) -> int:
         """
-        Returns the total number of samples.
+        Returns the total number of samples in the source list, including samples
+        that may be skipped or dropped during batching.
         """
         return len(self._samples_list)
 

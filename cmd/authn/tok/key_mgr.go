@@ -1,7 +1,8 @@
 // Package tok provides AuthN token (structure and methods)
 // for validation by AIS gateways
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tok
 
@@ -10,16 +11,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/stats"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -33,77 +33,154 @@ type (
 		keyCache *keyCache
 		// Client for looking up JWKS URI and caching key sets
 		jwksClient *http.Client
-		// Exposed config options for the JWK client and cache
-		cacheConfig *CacheConfig
+		// Config options for the JWK client cache
+		cacheConfig *cacheConfig
+		// Optional stats tracker when used by AIS nodes
+		statsT stats.Tracker
 	}
 
-	keyCache struct {
-		// Map of iss URL to JWKS URL
-		issuerToJWKS map[string]string
-		// Cache for key sets
-		jwksCache *jwk.Cache
-		// Lock to allow for dynamic updates
-		// All key cache fields should be updated within the same lock
-		sync.RWMutex
-	}
-
-	CacheConfig struct {
-		DiscoveryConf           *DiscoveryConf
-		MinCacheRefreshInterval *time.Duration
+	KCMConfig struct {
+		// User-exposed config for key validation with OIDC issuer lookup
+		cmn.OIDCConf
+		// Configuration for issuer discovery URL used to find JWKS URL
+		Discovery *DiscoveryConf
 	}
 
 	DiscoveryConf struct {
-		Retries   int
-		BaseDelay time.Duration
+		// Number of retry attempts for the discovery URL of an allowed issuer
+		Retries *int
+		// Base for exponential backoff when retrying issuer discovery
+		BaseDelay *time.Duration
+	}
+
+	keyCache struct {
+		// Per-issuer state keyed by issuer URL
+		issuers map[string]*issuerEntry
+		// Cache for key sets
+		jwksCache *jwk.Cache
+		// Minimum interval between explicit refreshes per issuer
+		minRotationRefresh time.Duration
+		// Lock to allow for dynamic updates
+		sync.RWMutex
+	}
+
+	issuerEntry struct {
+		sync.Mutex
+		jwksURL            string
+		lastRefreshAttempt time.Time
+	}
+
+	cacheConfig struct {
+		discoveryRetries     int
+		discoveryBaseDelay   time.Duration
+		minBackgroundRefresh time.Duration // minimum interval between background refreshes
+		minRotationRefresh   time.Duration // throttle for explicit refresh on kid miss
 	}
 
 	discoverResp struct {
 		JWKSURI string `json:"jwks_uri"`
 	}
+
+	// JWKSRoundTripper wraps http.RoundTripper to track latency of JWKS fetches
+	JWKSRoundTripper struct {
+		base   http.RoundTripper
+		statsT stats.Tracker
+	}
 )
 
-var ErrNoJWKSForIssuer = errors.New("no JWKS entry exists for issuer")
+var (
+	// Issuer key material could not be obtained, leaving signature verification inconclusive
+	ErrKeyUnavailable = errors.New("signing key unavailable")
+	// Key ID absent from a key set that could not be refreshed, so its existence is unconfirmed
+	ErrStaleKeySet = fmt.Errorf("%w: key set may be stale", ErrKeyUnavailable)
+
+	ErrNoJWKSForIssuer           = errors.New("no JWKS entry exists for issuer")
+	ErrJWKSCacheNotInitialized   = errors.New("JWKS cache not initialized")
+	ErrJWKSCacheRefreshThrottled = errors.New("JWKS cache refresh throttled")
+)
 
 const (
-	defaultMinCacheRefreshInterval = 15 * time.Minute
+	defaultMinBackgroundRefresh    = 15 * time.Minute
+	defaultMinRotationRefresh      = 30 * time.Second
 	defaultOIDCDiscoveryRetries    = 3
 	defaultOIDCDiscoveryRetryDelay = cos.PollSleepShort
 	oidcDiscoveryEndpoint          = "/.well-known/openid-configuration"
 	maxKidLength                   = 256
+	keyFetchURLJWK                 = "/jwk"
+	keyFetchURLKey                 = "/key"
+	keyFetchURLCert                = "/cert"
 )
 
 // NewKeyCacheManager creates an instance of KeyCacheManager with an unpopulated cache
 // After creating, call Init with a long-lived context to create a key cache
 // Optionally, also pre-populate the cache to register and preload the allowed issuers
-func NewKeyCacheManager(oidc *cmn.OIDCConf, client *http.Client, cacheConf *CacheConfig) *KeyCacheManager {
+func NewKeyCacheManager(conf *KCMConfig, client *http.Client, statsT stats.Tracker) *KeyCacheManager {
 	return &KeyCacheManager{
-		allowedIss:  newAllowSet(oidc),
+		allowedIss:  newAllowSet(conf),
 		jwksClient:  client,
-		cacheConfig: newCacheConfig(cacheConf),
+		cacheConfig: newCacheConfig(conf),
+		statsT:      statsT,
 	}
 }
 
-func newAllowSet(oidc *cmn.OIDCConf) map[string]struct{} {
-	if oidc == nil {
+func newAllowSet(conf *KCMConfig) map[string]struct{} {
+	if conf == nil {
 		return make(map[string]struct{})
 	}
-	return oidc.GetAllowedIssSet()
+	return conf.GetAllowedIssSet()
 }
 
-func newCacheConfig(conf *CacheConfig) *CacheConfig {
-	if conf == nil {
-		conf = &CacheConfig{}
+func newCacheConfig(conf *KCMConfig) *cacheConfig {
+	cc := &cacheConfig{
+		discoveryRetries:     defaultOIDCDiscoveryRetries,
+		discoveryBaseDelay:   defaultOIDCDiscoveryRetryDelay,
+		minBackgroundRefresh: defaultMinBackgroundRefresh,
+		minRotationRefresh:   defaultMinRotationRefresh,
 	}
-	if conf.DiscoveryConf == nil {
-		conf.DiscoveryConf = &DiscoveryConf{
-			Retries:   defaultOIDCDiscoveryRetries,
-			BaseDelay: defaultOIDCDiscoveryRetryDelay,
+	if conf == nil {
+		return cc
+	}
+	if conf.JWKSCacheConf != nil {
+		if conf.JWKSCacheConf.MinBackgroundRefresh != 0 {
+			cc.minBackgroundRefresh = conf.JWKSCacheConf.MinBackgroundRefresh.D()
+		}
+		if conf.JWKSCacheConf.MinRotationRefresh != 0 {
+			cc.minRotationRefresh = conf.JWKSCacheConf.MinRotationRefresh.D()
 		}
 	}
-	if conf.MinCacheRefreshInterval == nil {
-		conf.MinCacheRefreshInterval = apc.Ptr(defaultMinCacheRefreshInterval)
+	if conf.Discovery != nil {
+		if conf.Discovery.Retries != nil {
+			cc.discoveryRetries = *conf.Discovery.Retries
+		}
+		if conf.Discovery.BaseDelay != nil {
+			cc.discoveryBaseDelay = *conf.Discovery.BaseDelay
+		}
 	}
-	return conf
+	return cc
+}
+
+func NewJWKSRoundTripper(base http.RoundTripper, statsT stats.Tracker) *JWKSRoundTripper {
+	return &JWKSRoundTripper{
+		base:   base,
+		statsT: statsT,
+	}
+}
+
+// RoundTrip implements http.RoundTripper with additional stats wrapping
+func (jrt *JWKSRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	started := time.Now()
+	resp, err := jrt.base.RoundTrip(req)
+	elapsed := time.Since(started)
+	// Specific histogram for key fetches.
+	// Not comprehensive but includes commonly used `.well-known/jwks.json`,`/oauth2/v1/keys`,`/openid-connect/certs`
+	if strings.Contains(req.URL.Path, keyFetchURLJWK) ||
+		strings.Contains(req.URL.Path, keyFetchURLKey) ||
+		strings.Contains(req.URL.Path, keyFetchURLCert) {
+		jrt.statsT.Observe(stats.AuthJWKSHist, elapsed.Seconds())
+	} else {
+		jrt.statsT.Observe(stats.AuthIssHist, elapsed.Seconds())
+	}
+	return resp, err
 }
 
 func (km *KeyCacheManager) isInitialized() bool {
@@ -114,8 +191,15 @@ func (km *KeyCacheManager) isInitialized() bool {
 // The provided context must be valid for the life of the cache for automatic refresh
 func (km *KeyCacheManager) Init(rootCtx context.Context) {
 	km.keyCache = &keyCache{
-		jwksCache:    jwk.NewCache(rootCtx),
-		issuerToJWKS: make(map[string]string, len(km.allowedIss)),
+		jwksCache:          jwk.NewCache(rootCtx),
+		issuers:            make(map[string]*issuerEntry, len(km.allowedIss)),
+		minRotationRefresh: km.cacheConfig.minRotationRefresh,
+	}
+}
+
+func (km *KeyCacheManager) IncCounter(metric string) {
+	if km.statsT != nil {
+		km.statsT.Inc(metric)
 	}
 }
 
@@ -173,7 +257,7 @@ func (km *KeyCacheManager) registerIssWithCache(ctx context.Context, iss, discov
 	}
 	regOpts := []jwk.RegisterOption{
 		jwk.WithHTTPClient(km.jwksClient),
-		jwk.WithMinRefreshInterval(*km.cacheConfig.MinCacheRefreshInterval),
+		jwk.WithMinRefreshInterval(km.cacheConfig.minBackgroundRefresh),
 	}
 	err = km.keyCache.registerIss(iss, jwksURL, regOpts)
 	if err != nil {
@@ -183,9 +267,9 @@ func (km *KeyCacheManager) registerIssWithCache(ctx context.Context, iss, discov
 	return nil
 }
 
-func (km *KeyCacheManager) getKeyForToken(ctx context.Context, tok *jwt.Token) (any, error) {
+func (km *KeyCacheManager) ResolveKey(ctx context.Context, tok *jwt.Token) (any, error) {
 	if !km.isInitialized() {
-		return nil, errors.New("cannot validate signature by issuer lookup: jwks cache not initialized")
+		return nil, fmt.Errorf("%w: cannot validate signature by issuer lookup: %v", ErrKeyUnavailable, ErrJWKSCacheNotInitialized)
 	}
 	if len(km.allowedIss) == 0 {
 		return nil, errors.New("no public key or allowed issuers configured to validate token")
@@ -206,46 +290,71 @@ func (km *KeyCacheManager) getKeyForToken(ctx context.Context, tok *jwt.Token) (
 	// Allowed issuer check
 	_, ok = km.allowedIss[iss]
 	if !ok {
+		km.IncCounter(stats.AuthInvalidIssCount)
 		return nil, errors.New("provided 'iss' claim not in configured allowed list")
 	}
 
 	// Get a valid key id from token
-	kid, err := getKeyID(tok)
+	kid, err := GetKeyID(tok)
 	if err != nil {
 		return nil, fmt.Errorf("invalid 'kid' header -- required for fetching public key from issuer: %w", err)
 	}
 	return km.getPubKey(ctx, iss, kid)
 }
 
-func getKeyID(tok *jwt.Token) (string, error) {
-	kid, ok := tok.Header["kid"].(string)
-	if !ok || kid == "" {
-		return "", errors.New("header 'kid' missing")
-	}
-	// Validate kid to prevent injection attacks
-	if strings.ContainsAny(kid, "/\\|;&$<>`\"'()") {
-		return "", errors.New("invalid characters in 'kid' header")
-	}
-	if len(kid) > maxKidLength {
-		return "", errors.New("'kid' header too long")
-	}
-	return kid, nil
-}
-
 func (km *KeyCacheManager) getPubKey(ctx context.Context, iss, kid string) (any, error) {
 	keySet, err := km.getKeySetFromCache(ctx, iss)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get keyset for issuer %s: %v", iss, err)
+		return nil, fmt.Errorf("%w: failed to get keyset for issuer %s: %v", ErrKeyUnavailable, iss, err)
 	}
-	jwKey, found := keySet.LookupKeyID(kid)
-	if !found {
-		return nil, fmt.Errorf("key with kid %s not found for issuer %s", kid, iss)
+	jwKey, err := km.lookupKey(ctx, keySet, iss, kid)
+	if err != nil {
+		if errors.Is(err, ErrKeyUnavailable) {
+			return nil, fmt.Errorf("cannot resolve key id %s for issuer %s: %w", kid, iss, err)
+		}
+		km.IncCounter(stats.AuthInvalidKidCount)
+		return nil, fmt.Errorf("unrecognized key id %s for issuer %s: %w", kid, iss, err)
 	}
 	var pubKey any
 	if err = jwKey.Raw(&pubKey); err != nil {
 		return nil, fmt.Errorf("failed to parse public key [iss: %s, kid: %s, err: %w]", iss, kid, err)
 	}
 	return pubKey, nil
+}
+
+func (km *KeyCacheManager) lookupKey(ctx context.Context, keySet jwk.Set, iss, kid string) (jwk.Key, error) {
+	jwKey, found := keySet.LookupKeyID(kid)
+	if found {
+		return jwKey, nil
+	}
+	// Key not found — attempt to refresh the issuer's key set
+	return km.refreshAndLookup(ctx, iss, kid)
+}
+
+func (km *KeyCacheManager) refreshAndLookup(ctx context.Context, iss, kid string) (jwk.Key, error) {
+	lookupSet, refreshErr := km.keyCache.refreshKeySetForIss(ctx, iss)
+	if refreshErr != nil {
+		// Received a real error refreshing the KeySet, so unable to get public key
+		if !errors.Is(refreshErr, ErrJWKSCacheRefreshThrottled) {
+			return nil, fmt.Errorf("%w: %v", ErrKeyUnavailable, refreshErr)
+		}
+		// If throttled, retry get in case another routine refreshed between check and lock acquisition
+		var getErr error
+		lookupSet, getErr = km.getKeySetFromCache(ctx, iss)
+		if getErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrKeyUnavailable, errors.Join(refreshErr, getErr))
+		}
+	}
+	if jwKey, found := lookupSet.LookupKeyID(kid); found {
+		return jwKey, nil
+	}
+	// The public key did not exist for the given kid
+	// If we received an initial throttle error, our KeySet may be stale so it's not a definitive rejection
+	if errors.Is(refreshErr, ErrJWKSCacheRefreshThrottled) {
+		return nil, fmt.Errorf("%w: %w", ErrStaleKeySet, refreshErr)
+	}
+	// If we were not throttled, the above check refreshes and guarantees the kid is not in the KeySet
+	return nil, errors.New("kid not found after JWKS refresh attempt")
 }
 
 func (km *KeyCacheManager) getKeySetFromCache(ctx context.Context, iss string) (jwk.Set, error) {
@@ -289,8 +398,8 @@ func getDiscoveryURL(issuer string) (string, error) {
 
 func (km *KeyCacheManager) discoverJWKSURI(ctx context.Context, issuer, discoveryURL string) (string, error) {
 	var (
-		attempts  = km.cacheConfig.DiscoveryConf.Retries + 1
-		baseDelay = km.cacheConfig.DiscoveryConf.BaseDelay
+		attempts  = km.cacheConfig.discoveryRetries + 1
+		baseDelay = km.cacheConfig.discoveryBaseDelay
 		lastErr   error
 	)
 	for attempt := range attempts {
@@ -312,7 +421,7 @@ func (km *KeyCacheManager) discoverJWKSURI(ctx context.Context, issuer, discover
 		}
 		urlErr := cmn.ValidateIssuerURL(jwksURL)
 		if urlErr != nil {
-			return "", fmt.Errorf("invalid issuer URL received from discovery %s: %w", issuer, urlErr)
+			return "", fmt.Errorf("invalid JWKS URL received from discovery for issuer %s: %w", issuer, urlErr)
 		}
 		nlog.Infof("Registered JWKS URL %q for configured issuer %s", jwksURL, issuer)
 		return jwksURL, nil
@@ -347,7 +456,7 @@ func (km *KeyCacheManager) makeDiscoveryRequest(ctx context.Context, reqURL, iss
 		return "", err
 	}
 	if meta.JWKSURI == "" {
-		return "", fmt.Errorf("jwks_uri not found in metadata for issuer %s", issuer)
+		return "", fmt.Errorf("missing jwks_uri in issuer %s metadata", issuer)
 	}
 	return meta.JWKSURI, nil
 }
@@ -358,14 +467,15 @@ func (km *KeyCacheManager) makeDiscoveryRequest(ctx context.Context, reqURL, iss
 
 // Best-effort attempt to refresh all cached JWKS
 func (kc *keyCache) preLoadAll(ctx context.Context) {
-	// Snapshot issuerToJWKS under lock
 	kc.RLock()
-	issuerToJWKS := maps.Clone(kc.issuerToJWKS)
+	snapshot := make(map[string]string, len(kc.issuers))
+	for iss, entry := range kc.issuers {
+		snapshot[iss] = entry.jwksURL
+	}
 	kc.RUnlock()
 
-	// Refresh all JWKS in parallel
 	var wg sync.WaitGroup
-	for iss, jwksURL := range issuerToJWKS {
+	for iss, jwksURL := range snapshot {
 		wg.Add(1)
 		go func(issuer, url string) {
 			defer wg.Done()
@@ -385,19 +495,49 @@ func (kc *keyCache) registerIss(iss, jwksURL string, regOpts []jwk.RegisterOptio
 	if err != nil {
 		return fmt.Errorf("failed to register jwksURL in cache: %w", err)
 	}
-	kc.issuerToJWKS[iss] = jwksURL
+	kc.issuers[iss] = &issuerEntry{jwksURL: jwksURL}
 	return nil
 }
 
-func (kc *keyCache) getKeySetForIss(ctx context.Context, iss string) (jwk.Set, error) {
+func (kc *keyCache) getIssEntry(iss string) (*issuerEntry, error) {
 	if kc.jwksCache == nil {
-		return nil, errors.New("jwks cache not initialized")
+		return nil, ErrJWKSCacheNotInitialized
 	}
 	kc.RLock()
 	defer kc.RUnlock()
-	jwksURL, ok := kc.issuerToJWKS[iss]
+	entry, ok := kc.issuers[iss]
 	if !ok {
 		return nil, ErrNoJWKSForIssuer
 	}
-	return kc.jwksCache.Get(ctx, jwksURL)
+	return entry, nil
+}
+
+func (kc *keyCache) getKeySetForIss(ctx context.Context, iss string) (jwk.Set, error) {
+	entry, err := kc.getIssEntry(iss)
+	if err != nil {
+		return nil, err
+	}
+	return kc.jwksCache.Get(ctx, entry.jwksURL)
+}
+
+func (kc *keyCache) refreshKeySetForIss(ctx context.Context, iss string) (jwk.Set, error) {
+	entry, err := kc.getIssEntry(iss)
+	if err != nil {
+		return nil, err
+	}
+	// For a given issuer, only one routine should refresh
+	entry.Lock()
+	defer entry.Unlock()
+	now := time.Now()
+	if now.Sub(entry.lastRefreshAttempt) < kc.minRotationRefresh {
+		return nil, fmt.Errorf("%w: (last attempt %s ago)", ErrJWKSCacheRefreshThrottled, now.Sub(entry.lastRefreshAttempt).Round(time.Second))
+	}
+	entry.lastRefreshAttempt = now
+
+	keySet, err := kc.jwksCache.Refresh(ctx, entry.jwksURL)
+	if err != nil {
+		nlog.Warningf("JWKS refresh failed for issuer %s, err: %v", iss, err)
+		return nil, err
+	}
+	return keySet, nil
 }

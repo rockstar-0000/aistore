@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 from __future__ import annotations
 import base64
@@ -13,6 +14,7 @@ from aistore.sdk.namespace import Namespace
 from aistore.sdk.list_object_flag import ListObjectFlag
 from aistore.sdk.obj.object_props import ObjectProps
 from aistore.sdk.const import (
+    GO_ZERO_TIME,
     HEADER_CONTENT_LENGTH,
     AIS_CHECKSUM_VALUE,
     AIS_ACCESS_TIME,
@@ -26,7 +28,10 @@ from aistore.sdk.const import (
     CHANNEL_COUNT_MASK,
     CHANNEL_COUNT_SHIFT,
 )
-from aistore.sdk.utils import get_digest, xoshiro256_hash
+from aistore.sdk.utils import decode_listing_metadata, get_digest, xoshiro256_hash
+
+_EMPTY_LISTING_METADATA = msgspec.Raw(msgspec.msgpack.encode(""))
+_STR_OFFSETS = {0xD9: 2, 0xDA: 3, 0xDB: 5}  # MessagePack str8, str16, str32
 
 
 # pylint: disable=too-few-public-methods,unused-variable,missing-function-docstring,too-many-lines
@@ -83,6 +88,10 @@ class Smap(BaseModel):
         """
         Determine the target node responsible for an object based on its bucket path and name.
 
+        Uses uniform HRW only; target placement weights and bucket overrides are not applied.
+        For weighted buckets, use Object.get_reader() with its default direct=False so that
+        the proxy selects the target.
+
         Args:
             uname (str): Fully qualified (namespaced) object name (e.g., f"{bck.get_path()}{obj.name}").
 
@@ -127,6 +136,13 @@ class BucketEntry(msgspec.Struct):
     c: int = 0
     f: int = 0
     object: Any = None
+    m: msgspec.Raw = _EMPTY_LISTING_METADATA
+
+    def __post_init__(self):
+        if self.m is not _EMPTY_LISTING_METADATA:
+            # Raw references the page buffer. Copy just the metadata so keeping
+            # one entry does not keep the whole listing page in memory.
+            self.m = self.m.copy()
 
     def generate_object_props(self) -> ObjectProps:
         """
@@ -148,7 +164,33 @@ class BucketEntry(msgspec.Struct):
                 AIS_MIRROR_COPIES: self.copies,
             }
         )
-        return ObjectProps(headers)
+        if self.m is _EMPTY_LISTING_METADATA:
+            return ObjectProps(headers)
+        return ObjectProps(headers, custom_metadata=self.custom_metadata)
+
+    @property
+    def custom_metadata(self) -> Dict[str, str]:
+        """Custom metadata returned by a listing with `props="name,custom"`."""
+        if self.m is _EMPTY_LISTING_METADATA:
+            return {}
+        return decode_listing_metadata(self._decode_listing_text(), self.version)
+
+    def _decode_listing_text(self) -> str:
+        raw = self.m
+        try:
+            return msgspec.msgpack.decode(raw, type=str)
+        except (UnicodeDecodeError, msgspec.DecodeError):
+            # Go strings can contain arbitrary bytes. Raw validates one complete value.
+            view = memoryview(msgspec.msgpack.decode(raw, type=msgspec.Raw))
+            # The tag gives the header size so we can decode only the original string bytes.
+            tag = view[0]
+            if 0xA0 <= tag <= 0xBF:  # fixstr
+                start = 1
+            else:
+                start = _STR_OFFSETS.get(tag)
+                if start is None:
+                    raise
+            return str(view[start:], "utf-8", errors="surrogateescape")
 
     @property
     def name(self):
@@ -215,12 +257,6 @@ class BucketList(msgspec.Struct):
     def entries(self):
         return [] if self.Entries is None else self.Entries
 
-    def get_entries(self):
-        """
-        Deprecated -- use entries property
-        """
-        return self.entries
-
 
 class BucketModel(BaseModel):
     """
@@ -239,7 +275,7 @@ class BucketModel(BaseModel):
         Get the path representation of this bucket
         """
         namespace_path = self.namespace.get_path() if self.namespace else "@#"
-        return f"{ self.provider }/{ namespace_path }/{ self.name }/"
+        return f"{self.provider}/{namespace_path}/{self.name}/"
 
 
 class BsummCtrlMsg(BaseModel):
@@ -388,23 +424,6 @@ class ETLSpecMsg(InitETLArgs):
         }
 
 
-class InitSpecETLArgs(InitETLArgs):
-    """
-    Represents the set of args the sdk will pass to AIStore when making a request to initialize an ETL with a spec
-    """
-
-    spec: str
-
-    def as_dict(self):
-        return {
-            "name": self.name,
-            "init_timeout": self.init_timeout,
-            "obj_timeout": self.obj_timeout,
-            "communication": f"{self.comm_type}://",
-            "spec": self.spec,
-        }
-
-
 class ETLInitMsg(BaseModel):
     """
     Represents the API message structure for initializing an ETL
@@ -415,7 +434,6 @@ class ETLInitMsg(BaseModel):
     init_timeout: Optional[str] = None
     obj_timeout: Optional[str] = None
     code: Optional[bytes] = None
-    spec: Optional[bytes] = None
     dependencies: Optional[bytes] = None
     chunk_size: int = 0
     runtime: Optional[Union[str, ETLRuntimeSpec]] = None
@@ -425,12 +443,6 @@ class ETLInitMsg(BaseModel):
         if code is not None:
             code = base64.b64decode(code)
         return code
-
-    @field_validator("spec")
-    def set_spec(cls, spec):  # pylint: disable=no-self-argument
-        if spec is not None:
-            spec = base64.b64decode(spec)
-        return spec
 
 
 class ETLObjError(BaseModel):
@@ -450,6 +462,15 @@ class ETLDetails(BaseModel):
 
     init_msg: ETLInitMsg
     obj_errors: Optional[List[ETLObjError]] = None
+
+
+class ETLNodeLogs(BaseModel):  # pylint: disable=too-few-public-methods
+    """
+    Represents decoded logs from a single ETL pod on one target node.
+    """
+
+    target_id: str = ""
+    logs: str = ""
 
 
 class PromoteAPIArgs(BaseModel):
@@ -552,14 +573,26 @@ class AggregatedJobSnap(RootModel[Dict[str, List[JobSnap]]]):
         """
         return all(s.is_idle or s.aborted or s.abort_err for s in self.list_snapshots())
 
+    def any_aborted(self) -> bool:
+        """
+        Check if any snapshot is aborted or has an abort error.
+        """
+        return any(s.aborted or s.abort_err for s in self.list_snapshots())
+
+    def idle_or_aborted(self) -> bool:
+        """
+        Done condition for an idle-kind wait: all snapshots are idle, or any
+        snapshot is aborted. Mirrors the Go side, which stops waiting as soon
+        as a single target reports aborted rather than requiring all targets.
+        """
+        return self.all_idle() or self.any_aborted()
+
     def any_finished(self) -> bool:
         """
         Check if any snapshot is finished (aborted, errored, or has valid end_time).
         """
         return any(
-            s.aborted
-            or s.abort_err
-            or (s.end_time and s.end_time != "0001-01-01T00:00:00Z")
+            s.aborted or s.abort_err or (s.end_time and s.end_time != GO_ZERO_TIME)
             for s in self.list_snapshots()
         )
 
@@ -599,9 +632,10 @@ class ListObjectsMsg(BaseModel):
     continuation_token: str
     flags: List[ListObjectFlag]
     target: str
+    start_after: str = ""
 
     def as_dict(self):
-        return {
+        dict_rep = {
             "prefix": self.prefix,
             "pagesize": self.page_size,
             "uuid": self.uuid,
@@ -610,6 +644,46 @@ class ListObjectsMsg(BaseModel):
             "flags": str(ListObjectFlag.join_flags(self.flags)),
             "target": self.target,
         }
+        # Matches `json:"start_after,omitempty"` on the daemon side (api/apc/lsmsg.go).
+        if self.start_after:
+            dict_rep["start_after"] = self.start_after
+        return dict_rep
+
+
+class CreateNBIMsg(BaseModel):
+    """
+    API message structure for creating a native bucket inventory.
+    See api/apc/nbi.go CreateNBIMsg.
+    """
+
+    name: str = ""
+    names_per_chunk: int = 0
+    force: bool = False
+    prefix: str = ""
+    props: str = ""
+    flags: str = "0"
+
+    def as_dict(self):
+        return self.model_dump(exclude_defaults=True)
+
+
+class NBIInfo(BaseModel):
+    """
+    Information about a single native bucket inventory.
+    See api/apc/nbi.go NBIInfo.
+    """
+
+    bucket: str = ""
+    name: str = ""
+    obj_name: str = ""
+    size: int = 0
+    prefix: str = ""
+    started: int = 0
+    finished: int = 0
+    ntotal: int = 0
+    smap_ver: int = 0
+    chunks: int = 0
+    nat: int = 0
 
 
 class TransformBckMsg(BaseModel):

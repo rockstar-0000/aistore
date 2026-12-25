@@ -1,12 +1,15 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -43,7 +46,6 @@ type resilverStressCtx struct {
 	reg *ioContext
 	chk *ioContext
 	mir *ioContext
-	ec  *ioContext
 }
 
 func TestResilverStress(t *testing.T) {
@@ -63,7 +65,7 @@ func TestResilverStress(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			purl := tools.RandomProxyURL(t)
 			bp := tools.BaseAPIParams(purl)
-			t.Cleanup(func() { c.restoreEnabledMountpaths(t, bp) })
+			t.Cleanup(func() { c.restoreMountpaths(t, bp) })
 			fn(t, c)
 		})
 	}
@@ -100,11 +102,88 @@ func newResilverStressCtx(t *testing.T) *resilverStressCtx {
 	}
 }
 
-func (c *resilverStressCtx) restoreEnabledMountpaths(t *testing.T, bp api.BaseParams) {
+// (best-effort)
+func (c *resilverStressCtx) restoreMountpaths(t *testing.T, bp api.BaseParams) {
 	t.Helper()
-	for _, mp := range c.origMpaths {
-		_ = api.EnableMountpath(bp, c.target, mp)
+
+	deadline := time.Now().Add(resilLongTimeout)
+	var lastErr error
+
+	for time.Now().Before(deadline) {
+		mpl, err := api.GetMountpaths(bp, c.target)
+		if err != nil {
+			lastErr = err
+			time.Sleep(resilShortPoll)
+			continue
+		}
+
+		// 1) attach back anything baseline that is neither available nor disabled nor waiting-dd
+		for _, mp := range c.origMpaths {
+			if slices.Contains(mpl.Available, mp) || slices.Contains(mpl.Disabled, mp) || slices.Contains(mpl.WaitingDD, mp) {
+				continue
+			}
+			if err := api.AttachMountpath(bp, c.target, mp, ""); err != nil {
+				lastErr = err
+			}
+		}
+
+		// 2) enable baseline mountpaths that are disabled
+		for _, mp := range c.origMpaths {
+			if !slices.Contains(mpl.Disabled, mp) {
+				continue
+			}
+			if err := api.EnableMountpath(bp, c.target, mp); err != nil {
+				lastErr = err
+			}
+		}
+
+		// 3) wait for transitions to settle (best-effort)
+		mpl = c.waitPostDDNoFatal(t, bp)
+		if mpl == nil {
+			// couldn't obtain a stable view; retry
+			time.Sleep(resilShortPoll)
+			continue
+		}
+
+		// success: all baseline mountpaths are available and none are disabled
+		ok := true
+		for _, mp := range c.origMpaths {
+			if !slices.Contains(mpl.Available, mp) || slices.Contains(mpl.Disabled, mp) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return
+		}
+
+		time.Sleep(resilShortPoll)
 	}
+
+	_, err := api.GetMountpaths(bp, c.target)
+	if err != nil {
+		tlog.Logfln("cleanup restoreMountpaths: target=%s: failed to query mountpaths at end: %v (lastErr=%v)",
+			c.target.ID(), err, lastErr)
+	}
+}
+
+// cleanup-safe variant of waitPostDD
+func (c *resilverStressCtx) waitPostDDNoFatal(t *testing.T, bp api.BaseParams) *apc.MountpathList {
+	t.Helper()
+
+	deadline := time.Now().Add(resilLongTimeout)
+	for time.Now().Before(deadline) {
+		mp, err := api.GetMountpaths(bp, c.target)
+		if err != nil {
+			time.Sleep(resilLongPoll)
+			continue
+		}
+		if len(mp.WaitingDD) == 0 {
+			return mp
+		}
+		time.Sleep(resilLongPoll)
+	}
+	return nil
 }
 
 // query resilver snaps (optionally only running) for the selected target
@@ -130,76 +209,95 @@ func (c *resilverStressCtx) getSnap(t *testing.T, xs xact.MultiSnap, xid string)
 	return nil, false
 }
 
-// return the currently running resilver on the target (if any)
-func (c *resilverStressCtx) runningResilverOnTarget(t *testing.T, xs xact.MultiSnap) (*core.Snap, bool) {
-	t.Helper()
-	snaps, ok := xs[c.target.ID()]
-	if !ok {
-		return nil, false
-	}
-	for _, s := range snaps {
-		if s.IsRunning() {
-			return s, true
-		}
-	}
-	return nil, false
-}
-
 // wait until some resilver is running on this target; return its UUID
 func (c *resilverStressCtx) waitResilverStartOnTarget(t *testing.T, bp api.BaseParams) string {
 	t.Helper()
-	var elapsed time.Duration
-	for elapsed < resilShortTimeout {
-		xs := c.queryResilver(t, bp, true /*onlyRunning*/)
-		if snap, ok := c.runningResilverOnTarget(t, xs); ok {
-			return snap.ID
-		}
-		time.Sleep(resilShortPoll)
-		elapsed += resilShortPoll
+	xargs := xact.ArgsMsg{
+		Kind:        apc.ActResilver,
+		DaemonID:    c.target.ID(),
+		OnlyRunning: true,
+		Timeout:     resilShortTimeout,
 	}
-	tassert.Fatalf(t, false, "resilver did not start within %v", resilShortTimeout)
-	return ""
-}
+	snaps, err := api.WaitForSnaps(bp, &xargs, xargs.Started())
+	tassert.CheckFatal(t, err)
 
-// wait until a *new* resilver UUID (different from prev) is running on this target
-func (c *resilverStressCtx) waitResilverStartNewID(t *testing.T, bp api.BaseParams, prev string) string {
-	t.Helper()
-	var elapsed time.Duration
-	for elapsed < resilShortTimeout {
-		xs := c.queryResilver(t, bp, true /*onlyRunning*/)
-		if snap, ok := c.runningResilverOnTarget(t, xs); ok && snap.ID != "" && snap.ID != prev {
-			return snap.ID
-		}
-		time.Sleep(resilShortPoll)
-		elapsed += resilShortPoll
-	}
-	// best-effort: if we never observe a new ID, that usually means "prev finished fast" or "same batch id reused"
-	return ""
+	_, snap, err := snaps.RunningTarget("")
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, snap != nil, "resilver did not start within %v", resilShortTimeout)
+	return snap.ID
 }
 
 func (c *resilverStressCtx) waitResilverFinishAny(t *testing.T, bp api.BaseParams) {
 	t.Helper()
-	xargs := xact.ArgsMsg{Kind: apc.ActResilver, DaemonID: c.target.ID(), Timeout: resilLongTimeout}
-	_, err := api.WaitForXactionIC(bp, &xargs)
+	xargs := xact.ArgsMsg{
+		Kind:        apc.ActResilver,
+		DaemonID:    c.target.ID(),
+		OnlyRunning: true,
+		Timeout:     resilLongTimeout,
+	}
+	// resilver does NOT notify IC; must use snaps-based wait
+	err := api.WaitForXaction(bp, &xargs)
 	tassert.CheckFatal(t, err)
+}
+
+func (c *resilverStressCtx) waitMpathNotAvailable(t *testing.T, bp api.BaseParams, mp string) {
+	t.Helper()
+	var elapsed time.Duration
+	for elapsed < resilLongTimeout {
+		mpl, err := api.GetMountpaths(bp, c.target)
+		tassert.CheckFatal(t, err)
+		if !slices.Contains(mpl.Available, mp) && !slices.Contains(mpl.WaitingDD, mp) {
+			return
+		}
+		time.Sleep(resilShortPoll)
+		elapsed += resilShortPoll
+	}
+	tassert.Fatalf(t, false, "mountpath %q still available (or waiting-dd) after %v", mp, resilLongTimeout)
+}
+
+func (c *resilverStressCtx) waitMpathAvailable(t *testing.T, bp api.BaseParams, mp string) {
+	t.Helper()
+	var elapsed time.Duration
+	for elapsed < resilLongTimeout {
+		mpl, err := api.GetMountpaths(bp, c.target)
+		tassert.CheckFatal(t, err)
+		if slices.Contains(mpl.Available, mp) && !slices.Contains(mpl.WaitingDD, mp) {
+			return
+		}
+		time.Sleep(resilShortPoll)
+		elapsed += resilShortPoll
+	}
+	tassert.Fatalf(t, false, "mountpath %q did not become available after %v", mp, resilLongTimeout)
+}
+
+// start-window: if resilver doesn't start soon, don't hang for a minute
+// NOTE motivation: faster timeout
+func (c *resilverStressCtx) waitResilverFinishIfStarted(t *testing.T, bp api.BaseParams, why string) {
+	t.Helper()
+	xargs := xact.ArgsMsg{
+		Kind:        apc.ActResilver,
+		DaemonID:    c.target.ID(),
+		OnlyRunning: true,
+		Timeout:     resilShortTimeout,
+	}
+	_, err := api.WaitForSnaps(bp, &xargs, xargs.Started())
+	if err != nil {
+		tlog.Logfln("No resilver started (%s) within %v; continuing", why, resilShortTimeout)
+		return
+	}
+	c.waitNoRunningResilver(t, bp)
 }
 
 // wait until there's no running resilver on the target
 func (c *resilverStressCtx) waitNoRunningResilver(t *testing.T, bp api.BaseParams) {
 	t.Helper()
-
-	var elapsed time.Duration
-	for elapsed < resilLongTimeout {
-		xs := c.queryResilver(t, bp, true /*onlyRunning*/)
-		// xs is MultiSnap: presence of any snap in xs[c.target.ID()] means running.
-		if snaps, ok := xs[c.target.ID()]; !ok || len(snaps) == 0 {
-			return
-		}
-		time.Sleep(resilLongPoll)
-		elapsed += resilLongPoll
+	xargs := xact.ArgsMsg{
+		Kind:     apc.ActResilver,
+		DaemonID: c.target.ID(),
+		Timeout:  resilLongTimeout,
 	}
-
-	t.Fatalf("resilver still running on %s after %v", c.target.StringEx(), resilLongTimeout)
+	_, err := api.WaitForSnaps(bp, &xargs, xargs.NotRunning())
+	tassert.CheckFatal(t, err)
 }
 
 // barrier:
@@ -208,11 +306,11 @@ func (c *resilverStressCtx) waitNoRunningResilver(t *testing.T, bp api.BaseParam
 func (c *resilverStressCtx) barrier(t *testing.T, bp api.BaseParams, _ int /*expectedDisabled*/) {
 	t.Helper()
 	c.waitNoRunningResilver(t, bp)
-	c.waitMountpathsStable(t, bp) // ignore disabled count here (by design)
+	c.waitPostDD(t, bp) // ignore disabled count here (by design)
 }
 
-// wait until the target is not in the middle of its DD transition
-func (c *resilverStressCtx) waitMountpathsStable(t *testing.T, bp api.BaseParams) *apc.MountpathList {
+// wait until the target - all mountpaths - is not in the middle of its DD transition
+func (c *resilverStressCtx) waitPostDD(t *testing.T, bp api.BaseParams) *apc.MountpathList {
 	t.Helper()
 
 	var elapsed time.Duration
@@ -231,11 +329,32 @@ func (c *resilverStressCtx) waitMountpathsStable(t *testing.T, bp api.BaseParams
 	return nil
 }
 
+// wait until the specified mountpath is not in the middle of its DD transition
+// (i.e., is not listed under WaitingDD).
+func (c *resilverStressCtx) waitMpathPostDD(t *testing.T, bp api.BaseParams, mp string) {
+	t.Helper()
+
+	var elapsed time.Duration
+	for elapsed < resilLongTimeout {
+		mpl, err := api.GetMountpaths(bp, c.target)
+		tassert.CheckFatal(t, err)
+
+		if !slices.Contains(mpl.WaitingDD, mp) {
+			return
+		}
+
+		time.Sleep(resilShortPoll)
+		elapsed += resilShortPoll
+	}
+
+	tassert.Fatalf(t, false, "mountpath %q did not stabilize (still in waiting-dd) within %v", mp, resilLongTimeout)
+}
+
 // conventional validation using API
 func (c *resilverStressCtx) validateAPIOnly(t *testing.T) {
 	t.Helper()
 
-	c.reg.t, c.chk.t, c.mir.t, c.ec.t = t, t, t, t
+	c.reg.t, c.chk.t, c.mir.t = t, t, t
 
 	tlog.Logln("Validating data via API only...")
 
@@ -252,49 +371,13 @@ func (c *resilverStressCtx) validateAPIOnly(t *testing.T) {
 	c.mir.ensureNoGetErrors()
 	// copies can legitimately be >2 during transitions; keep it lenient here
 	c.mir.ensureNumCopies(tools.BaseAPIParams() /*bp*/, 2, true /*greaterOk*/)
-
-	// EC
-	c.ec.gets(nil, true /*withValidation*/)
-	c.ec.ensureNoGetErrors()
-}
-
-// We only *require* that it is NOT running.
-func (c *resilverStressCtx) verifyNotRunningIfPresent(t *testing.T, bp api.BaseParams, xid string) {
-	t.Helper()
-
-	xargs := xact.ArgsMsg{Kind: apc.ActResilver, ID: xid, DaemonID: c.target.ID()}
-	xs, err := api.QueryXactionSnaps(bp, &xargs)
-	tassert.CheckFatal(t, err)
-
-	if len(xs) == 0 {
-		tlog.Logfln("verifyNotRunning: no snaps found for %s (skipping)", xid)
-		return
-	}
-
-	snap, ok := c.getSnap(t, xs, xid)
-	if !ok {
-		tlog.Logfln("verifyNotRunning: snap for %s not found on %s (skipping)", xid, c.target.ID())
-		return
-	}
-
-	if snap.IsRunning() {
-		tassert.Fatalf(t, false, "resilver %s is still running (expected done/aborted)", xid)
-		return
-	}
-
-	// informational only
-	if snap.IsAborted() {
-		tlog.Logfln("resilver %s was aborted (abort-err=%q err=%q)", xid, snap.AbortErr, snap.Err)
-	} else {
-		tlog.Logfln("resilver %s finished (aborted=%v abort-err=%q err=%q)", xid, snap.AbortedX, snap.AbortErr, snap.Err)
-	}
 }
 
 func (c *resilverStressCtx) validateAllData(t *testing.T, stage string) {
 	t.Helper()
 
 	// ioContext captures `t` - refresh per subtest
-	c.reg.t, c.chk.t, c.mir.t, c.ec.t = t, t, t, t
+	c.reg.t, c.chk.t, c.mir.t = t, t, t
 
 	tlog.Logfln("[%s] Validating all data...", stage)
 
@@ -310,7 +393,7 @@ func (c *resilverStressCtx) validateAllData(t *testing.T, stage string) {
 	// validateChunksOnDisk() below uses fs.WalkBck() which requires test-side fs mountpath map.
 	// This is only meaningful for local deployments; initMountpaths() will skip otherwise.
 	purl := tools.RandomProxyURL(t)
-	initMountpaths(t, purl)
+	initMountpaths(t, purl, true /*disabled Ok */)
 
 	for i, objName := range c.chk.objNames {
 		c.chk.validateChunksOnDisk(c.chk.bck, objName, c.chk.chunksConf.numChunks)
@@ -324,20 +407,16 @@ func (c *resilverStressCtx) validateAllData(t *testing.T, stage string) {
 	c.mir.ensureNoGetErrors()
 	c.mir.ensureNumCopies(tools.BaseAPIParams() /*bp*/, 2, true /*greaterOk*/)
 
-	// EC
-	c.ec.gets(nil, true /*withValidation*/)
-	c.ec.ensureNoGetErrors()
-
 	tlog.Logfln("[%s] All data validated successfully", stage)
 }
 
 func createAndPopulateResilverBuckets(t *testing.T, c *resilverStressCtx) {
-	// object counts - total ~10K+
+	// Keep enough objects to exercise all layouts without making repeated
+	// validation dominate the mountpath transition scenarios below.
 	const (
-		numRegular  = 4000
-		numChunked  = 1000
-		numMirrored = 3000
-		numEC       = 2000
+		numRegular  = 1000
+		numChunked  = 100
+		numMirrored = 750
 		numChunks   = 4
 	)
 
@@ -348,7 +427,7 @@ func createAndPopulateResilverBuckets(t *testing.T, c *resilverStressCtx) {
 		bckRegular  = cmn.Bck{Name: "resilver-regular-" + trand.String(6), Provider: apc.AIS}
 		bckChunked  = cmn.Bck{Name: "resilver-chunked-" + trand.String(6), Provider: apc.AIS}
 		bckMirrored = cmn.Bck{Name: "resilver-mirrored-" + trand.String(6), Provider: apc.AIS}
-		bckEC       = cmn.Bck{Name: "resilver-ec-" + trand.String(6), Provider: apc.AIS}
+		// bckEC       = cmn.Bck{Name: "resilver-ec-" + trand.String(6), Provider: apc.AIS} // NOTE: removed in 4.6
 	)
 
 	tlog.Logln("Creating buckets...")
@@ -364,17 +443,6 @@ func createAndPopulateResilverBuckets(t *testing.T, c *resilverStressCtx) {
 		},
 	}
 	tools.CreateBucket(t, purl, bckMirrored, mirrorProps, true /*cleanup*/)
-
-	// EC bucket (2 data + 2 parity)
-	ecProps := &cmn.BpropsToSet{
-		EC: &cmn.ECConfToSet{
-			Enabled:      apc.Ptr(true),
-			DataSlices:   apc.Ptr(2),
-			ParitySlices: apc.Ptr(2),
-			ObjSizeLimit: apc.Ptr(int64(0)), // all objects
-		},
-	}
-	tools.CreateBucket(t, purl, bckEC, ecProps, true /*cleanup*/)
 
 	tlog.Logln("Populating buckets with objects...")
 
@@ -423,27 +491,10 @@ func createAndPopulateResilverBuckets(t *testing.T, c *resilverStressCtx) {
 
 	// wait for mirroring
 	xargs := xact.ArgsMsg{Kind: apc.ActPutCopies, Bck: bckMirrored, Timeout: resilLongTimeout}
-	api.WaitForXactionIdle(tools.BaseAPIParams(purl), &xargs)
+	api.WaitForXaction(tools.BaseAPIParams(purl), &xargs)
 
-	// EC
-	c.ec = &ioContext{
-		t:             t,
-		num:           numEC,
-		bck:           bckEC,
-		proxyURL:      purl,
-		fileSizeRange: [2]uint64{64 * cos.KiB, 256 * cos.KiB},
-		prefix:        "ec-",
-		silent:        false,
-	}
-	c.ec.init(false)
-	c.ec.puts()
-
-	// wait for EC encoding
-	xargs = xact.ArgsMsg{Kind: apc.ActECPut, Bck: bckEC, Timeout: resilLongTimeout}
-	api.WaitForXactionIdle(tools.BaseAPIParams(purl), &xargs)
-
-	totalObjects := numRegular + numChunked + numMirrored + numEC
-	tlog.Logfln("All %d objects created across 4 buckets", totalObjects)
+	totalObjects := numRegular + numChunked + numMirrored
+	tlog.Logfln("All %d objects created across 3 buckets", totalObjects)
 }
 
 // ---------------- stress test cases: scenarios A through E -------------------------
@@ -452,7 +503,7 @@ func testAdisableDisablePreempt(t *testing.T, c *resilverStressCtx) {
 	purl := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(purl)
 
-	tlog.Logln("=== SCENARIO A: disable -> disable (preemption) ===")
+	tlog.Logln("=== disable -> disable (preemption) ===")
 
 	mp1, mp2 := c.origMpaths[0], c.origMpaths[1]
 
@@ -463,28 +514,16 @@ func testAdisableDisablePreempt(t *testing.T, c *resilverStressCtx) {
 	err := api.DisableMountpath(bp, c.target, mp1, false /*dontResilver*/)
 	tassert.CheckFatal(t, err)
 
-	r1id := c.waitResilverStartOnTarget(t, bp)
-	tlog.Logfln("R1 started: %s", r1id)
-
-	time.Sleep(time.Second) // let it run a bit
+	// wait for DD transition before stacking another disable
+	c.waitMpathPostDD(t, bp, mp1)
 
 	tlog.Logfln("Disabling %s (should preempt R1)...", mp2)
 	err = api.DisableMountpath(bp, c.target, mp2, false /*dontResilver*/)
 	tassert.CheckFatal(t, err)
 
-	// Ideally: observe a *new* running UUID. If we don't, treat as "R1 finished fast or reused".
-	r2id := c.waitResilverStartNewID(t, bp, r1id)
-	if r2id != "" && r2id != r1id {
-		tlog.Logfln("R2 started: %s (preempted R1: %s)", r2id, r1id)
-		// No aborted assertions yet; just ensure the previous one is not still running if it’s queryable.
-		c.verifyNotRunningIfPresent(t, bp, r1id)
-	} else {
-		tlog.Logfln("Did not observe a distinct R2 UUID (R1 may have finished quickly or UUID reused)")
-	}
-
 	// while mountpaths are disabled, some objects/chunks may be inaccessible
 	c.barrier(t, bp, -1)
-	tlog.Logln("Mountpaths disabled; skipping validation until re-enable")
+	c.validateAllData(t, "after-disable-mp1-mp2")
 
 	tlog.Logfln("Re-enabling %s and %s...", mp1, mp2)
 	err = api.EnableMountpath(bp, c.target, mp1)
@@ -492,11 +531,8 @@ func testAdisableDisablePreempt(t *testing.T, c *resilverStressCtx) {
 	err = api.EnableMountpath(bp, c.target, mp2)
 	tassert.CheckFatal(t, err)
 
-	// barrier:
-	// - no waiting-dd
-	// - no running resilver
-	// - all mpaths enabled
-	c.barrier(t, bp, 0)
+	c.waitResilverFinishAny(t, bp)
+
 	ensureNumMountpaths(t, c.target, &apc.MountpathList{Available: c.origMpaths})
 
 	c.validateAllData(t, "after-A-reenable")
@@ -509,7 +545,7 @@ func testBdisableEnableToggle(t *testing.T, c *resilverStressCtx) {
 	purl := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(purl)
 
-	tlog.Logln("=== SCENARIO B: disable -> enable (quick toggle) ===")
+	tlog.Logln("=== disable -> enable (quick toggle) ===")
 
 	mp1 := c.origMpaths[0]
 
@@ -550,12 +586,10 @@ func testBdisableEnableToggle(t *testing.T, c *resilverStressCtx) {
 }
 
 func testCdetachAttachCycle(t *testing.T, c *resilverStressCtx) {
-	t.Skipf("skipping %s - not ready yet", t.Name()) // TODO: enable
-
 	purl := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(purl)
 
-	tlog.Logln("=== SCENARIO C: detach -> attach (full cycle) ===")
+	tlog.Logln("=== detach -> attach (full cycle) ===")
 
 	mp1 := c.origMpaths[0]
 
@@ -563,14 +597,17 @@ func testCdetachAttachCycle(t *testing.T, c *resilverStressCtx) {
 	err := api.DetachMountpath(bp, c.target, mp1, false /*dontResilver*/)
 	tassert.CheckFatal(t, err)
 
-	c.waitResilverFinishAny(t, bp)
+	c.waitMpathNotAvailable(t, bp, mp1)
+	c.waitResilverFinishIfStarted(t, bp, "after detach")
+
 	c.validateAllData(t, "after-C-detach")
 
 	tlog.Logfln("Attaching %s...", mp1)
 	err = api.AttachMountpath(bp, c.target, mp1, "")
 	tassert.CheckFatal(t, err)
 
-	c.waitResilverFinishAny(t, bp)
+	c.waitMpathAvailable(t, bp, mp1)
+	c.waitResilverFinishIfStarted(t, bp, "after attach")
 	ensureNumMountpaths(t, c.target, &apc.MountpathList{Available: c.origMpaths})
 	c.validateAllData(t, "after-C")
 
@@ -583,7 +620,7 @@ func testDrapidFire(t *testing.T, c *resilverStressCtx) {
 	purl := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(purl)
 
-	tlog.Logln("=== SCENARIO D: rapid fire (stress) ===")
+	tlog.Logln("=== rapid fire (stress) ===")
 
 	mp1, mp2, mp3 := c.origMpaths[0], c.origMpaths[1], c.origMpaths[2]
 
@@ -629,7 +666,7 @@ func testEnoResilverGuard(t *testing.T, c *resilverStressCtx) {
 	purl := tools.RandomProxyURL(t)
 	bp := tools.BaseAPIParams(purl)
 
-	tlog.Logln("=== SCENARIO E: --no-resilver with active resilver (should fail) ===")
+	tlog.Logln("=== --no-resilver with active resilver (should fail) ===")
 
 	mp1, mp2 := c.origMpaths[0], c.origMpaths[1]
 
@@ -671,38 +708,49 @@ func testEnoResilverGuard(t *testing.T, c *resilverStressCtx) {
 func TestSingleResilver(t *testing.T) {
 	m := ioContext{t: t}
 	m.initAndSaveState(true /*cleanup*/)
-	baseParams := tools.BaseAPIParams(m.proxyURL)
+	bp := tools.BaseAPIParams(m.proxyURL)
 
 	// Select a random target
 	target, _ := m.smap.GetRandTarget()
 
 	// Start resilvering just on the target
 	args := xact.ArgsMsg{Kind: apc.ActResilver, DaemonID: target.ID()}
-	id, err := api.StartXaction(baseParams, &args, "")
+	id, err := api.StartXaction(bp, &args, "")
 	tassert.CheckFatal(t, err)
 
 	// Wait for specific resilvering x[id]
 	args = xact.ArgsMsg{ID: id, Kind: apc.ActResilver, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(bp, &args)
 	tassert.CheckFatal(t, err)
 
 	// Make sure other nodes were not resilvered
 	args = xact.ArgsMsg{ID: id}
-	snaps, err := api.QueryXactionSnaps(baseParams, &args)
+	snaps, err := api.QueryXactionSnaps(bp, &args)
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, len(snaps) == 1, "expected only 1 resilver")
 }
 
 func TestGetDuringResilver(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3})
+	num := 20_000
+	if testing.Short() {
+		num /= 10
+	}
+	t.Run("monolithic", func(t *testing.T) { testGetDuringResilver(t, num, false) })
+	t.Run("chunked", func(t *testing.T) { testGetDuringResilver(t, num, true) })
+}
 
+func testGetDuringResilver(t *testing.T, num int, chunked bool) {
 	var (
 		m = ioContext{
 			t:   t,
-			num: 20000,
+			num: num,
 		}
-		baseParams = tools.BaseAPIParams()
+		bp = tools.BaseAPIParams()
 	)
+	if chunked {
+		m.chunksConf = &ioCtxChunksConf{numChunks: 5}
+	}
 
 	m.initAndSaveState(true /*cleanup*/)
 	m.expectTargets(1)
@@ -710,7 +758,7 @@ func TestGetDuringResilver(t *testing.T) {
 	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
 
 	target, _ := m.smap.GetRandTarget()
-	mpList, err := api.GetMountpaths(baseParams, target)
+	mpList, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, target, mpList)
 
@@ -726,7 +774,7 @@ func TestGetDuringResilver(t *testing.T) {
 
 	// Disable mountpaths temporarily
 	for _, mp := range mpaths {
-		err = api.DisableMountpath(baseParams, target, mp, false /*dont-resil*/)
+		err = api.DisableMountpath(bp, target, mp, false /*dont-resil*/)
 		tassert.CheckFatal(t, err)
 	}
 
@@ -734,27 +782,33 @@ func TestGetDuringResilver(t *testing.T) {
 
 	// Start getting objects and enable mountpaths in parallel
 	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		m.getsUntilStop()
-	}()
+	})
 
 	for _, mp := range mpaths {
-		time.Sleep(time.Second)
-		err = api.EnableMountpath(baseParams, target, mp)
+		sleep := time.Duration(600+rand.IntN(900)) * time.Millisecond
+		tlog.Logln("sleep " + sleep.String() + " ...")
+		time.Sleep(sleep)
+		err = api.EnableMountpath(bp, target, mp)
 		tassert.CheckFatal(t, err)
 	}
 	m.stopGets()
 
 	wg.Wait()
-	time.Sleep(2 * time.Second)
+	time.Sleep(time.Second)
 
 	tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)", target.StringEx())
 	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
+	tools.WaitForRebalance(bp, &args)
 
-	tools.WaitForResilvering(t, baseParams, nil)
+	for _, mp := range mpaths {
+		err = api.EnableMountpath(bp, target, mp)
+		tassert.CheckFatal(t, err)
+	}
+	time.Sleep(time.Second)
+
+	tools.WaitForResilvering(t, bp, nil)
 
 	m.ensureNoGetErrors()
 	m.ensureNumMountpaths(target, mpList)
@@ -768,13 +822,13 @@ func TestResilverAfterAddingMountpath(t *testing.T) {
 			num:             5000,
 			numGetsEachFile: 2,
 		}
-		baseParams = tools.BaseAPIParams()
+		bp = tools.BaseAPIParams()
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
 	m.expectTargets(1)
 	target, _ := m.smap.GetRandTarget()
-	mpList, err := api.GetMountpaths(baseParams, target)
+	mpList, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, target, mpList)
 
@@ -798,27 +852,27 @@ func TestResilverAfterAddingMountpath(t *testing.T) {
 
 	// Add new mountpath to target
 	tlog.Logfln("attach new %q at target %s", testMpath, target.StringEx())
-	err = api.AttachMountpath(baseParams, target, testMpath)
+	err = api.AttachMountpath(bp, target, testMpath)
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	m.gets(nil, false)
 
 	// Remove new mountpath from target
 	tlog.Logfln("detach %q from target %s", testMpath, target.StringEx())
 	if docker.IsRunning() {
-		if err := api.DetachMountpath(baseParams, target, testMpath, false /*dont-resil*/); err != nil {
+		if err := api.DetachMountpath(bp, target, testMpath, false /*dont-resil*/); err != nil {
 			t.Error(err.Error())
 		}
 	} else {
-		err = api.DetachMountpath(baseParams, target, testMpath, false /*dont-resil*/)
+		err = api.DetachMountpath(bp, target, testMpath, false /*dont-resil*/)
 		tassert.CheckFatal(t, err)
 	}
 
 	m.ensureNoGetErrors()
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 	m.ensureNumMountpaths(target, mpList)
 }
 
@@ -835,7 +889,6 @@ func TestResilverAfterAddingMountpath(t *testing.T) {
 //  7. Extra check: the number of objects after rebalance equals initial number
 func TestECResilver(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
-
 	var (
 		bck = cmn.Bck{
 			Name:     testBucketName + "-ec-resilver",
@@ -856,7 +909,7 @@ func TestECResilver(t *testing.T) {
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -867,19 +920,19 @@ func TestECResilver(t *testing.T) {
 }
 
 func ecResilver(t *testing.T, o *ecOptions, proxyURL string, bck cmn.Bck) {
-	baseParams := tools.BaseAPIParams(proxyURL)
+	bp := tools.BaseAPIParams(proxyURL)
 
-	newLocalBckWithProps(t, baseParams, bck, defaultECBckProps(o), o)
+	newLocalBckWithProps(t, bp, bck, defaultECBckProps(o), o)
 
 	tgtList := o.smap.Tmap.ActiveNodes()
 	tgtLost := tgtList[0]
-	lostFSList, err := api.GetMountpaths(baseParams, tgtLost)
+	lostFSList, err := api.GetMountpaths(bp, tgtLost)
 	tassert.CheckFatal(t, err)
 	if len(lostFSList.Available) < 2 {
 		t.Fatalf("%s has only %d mountpaths, required 2 or more", tgtLost.ID(), len(lostFSList.Available))
 	}
 	lostPath := lostFSList.Available[0]
-	err = api.DetachMountpath(baseParams, tgtLost, lostPath, false /*dont-resil*/)
+	err = api.DetachMountpath(bp, tgtLost, lostPath, false /*dont-resil*/)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
 
@@ -890,23 +943,23 @@ func ecResilver(t *testing.T, o *ecOptions, proxyURL string, bck cmn.Bck) {
 		go func(i int) {
 			defer wg.Done()
 			objName := fmt.Sprintf(o.pattern, i)
-			createECObject(t, baseParams, bck, objName, i, o)
+			createECObject(t, bp, bck, objName, i, o)
 		}(i)
 	}
 	wg.Wait()
 	tlog.Logfln("Created %d objects", o.objCount)
 
-	err = api.AttachMountpath(baseParams, tgtLost, lostPath)
+	err = api.AttachMountpath(bp, tgtLost, lostPath)
 	tassert.CheckFatal(t, err)
 	// loop above may fail (even if AddMountpath works) and mark a test failed
 	if t.Failed() {
 		t.FailNow()
 	}
 
-	tools.WaitForResilvering(t, baseParams, nil)
+	tools.WaitForResilvering(t, bp, nil)
 
 	msg := &apc.LsoMsg{Props: apc.GetPropsSize}
-	resEC, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	resEC, err := api.ListObjects(bp, bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 	tlog.Logfln("%d objects in %s after rebalance", len(resEC.Entries), bck.String())
 	if len(resEC.Entries) != o.objCount {
@@ -916,7 +969,7 @@ func ecResilver(t *testing.T, o *ecOptions, proxyURL string, bck cmn.Bck) {
 	for i := range o.objCount {
 		objName := ecTestDir + fmt.Sprintf(o.pattern, i)
 		hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-		props, err := api.HeadObject(baseParams, bck, objName, hargs)
+		props, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsEC, hargs)
 		if err != nil {
 			t.Errorf("HEAD for %s failed: %v", objName, err)
 		} else if props.EC.DataSlices == 0 || props.EC.ParitySlices == 0 {

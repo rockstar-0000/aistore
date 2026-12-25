@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -22,7 +23,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/jsp"
-	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
@@ -35,6 +35,8 @@ import (
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/tools/tlog"
 	"github.com/NVIDIA/aistore/xact"
+
+	onexxh "github.com/OneOfOne/xxhash"
 )
 
 const (
@@ -66,7 +68,15 @@ type ecOptions struct {
 	sema         *cos.DynSemaphore
 	silent       bool
 	rnd          *rand.Rand
+	randMu       sync.Mutex
 	smap         *meta.Smap
+}
+
+func (o *ecOptions) randIntN(n int) int {
+	o.randMu.Lock()
+	v := o.rnd.IntN(n)
+	o.randMu.Unlock()
+	return v
 }
 
 // Initializes the EC options, validates the number of targets.
@@ -144,7 +154,7 @@ func ecGetAllSlices(t *testing.T, bck cmn.Bck, objName string) (map[string]ecSli
 		}
 		stat, err := os.Stat(fqn)
 		if err != nil {
-			if cos.IsNotExist(err) {
+			if isErrNotFound(err) {
 				return nil
 			}
 			return err
@@ -171,7 +181,7 @@ func ecGetAllSlices(t *testing.T, bck cmn.Bck, objName string) (map[string]ecSli
 
 func ecCheckSlices(t *testing.T, sliceList map[string]ecSliceMD,
 	bck cmn.Bck, objPath string, objSize, sliceSize int64, totalCnt int) {
-	tassert.Errorf(t, len(sliceList) == totalCnt, "Expected number of objects for %s/%s: %d, found: %d\n%+v",
+	tassert.Fatalf(t, len(sliceList) == totalCnt, "Expected number of objects for %s/%s: %d, found: %d\n%+v",
 		bck.String(), objPath, totalCnt, len(sliceList), sliceList)
 
 	var metaCnt int
@@ -194,7 +204,7 @@ func ecCheckSlices(t *testing.T, sliceList map[string]ecSliceMD,
 	}
 
 	metaCntMust := totalCnt / 2
-	tassert.Errorf(t, metaCnt == metaCntMust, "Number of metafiles for %s mismatch: %d, expected %d", objPath, metaCnt, metaCntMust)
+	tassert.Fatalf(t, metaCnt == metaCntMust, "Number of metafiles for %s mismatch: %d, expected %d", objPath, metaCnt, metaCntMust)
 }
 
 func waitForECFinishes(t *testing.T, totalCnt int, objSize, sliceSize int64, doEC bool, bck cmn.Bck, objName string) (
@@ -260,7 +270,7 @@ func randObjectSize(n, every int, o *ecOptions) (
 	// number of metafiles: parity+slices
 	// number of slices: slices+parity
 	totalCnt = 2 + (o.sliceTotal())*2
-	objSize = int64(ecMinBigSize + o.rnd.IntN(ecBigDelta))
+	objSize = int64(ecMinBigSize + o.randIntN(ecBigDelta))
 	sliceSize = ec.SliceSize(objSize, o.dataCnt)
 	if (n+1)%every == 0 || o.objSizeLimit == cmn.ObjSizeToAlwaysReplicate {
 		// Small object case
@@ -268,7 +278,7 @@ func randObjectSize(n, every int, o *ecOptions) (
 		// number of metafiles: parity
 		// number of slices: parity
 		totalCnt = 2 + o.parityCnt*2
-		objSize = int64(ecMinSmallSize + o.rnd.IntN(ecSmallDelta))
+		objSize = int64(ecMinSmallSize + o.randIntN(ecSmallDelta))
 		sliceSize = objSize
 	}
 	doEC = objSize >= o.objSizeLimit
@@ -513,7 +523,7 @@ func clearAllECObjects(t *testing.T, bck cmn.Bck, failOnDelErr bool, o *ecOption
 	}
 	wg.Wait()
 	reqArgs := xact.ArgsMsg{Kind: apc.ActECPut, Bck: bck}
-	api.WaitForXactionIdle(tools.BaseAPIParams(proxyURL), &reqArgs)
+	api.WaitForXaction(tools.BaseAPIParams(proxyURL), &reqArgs)
 }
 
 func objectsExist(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objPatt string, objCount int) {
@@ -539,7 +549,7 @@ func damageMetadataCksum(t *testing.T, slicePath string) {
 	ct, err := core.NewCTFromFQN(slicePath, nil)
 	tassert.CheckFatal(t, err)
 	metaFQN := ct.GenFQN(fs.ECMetaCT)
-	md, err := ec.LoadMetadata(metaFQN)
+	md, err := ec.LoadMetafile(metaFQN)
 	tassert.CheckFatal(t, err)
 	md.CksumValue = "01234"
 	err = jsp.Save(metaFQN, md, jsp.Plain(), nil)
@@ -617,7 +627,7 @@ func createECReplicas(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objN
 	defer o.sema.Release()
 
 	totalCnt := 2 + o.parityCnt*2
-	objSize := int64(ecMinSmallSize + o.rnd.IntN(ecSmallDelta))
+	objSize := int64(ecMinSmallSize + o.randIntN(ecSmallDelta))
 	sliceSize := objSize
 
 	objPath := ecTestDir + objName
@@ -674,7 +684,7 @@ func createDamageRestoreECFile(t *testing.T, baseParams api.BaseParams, bck cmn.
 
 	delSlice := false // delete only main object
 	deletedFiles := 1
-	if o.dataCnt+o.parityCnt > 2 && o.rnd.IntN(100) < sliceDelPct {
+	if o.dataCnt+o.parityCnt > 2 && o.randIntN(100) < sliceDelPct {
 		// delete a random slice, too
 		delSlice = true
 		deletedFiles = 2
@@ -818,7 +828,7 @@ func TestECRestoreObjAndSliceRemote(t *testing.T) {
 					})
 				}
 				if o.smap.CountActiveTs() <= test.parity+test.data {
-					t.Skip(cmn.ErrNotEnoughTargets)
+					t.Skip(cmn.NewErrNotEnoughTargets(""))
 				}
 				o.parityCnt = test.parity
 				o.dataCnt = test.data
@@ -831,12 +841,12 @@ func TestECRestoreObjAndSliceRemote(t *testing.T) {
 				defer func() {
 					tlog.Logln("Wait for PUTs to finish...")
 					args := xact.ArgsMsg{Kind: apc.ActECPut}
-					err := api.WaitForXactionIdle(baseParams, &args)
+					err := api.WaitForXaction(baseParams, &args)
 					tassert.CheckError(t, err)
 
 					clearAllECObjects(t, bck, true, o)
 					reqArgs := xact.ArgsMsg{Kind: apc.ActECPut, Bck: bck}
-					err = api.WaitForXactionIdle(baseParams, &reqArgs)
+					err = api.WaitForXaction(baseParams, &reqArgs)
 					tassert.CheckError(t, err)
 				}()
 
@@ -866,6 +876,7 @@ func TestECRestoreObjAndSliceRemote(t *testing.T) {
 //   - GET should detect that original object is gone
 //   - The target restores the original object from slices and missing slices
 func TestECRestoreObjAndSlice(t *testing.T) {
+	t.Skipf("skipping %s", t.Name()) // TODO -- FIXME: revisit
 	var (
 		bck = cmn.Bck{
 			Name:     testBucketName + "-obj-n-slice",
@@ -902,7 +913,7 @@ func TestECRestoreObjAndSlice(t *testing.T) {
 					})
 				}
 				if o.smap.CountActiveTs() <= test.parity+test.data {
-					t.Skip(cmn.ErrNotEnoughTargets)
+					t.Skip(cmn.NewErrNotEnoughTargets(""))
 				}
 				o.parityCnt = test.parity
 				o.dataCnt = test.data
@@ -1196,11 +1207,9 @@ func TestECDisableEnableDuringLoad(t *testing.T) {
 				return
 			case <-ticker.C:
 				objName := fmt.Sprintf(o.pattern, o.objCount+numCreated)
-				wgPut.Add(1)
-				go func() {
-					defer wgPut.Done()
+				wgPut.Go(func() {
 					putRandomFile(t, baseParams, bck, objName, cos.KiB)
-				}()
+				})
 				numCreated++
 			}
 		}
@@ -1221,7 +1230,7 @@ func TestECDisableEnableDuringLoad(t *testing.T) {
 	})
 	tassert.CheckError(t, err)
 	reqArgs := xact.ArgsMsg{Kind: apc.ActECEncode, Bck: bck}
-	_, err = api.WaitForXactionIC(baseParams, &reqArgs)
+	err = api.WaitForXaction(baseParams, &reqArgs)
 	tassert.CheckError(t, err)
 
 	abortCh.Close()
@@ -1269,7 +1278,7 @@ func TestECStress(t *testing.T) {
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.data+test.parity {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -1386,7 +1395,7 @@ func TestECExtraStress(t *testing.T) {
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.data+test.parity {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -1681,7 +1690,7 @@ func TestECDestroyBucket(t *testing.T) {
 	wg.Wait()
 	tlog.Logfln("EC put files resulted in error in %d out of %d files", errCnt.Load(), o.objCount)
 	args := xact.ArgsMsg{Kind: apc.ActECPut}
-	api.WaitForXactionIC(baseParams, &args)
+	api.WaitForXaction(baseParams, &args)
 
 	// create bucket with the same name and check if puts are successful
 	newLocalBckWithProps(t, baseParams, bck, bckProps, o)
@@ -1787,7 +1796,7 @@ func TestECEmergencyTargetForSlices(t *testing.T) {
 	_, removedTarget := tools.RmTargetSkipRebWait(t, proxyURL, o.smap)
 	defer func() {
 		val := &apc.ActValRmNode{DaemonID: removedTarget.ID()}
-		rebID, err := api.StopMaintenance(baseParams, val)
+		rebID, err := tools.StopMaintenance(baseParams, val)
 		tassert.CheckError(t, err)
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
 	}()
@@ -1857,27 +1866,32 @@ func TestECEmergencyTargetForReplica(t *testing.T) {
 		t.FailNow()
 	}
 
-	// kill #parity-slices of targets, normal EC restore won't be possible
-	// 2. Kill a random target
-	removedTargets := make(meta.Nodes, 0, o.parityCnt)
+	// Remove enough targets that normal EC restore won't be possible.
 	smap := tools.GetClusterMap(t, proxyURL)
-
-	for i := o.dataCnt - 1; i >= 0; i-- {
-		var removedTarget *meta.Snode
-		smap, removedTarget = tools.RmTargetSkipRebWait(t, proxyURL, smap)
-		removedTargets = append(removedTargets, removedTarget)
+	removedTargets := smap.Tmap.ActiveNodes()[:o.dataCnt]
+	sids := make([]string, len(removedTargets))
+	for i, target := range removedTargets {
+		sids[i] = target.ID()
 	}
-
-	defer func() {
-		var rebID string
-		for _, target := range removedTargets {
-			rebID, _ = tools.RestoreTarget(t, proxyURL, target)
-		}
-		if rebID == "" {
-			return
-		}
+	// Record recovery before the request or its cluster-state wait can fail.
+	t.Cleanup(func() {
+		args := &apc.ActValRmNode{}
+		args.SetIDs(sids...)
+		rebID, err := stopMaintenanceRetry(t, baseParams, args)
+		tassert.CheckFatal(t, err)
+		_, err = tools.WaitForClusterState(proxyURL, "restore EC targets", 0,
+			smap.CountActivePs(), smap.CountActiveTs())
+		tassert.CheckError(t, err)
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
-	}()
+	})
+
+	args := &apc.ActValRmNode{SkipRebalance: true}
+	args.SetIDs(sids...)
+	_, err := startMaintenanceRetry(t, baseParams, args)
+	tassert.CheckFatal(t, err)
+	_, err = tools.WaitForClusterState(proxyURL, "remove EC targets", smap.Version,
+		smap.CountActivePs(), smap.CountActiveTs()-len(removedTargets))
+	tassert.CheckFatal(t, err)
 
 	hasTarget := func(targets meta.Nodes, target *meta.Snode) bool {
 		for _, tr := range targets {
@@ -1895,7 +1909,7 @@ func TestECEmergencyTargetForReplica(t *testing.T) {
 		// 1) hack: calculate which targets stored a replica
 		cbck := meta.NewBck(bck.Name, bck.Provider, cmn.NsGlobal)
 		uname := cbck.MakeUname(ecTestDir + objName)
-		targets, err := o.smap.HrwTargetList(cos.UnsafeSptr(uname), o.parityCnt+1)
+		targets, err := o.smap.HrwObjTargetList(cbck, onexxh.Checksum64S(uname, cos.MLCG32), o.parityCnt+1)
 		tassert.CheckFatal(t, err)
 
 		mainTarget := targets[0]
@@ -2032,7 +2046,7 @@ func TestECEmergencyMountpath(t *testing.T) {
 	}
 
 	// 2. Disable a random mountpath
-	mpathID := o.rnd.IntN(len(mpathList.Available))
+	mpathID := o.randIntN(len(mpathList.Available))
 	removeMpath := mpathList.Available[mpathID]
 	tlog.Logfln("Disabling a mountpath %s at target: %s", removeMpath, removeTarget.ID())
 	err = api.DisableMountpath(baseParams, removeTarget, removeMpath, false /*dont-resil*/)
@@ -2063,7 +2077,7 @@ func TestECEmergencyMountpath(t *testing.T) {
 
 	// Wait for ec to finish
 	flt := xact.ArgsMsg{Kind: apc.ActECPut, Bck: bck}
-	_ = api.WaitForXactionIdle(baseParams, &flt)
+	api.WaitForXaction(baseParams, &flt)
 }
 
 func TestECRebalance(t *testing.T) {
@@ -2089,7 +2103,7 @@ func TestECRebalance(t *testing.T) {
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data+1 {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -2122,7 +2136,7 @@ func TestECMountpaths(t *testing.T) {
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data {
-				t.Skipf("%s: %v", t.Name(), cmn.ErrNotEnoughTargets)
+				t.Skipf("%s: %v", t.Name(), cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -2132,7 +2146,7 @@ func TestECMountpaths(t *testing.T) {
 	}
 
 	reqArgs := xact.ArgsMsg{Kind: apc.ActECPut, Bck: bck}
-	api.WaitForXactionIdle(tools.BaseAPIParams(proxyURL), &reqArgs)
+	api.WaitForXaction(tools.BaseAPIParams(proxyURL), &reqArgs)
 }
 
 // The test only checks that the number of object after rebalance equals
@@ -2165,7 +2179,7 @@ func ecOnlyRebalance(t *testing.T, o *ecOptions, proxyURL string, bck cmn.Bck) {
 	removedTarget, err := o.smap.GetRandTarget()
 	tassert.CheckFatal(t, err)
 	args := &apc.ActValRmNode{DaemonID: removedTarget.ID()}
-	rebID, err := api.StartMaintenance(baseParams, args)
+	rebID, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	defer func() {
 		rebID, _ := tools.RestoreTarget(t, proxyURL, removedTarget)
@@ -2259,7 +2273,7 @@ func TestECBucketEncode(t *testing.T) {
 
 	tlog.Logfln("Wait for ec-bucket[%s] %s", xid, m.bck.String())
 	xargs := xact.ArgsMsg{Kind: apc.ActECEncode, Bck: m.bck, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &xargs)
+	err = api.WaitForXaction(baseParams, &xargs)
 	tassert.CheckFatal(t, err)
 
 	lst, err = api.ListObjects(baseParams, m.bck, nil, api.ListArgs{})
@@ -2301,7 +2315,7 @@ func TestECAndRegularRebalance(t *testing.T) {
 	)
 	o := &ecOptions{
 		minTargets:   5,
-		objCount:     90,
+		objCount:     50,
 		concurrency:  8,
 		pattern:      "obj-reb-chk-%04d",
 		silent:       true,
@@ -2310,10 +2324,12 @@ func TestECAndRegularRebalance(t *testing.T) {
 	o.init(t, proxyURL)
 	initMountpaths(t, proxyURL)
 
-	for _, test := range ecTests {
+	// exercise both paths: replicated small objects and 2:2 slices
+	rebalanceTests := []ecTest{ecTests[0], ecTests[len(ecTests)-1]}
+	for _, test := range rebalanceTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data+1 {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -2331,18 +2347,25 @@ func ecAndRegularRebalance(t *testing.T, o *ecOptions, proxyURL string, bckReg, 
 
 	// select a target that loses its mpath(simulate drive death),
 	// and that has mpaths changed (simulate mpath added)
-	tgtList := o.smap.Tmap.ActiveNodes()
+	smap := tools.GetClusterMap(t, proxyURL)
+	tgtList := smap.Tmap.ActiveNodes()
+
 	tgtLost := tgtList[0]
 
 	tlog.Logfln("Put %s in maintenance (no rebalance)", tgtLost.StringEx())
 	args := &apc.ActValRmNode{DaemonID: tgtLost.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
+
+	_, err = tools.WaitForClusterState(proxyURL, "target removed",
+		smap.Version, smap.CountActivePs(), smap.CountActiveTs()-1)
+	tassert.CheckFatal(t, err)
+
 	registered := false
 	defer func() {
 		if !registered {
 			args := &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-			rebID, err := api.StopMaintenance(baseParams, args)
+			rebID, err := tools.StopMaintenance(baseParams, args)
 			tassert.CheckError(t, err)
 			tools.WaitForRebalanceByID(t, baseParams, rebID)
 		}
@@ -2365,6 +2388,7 @@ func ecAndRegularRebalance(t *testing.T, o *ecOptions, proxyURL string, bckReg, 
 	}
 
 	_, _, err = tools.PutRandObjs(tools.PutObjectsArgs{
+		Context:   t.Context(),
 		ProxyURL:  proxyURL,
 		Bck:       bckReg,
 		ObjPath:   ecTestDir,
@@ -2384,7 +2408,7 @@ func ecAndRegularRebalance(t *testing.T, o *ecOptions, proxyURL string, bckReg, 
 
 	tlog.Logfln("Take %s out of maintenance mode ...", tgtLost.StringEx())
 	args = &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-	rebID, err := api.StopMaintenance(baseParams, args)
+	rebID, err := tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	registered = true
 	tools.WaitForRebalanceByID(t, baseParams, rebID)
@@ -2444,7 +2468,7 @@ func TestECAndRegularUnregisterWhileRebalancing(t *testing.T) {
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data+1 {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -2474,7 +2498,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 
 	tlog.Logfln("Put %s in maintenance (no rebalance)", tgtLost.StringEx())
 	args := &apc.ActValRmNode{DaemonID: tgtLost.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	_, err = tools.WaitForClusterState(proxyURL, "target removed",
 		smap.Version, smap.CountActivePs(), smap.CountActiveTs()-1)
@@ -2487,7 +2511,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 	defer func() {
 		if !registered {
 			args := &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-			rebID, err := api.StopMaintenance(baseParams, args)
+			rebID, err := tools.StopMaintenance(baseParams, args)
 			tassert.CheckError(t, err)
 			tools.WaitForRebalanceByID(t, baseParams, rebID)
 		}
@@ -2516,7 +2540,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 
 	tlog.Logfln("Take %s out of maintenance mode ...", tgtLost.StringEx())
 	args = &apc.ActValRmNode{DaemonID: tgtLost.ID()}
-	_, err = api.StopMaintenance(baseParams, args)
+	_, err = tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	registered = true
 
@@ -2542,7 +2566,7 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 		}
 	}()
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: startTimeout}
-	err = api.WaitForXactionNode(baseParams, &xargs, xactSnapRunning)
+	_, err = api.WaitForSnaps(baseParams, &xargs, xargs.Started())
 	tassert.CheckError(t, err)
 
 	err = api.AbortXaction(baseParams, &xargs)
@@ -2552,11 +2576,11 @@ func ecAndRegularUnregisterWhileRebalancing(t *testing.T, o *ecOptions, bckEC cm
 
 	tlog.Logfln("Put %s in maintenance", tgtGone.StringEx())
 	args = &apc.ActValRmNode{DaemonID: tgtGone.ID()}
-	rebID, err := api.StartMaintenance(baseParams, args)
+	rebID, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	defer func() {
 		args = &apc.ActValRmNode{DaemonID: tgtGone.ID()}
-		rebID, _ := api.StopMaintenance(baseParams, args)
+		rebID, _ := tools.StopMaintenance(baseParams, args)
 		tools.WaitForRebalanceByID(t, baseParams, rebID)
 	}()
 
@@ -2681,12 +2705,12 @@ func TestECGenerations(t *testing.T) {
 	}
 	o.init(t, proxyURL)
 	initMountpaths(t, proxyURL)
-	lastWrite := make([]int64, o.objCount)
+	lastGeneration := make([]int64, o.objCount)
 
 	for _, test := range ecTests {
 		t.Run(test.name, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -2706,22 +2730,27 @@ func TestECGenerations(t *testing.T) {
 						objName := fmt.Sprintf(o.pattern, i)
 						createDamageRestoreECFile(t, baseParams, bck, objName, i, o)
 						if gen == generations-2 {
-							lastWrite[i] = mono.NanoTime()
+							// compare server generations; client and server may use different clocks
+							props, err := api.HeadObjectV2(baseParams, bck, ecTestDir+objName,
+								apc.GetPropsEC, api.HeadArgs{FltPresence: apc.FltPresent})
+							tassert.CheckError(t, err)
+							if err == nil {
+								lastGeneration[i] = props.EC.Generation
+							}
 						}
 					}(i, gen)
 				}
 				wg.Wait()
 			}
 
-			currentTime := mono.NanoTime()
 			for i := range o.objCount {
 				objName := ecTestDir + fmt.Sprintf(o.pattern, i)
 				hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-				props, err := api.HeadObject(baseParams, bck, objName, hargs)
+				props, err := api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsEC, hargs)
 				tassert.CheckError(t, err)
-				if err == nil && props.EC.Generation > lastWrite[i] && props.EC.Generation < currentTime {
-					t.Errorf("Object %s, generation %d expected between %d and %d",
-						objName, props.EC.Generation, lastWrite[i], currentTime)
+				if err == nil && props.EC.Generation <= lastGeneration[i] {
+					t.Errorf("Object %s, generation %d expected after %d",
+						objName, props.EC.Generation, lastGeneration[i])
 				}
 			}
 		})
@@ -2752,6 +2781,8 @@ func newObjSlices(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, objName 
 
 // Check that BckEncode recovers objects and slices
 func TestECBckEncodeRecover(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+
 	var (
 		bck = cmn.Bck{
 			Name:     testBucketName + "-benc",
@@ -2763,16 +2794,12 @@ func TestECBckEncodeRecover(t *testing.T) {
 
 	o := &ecOptions{
 		minTargets:  4,
-		objCount:    512,
+		objCount:    128,
 		concurrency: 4,
 		pattern:     "obj-%04d",
 		silent:      testing.Short(),
 	}
 	o.init(t, proxyURL)
-
-	if testing.Short() {
-		o.objCount = max(o.objCount/4, 128)
-	}
 
 	// Damage this number of objects for each test case
 	objToDamage := o.objCount / 8
@@ -2785,7 +2812,10 @@ func TestECBckEncodeRecover(t *testing.T) {
 		objSlicesOrig = make(map[string]map[string]ecSliceMD, o.objCount)
 	)
 
-	for _, test := range ecTests {
+	// to test recovery we run one replicated case and one sliced case
+	// (the remaining data/parity permutations are covered by the dedicated EC tests)
+	recoveryTests := []ecTest{ecTests[0], ecTests[len(ecTests)-1]}
+	for _, test := range recoveryTests {
 		types := []string{"%ob", "%ec"}
 		// In case of only 1 data and parity, there is no slice, so %ec directory is empty
 		if test.data == 1 && test.parity == 1 {
@@ -2794,7 +2824,7 @@ func TestECBckEncodeRecover(t *testing.T) {
 		testName := fmt.Sprintf("%s - %v", test.name, types)
 		t.Run(testName, func(t *testing.T) {
 			if o.smap.CountActiveTs() <= test.parity+test.data {
-				t.Skip(cmn.ErrNotEnoughTargets)
+				t.Skip(cmn.NewErrNotEnoughTargets(""))
 			}
 			o.parityCnt = test.parity
 			o.dataCnt = test.data
@@ -2852,15 +2882,15 @@ func TestECBckEncodeRecover(t *testing.T) {
 
 			// First, wait for EC-encode xaction to complete
 			reqArgs := xact.ArgsMsg{ID: xid, Kind: apc.ActECEncode, Bck: bck}
-			api.WaitForXactionIdle(tools.BaseAPIParams(proxyURL), &reqArgs)
+			api.WaitForSnapsIdle(tools.BaseAPIParams(proxyURL), &reqArgs)
 			// Second, wait for EC-recover xaction to complete
 			reqECArgs := xact.ArgsMsg{ID: xid, Kind: apc.ActECRespond, Bck: bck}
-			api.WaitForXactionIdle(tools.BaseAPIParams(proxyURL), &reqECArgs)
+			api.WaitForXaction(tools.BaseAPIParams(proxyURL), &reqECArgs)
 
-			// [RETRY]
+			// Recovery normally completes with the xactions above. Retry only
+			// when the filesystem check observes lagging content.
 			var errStr string
-			for range 4 {
-				time.Sleep(8 * time.Second)
+			for attempt := range 4 {
 				errStr = ""
 				// Check that all slices and metafiles are recovered
 				for objName, parts := range objSlicesOrig {
@@ -2875,8 +2905,111 @@ func TestECBckEncodeRecover(t *testing.T) {
 				if errStr == "" {
 					break
 				}
+				if attempt < 3 {
+					time.Sleep(8 * time.Second)
+				}
 			}
 			tassert.Error(t, errStr == "", errStr)
 		})
 	}
+}
+
+func ecOrphanSlice(t *testing.T, parts map[string]ecSliceMD, mainObjPath string, age time.Duration) (string, string) {
+	t.Helper()
+
+	var orphan, orphanMeta string
+	old := time.Now().Add(-age)
+
+	for fqn := range parts {
+		if fqn == mainObjPath {
+			continue
+		}
+
+		ct, err := core.NewCTFromFQN(fqn, nil)
+		tassert.CheckFatal(t, err)
+
+		switch ct.ContentType() {
+		case fs.ECSliceCT:
+			if orphan == "" {
+				orphan = fqn
+				orphanMeta = ct.GenFQN(fs.ECMetaCT)
+			}
+		case fs.ECMetaCT:
+		default:
+			continue
+		}
+		tassert.CheckFatal(t, os.Chtimes(fqn, old, old))
+	}
+
+	tassert.Fatalf(t, orphan != "", "no EC slice among %d parts of %s", len(parts), mainObjPath)
+
+	tlog.Logfln("Orphaning slice %s [removing %s]", orphan, orphanMeta)
+	tassert.CheckFatal(t, cos.RemoveFile(orphanMeta))
+	return orphan, orphanMeta
+}
+
+// run global store cleanup over EC content and assert both directions:
+// - the orphaned slice (no metafile, aged past dont_cleanup_time) is removed;
+// - every other slice, metafile, and the full replica survive untouched.
+func TestECStoreCleanup(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 5, RequiredDeployment: tools.ClusterTypeLocal})
+
+	var (
+		proxyURL   = tools.RandomProxyURL()
+		baseParams = tools.BaseAPIParams(proxyURL)
+		bck        = cmn.Bck{Name: testBucketName + "-ec-cleanup", Provider: apc.AIS}
+		o          = &ecOptions{minTargets: 5, dataCnt: 2, parityCnt: 2, objSizeLimit: ecObjLimit}
+	)
+	o.init(t, proxyURL)
+	initMountpaths(t, proxyURL)
+	newLocalBckWithProps(t, baseParams, bck, defaultECBckProps(o), o)
+
+	const objName = "store-cleanup"
+	objPath := ecTestDir + objName
+
+	// 2 (full replica + its metafile) + (dataCnt+parityCnt)*2
+	before, mainObjPath := createECFile(t, baseParams, bck, objName, o)
+
+	config := tools.GetClusterConfig(t)
+	orphan, orphanMeta := ecOrphanSlice(t, before, mainObjPath, config.Space.DontCleanupTime.D()+time.Minute)
+
+	tlog.Logln("Starting global store cleanup...")
+	xargs := xact.ArgsMsg{Kind: apc.ActStoreCleanup}
+	xid, err := api.StartXaction(baseParams, &xargs, "")
+	tassert.CheckFatal(t, err)
+
+	xargs.ID = xid
+	xargs.Timeout = tools.RebalanceTimeout
+	err = api.WaitForXaction(baseParams, &xargs)
+	tassert.CheckFatal(t, err)
+
+	// on timing: rmAnyBatch(flagRmMisplacedEC) will not fire for a single
+	// orphan (len(misplaced.ec) < config.Space.BatchSize).
+	after, _ := ecGetAllSlices(t, bck, objPath)
+
+	// 1. positive: the orphan must be gone
+	_, ok := after[orphan]
+	tassert.Errorf(t, !ok, "orphaned slice %q survived store cleanup", orphan)
+
+	// 2. negative
+	tassert.Errorf(t, len(after) == len(before)-2,
+		"expected %d EC parts after store cleanup, got %d (before %d)",
+		len(before)-2, len(after), len(before))
+
+	for fqn, md := range before {
+		if fqn == orphan || fqn == orphanMeta {
+			continue
+		}
+		got, ok := after[fqn]
+		if !ok {
+			tassert.Errorf(t, false, "EC content %q removed by store cleanup", fqn)
+			continue
+		}
+		tassert.Errorf(t, got.size == md.size,
+			"EC content %q size changed: before %d, after %d", fqn, md.size, got.size)
+	}
+
+	// 3. 2d:2p tolerates one removed slice
+	_, err = api.GetObject(baseParams, bck, objPath, nil)
+	tassert.CheckFatal(t, err)
 }

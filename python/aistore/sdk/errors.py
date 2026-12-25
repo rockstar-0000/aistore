@@ -1,12 +1,24 @@
 #
-# Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import requests
 
 
+def _pickle_exception(exc):
+    """Restore saved arguments and attributes without rerunning the constructor."""
+    return (BaseException.__new__, (type(exc), *exc.args), exc.__dict__)
+
+
+class ClientClosedError(RuntimeError):
+    """Raised when an operation requires a client that has been closed."""
+
+
 class APIRequestError(Exception):
     """
-    Base class for errors from HTTP servers, e.g. AIS or AuthN
+    Base class for errors from HTTP servers, e.g. AIS or AuthN.
+
+    Pickling requires the attached request and its body to be pickleable.
     """
 
     def __init__(
@@ -21,6 +33,9 @@ class APIRequestError(Exception):
         self.req_url = req_url
         self.req = req
         super().__init__(f"STATUS:{status_code}, MESSAGE:{message}, REQ_URL:{req_url}")
+
+    def __reduce__(self):
+        return _pickle_exception(self)
 
 
 class AISError(APIRequestError):
@@ -43,6 +58,9 @@ class InvalidBckProvider(Exception):
 
     def __init__(self, provider):
         super().__init__(f"Invalid bucket provider: '{provider}'")
+
+    def __reduce__(self):
+        return _pickle_exception(self)
 
 
 # pylint: disable=unused-variable
@@ -102,6 +120,9 @@ class Timeout(Exception):
     def __init__(self, action, message=""):
         super().__init__(f"Timed out while waiting for {action}. {message}")
 
+    def __reduce__(self):
+        return _pickle_exception(self)
+
 
 # pylint: disable=unused-variable
 class InvalidObjectRangeIndex(Exception):
@@ -112,6 +133,9 @@ class InvalidObjectRangeIndex(Exception):
     def __init__(self, message):
         super().__init__(f"Invalid argument provided for object range index: {message}")
 
+    def __reduce__(self):
+        return _pickle_exception(self)
+
 
 class JobInfoNotFound(Exception):
     """
@@ -120,6 +144,9 @@ class JobInfoNotFound(Exception):
 
     def __init__(self, message):
         super().__init__(f"Job information not found on the cluster: {message}")
+
+    def __reduce__(self):
+        return _pickle_exception(self)
 
 
 class UnexpectedHTTPStatusCode(Exception):
@@ -137,6 +164,9 @@ class UnexpectedHTTPStatusCode(Exception):
             )
         )
 
+    def __reduce__(self):
+        return _pickle_exception(self)
+
 
 class InvalidURLException(Exception):
     """
@@ -147,6 +177,9 @@ class InvalidURLException(Exception):
         super().__init__(
             f"Invalid URL: '{url}'. Ensure it follows the format 'provider://bucket/object'."
         )
+
+    def __reduce__(self):
+        return _pickle_exception(self)
 
 
 class NoTargetError(Exception):
@@ -159,8 +192,41 @@ class NoTargetError(Exception):
             f"No available targets in the cluster map. Total nodes: {total_nodes}"
         )
 
+    def __reduce__(self):
+        return _pickle_exception(self)
+
 
 class InvalidPipelineError(ValueError):
     """
     Raised when an ETL pipeline header is malformed or invalid.
     """
+
+
+class ETLDirectPutTransientError(Exception):
+    """
+    Raised when a direct-put from an ETL pod fails with a transient network error
+    that is safe to retry (connection lost before a response was received).
+
+    AIS-side retry contract: when the ETL bails *without* trying locally —
+    i.e., the source body is one-shot (the streaming no-FQN PUT path) —
+    `bail_without_local_retry` is set to `True` and the webserver responds
+    with HTTP 503 and the `Ais-Etl-Retry-Reason: direct-put-transient`
+    header. AIS treats that pair as a soft error and retries the whole PUT
+    against the replayable LOM-backed source. When `bail_without_local_retry`
+    is `False` (the ETL exhausted its own retry budget), the webserver
+    continues to respond with HTTP 502 — adding more retries on top would
+    just be amplification.
+    """
+
+    def __init__(
+        self, url: str, cause: Exception, bail_without_local_retry: bool = False
+    ):
+        self.url = url
+        self.cause = cause
+        self.bail_without_local_retry = bail_without_local_retry
+        super().__init__(
+            f"direct_put to {url!r} failed with transient error: {type(cause).__name__}({cause})"
+        )
+
+    def __reduce__(self):
+        return _pickle_exception(self)

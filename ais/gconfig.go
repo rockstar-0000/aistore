@@ -1,14 +1,17 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -27,8 +30,9 @@ type (
 		cmn.ClusterConfig
 	}
 	configOwner struct {
-		globalFpath string
-		immSize     int64
+		globalFpath    string
+		immSize        int64
+		diskRLOnDemand atomic.Bool // persisted global config, before daemon overrides
 		sync.Mutex
 	}
 
@@ -42,6 +46,7 @@ type (
 		query     url.Values
 		hdr       http.Header
 		wait      bool
+		lockSmap  bool // serialize the version check and config update with joins
 	}
 )
 
@@ -67,19 +72,63 @@ func (config *globalConfig) marshal() []byte {
 }
 
 func (config *globalConfig) _encode(immSize int64) (sgl *memsys.SGL) {
+	sparse := *config
+	sparse.ClusterConfig.PruneOmittables()
+
 	sgl = memsys.PageMM().NewSGL(immSize)
-	err := jsp.Encode(sgl, config, config.JspOpts())
+	err := jsp.Encode(sgl, &sparse, config.JspOpts())
 	debug.AssertNoErr(err)
 	return
+}
+
+// Invariant: cluster config is sparse at rest and on the wire (see PruneOmittables),
+// and fully materialized in memory. _decode, _loadMeta, and _loadPlain below are the
+// read-side counterparts of _encode above: every globalConfig handed to a caller must
+// pass through one of the three.
+// NOTE: _encode prunes a private copy; hydration, conversely, is in-place.
+
+func (config *globalConfig) _decode(r io.Reader, tag string) error {
+	if _, err := jsp.Decode(r, config, config.JspOpts(), tag); err != nil {
+		return err
+	}
+	return config.ClusterConfig.HydrateOmittables()
+}
+
+func (config *globalConfig) _loadMeta(fpath string) error {
+	if _, err := jsp.LoadMeta(fpath, config); err != nil {
+		return err
+	}
+	return config.ClusterConfig.HydrateOmittables()
+}
+
+func (config *globalConfig) _loadPlain(fpath string) error {
+	if _, err := jsp.Load(fpath, config, jsp.Plain()); err != nil {
+		return err
+	}
+	return config.ClusterConfig.HydrateOmittables()
 }
 
 /////////////////
 // configOwner //
 /////////////////
 
+func rlBackendOnDemand(rl *cmn.RateLimitConf) bool {
+	return rl != nil && rl.Backend.OnDemand
+}
+
+// nil if omitted, false to disable on-demand rate limiting
+func rlBackendOnDemandUpdate(update *cmn.ConfigToSet) *bool {
+	if rl := update.RateLimit; rl != nil && rl.Backend != nil {
+		return rl.Backend.OnDemand
+	}
+	return nil
+}
+
 func newConfigOwner(config *cmn.Config) (co *configOwner) {
 	co = &configOwner{}
 	co.globalFpath = filepath.Join(config.ConfigDir, fname.GlobalConfig)
+	saved, err := co.get()
+	co.diskRLOnDemand.Store(err != nil || (saved != nil && rlBackendOnDemand(saved.RateLimit)))
 	return
 }
 
@@ -92,7 +141,7 @@ func newConfigOwner(config *cmn.Config) (co *configOwner) {
 // - apc.QparamTransient
 func (co *configOwner) get() (clone *globalConfig, err error) {
 	clone = &globalConfig{}
-	if _, err = jsp.LoadMeta(co.globalFpath, clone); err == nil {
+	if err = clone._loadMeta(co.globalFpath); err == nil {
 		return clone, nil
 	}
 	if cos.IsNotExist(err) {
@@ -114,8 +163,7 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 	if clone == nil {
 		// missing config - try to load initial plain-text
 		clone = &globalConfig{}
-		_, err = jsp.Load(cmn.GCO.GetInitialGconfPath(), clone, jsp.Plain()) // must exist
-		if err != nil {
+		if err = clone._loadPlain(cmn.GCO.GetInitialGconfPath()); err != nil { // must exist
 			return clone, err
 		}
 	}
@@ -142,11 +190,18 @@ func (co *configOwner) _runPre(ctx *configModifier) (clone *globalConfig, err er
 	return clone, nil
 }
 
-// Update the global config on primary proxy.
-func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err error) {
+// lock order: Smap -> config; release before metasync
+func (p *proxy) modifyConfig(ctx *configModifier) (config *globalConfig, err error) {
+	co := p.owner.config
+	if ctx.lockSmap {
+		p.owner.smap.mu.Lock()
+	}
 	co.Lock()
 	config, err = co._runPre(ctx)
 	co.Unlock()
+	if ctx.lockSmap {
+		p.owner.smap.mu.Unlock()
+	}
 	if err != nil || config == nil {
 		return config, err
 	}
@@ -156,7 +211,12 @@ func (co *configOwner) modify(ctx *configModifier) (config *globalConfig, err er
 	return config, nil
 }
 
-func (co *configOwner) persist(clone *globalConfig, payload msPayload) error {
+func (co *configOwner) persist(clone *globalConfig, payload msPayload) (err error) {
+	defer func() {
+		if err == nil {
+			co.diskRLOnDemand.Store(rlBackendOnDemand(clone.RateLimit))
+		}
+	}()
 	if co.persistBytes(payload, co.globalFpath) {
 		return nil
 	}
@@ -193,6 +253,7 @@ func setConfig(toUpdate *cmn.ConfigToSet, transient bool) error {
 	if err := setConfigInMem(toUpdate, clone, apc.Daemon, transient); err != nil {
 		return err
 	}
+
 	override := cmn.GCO.GetOverride()
 	if override == nil {
 		override = toUpdate

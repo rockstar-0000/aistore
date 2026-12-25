@@ -25,6 +25,8 @@ There are two main configuration-managing commands, each with multiple subcomman
 
 > As always, subcommands will reveal themselves via tab completion (`<TAB-TAB>`).
 
+For assignment separators, quoting, and escapes, see [Name/value arguments](/docs/cli.md#namevalue-arguments).
+
 In brief:
 
 ```console
@@ -66,7 +68,7 @@ NAME:
      - 'ais config cluster log.modules none'          - reset log modules
 
 USAGE:
-   ais config cluster KEY=VALUE [KEY=VALUE...] [command options]
+   ais config cluster NAME=VALUE [NAME=VALUE...] [command options]
 
 OPTIONS:
    --json, -j   JSON input/output
@@ -91,7 +93,7 @@ NAME:
      - 'ais config node NODE disk.iostat_time_long=4s'  - update disk timing (in re: "disk utilization smoothing")
 
 USAGE:
-   ais config node NODE_ID KEY=VALUE [KEY=VALUE...] [command options]
+   ais config node NODE_ID NAME=VALUE [NAME=VALUE...] [command options]
 
 OPTIONS:
    --json, -j   JSON input/output
@@ -126,8 +128,8 @@ $ ais config cluster checksum
 # update one value (e.g., checksum type)
 $ ais config cluster checksum.type=md5
 
-# same using JSON-formatted values
-$ ais config cluster checksum.type='{"type":"md5"}'
+# update one or more values in a section (or sub-section) using JSON
+$ ais config cluster checksum='{"type":"md5","validate_warm_get":true}'
 ```
 
 More examples:
@@ -310,7 +312,7 @@ test_fspaths.instance            8
 ```console
 $ ais show config CASGt8088 inherited
 PROPERTY                                 VALUE                                                           DEFAULT
-auth.enabled                             false                                                           -
+auth.client_auth_required                false                                                           -
 auth.secret                              **********                                                      -
 backend.conf                             map[]                                                           -
 checksum.enable_read_range               false                                                           -
@@ -369,7 +371,7 @@ $ ais config cluster lru.enabled=false
 Cluster config updated
 ```
 
-### Set multiple config values
+### Set multiple config values: cluster level
 
 ```console
 $ ais config cluster periodic.stats_time=10s disk.disk_util_low_wm=40
@@ -388,11 +390,25 @@ Steps:
 
 > When updating inherited values, all previous overrides can be undone with `ais config reset`.
 
-### Set multiple config values
+### Set multiple config values: node level
+
+First, note that a **cluster-scoped knob** cannot be updated for a single node:
 
 ```console
-$ ais config node CMhHp8082 periodic.stats_time=10s disk.disk_util_low_wm=40
-Config has been updated successfully.
+$ ais config node t[UIWt8081] periodic.stats_time=10s disk.disk_util_low_wm=40
+Error: periodic configuration can only be globally updated
+```
+
+However:
+
+```console
+$ ais config node t[UIWt8081] disk.disk_util_low_wm=40 disk.disk_util_high_wm=90
+{
+    "disk.disk_util_low_wm": "40",
+    "disk.disk_util_high_wm": "90"
+}
+
+node t[UIWt8081] config updated
 ```
 
 ## Reset configuration
@@ -430,28 +446,28 @@ Display the current CLI configuration. Use `--path` to show only the config file
 ```console
 $ ais config cli
 
-PROPERTY                         VALUE
-aliases                          cp => 'bucket cp'; create => 'bucket create'; evict => 'bucket evict';
-                                 ls => 'bucket ls'; rmb => 'bucket rm'; start => 'job start';
-                                 blob-download => 'job start blob-download'; download => 'job start download';
-                                 dsort => 'job start dsort'; stop => 'job stop'; wait => 'job wait';
-                                 get => 'object get'; mpu => 'object multipart-upload'; prefetch => 'object prefetch';
-                                 put => 'object put'; rmo => 'object rm'; space-cleanup => 'storage cleanup';
-                                 scrub => 'storage validate'
-auth.url                         http://127.0.0.1:52001
+PROPERTY			 VALUE
+aliases				 cp => 'bucket cp'; create => 'bucket create'; evict => 'bucket evict';
+				 ls => 'bucket ls'; rmb => 'bucket rm'; start => 'job start';
+				 blob-download => 'job start blob-download'; download => 'job start download';
+				 stop => 'job stop'; wait => 'job wait'; get => 'object get';
+				 mpu => 'object multipart-upload'; prefetch => 'object prefetch';
+				 put => 'object put'; rmo => 'object rm'; space-cleanup => 'storage cleanup';
+				 scrub => 'storage validate'
+auth.url			 http://127.0.0.1:52001
 cluster.client_ca_tls
 cluster.client_crt
 cluster.client_crt_key
-cluster.default_ais_host         http://127.0.0.1:8080
-cluster.default_docker_host      http://172.50.0.2:8080
-cluster.skip_verify_crt          false
-cluster.url                      http://127.0.0.1:8080
-default_provider                 ais
-no_color                         false
-no_more                          false
-timeout.http_timeout             0s
-timeout.tcp_timeout              60s
-verbose                          false
+cluster.default_ais_host	 http://127.0.0.1:8080
+cluster.default_docker_host	 http://172.50.0.2:8080
+cluster.skip_verify_crt		 false
+cluster.url			 http://127.0.0.1:8080
+default_provider		 ais
+no_color			 false
+no_more				 false
+timeout.http_timeout		 0s
+timeout.tcp_timeout		 60s
+verbose				 false
 ```
 
 ```console
@@ -461,12 +477,12 @@ $ ais config cli --path
 
 ### Update CLI configuration
 
-`ais config cli NAME=VALUE [NAME=VALUE...]`
+`ais config cli set NAME=VALUE [NAME=VALUE...]`
 
 The configuration file is updated only if all new options are applied without errors. If an option name doesn't exist or a value is incorrect, the operation is aborted.
 
 ```console
-$ ais config cli timeout.tcp_timeout 61s
+$ ais config cli set timeout.tcp_timeout=61s
 "timeout.tcp_timeout" set to: "61s" (was: "60s")
 
 $ ais config cli --json
@@ -481,28 +497,30 @@ $ ais config cli --json
         "skip_verify_crt": false
     },
     "timeout": {
-        "tcp_timeout": "60s",
+        "tcp_timeout": "61s",
         "http_timeout": "0s"
     },
     "auth": {
         "url": "http://127.0.0.1:52001"
     },
     "aliases": {
-        "wait": "job wait",
-        "cp": "bucket cp",
-        "ls": "bucket ls",
-        "prefetch": "object prefetch",
-        "rmo": "object rm",
-        "dsort": "job start dsort",
-        "get": "object get",
-        "rmb": "bucket rm",
-        "start": "job start",
-        "put": "object put",
-        "stop": "job stop",
         "blob-download": "job start blob-download",
+        "get": "object get",
+        "scrub": "storage validate",
+        "wait": "job wait",
         "create": "bucket create",
         "download": "job start download",
-        "evict": "bucket evict"
+        "rmb": "bucket rm",
+        "cp": "bucket cp",
+        "evict": "bucket evict",
+        "ls": "bucket ls",
+        "prefetch": "object prefetch",
+        "put": "object put",
+        "rmo": "object rm",
+        "space-cleanup": "storage cleanup",
+        "start": "job start",
+        "mpu": "object multipart-upload",
+        "stop": "job stop"
     },
     "default_provider": "ais",
     "no_color": false,

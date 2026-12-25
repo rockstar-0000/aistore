@@ -1,6 +1,7 @@
 // Package test provides tests for common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tests_test
 
@@ -119,6 +120,26 @@ var _ = Describe("API", func() {
 						Enabled: true,
 					},
 					Access: 10,
+				},
+			),
+			Entry("provider-specific extra fields",
+				cmn.Bprops{
+					Provider: apc.OCI,
+				},
+				cmn.BpropsToSet{
+					Extra: &cmn.ExtraToSet{
+						OCI: &cmn.ExtraPropsOCIToSet{
+							Region: apc.Ptr("us-phoenix-1"),
+						},
+					},
+				},
+				cmn.Bprops{
+					Provider: apc.OCI,
+					Extra: cmn.ExtraProps{
+						OCI: cmn.ExtraPropsOCI{
+							Region: "us-phoenix-1",
+						},
+					},
 				},
 			),
 			Entry("all fields",

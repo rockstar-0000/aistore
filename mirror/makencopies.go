@@ -1,13 +1,12 @@
 // Package mirror provides local mirroring and replica management
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mirror
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -33,6 +32,7 @@ type (
 
 	// mncXact runs in a background, traverses all local mountpaths, and makes sure
 	// the bucket is N-way replicated (where N >= 1).
+	// TODO: migrate to xact.BckJogRunner to reduce boilerplate and gain auto-tuned worker pool
 	mncXact struct {
 		p *mncFactory
 		xact.BckJog
@@ -79,10 +79,10 @@ func newMNC(p *mncFactory, slab *memsys.Slab) (r *mncXact) {
 	debug.Assert(p.args.Tag != "" && p.args.Copies > 0)
 	r = &mncXact{p: p}
 	mpopts := &mpather.JgroupOpts{
+		Parent:   r,
 		CTs:      []string{fs.ObjCT},
 		VisitObj: r.visitObj,
 		Slab:     slab,
-		DoLoad:   mpather.Load,
 		RW:       true,
 	}
 	mpopts.Bck.Copy(p.Bck.Bucket())
@@ -96,15 +96,15 @@ func newMNC(p *mncFactory, slab *memsys.Slab) (r *mncXact) {
 }
 
 func (r *mncXact) CtlMsg() string {
-	var sb strings.Builder
-	sb.Grow(64)
+	var sb cos.SB
+	sb.Init(64)
 	sb.WriteString(r.p.args.Tag)
 	sb.WriteString(", copies:")
-	sb.WriteString(strconv.Itoa(r.p.args.Copies))
+	sb.WriteInt(r.p.args.Copies)
 	nv := r.NumVisits()
 	if nv > 0 {
 		sb.WriteString(", visited:")
-		sb.WriteString(strconv.FormatInt(nv, 10))
+		sb.WriteInt64(nv)
 	}
 	return sb.String()
 }
@@ -127,6 +127,19 @@ func (r *mncXact) Run(wg *sync.WaitGroup) {
 }
 
 func (r *mncXact) visitObj(lom *core.LOM, buf []byte) (err error) {
+	// jogger no longer pre-loads — do it here
+	if err = lom.Load(false /*cache*/, false /*locked*/); err != nil {
+		if cos.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	// must skip replicas: delCopies keeps lom.FQN and deletes the others,
+	// so calling it on a non-HRW (copy) LOM would delete the primary.
+	if lom.IsCopy() {
+		return nil
+	}
+
 	var (
 		size   int64
 		n      = lom.NumCopies()

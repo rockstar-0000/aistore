@@ -27,6 +27,11 @@ Namely:
 Downloadable source can be both an Internet link (or links) or a remote bucket accessible via the corresponding backend implementation.
 You can, for instance, download a Google Cloud bucket via its Internet location that would look something like: `https://www.googleapis.com/storage/.../bucket-name/...`.
 
+For a native AIS gateway source, include `props=size` in the object URL (e.g., `https://G/v1/objects/src/shard.tar?props=size`). The downloader uses HEAD to compare the source with an existing destination.
+
+> HTTPS sources are verified using each target node's system CA trust store.
+> Install private CA certificates on every target before downloading from internally signed endpoints.
+
 However.
 When downloading a remote bucket (**any** remote bucket), it is always **preferable** to have the corresponding SDK linked-in.
 Downloader will then detect the SDK "presence" at runtime and use a wider range of options available via this SDK.
@@ -66,6 +71,10 @@ Other supported features include:
 * Versioning and checksum support allows for an optimal download of the same source location multiple times to *incrementally* update AIS destination with source changes (if any).
 
 The rest of this document describes these and other capabilities in greater detail and illustrates them with examples.
+
+## Permissions
+
+With client authentication enabled, listing, querying, aborting, and removing download jobs require cluster-wide `ADMIN` access. See [Downloader CLI permissions](/docs/cli/download.md#permissions), including requirements for status polling.
 
 ## Example
 

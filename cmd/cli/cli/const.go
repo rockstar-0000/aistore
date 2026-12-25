@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -33,6 +34,7 @@ const (
 	commandPerf      = "performance"
 	commandStorage   = "storage"
 	commandTLS       = "tls"
+	commandNBI       = "nbi"
 
 	commandSearch = "search"
 )
@@ -91,6 +93,8 @@ const (
 	cmdBMD    = apc.WhatBMD
 	cmdConfig = "config" // apc.WhatNodeConfig and apc.WhatClusterConfig
 	cmdLog    = apc.WhatLog
+	cmdCPU    = "cpu"
+	cmdMemory = "memory"
 
 	cmdBucket = "bucket"
 	cmdObject = "object"
@@ -106,15 +110,17 @@ const (
 	commandEvict    = "evict"    // apc.ActEvictRemoteBck or apc.ActEvictObjects
 	commandPrefetch = "prefetch" // apc.ActPrefetchObjects
 
-	cmdBlobDownload = apc.ActBlobDl   // blob-download
-	cmdDownload     = apc.ActDownload // download
-	cmdDsort        = apc.ActDsort
-	cmdRebalance    = apc.ActRebalance
-	cmdLRU          = apc.ActLRU
-	commandRechunk  = apc.ActRechunk
-	cmdStgCleanup   = "cleanup" // display name for apc.ActStoreCleanup
-	cmdScrub        = "validate"
-	cmdSummary      = "summary" // ditto apc.ActSummaryBck
+	cmdBlobDownload    = apc.ActBlobDl   // blob-download
+	cmdDownload        = apc.ActDownload // download
+	cmdRebalance       = apc.ActRebalance
+	cmdLRU             = apc.ActLRU
+	commandRechunk     = apc.ActRechunk
+	commandShardIndex  = "shard-index" // parent; xaction kind is apc.ActIndexShard
+	cmdShardIndexBuild = "build"
+	// TODO: cmdShardIndexRm = "rm" - remove existing shard indexes
+	cmdStgCleanup = "cleanup" // display name for apc.ActStoreCleanup
+	cmdScrub      = "validate"
+	cmdSummary    = "summary"
 
 	cmdCluster    = commandCluster
 	cmdDashboard  = commandDashboard
@@ -129,6 +135,13 @@ const (
 	cmdDetach     = "detach"
 	cmdResetStats = "reset-stats"
 	cmdDropLcache = "drop-lcache"
+
+	// target placement weights (v5.2)
+	cmdPlacement      = "placement"
+	cmdPlacementSet   = "set-weights"
+	cmdPlacementClear = "clear-weights"
+
+	cmdSoftVersion = "soft-version"
 
 	cmdReloadCreds = "reload-backend-creds"
 
@@ -167,43 +180,43 @@ const (
 	cmdClusterDecommission = "decommission"
 
 	// Show subcommands (not all)
-	cmdShowRemoteAIS  = "remote-cluster"
-	cmdShowStats      = "stats"
-	cmdMountpath      = "mountpath"
+	cmdShowRemoteAIS = "remote-cluster"
+	cmdShowStats     = "stats"
+	cmdMountpath     = "mountpath"
+	// performance
 	cmdCapacity       = "capacity"
 	cmdShowDisk       = "disk"
 	cmdShowCounters   = "counters"
 	cmdShowThroughput = "throughput"
 	cmdShowLatency    = "latency"
+	cmdShowIntraData  = "intra-data"
 
 	// Bucket properties subcommands
 	cmdSetBprops   = "set"
 	cmdResetBprops = cmdReset
 
 	// AuthN subcommands
-	cmdAuthAdd     = "add"
-	cmdAuthShow    = "show"
-	cmdAuthSet     = commandSet
-	cmdAuthRemove  = commandRemove
-	cmdAuthLogin   = "login"
-	cmdAuthLogout  = "logout"
-	cmdAuthUser    = "user"
-	cmdAuthRole    = "role"
-	cmdAuthCluster = cmdCluster
-	cmdAuthToken   = "token"
-	cmdAuthConfig  = cmdConfig
-	cmdAuthOIDC    = "oidc"
-	cmdAuthJWKS    = "jwks"
-
-	// K8s subcommans
-	cmdK8s        = "kubectl"
-	cmdK8sSvc     = "svc"
-	cmdK8sCluster = commandCluster
+	cmdAuthAdd       = "add"
+	cmdAuthShow      = "show"
+	cmdAuthSet       = commandSet
+	cmdAuthRemove    = commandRemove
+	cmdAuthLogin     = "login"
+	cmdAuthLogout    = "logout"
+	cmdAuthWhoami    = "whoami"
+	cmdAuthUser      = "user"
+	cmdAuthRole      = "role"
+	cmdAuthCluster   = cmdCluster
+	cmdAuthToken     = "token"
+	cmdAuthConfig    = cmdConfig
+	cmdAuthOIDC      = "oidc"
+	cmdAuthJWKS      = "jwks"
+	cmdAuthPubKey    = apc.PubKey
+	cmdAuthRotateKey = apc.Rotate
 
 	// ETL subcommands
-	cmdInit   = "init"
-	cmdSpec   = "spec"
-	cmdErrors = "errors"
+	cmdInit    = "init"
+	cmdInspect = "inspect"
+	cmdErrors  = "errors"
 
 	// config subcommands
 	cmdCLI        = "cli"
@@ -230,9 +243,6 @@ const (
 	countDefault       = 1
 	countUnlimited     = -1
 
-	execLinuxCommandTime     = 5 * time.Second
-	execLinuxCommandTimeLong = 30 * time.Second
-
 	logFlushTime = 10 * time.Second // as the name implies
 
 	//  progress bar: when stats stop moving (increasing)
@@ -254,11 +264,14 @@ const flagPrefix = "--"
 const (
 	dfltStdinChunkSize = 10 * cos.MiB
 
-	// PUT: multipart uploads (chunking)
-	dfltObjSizeLimit = 1 * cos.GiB // the object size threshold that triggers auto-chunking and multipart uploads for PUT
-	dfltChunkSize    = 1 * cos.MiB // the default chunk size for multipart uploads for PUT
-	chunkSizeMin     = cos.KiB
-	chunkSizeMax     = 5 * cos.GiB
+	// PUT multipart uploads: CLI-side defaults are intentionally smaller than server-side cmn.ChunkSizeDflt.
+	// Bounds (min/max) live in `cmn` package.
+
+	// object size threshold that triggers auto-chunking and multipart uploads for PUT
+	dfltObjSizeLimit = 1 * cos.GiB
+
+	// default chunk size for multipart uploads for PUT
+	dfltChunkSize = 1 * cos.MiB
 )
 
 const (
@@ -295,7 +308,7 @@ const etlPipelineSeparator = ">>"
 
 // `ArgsUsage`: argument placeholders in help messages
 const (
-	// Job IDs (download, dsort)
+	// Job IDs (download)
 	jobIDArgument                 = "JOB_ID"
 	optionalJobIDArgument         = "[JOB_ID]"
 	optionalJobIDDaemonIDArgument = "[JOB_ID [NODE_ID]]"
@@ -313,16 +326,17 @@ const (
 	etlNameListArgument      = "ETL_NAME [ETL_NAME ...]"
 	etlNameOrSelectorArgs    = "[ETL_NAME ...] [--all] [-f <file-or-url>]"
 
-	// key/value
-	keyValuePairsArgument = "KEY=VALUE [KEY=VALUE...]"
-	jsonKeyValueArgument  = "JSON-formatted-KEY-VALUE"
+	// name/value
+	nvPairsArgument = "NAME=VALUE [NAME=VALUE...]"
+	jsonNVArgument  = "JSON-formatted-NAME-VALUE"
 
 	// Buckets
 	bucketArgument         = "BUCKET"
 	optionalBucketArgument = "[BUCKET]"
 	bucketsArgument        = "BUCKET [BUCKET...]"
-	bucketPropsArgument    = bucketArgument + " " + jsonKeyValueArgument + " | " + keyValuePairsArgument
+	bucketPropsArgument    = bucketArgument + " " + jsonNVArgument + " | " + nvPairsArgument
 	bucketAndPropsArgument = "BUCKET [PROP_PREFIX]"
+	bpropsArgument         = "BUCKET [PROP_PREFIX | " + nvPairsArgument + "]"
 
 	bucketObjectOrTemplateMultiArg = "BUCKET[/OBJECT_NAME_or_TEMPLATE] [BUCKET[/OBJECT_NAME_or_TEMPLATE] ...]"
 
@@ -336,8 +350,6 @@ const (
 	bucketObjectSrcArgument = "SRC_BUCKET[/OBJECT_NAME_or_TEMPLATE]"
 	bucketDstArgument       = "DST_BUCKET"
 	bucketNewArgument       = "NEW_BUCKET"
-
-	dsortSpecArgument = "[SRC_BUCKET] [DST_BUCKET] --spec [JSON_SPECIFICATION|YAML_SPECIFICATION|-]"
 
 	// Objects
 	objectArgument          = "BUCKET/OBJECT_NAME"
@@ -367,7 +379,9 @@ const (
 
 	// nodes
 	nodeIDArgument            = "NODE_ID"
+	nodeIDsArgument           = "NODE_ID [NODE_ID...]"
 	optionalNodeIDArgument    = "[NODE_ID]"
+	targetIDArgument          = "TARGET_ID"
 	optionalTargetIDArgument  = "[TARGET_ID]"
 	joinNodeArgument          = "IP:PORT"
 	nodeMountpathPairArgument = "NODE_ID=MOUNTPATH [NODE_ID=MOUNTPATH...]"
@@ -389,7 +403,10 @@ const (
 	jobStateFinished = "Finished"
 
 	// cluster
-	showClusterArgument = "[NODE_ID] | [target [NODE_ID]] | [proxy [NODE_ID]] | [smap [NODE_ID]] | [bmd [NODE_ID]] | [config [NODE_ID]] | [stats [NODE_ID]]"
+	showClusterArgument = "\n" +
+		indent4 + "\t[NODE_ID] | [target [NODE_ID]] | [proxy [NODE_ID]] | [smap [NODE_ID]] | [bmd [NODE_ID]] |\n" +
+		indent4 + "\t[config [NODE_ID]] | [stats [NODE_ID]] |\n" +
+		indent4 + "\t[cpu [NODE_ID]] | [memory [NODE_ID]]"
 
 	// config
 	showConfigArgument = "cli | cluster [CONFIG SECTION OR PREFIX] |\n" +
@@ -398,7 +415,7 @@ const (
 	showClusterConfigArgument = "[CONFIG_SECTION]"
 	showRemoteConfigArgument  = aliasArgument + " [CONFIG_SECTION]"
 	configSectionNotFoundHint = "Try '%s' to see all sections, or remove --json flag for table format"
-	nodeConfigArgument        = nodeIDArgument + " " + keyValuePairsArgument
+	nodeConfigArgument        = nodeIDArgument + " " + nvPairsArgument
 
 	// remais
 	attachRemoteAISArgument = aliasURLPairArgument
@@ -415,6 +432,7 @@ const (
 
 	// Auth
 	userLoginArgument = "USER_NAME"
+	userPassArgument  = "USER_PASS"
 
 	addAuthUserArgument       = "USER_NAME [ROLE...]"
 	deleteAuthUserArgument    = "USER_NAME"
@@ -425,7 +443,7 @@ const (
 	showAuthUserListArgument  = "[USER_NAME]"
 	addSetAuthRoleArgument    = "ROLE [PERMISSION ...]"
 	deleteAuthRoleArgument    = "ROLE"
-	deleteAuthTokenArgument   = "TOKEN | TOKEN_FILE" //nolint:gosec // false positive G101
+	deleteAuthTokenArgument   = "[TOKEN]"
 
 	// Alias
 	aliasURLPairArgument = "ALIAS=URL (or UUID=URL)"
@@ -474,7 +492,7 @@ var (
 	}
 	etlAllObjsFlag = cli.BoolFlag{
 		Name:  scopeAll,
-		Usage: "Transform all objects from a remote bucket including those that are not present (not cached) in cluster",
+		Usage: "Include all objects from a remote bucket including those that are not present (not cached) in cluster",
 	}
 
 	// obj props
@@ -512,6 +530,12 @@ var (
 		Usage: "For each bucket, select only those objects (names) that start with the specified prefix, e.g.:\n" +
 			indent4 + "\t'--prefix a/b/c' - sum up sizes of the virtual directory a/b/c and objects from the virtual directory\n" +
 			indent4 + "\ta/b that have names (relative to this directory) starting with the letter c",
+	}
+	invPrefixFlag = cli.StringFlag{
+		Name: listObjPrefixFlag.Name,
+		Usage: "Create inventory for objects with names starting with the specified prefix, e.g.:\n" +
+			indent4 + "\t'--prefix a/b/c' - inventory virtual directory a/b/c and/or objects from the virtual directory\n" +
+			indent4 + "\ta/b that have their names (relative to this directory) starting with the letter 'c'",
 	}
 
 	//
@@ -565,8 +589,8 @@ var (
 			indent4 + "\t --regex \"put|err\" - show PUT (count), PUT (total size), and all supported error counters;\n" +
 			indent4 + "\t --regex \"Put|ERR\" - same as above;\n" +
 			indent4 + "\t --regex \"[a-z]\" - show all supported metrics, including those that have zero values across all nodes;\n" +
-			indent4 + "\t --regex \"(AWS-GET$|VERSION-CHANGE$)\" - show the number object version changes (updates) and cold GETs from AWS\n" +
-			indent4 + "\t --regex \"(gcp-get$|version-change$)\" - same as above for Google Cloud ('gs://')",
+			indent4 + "\t --regex \"aws-get|version-change\" - show AWS backend reads and out-of-band object version changes;\n" +
+			indent4 + "\t --regex \"gcp-get|version-change\" - same as above for Google Cloud ('gs://')",
 	}
 	allColumnsFlag = cli.BoolFlag{
 		Name:  "all-columns",
@@ -582,7 +606,7 @@ var (
 		Name: "filter",
 		Usage: "Regular expression to filter job table rows based on column values, format: \"COLUMN=PATTERN\", e.g.:\n" +
 			indent4 + "\t--filter \"STATE=Running\" - show only running jobs\n" +
-			indent4 + "\t--filter \"NODE=(FFIt8090|UTat8088)\" - show jobs for specific nodes\n" +
+			indent4 + "\t--filter \"NODE=(kXRtfPUg|jpJtCQyq)\" - show jobs for specific nodes\n" +
 			indent4 + "\t--filter \"BUCKET=.*ais-.*\" - show jobs for buckets matching pattern\n" +
 			indent4 + "\t--filter \"KIND=rebalance.*\" - show only rebalance jobs\n" +
 			indent4 + "\tnote: use --all to include finished jobs in any filter",
@@ -620,11 +644,19 @@ var (
 		Usage: "Create bucket with the specified (non-default) properties, e.g.:\n" +
 			indent1 + "\t* ais create ais://mmm --props=\"versioning.validate_warm_get=false versioning.synchronize=true\"\n" +
 			indent1 + "\t* ais create ais://nnn --props='mirror.enabled=true mirror.copies=4 checksum.type=md5'\n" +
-			indent1 + "\t* ais create s3://bbb --props='extra.cloud.profile=prod extra.cloud.endpoint=https://s3.example.com'\n" +
+			indent1 + "\t* ais create s3://bbb --props='extra.aws.profile=prod extra.aws.endpoint=https://s3.example.com'\n" +
+			indent1 + "\t* ais create ais://nnn --props='checksum.type=md5 extra.custom=owner:\\ team-a'\t- escape spaces within a value\n" +
+			indent1 + "\t* ais create ais://nnn --props='{\"mirror\":{\"enabled\":true,\"copies\":2}}'\t- JSON-formatted\n" +
 			"\tTips:\n" +
 			indent1 + "\t  1) Use '--props' to override properties that a new bucket would normally inherit from cluster config at creation time.\n" +
 			indent1 + "\t  2) Use '--props' to set up an existing cloud bucket with a custom profile and/or custom endpoint/region.\n" +
-			indent1 + "\tSee also: 'ais bucket props show' and 'ais bucket props set'",
+			indent1 + "\tSee also: 'ais bucket props show' and 'ais bucket props set'\n" +
+			indent1 + "\t" + nvSyntaxRef,
+	}
+
+	joinWeightFlag = cli.Int64Flag{
+		Name:  "weight",
+		Usage: "Requested weight for a new target joining a weighted cluster; defaults to the cluster mean; existing Smap weight takes precedence",
 	}
 
 	forceFlag = cli.BoolFlag{Name: "force,f", Usage: "Force execution of the command " + advancedUsageOnly}
@@ -652,6 +684,19 @@ var (
 	largeSizeFlag = cli.StringFlag{
 		Name:  "large-size",
 		Usage: "Count and report all objects that are larger or equal in size  (e.g.: 4mb, 1MiB, 1048576, 128k; default: 5 GiB)",
+	}
+
+	// alternative cleanup via global rebalance (running rebalance in "cleanup" mode)
+	rebalanceCleanupModeFlag = cli.BoolFlag{
+		Name: "cleanup",
+		Usage: "Remove local copies of misplaced objects - monolithic and chunked (non-EC);\n" +
+			indent1 + "\tfails if rebalance is running; incompatible with '--latest' and '--sync'",
+	}
+	rebalanceForceFlag = cli.BoolFlag{
+		Name: forceFlag.Name,
+		Usage: "With '--cleanup': also remove local misplaced copies that fail the safe identity check against copies\n" +
+			indent1 + "\tat their expected locations; will not run concurrently with active rebalance/resilver\n" +
+			indent1 + "\t" + advancedUsageOnly,
 	}
 
 	// units enum { unitsIEC, unitsSI, unitsRaw }
@@ -719,8 +764,16 @@ var (
 	// bucket summary
 	bckSummaryFlag = cli.BoolFlag{
 		Name: "summary",
-		Usage: "Show object numbers, bucket sizes, and used capacity;\n" +
+		Usage: "Show object counts, bucket sizes, and used capacity;\n" +
+			indent4 + "\twith '--per-target', also show each target's counts, sizes, and shares;\n" +
 			indent4 + "\tnote: applies only to buckets and objects that are _present_ in the cluster",
+	}
+	bsummPerTargetFlag = cli.BoolFlag{
+		Name: "per-target",
+		Usage: "Also show per-target object counts, sizes, and their respective shares (implies '--cached');\n" +
+			indent4 + "\twith 'ais ls', requires '--summary';\n" +
+			indent4 + "\tincludes misplaced objects awaiting cleanup after rebalance;\n" +
+			indent4 + "\twith '--no-headers', show per-target rows only",
 	}
 
 	showUnmatchedFlag = cli.BoolFlag{
@@ -736,23 +789,6 @@ var (
 			indent4 + "\tsee related:\n" +
 			indent4 + "\t     (*) options: --cached; --latest\n" +
 			indent4 + "\t     commands:    'ais get --latest'; 'ais cp --sync'; 'ais prefetch --latest'",
-	}
-
-	useInventoryFlag = cli.BoolFlag{
-		Name: "inventory",
-		Usage: "List objects using _bucket inventory_ (docs/s3compat.md); requires s3:// backend; will provide significant performance\n" +
-			indent4 + "\tboost when used with very large s3 buckets; e.g. usage:\n" +
-			indent4 + "\t  1) 'ais ls s3://abc --inventory'\n" +
-			indent4 + "\t  2) 'ais ls s3://abc --inventory --paged --prefix=subdir/'\n" +
-			indent4 + "\t(see also: docs/s3compat.md)",
-	}
-	invNameFlag = cli.StringFlag{
-		Name:  "inv-name", // compare w/ HdrInvName
-		Usage: "Bucket inventory name (optional; system default name is '.inventory')",
-	}
-	invIDFlag = cli.StringFlag{
-		Name:  "inv-id", // cpmpare w/ HdrInvID
-		Usage: "Bucket inventory ID (optional; by default, we use bucket name as the bucket's inventory ID)",
 	}
 
 	keepMDFlag = cli.BoolFlag{Name: "keep-md,k", Usage: "Keep bucket metadata"}
@@ -859,7 +895,7 @@ var (
 			indent1 + "\t\t- 'ais bucket props set BUCKET versioning'\n" +
 			indent1 + "\t\t- 'ais ls --check-versions'\n" +
 			indent1 + "\tsupported commands include:\n" +
-			indent1 + "\t\t- 'ais cp', 'ais prefetch', 'ais get', 'ais start rebalance'",
+			indent1 + "\t\t- 'ais cp', 'ais prefetch', 'ais get', 'ais start rebalance', 'ais etl inspect'",
 	}
 	syncFlag = cli.BoolFlag{
 		Name: "sync",
@@ -894,11 +930,9 @@ var (
 		Usage: "TAR file format selection (one of \"" + dfltTform + "\", \"USTAR\", \"PAX\", or \"GNU\")",
 	}
 
-	// (ETL, dSort, get-batch) specification
+	// (ETL, get-batch) specification
 	// see also: lhotseManifestFlag
 	specFlag = cli.StringFlag{Name: "spec,f", Value: "", Usage: "Path to JSON or YAML request specification"}
-
-	dsortLogFlag = cli.StringFlag{Name: "log", Usage: "Filename to log metrics (statistics)"}
 
 	cleanupFlag = cli.BoolFlag{
 		Name:  "cleanup",
@@ -1052,8 +1086,15 @@ var (
 	noDirsFlag = cli.BoolFlag{Name: "no-dirs", Usage: "Do not return virtual subdirectories (applies to remote buckets only)"}
 
 	overwriteFlag = cli.BoolFlag{Name: "overwrite-dst,o", Usage: "Overwrite destination, if exists"}
-	deleteSrcFlag = cli.BoolFlag{Name: "delete-src", Usage: "Delete successfully promoted source"}
+	deleteSrcFlag = cli.BoolFlag{Name: "delete-src", Usage: "Delete source files after successful processing"}
 	targetIDFlag  = cli.StringFlag{Name: "target-id", Usage: "AIS target designated to carry out the entire operation"}
+	targetsFlag   = cli.StringFlag{
+		Name: "targets",
+		Usage: "Comma-separated list of targets to run prefetch on (" + tabtab + ");\n" +
+			indent4 + "\teach selected target fetches only the objects it owns; when omitted, prefetch runs on all targets, e.g.:\n" +
+			indent4 + "\t--targets t[abc]\n" +
+			indent4 + "\t--targets 't[abc],t[xyz]'",
+	}
 
 	notFshareFlag = cli.BoolFlag{
 		Name: "not-file-share",
@@ -1069,16 +1110,40 @@ var (
 		Usage: "Chunk size in IEC or SI units, or \"raw\" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')",
 	}
 
-	// usage: rechunk
-	objSizeLimitFlag = cli.StringFlag{
-		Name:  "objsize-limit",
-		Usage: "Object size threshold for chunking in IEC or SI units (e.g.: 50MiB, 100mb); objects >= this size will be chunked",
+	syncRemoteFlag = cli.BoolFlag{
+		Name: "sync-remote",
+		Usage: "Write rechunked objects to remote backend via multipart upload;\n" +
+			indent1 + "\tapplies only to buckets with remote backend (e.g., S3, GCS, remote AIS)",
+	}
+
+	// usage: shard-index build
+	skipVerifyFlag = cli.BoolFlag{
+		Name: "skip-verify",
+		Usage: "If a shard already has an index, skip standalone verification (fast re-run);\n" +
+			indent1 + "\tuse with caution: stale indexes remain until a verifying run, unless loaded and verified via '--cache'",
+	}
+	shardIdxCacheFlag = cli.BoolFlag{
+		Name: "cache",
+		Usage: "Cache shard index in memory (both existing and newly built; subject to memory pressure);\n" +
+			indent1 + "\tloading an existing index verifies it: stale or corrupt indexes get rebuilt",
 	}
 
 	blobThresholdFlag = cli.StringFlag{
 		Name: "blob-threshold",
-		Usage: "Utilize built-in blob-downloader for remote objects greater than the specified (threshold) size\n" +
+		Usage: "Utilize built-in blob-downloader for remote objects at or above the specified (threshold) size\n" +
 			indent1 + "\tin IEC or SI units, or \"raw\" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')",
+	}
+	blobChunkSizeFlag = cli.StringFlag{
+		Name: "blob-chunk-size",
+		Usage: "Preferred chunk size for each blob-download started by prefetch (in IEC or SI units, or \"raw\" bytes; e.g.: 4mb, 1MiB, 1048576);\n" +
+			indent1 + "\tsilently clamped by the server to a permitted range;\n" +
+			indent1 + "\tonly takes effect with '--blob-threshold' when bucket auto-chunking is disabled; otherwise, 'chunks.chunk_size' applies",
+	}
+	blobNumWorkersFlag = cli.IntFlag{
+		Name: "blob-num-workers",
+		Usage: "Preferred number of workers for each blob-download started by prefetch; auto-tuned when omitted or zero;\n" +
+			indent4 + "\totherwise, at least two; the server may use fewer, based on the object size and available system resources;\n" +
+			indent4 + "\tonly takes effect together with '--blob-threshold'",
 	}
 
 	blobDownloadFlag = cli.BoolFlag{
@@ -1097,13 +1162,13 @@ var (
 
 	numWorkersFlag = cli.IntFlag{
 		Name: "num-workers",
-		Usage: "Number of concurrent workers; if omitted or zero defaults to a number of target mountpaths (disks);\n" +
+		Usage: "Number of concurrent workers; auto-computed (from system resources and storage media type) if omitted or zero;\n" +
 			noWorkers +
 			indent4 + "\tany positive value will be adjusted _not_ to exceed the number of target CPUs",
 	}
 	numBlobWorkersFlag = cli.IntFlag{
 		Name:  "num-workers",
-		Usage: "Number of concurrent blob-downloading workers (readers); system default when omitted or zero",
+		Usage: "Number of concurrent blob-downloading workers (readers); auto-computed (from system resources and storage media type) if omitted or zero",
 	}
 	numGenShardWorkersFlag = cli.IntFlag{
 		Name:  "num-workers",
@@ -1149,7 +1214,7 @@ var (
 	// auth
 	descRoleFlag      = cli.StringFlag{Name: "description,desc", Usage: "Role description"}
 	clusterRoleFlag   = cli.StringFlag{Name: "cluster", Usage: "Associate role with the specified AIS cluster"}
-	clusterTokenFlag  = cli.StringFlag{Name: "cluster", Usage: "Issue token for the cluster"}
+	clusterTokenFlag  = cli.StringFlag{Name: "cluster", Usage: "[Deprecated] ignored: the user's roles set the cluster access of the token"} // remove in v5.4
 	bucketRoleFlag    = cli.StringFlag{Name: "bucket", Usage: "Associate a role with the specified bucket"}
 	clusterFilterFlag = cli.StringFlag{
 		Name:  "cluster",
@@ -1157,7 +1222,11 @@ var (
 	}
 
 	// archive
-	listArchFlag = cli.BoolFlag{Name: "archive", Usage: "List archived content (see docs/archive.md for details)"}
+	listArchFlag       = cli.BoolFlag{Name: "archive", Usage: "List archived content (see docs/archive.md for details)"}
+	listInArchOnlyFlag = cli.BoolFlag{
+		Name:  "in-arch-only",
+		Usage: "List only the files in archives: no archives, no other objects, no virtual directories",
+	}
 
 	archpathFlag = cli.StringFlag{ // for apc.QparamArchpath; PUT/append => shard
 		Name:  "archpath",
@@ -1230,7 +1299,7 @@ var (
 
 	continueOnErrorFlag = cli.BoolFlag{
 		Name:  "cont-on-err",
-		Usage: "Keep running archiving xaction (job) in presence of errors in any given multi-object transaction",
+		Usage: "Continue processing after individual object failures",
 	}
 	// end archive
 
@@ -1262,7 +1331,7 @@ var (
 	etlExtFlag  = cli.StringFlag{Name: "ext", Usage: "Mapping from old to new extensions of transformed objects' names"}
 	etlNameFlag = cli.StringFlag{
 		Name:  "name",
-		Usage: "unique ETL name (leaving this field empty will have unique ID auto-generated)",
+		Usage: "override ETL name from the runtime specification",
 	}
 	etlObjectRequestTimeout = DurationFlag{
 		Name: "object-timeout",
@@ -1280,8 +1349,6 @@ var (
 			indent4 + "\t - 'hpush' or 'hpush://' - ETL container provides HTTP PUT handler that'll be invoked upon every request to transform\n" +
 			indent4 + "\t -  '' - same as 'hpush://' (default, can be omitted)\n" +
 			indent4 + "\t - 'hpull' or 'hpull://' - same, but ETL container is expected to provide HTTP GET endpoint\n" +
-			indent4 + "\t - 'io' or 'io://' - for each request an aistore node will: run ETL container locally, write data\n" +
-			indent4 + "\t   to its standard input and then read transformed data from the standard output\n" +
 			indent4 + "\t For more details, see https://github.com/NVIDIA/aistore/blob/main/docs/etl.md#communication-mechanisms",
 	}
 
@@ -1399,5 +1466,31 @@ var (
 	outputTemplateForGenShards = cli.StringFlag{
 		Name:  outputTemplateFlag.Name,
 		Usage: "template for file names inside each shard (e.g. 'audio-{01..10}.wav')",
+	}
+)
+
+// Native Bucket Inventory (NBI)
+var (
+	nbiFlag = cli.BoolFlag{
+		Name: "inventory",
+		Usage: "List objects using previously stored bucket inventory snapshot; will provide significant performance\n" +
+			indent4 + "\tboost when used with very large remote buckets; e.g. usage:\n" +
+			indent4 + "\t  1) 'ais ls gs://abc --inventory'\n" +
+			indent4 + "\t  2) 'ais ls oci://abc --inventory --paged --prefix=subdir'",
+	}
+
+	nbiNameFlag = cli.StringFlag{
+		Name:  "inv-name", // compare w/ HdrInvName
+		Usage: "Bucket inventory name (optional; system default name is '.inventory')",
+	}
+
+	// advanced options
+	nbiNamesPerChunkFlag = cli.IntFlag{
+		Name:  "names-per-chunk",
+		Usage: "Number of object names per inventory chunk (advanced usage)",
+	}
+	nbiForceFlag = cli.BoolFlag{
+		Name:  forceFlag.Name,
+		Usage: "Proceed with removing existing bucket inventories and creating a new one",
 	}
 )

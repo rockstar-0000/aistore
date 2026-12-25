@@ -1,6 +1,7 @@
 // Package fs provides mountpath and FQN abstractions and methods to resolve/map stored content
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs
 
@@ -36,6 +37,7 @@ const (
 	WorkfileAppend       = "append"         // APPEND to object (as file)
 	WorkfileAppendToArch = "append-to-arch" // APPEND to existing archive
 	WorkfileCreateArch   = "create-arch"    // CREATE multi-object archive
+	WorkfileShardIdx     = "shardidx"       // write shard index to ais://.sys-shardidx
 )
 
 type ParsedFQN struct {
@@ -54,11 +56,11 @@ func ContainsCT(fqn, bname string) bool {
 		return false
 	}
 	ct := fqn[i+2+len(bname):]
-	j := strings.IndexByte(ct, filepath.Separator)
-	if j < 0 {
+	before, _, ok := strings.Cut(ct, cos.PathSeparator)
+	if !ok {
 		return false
 	}
-	return LikelyCT(ct[:j])
+	return LikelyCT(before)
 }
 
 ///////////////
@@ -191,7 +193,7 @@ func CleanPathErr(err error) {
 	// replace
 	pathErr.Path = parsed.Bck.Cname(parsed.ObjName)
 	pathErr.Op = "[fs-path]"
-	if strings.Contains(pathErr.Err.Error(), "no such file") {
+	if cos.IsNotExist(pathErr.Err) {
 		var what string
 		switch parsed.ContentType {
 		case ObjCT:
@@ -202,6 +204,10 @@ func CleanPathErr(err error) {
 			what = "ec slice"
 		case ECMetaCT:
 			what = "ec metadata"
+		case ChunkCT:
+			what = "chunk"
+		case ChunkMetaCT:
+			what = "chunk manifest"
 		default:
 			what = fmt.Sprintf("content type '%s'(?)", parsed.ContentType)
 		}

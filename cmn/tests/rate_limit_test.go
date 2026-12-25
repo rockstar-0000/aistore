@@ -1,6 +1,7 @@
 // Package test provides tests for common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tests_test
 
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/tools"
+	"github.com/NVIDIA/aistore/tools/tassert"
 )
 
 func TestRateLim(t *testing.T) {
@@ -24,6 +27,9 @@ func TestRateLim(t *testing.T) {
 			{maxTokens: 1000, tokenIval: 7 * time.Second},
 		}
 	)
+	if testing.Short() {
+		tests = tests[:1]
+	}
 	for _, test := range tests {
 		sleep := test.tokenIval / time.Duration(test.maxTokens)
 		tname := fmt.Sprintf("%d:%v", test.maxTokens, test.tokenIval)
@@ -50,6 +56,7 @@ func TestRateLim(t *testing.T) {
 }
 
 func TestAdaptRateLim(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true}) // sleep-bound
 	var (
 		tests = []struct {
 			maxTokens int
@@ -72,14 +79,14 @@ func TestAdaptRateLim(t *testing.T) {
 			for i := range test.maxTokens * 2 {
 				randSleep := time.Duration(rand.Int64N(int64(sleep)))
 				time.Sleep(randSleep)
-				if err := arl.Acquire(); err != nil {
+				if err := arl.Acquire(t.Context()); err != nil {
 					if test.retries > 0 {
 						t.Errorf("expecting to acquire when retries (%d) is positive: iter %d: %v\n", test.retries, i, err)
 						continue
 					}
 					// simulate 429 retry
-					arl.OnErr()
-					if err := arl.Acquire(); err != nil {
+					arl.OnErr(0)
+					if err := arl.Acquire(t.Context()); err != nil {
 						t.Errorf("expecting to acquire after OnErr: iter %d: %v\n", i, err)
 						continue
 					}
@@ -97,6 +104,86 @@ func TestAdaptRateLim(t *testing.T) {
 	}
 }
 
+func TestJitter(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		want     [8]time.Duration
+	}{
+		{name: "zero"},
+		{name: "20ms", duration: 20 * time.Millisecond,
+			want: [8]time.Duration{19375000, 19531250, 19687500, 19843750, 20000000, 20156250, 20312500, 20468750}},
+		{name: "6s", duration: 6 * time.Second,
+			want: [8]time.Duration{5812500000, 5859375000, 5906250000, 5953125000, 6000000000, 6046875000, 6093750000, 6140625000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for slot, want := range tc.want {
+				now := int64(1024 + slot)
+				got := cos.Jitter(tc.duration, now)
+				tassert.Fatalf(t, got == want, "choice %d: got %v, want %v", slot, got, want)
+			}
+		})
+	}
+}
+
+func TestAdaptRateLimBackoff(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+	for _, tc := range []struct {
+		name     string
+		tokens   int
+		errors   int
+		previous time.Duration
+		want     time.Duration
+	}{
+		{name: "initial", tokens: 100, want: 20 * time.Millisecond},
+		{name: "medium-error-rate", tokens: 100, errors: 3, want: 40 * time.Millisecond},
+		{name: "high-error-rate", tokens: 100, errors: 5, want: 80 * time.Millisecond},
+		{name: "grow-previous-wait", tokens: 100, errors: 5, previous: 20 * time.Millisecond,
+			want: 160 * time.Millisecond},
+		{name: "configured-slower-rate", tokens: 10, previous: time.Millisecond,
+			want: 200 * time.Millisecond},
+		{name: "sleep-ceiling", tokens: 100, errors: 5, previous: time.Second,
+			want: cos.DfltRateMaxWait / cos.DfltRateMaxRetries},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			arl, err := cos.NewAdaptRateLim(tc.tokens, cos.DfltRateMaxRetries, time.Second)
+			tassert.CheckFatal(t, err)
+			for attempt := range 10 {
+				tassert.CheckFatal(t, arl.Acquire(t.Context()))
+				if attempt < tc.errors {
+					arl.OnErr(0)
+				}
+			}
+			started := time.Now()
+			sleep := arl.OnErr(tc.previous)
+			lower := tc.want - tc.want/32
+			upper := tc.want + tc.want/32
+			tassert.Fatalf(t, sleep >= lower && sleep <= upper && time.Since(started) >= sleep,
+				"backoff = %v, want [%v, %v]; elapsed %v", sleep, lower, upper, time.Since(started))
+		})
+	}
+}
+
+func TestAdaptRateLimRetrySequence(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+	arl, err := cos.NewAdaptRateLim(int(cos.DfltRateMinIval/cos.DfltRateMinBtwn), cos.DfltRateMaxRetries, cos.DfltRateMinIval)
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, arl.Acquire(t.Context()))
+	var sleep time.Duration
+	for range cos.DfltRateMaxRetries {
+		base := min(max(sleep, cos.DfltRateMinBtwn)<<1, cos.DfltRateMaxWait/cos.DfltRateMaxRetries)
+		sleep = arl.OnErr(sleep)
+		lower := base - base/32
+		upper := base + base/32
+		tassert.Fatalf(t, sleep >= lower && sleep <= upper, "backoff = %v, want [%v, %v]", sleep, lower, upper)
+	}
+	tassert.CheckFatal(t, arl.Acquire(t.Context()))
+	sleep = arl.OnErr(0)
+	base := cos.DfltRateMinBtwn << 1
+	tassert.Fatalf(t, sleep >= base-base/32 && sleep <= base+base/32,
+		"new operation reused the previous operation's wait: %v", sleep)
+}
+
 func TestBurstRateLim(t *testing.T) {
 	var (
 		tests = []struct {
@@ -109,6 +196,9 @@ func TestBurstRateLim(t *testing.T) {
 			{maxTokens: 1000, burstSize: 200, tokenIval: 5 * time.Second},
 		}
 	)
+	if testing.Short() {
+		tests = tests[:1]
+	}
 	for _, test := range tests {
 		tname := fmt.Sprintf("tokens_%d:burst_%d:%v", test.maxTokens, test.burstSize, test.tokenIval)
 		t.Run(tname, func(t *testing.T) {

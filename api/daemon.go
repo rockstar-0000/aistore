@@ -1,6 +1,7 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
@@ -88,6 +89,20 @@ func getNodeReverse(bp BaseParams, node *meta.Snode, what string, out any) (err 
 		}
 	}
 	_, err = reqParams.DoReqAny(out)
+	FreeRp(reqParams)
+	return err
+}
+
+func getNodeReverseStr(bp BaseParams, node *meta.Snode, what string, out *string) (err error) {
+	bp.Method = http.MethodGet
+	reqParams := AllocRp()
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = apc.URLPathReverseDae.S
+		reqParams.Query = url.Values{apc.QparamWhat: []string{what}}
+		reqParams.Header = http.Header{apc.HdrNodeID: []string{node.ID()}}
+	}
+	_, err = reqParams.doReqStr(out)
 	FreeRp(reqParams)
 	return err
 }

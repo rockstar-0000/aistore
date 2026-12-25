@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import logging
 
@@ -13,7 +14,7 @@ from tenacity import (
 
 from aistore.sdk.retry_config import RetryConfig, NETWORK_RETRY_EXCEPTIONS
 from aistore.sdk.utils import get_logger
-from aistore.client import Client
+from aistore.sdk.client import Client
 from tests.const import TEST_TIMEOUT
 from tests.integration import CLUSTER_ENDPOINT
 

@@ -1,10 +1,12 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,12 +15,63 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/xact"
 )
 
+// Xaction client API
+//
+// Introduction
+// ============
+// Xactions (short for 'extended actions'): distributed batch jobs (see docs/overview.md and docs/batch.md for details).
+// Xactions can be started, stopped (aborted), queried, and waited on.
+//
+// This package provides client-side entrypoints used by CLI, SDKs, and tests. The actual xaction control structures
+// and semantics live in the core `xact` package.
+//
+// Quick map
+// =========
+//   - Query snapshots (registry / per-node view):
+//       QueryXactionSnaps(bp, args) -> xact.MultiSnap
+//       WaitForSnaps(bp, args, cond) polls QueryXactionSnaps until cond is satisfied.
+//
+//   - Query status (IC / cluster-wide view):
+//       GetOneXactionStatus / WaitForStatus (polls IC) -> *nl.Status
+//
+//   - Conditions ("started", "finished", "idle"):
+//       Implemented in `xact` as methods on xact.ArgsMsg:
+//         args.Started(), args.Finished(), args.NotRunning(), args.Idle()
+//
+// Notes
+// =====
+//   - Information Center (IC) is a group of up to 3 (or configured) AIStore gateways that
+//     always include the primary (see docs/ic.md).
+//
+//   - Some xactions do not report status to the IC. For those, prefer snaps-based waits
+//     (WaitForSnaps + args.* conditions).
+//
+//   - Some xactions "idle before finishing" - they remain running but have no work
+//     items to process for a period of time
+//     (e.g., apc.ActECPut, apc.ActPutCopies, apc.ActGetBatch, and more).
+//     An idle xaction is still *running* - it just has no work items at the moment.
+//     For such xactions, "finished" may be delayed long after useful work is done.
+//     Therefore:
+//     - Use WaitForSnaps(..., args.Idle()) rather than a "finished" condition.
+//     - See xact.IdlesBeforeFinishing(kind) to check if a given xaction kind _idles_.
+//
+// See also: xact.ArgsMsg, xact.MultiSnap, xact.IdlesBeforeFinishing.
+// Related documentation: xact/README.md, docs/overview.md, docs/batch.md, docs/cli.md
+
+const (
+	fmtErrNosel = "api.xaction: missing selector (expecting kind and/or UUID): %s"
+)
+
 func StartXaction(bp BaseParams, args *xact.ArgsMsg, extra string /* e.g. blob-downloader objname */) (xid string, err error) {
+	if err := _validateKindID(args, false /*need IC*/); err != nil {
+		return "", err
+	}
 	if !xact.Table[args.Kind].Startable {
 		return "", fmt.Errorf("xaction %q is not startable", args.Kind)
 	}
@@ -47,6 +100,9 @@ func StartXaction(bp BaseParams, args *xact.ArgsMsg, extra string /* e.g. blob-d
 
 // a.k.a. stop
 func AbortXaction(bp BaseParams, args *xact.ArgsMsg) (err error) {
+	if err := _validateKindID(args, false /*need IC*/); err != nil {
+		return err
+	}
 	var (
 		q   = qalloc()
 		msg = apc.ActMsg{Action: apc.ActXactStop, Value: args}
@@ -100,10 +156,14 @@ func GetAllRunningXactions(bp BaseParams, kindOrName string) (out []string, err 
 }
 
 // QueryXactionSnaps gets all xaction snaps based on the specified selection.
+// DaemonID, when specified, limits the query to that target.
 // NOTE: args.Kind can be either xaction kind or name - here and elsewhere
 func QueryXactionSnaps(bp BaseParams, args *xact.ArgsMsg) (xs xact.MultiSnap, err error) {
+	if err := _validateKindID(args, false /*need IC*/); err != nil {
+		return nil, err
+	}
 	var (
-		msg = xact.QueryMsg{ID: args.ID, Kind: args.Kind, Bck: args.Bck}
+		msg = xact.QueryMsg{ID: args.ID, Kind: args.Kind, Bck: args.Bck, DaemonID: args.DaemonID}
 		q   = qalloc()
 	)
 	if args.OnlyRunning {
@@ -137,6 +197,9 @@ func QueryXactionSnaps(bp BaseParams, args *xact.ArgsMsg) (xs xact.MultiSnap, er
 // the one that's finished most recently,
 // if exists
 func GetOneXactionStatus(bp BaseParams, args *xact.ArgsMsg) (status *nl.Status, err error) {
+	if err = _validateKindID(args, true /*need IC*/); err != nil {
+		return nil, err
+	}
 	status = &nl.Status{}
 	q := qalloc()
 	q.Set(apc.QparamWhat, apc.WhatOneXactStatus)
@@ -149,6 +212,9 @@ func GetOneXactionStatus(bp BaseParams, args *xact.ArgsMsg) (status *nl.Status, 
 
 // same as above, except that it returns _all_ matching xactions
 func GetAllXactionStatus(bp BaseParams, args *xact.ArgsMsg) (matching nl.StatusVec, err error) {
+	if err := _validateKindID(args, true /*need IC*/); err != nil {
+		return nil, err
+	}
 	q := qalloc()
 	q.Set(apc.QparamWhat, apc.WhatAllXactStatus)
 	if args.Force {
@@ -184,62 +250,265 @@ func getxst(out any, q url.Values, bp BaseParams, args *xact.ArgsMsg) (err error
 	return
 }
 
+// Waiting/Getting/Querying API-wise, there are two *data models* you can poll:
 //
-// TODO: use `xact.IdlesBeforeFinishing` to provide a single unified wait-for API
+// (1) IC-notifying xactions ("status"-based)
+// ------------------------------------------
+//   Under the hood: GetOneXactionStatus (IC proxy aggregated status)
+//   Typical examples: rebalance, ETL (cluster-controlled)
+//
+// (2) All xactions including those that do not notify IC ("snaps"-based)
+// --------------------------------------------------
+//   Under the hood: QueryXactionSnaps (per-target snapshots)
+//   Typical examples: resilver, blob-download, warm-up, etc.
+//
+// Selection rules:
+//   - args.Kind is a filter: querying with a kind returns only that kind (server-side);
+//   - args.ID is a filter: querying with UUID returns only that UUID (server-side);
+//   - args.DaemonID selects the target for snapshot queries (server-side);
+//   - kind-only waits are valid (may match multiple UUIDs).
 //
 
-type consIdle struct {
-	xid     string
-	cnt     int
-	delayed bool
+//
+// Snaps-based API ----------------------------------------------------------------
+//
+
+// Poll QueryXactionSnaps() until `cond` returns done=true; if `cond` is nil, default to args.Finished()
+// See related:
+// - generic WaitForXaction
+// - snapsFinished.check() helper and its TODO: strict-wait option
+func WaitForSnaps(bp BaseParams, args *xact.ArgsMsg, cond xact.SnapsCond) (xact.MultiSnap, error) {
+	if args.Kind == "" && args.ID == "" {
+		return nil, fmt.Errorf(fmtErrNosel, args.String())
+	}
+	if err := _validateKindID(args, false /*need IC*/); err != nil {
+		return nil, err
+	}
+
+	// some built-in conditions (args.Finished/args.Idle) may temporarily change args.OnlyRunning
+	orig := args.OnlyRunning
+	defer func() { args.OnlyRunning = orig }()
+
+	if cond == nil {
+		cond = args.Finished()
+	}
+
+	return pollSnaps(bp, args, cond)
 }
 
-func (ci *consIdle) check(snaps xact.MultiSnap) (done, resetProbeFreq bool) {
-	aborted, running, notstarted := snaps.IsIdle(ci.xid)
-	if aborted {
-		return true, false
+// Query once (no polling).
+func GetSnaps(bp BaseParams, args *xact.ArgsMsg) (xact.MultiSnap, error) {
+	if args.Kind == "" && args.ID == "" {
+		return nil, fmt.Errorf(fmtErrNosel, args.String())
 	}
-	if running {
-		ci.cnt = 0
-		return false, false
+	if err := _validateKindID(args, false /*need IC*/); err != nil {
+		return nil, err
 	}
-	if notstarted && ci.cnt == 0 {
-		if !ci.delayed {
-			time.Sleep(min(2*xact.MinPollTime, 4*time.Second))
-			ci.delayed = true
-		}
-		return false, false
-	}
-	// is idle
-	ci.cnt++
-	return ci.cnt >= xact.NumConsecutiveIdle, true
+	return QueryXactionSnaps(bp, args)
 }
 
-// WaitForXactionIdle waits for a given on-demand xaction to be idle.
-func WaitForXactionIdle(bp BaseParams, args *xact.ArgsMsg) (err error) {
-	ci, running := &consIdle{xid: args.ID}, args.OnlyRunning
-	args.OnlyRunning = true
-	err = WaitForXactionNode(bp, args, ci.check)
-	args.OnlyRunning = running
+// Wait for a given on-demand xaction to become idle.
+// See related:
+// - xact.IdlesBeforeFinishing()
+// - WaitForXaction
+func WaitForSnapsIdle(bp BaseParams, args *xact.ArgsMsg) error {
+	_, err := WaitForSnaps(bp, args, args.Idle())
 	return err
 }
 
-// WaitForXactionIC:
-// - applies xact.ArgsMsg to query xactions, then
-// - waits for those selected xactions to complete.
-// Use it only for global xactions that execute on all targets and report status back to IC
-// (e.g. rebalance).
-func WaitForXactionIC(bp BaseParams, args *xact.ArgsMsg) (status *nl.Status, err error) {
-	return _waitx(bp, args, nil)
+//
+// Status-based API ---------------------------------------------------------------
+//
+
+// Condition function signature for status-based polling.
+// Returns:
+//   - done: whether to stop waiting
+//   - reset: whether to reset polling sleep back to xact.MinPollTime (rarely needed)
+//   - err: error to propagate (stops polling immediately)
+type StatusCond func(*nl.Status) (done, reset bool, err error)
+
+// --- Finished condition ---
+
+func statusFinished(st *nl.Status) (bool, bool, error) {
+	return st.IsFinished(), false, nil
 }
 
-// WaitForXactionNode waits for a given xaction to complete.
-// Use for xactions that do _not_ report their status to IC members, namely:
+// StatusFinished waits until status.IsFinished() returns true.
+func StatusFinished() StatusCond {
+	return statusFinished
+}
+
+//
+// Status-based wait/get functions
+//
+
+// WaitForStatus polls GetOneXactionStatus until cond returns done=true.
+// If cond is nil, it waits until status.IsFinished().
+func WaitForStatus(bp BaseParams, args *xact.ArgsMsg, cond StatusCond) (*nl.Status, error) {
+	if args.Kind == "" && args.ID == "" {
+		return nil, fmt.Errorf(fmtErrNosel, args.String())
+	}
+	if err := _validateKindID(args, true /*need IC*/); err != nil {
+		return nil, err
+	}
+	if cond == nil {
+		cond = StatusFinished()
+	}
+	return pollStatus(bp, args, cond)
+}
+
+// Usage: xactions that report status back to IC (e.g. rebalance).
+// See related:
 // - xact.IdlesBeforeFinishing()
-// - x-resilver (as it usually runs on a single node)
-func WaitForXactionNode(bp BaseParams, args *xact.ArgsMsg, fn func(xact.MultiSnap) (bool, bool)) error {
+// - WaitForXaction
+func WaitForXactionIC(bp BaseParams, args *xact.ArgsMsg) (out *nl.Status, err error) {
+	out, err = WaitForStatus(bp, args, nil)
+	if err == nil || !args.OnlyRunning || args.ID != "" || args.Kind == "" {
+		return
+	}
+	// (404 + only-running + by-kind) == ok
+	herr, ok := err.(*cmn.ErrHTTP)
+	if ok && herr.Status == http.StatusNotFound {
+		err = nil
+	}
+	return
+}
+
+// Generic API to wait on xaction
+// - dispatch to IC-based or snaps-based polling based on xact.Table[args.Kind].ICMode
+// - for kinds that idle (xact.IdlesBeforeFinishing), waits for idle, not terminal
+// - discard the polled result; caller can re-fetch via GetOneXactionStatus or QueryXactionSnaps
+//
+// - required `args` fields: Kind (required; the dispatcher needs it to look up ICMode)
+// - internally managed fields: OnlyRunning
+// - not applicable: Flags
+//
+// Return:
+// - nil on success, error otherwise (includes timeout)
+// See also:
+// - snapsFinished.check() helper and its TODO: strict-wait option
+func WaitForXaction(bp BaseParams, args *xact.ArgsMsg) error {
+	if args.Kind == "" {
+		return errors.New("WaitForXaction: missing xaction kind (required)")
+	}
+	err := xact.CheckValidKindIC(args.Kind)
+	if err != nil && !cmn.IsErrXactNonIC(err) {
+		return err
+	}
+	idles := xact.IdlesBeforeFinishing(args.Kind)
+
+	if err == nil {
+		// TODO:
+		// Wire nl.Status.IsIdleX from NotifMsg.IsIdleX (currently always false)
+		// Until then, (IC + idles) cannot be waited via the IC path - hence, falling back
+		if idles {
+			_, err = WaitForSnaps(bp, args, args.Idle())
+			return err
+		}
+		_, err = WaitForXactionIC(bp, args)
+		return err
+	}
+	var cond xact.SnapsCond
+	if idles {
+		cond = args.Idle()
+	} else {
+		cond = args.Finished()
+	}
+	_, err = WaitForSnaps(bp, args, cond)
+	return err
+}
+
+//
+// Internal polling (shared backoff logic)
+//
+
+func pollSnaps(bp BaseParams, args *xact.ArgsMsg, cond xact.SnapsCond) (xact.MultiSnap, error) {
+	return pollAny("api.wait-snaps",
+		args,
+		func() (xact.MultiSnap, error) { return QueryXactionSnaps(bp, args) },
+		cond)
+}
+
+func pollStatus(bp BaseParams, args *xact.ArgsMsg, cond StatusCond) (*nl.Status, error) {
+	return pollAny("api.wait-status",
+		args,
+		func() (*nl.Status, error) { return GetOneXactionStatus(bp, args) },
+		cond)
+}
+
+// pollAny is the common polling loop used by both snaps- and status-based waiters
+func pollAny[T any](prefix string, args *xact.ArgsMsg, apicb func() (T, error), cond func(T) (bool, bool, error)) (T, error) {
+	debug.Assert(cond != nil)
+	var (
+		total, maxSleep = _times(args)
+		sleep           = xact.MinPollTime
+		begin           = mono.NanoTime()
+
+		lastGood T
+		lastErr  error
+		hasGood  bool
+	)
+
+	for {
+		val, err := apicb()
+		if err != nil {
+			lastErr = err
+			if !_isRetriable(err) {
+				if hasGood {
+					return lastGood, err
+				}
+				return val, err
+			}
+		} else {
+			lastGood = val
+			hasGood = true
+
+			done, reset, condErr := cond(val)
+			switch {
+			case condErr != nil:
+				return val, condErr
+			case done:
+				return val, nil
+			case reset:
+				sleep = xact.MinPollTime
+			}
+		}
+
+		time.Sleep(sleep)
+		sleep = min(maxSleep, sleep+sleep/2)
+
+		if mono.Since(begin) >= total {
+			var (
+				add string
+				s   = args.String()
+			)
+			if lastErr != nil {
+				add = fmt.Sprintf(" (last error: %v)", lastErr)
+			}
+			if hasGood {
+				return lastGood, fmt.Errorf("%s: timed out (%v) waiting for %s%s", prefix, total, s, add)
+			}
+			var zero T
+			return zero, fmt.Errorf("%s: timed out (%v) waiting for %s%s", prefix, total, s, add)
+		}
+	}
+}
+
+//
+// helpers
+//
+
+// validates args.Kind / args.ID format only (does NOT require either to be set).
+// Callers that need at-least-one-selector enforcement must check explicitly.
+func _validateKindID(args *xact.ArgsMsg, needIC bool) error {
 	if args.Kind != "" {
-		if err := xact.CheckValidKind(args.Kind); err != nil {
+		var err error
+		if needIC {
+			err = xact.CheckValidKindIC(args.Kind)
+		} else {
+			err = xact.CheckValidKind(args.Kind)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -248,52 +517,11 @@ func WaitForXactionNode(bp BaseParams, args *xact.ArgsMsg, fn func(xact.MultiSna
 			return err
 		}
 	}
-	if args.Kind == "" && args.ID == "" {
-		return fmt.Errorf("cannot wait for xaction given '%s' - expecting a valid kind and/or UUID", args.String())
-	}
-
-	_, err := _waitx(bp, args, fn)
-	return err
+	return nil
 }
 
-// TODO: `status` is currently always nil when we wait with a (`fn`) callback
-// TODO: un-defer cancel()
-func _waitx(bp BaseParams, args *xact.ArgsMsg, fn func(xact.MultiSnap) (bool, bool)) (status *nl.Status, err error) {
-	var (
-		elapsed         time.Duration
-		begin           = mono.NanoTime()
-		total, maxSleep = _times(args)
-		sleep           = xact.MinPollTime
-	)
-	for {
-		var done bool
-		if fn == nil {
-			status, err = GetOneXactionStatus(bp, args)
-			done = err == nil && status.IsFinished() && elapsed >= xact.MinPollTime
-		} else {
-			var (
-				snaps          xact.MultiSnap
-				resetProbeFreq bool
-			)
-			snaps, err = QueryXactionSnaps(bp, args)
-			if err == nil {
-				done, resetProbeFreq = fn(snaps)
-				if resetProbeFreq {
-					sleep = xact.MinPollTime
-				}
-			}
-		}
-		canRetry := err == nil || cos.IsErrRetriableConn(err) || cmn.IsStatusServiceUnavailable(err)
-		if done || !canRetry /*fail*/ {
-			return status, err
-		}
-		time.Sleep(sleep)
-		sleep = min(maxSleep, sleep+sleep/2)
-
-		if elapsed = mono.Since(begin); elapsed >= total {
-			return nil, fmt.Errorf("api.wait: timed out (%v) waiting for %s", total, args.String())
-		}
-	}
+func _isRetriable(err error) bool {
+	return cos.IsErrRetriableConn(err) || cmn.IsStatusServiceUnavailable(err)
 }
 
 func _times(args *xact.ArgsMsg) (time.Duration, time.Duration) {

@@ -2,13 +2,14 @@
 
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
 import (
+	"context"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -53,8 +54,15 @@ type (
 	}
 )
 
-func (gsbp *gsbp) StartMpt(lom *core.LOM, _ *http.Request) (id string, ecode int, err error) {
-	cloudBck := lom.Bck().RemoteBck()
+func (gsbp *gsbp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Request) (string, int, error) {
+	ctx = mptContext(ctx)
+	var (
+		cloudBck = lom.Bck().RemoteBck()
+		sess, e  = gsbp.getSess(ctx, cloudBck)
+	)
+	if e != nil {
+		return "", http.StatusInternalServerError, e
+	}
 
 	reqArgs := cmn.AllocHra()
 	{
@@ -69,30 +77,39 @@ func (gsbp *gsbp) StartMpt(lom *core.LOM, _ *http.Request) (id string, ecode int
 		}
 	}
 
+	// TODO: for auto-chunked PUT, forward an explicit default content type
+	// from the request's custom metadata, as PutObj does.
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		reqArgs.Header.Set(cos.HdrContentType, v)
+	}
+	if oreq != nil {
+		for k, v := range cmn.BackendHelpers.Google.DecodeMetadata(oreq.Header) {
+			reqArgs.Header.Set("X-Goog-Meta-"+k, v)
+		}
+	}
+
 	req, err := reqArgs.Req()
 	if err != nil {
 		cmn.FreeHra(reqArgs)
-		return "", http.StatusInternalServerError, err
+		return "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to create request: %w", err)
 	}
 
-	resp, err := gsbp.httpClient.Do(req)
+	resp, err := sess.httpClient.Do(req.WithContext(ctx))
 	cmn.FreeHra(reqArgs)
 	cmn.HreqFree(req)
 
 	if err != nil {
-		return "", http.StatusInternalServerError, err
+		return "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to execute request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		err = fmt.Errorf("gcp: failed to initiate multipart upload: %s (status: %d)", string(body), resp.StatusCode)
-		return "", resp.StatusCode, err
+	if err := checkMptResponse(resp, http.StatusOK); err != nil {
+		return "", backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to initiate multipart upload: %w", err)
 	}
 
 	var result initiateMptUploadResult
-	if err = xml.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", http.StatusInternalServerError, fmt.Errorf("failed to decode response: %w", err)
+	if err := xml.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to decode response: %w", err)
 	}
 
 	if cmn.Rom.V(5, cos.ModBackend) {
@@ -102,15 +119,23 @@ func (gsbp *gsbp) StartMpt(lom *core.LOM, _ *http.Request) (id string, ecode int
 	return result.UploadID, 0, nil
 }
 
-func (gsbp *gsbp) PutMptPart(lom *core.LOM, r io.ReadCloser, _ *http.Request, uploadID string, size int64, partNum int32) (string, int, error) {
-	cloudBck := lom.Bck().RemoteBck()
+func (gsbp *gsbp) PutMptPart(ctx context.Context, lom *core.LOM, reader cos.ReadOpenCloser, _ *http.Request, uploadID string, size int64, partNum int32) (string, int, error) {
+	ctx = mptContext(ctx)
+	var (
+		cloudBck = lom.Bck().RemoteBck()
+		sess, e  = gsbp.getSess(ctx, cloudBck)
+	)
+	if e != nil {
+		cos.Close(reader)
+		return "", http.StatusInternalServerError, e
+	}
 
 	reqArgs := cmn.AllocHra()
 	{
 		reqArgs.Method = http.MethodPut
 		reqArgs.Base = gcpXMLEndpoint
 		reqArgs.Path = cos.JoinPath(cloudBck.Name, lom.ObjName)
-		reqArgs.BodyR = r
+		reqArgs.BodyR = reader
 		reqArgs.Query = url.Values{
 			apc.QparamMptPartNo:   []string{strconv.FormatInt(int64(partNum), 10)},
 			apc.QparamMptUploadID: []string{uploadID},
@@ -123,30 +148,28 @@ func (gsbp *gsbp) PutMptPart(lom *core.LOM, r io.ReadCloser, _ *http.Request, up
 	req, err := reqArgs.Req()
 	if err != nil {
 		cmn.FreeHra(reqArgs)
-		cos.Close(r)
-		return "", http.StatusInternalServerError, err
+		cos.Close(reader)
+		return "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to create request for part %d: %w", partNum, err)
 	}
 	req.ContentLength = size
 
-	resp, err := gsbp.httpClient.Do(req)
+	resp, err := sess.httpClient.Do(req.WithContext(ctx))
 	cmn.FreeHra(reqArgs)
 	cmn.HreqFree(req)
-	cos.Close(r)
+	cos.Close(reader)
 
 	if err != nil {
-		return "", http.StatusInternalServerError, err
+		return "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to upload part %d: %w", partNum, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		err = fmt.Errorf("gcp: failed to upload part: %s (status: %d)", string(body), resp.StatusCode)
-		return "", resp.StatusCode, err
+	if err := checkMptResponse(resp, http.StatusOK); err != nil {
+		return "", backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to upload part %d: %w", partNum, err)
 	}
 
 	etag := resp.Header.Get("ETag")
 	if etag == "" {
-		return "", http.StatusInternalServerError, errors.New("gcp: no ETag in response")
+		return "", http.StatusInternalServerError, fmt.Errorf("gcp: no ETag in response for part %d", partNum)
 	}
 
 	if cmn.Rom.V(5, cos.ModBackend) {
@@ -156,8 +179,15 @@ func (gsbp *gsbp) PutMptPart(lom *core.LOM, r io.ReadCloser, _ *http.Request, up
 	return etag, 0, nil
 }
 
-func (gsbp *gsbp) CompleteMpt(lom *core.LOM, _ *http.Request, uploadID string, _ []byte, parts apc.MptCompletedParts) (version, etag string, _ int, _ error) {
-	cloudBck := lom.Bck().RemoteBck()
+func (gsbp *gsbp) CompleteMpt(ctx context.Context, lom *core.LOM, _ *http.Request, uploadID string, _ []byte, parts apc.MptCompletedParts) (version, etag string, _ int, _ error) {
+	ctx = mptContext(ctx)
+	var (
+		cloudBck = lom.Bck().RemoteBck()
+		sess, e  = gsbp.getSess(ctx, cloudBck)
+	)
+	if e != nil {
+		return "", "", http.StatusInternalServerError, e
+	}
 
 	// Build XML body with completed parts
 	completeMpt := completeMultipartUpload{
@@ -172,7 +202,7 @@ func (gsbp *gsbp) CompleteMpt(lom *core.LOM, _ *http.Request, uploadID string, _
 
 	xmlBody, err := xml.Marshal(completeMpt)
 	if err != nil {
-		return "", "", http.StatusInternalServerError, fmt.Errorf("failed to marshal XML: %w", err)
+		return "", "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to marshal XML body: %w", err)
 	}
 
 	reqArgs := cmn.AllocHra()
@@ -193,33 +223,31 @@ func (gsbp *gsbp) CompleteMpt(lom *core.LOM, _ *http.Request, uploadID string, _
 	req, err := reqArgs.Req()
 	if err != nil {
 		cmn.FreeHra(reqArgs)
-		return "", "", http.StatusInternalServerError, err
+		return "", "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to create request: %w", err)
 	}
 
-	resp, err := gsbp.httpClient.Do(req)
+	resp, err := sess.httpClient.Do(req.WithContext(ctx))
 	cmn.FreeHra(reqArgs)
 	cmn.HreqFree(req)
 
 	if err != nil {
-		return "", "", http.StatusInternalServerError, err
+		return "", "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to execute request: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		err = fmt.Errorf("gcp: failed to complete multipart upload: %s (status: %d)", string(body), resp.StatusCode)
-		return "", "", resp.StatusCode, err
+	if err := checkMptResponse(resp, http.StatusOK); err != nil {
+		return "", "", backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to complete multipart upload: %w", err)
 	}
 
 	var result completeMptUploadResult
-	if err = xml.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", "", http.StatusInternalServerError, fmt.Errorf("failed to decode response: %w", err)
+	if err := xml.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return "", "", http.StatusInternalServerError, fmt.Errorf("gcp: failed to decode response: %w", err)
 	}
 
-	// Decode ETag
+	// ETag
 	if result.ETag != "" {
-		if e, ok := cmn.BackendHelpers.Google.EncodeETag(result.ETag); ok {
-			etag = e
+		if encoded, ok := cmn.BackendHelpers.Google.EncodeETag(result.ETag); ok {
+			etag = encoded
 		} else {
 			etag = result.ETag
 		}
@@ -230,4 +258,49 @@ func (gsbp *gsbp) CompleteMpt(lom *core.LOM, _ *http.Request, uploadID string, _
 	}
 
 	return version, etag, 0, nil
+}
+
+// Go storage client has no XML multipart API (issue): https://github.com/googleapis/google-cloud-go/issues/11609
+// Therefore, use Google's documented DELETE endpoint: https://cloud.google.com/storage/docs/xml-api/delete-multipart
+func (gsbp *gsbp) AbortMpt(ctx context.Context, lom *core.LOM, _ *http.Request, uploadID string) (int, error) {
+	ctx = mptContext(ctx)
+	cloudBck := lom.Bck().RemoteBck()
+	sess, err := gsbp.getSess(ctx, cloudBck)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	reqArgs := cmn.AllocHra()
+	{
+		reqArgs.Method = http.MethodDelete
+		reqArgs.Base = gcpXMLEndpoint
+		reqArgs.Path = cos.JoinPath(cloudBck.Name, lom.ObjName)
+		reqArgs.Query = url.Values{apc.QparamMptUploadID: []string{uploadID}}
+	}
+	req, err := reqArgs.Req()
+	cmn.FreeHra(reqArgs)
+	if err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("gcp: failed to create abort request: %w", err)
+	}
+	resp, err := sess.httpClient.Do(req.WithContext(ctx))
+	cmn.HreqFree(req)
+	if err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("gcp: failed to abort multipart upload: %w", err)
+	}
+	defer resp.Body.Close()
+	if err := checkMptResponse(resp, http.StatusNoContent); err != nil {
+		return backendErrStatus(resp.StatusCode), fmt.Errorf("gcp: failed to abort multipart upload: %w", err)
+	}
+	return 0, nil
+}
+
+func checkMptResponse(resp *http.Response, expectedStatus int) error {
+	if resp.StatusCode == expectedStatus {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("unexpected status %d (expected %d), failed to read response body: %w",
+			resp.StatusCode, expectedStatus, err)
+	}
+	return fmt.Errorf("unexpected status %d (expected %d): %s", resp.StatusCode, expectedStatus, string(body))
 }

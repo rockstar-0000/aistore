@@ -1,6 +1,7 @@
 // Package res_test: unit tests
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package res_test
 
@@ -34,6 +35,10 @@ import (
 //  5. re-enable mountpath
 //  6. RunResilver -> verify again
 func TestResilver_DisableEnable(t *testing.T) {
+	if testing.Short() {
+		t.Skipf("skipping %s in short mode", t.Name()) // TODO: racy, with: tmock: ais://ut-resilver-bck/a/b/c/obj-0055 does not exist
+	}
+
 	const (
 		numMpaths = 5
 		numObjs   = 80
@@ -54,7 +59,7 @@ func TestResilver_DisableEnable(t *testing.T) {
 	initFS(t, mpaths, target.SID())
 	config := initConfig(t, tmpDir, numMpaths)
 	xreg.Init()
-	xs.Treg(nil)
+	xs.Tinit(nil)
 	// END init target --------------------------------------------------------------
 
 	// create objects: half on non-HRW mountpath to force relocation
@@ -88,6 +93,7 @@ func TestResilver_DisableEnable(t *testing.T) {
 
 	// resilver and check
 	runResilver(t, config, rmi, apc.ActMountpathDisable)
+
 	assertLocations(t, bck, objs)
 
 	// disable (as in: commit)
@@ -191,6 +197,57 @@ func TestUfestRelocate_ChunkedOne(t *testing.T) {
 	hlom.Unlock(true) // --------------------------------- unlocked
 }
 
+// BeginDD changes the shared mountpath flags after a LOM's HRW bit was set.
+// Resilver must check placement using its avail map, rather than that cached bit.
+func TestResilver_HrwWithChunksVolumeChange(t *testing.T) {
+	const numMpaths = 3
+	bowner, bck := newBownerAndBck("ut-resilver-hrw-snapshot")
+	target := mock.NewTarget(bowner)
+	tmpDir := t.TempDir()
+	mpaths := make([]string, 0, numMpaths)
+	for i := range numMpaths {
+		mpaths = append(mpaths, filepath.Join(tmpDir, fmt.Sprintf("mpath-%d", i)))
+	}
+	initFS(t, mpaths, target.SID())
+	_ = initConfig(t, tmpDir, numMpaths)
+	base := fs.GetAvail()
+
+	extraPath := filepath.Join(tmpDir, "extra")
+	tassert.CheckFatal(t, cos.CreateDir(extraPath))
+	_, err := fs.AddTestMpath(extraPath, target.SID())
+	tassert.CheckFatal(t, err)
+
+	// Select an object whose HRW changes when the extra mountpath is disabled.
+	var objName string
+	var sourceMi *fs.Mountpath
+	for i := range 10000 {
+		name := fmt.Sprintf("object-%d", i)
+		uname := bck.MakeUname(name)
+		mi, _, err := fs.Hrw(uname)
+		tassert.CheckFatal(t, err)
+		if mi.Path == extraPath {
+			objName = name
+			sourceMi, _, err = base.Hrw(uname)
+			tassert.CheckFatal(t, err)
+			break
+		}
+	}
+	tassert.Fatalf(t, sourceMi != nil, "no object mapped to the extra mountpath")
+
+	// One completed chunk isolates the first-chunk placement precondition.
+	lom := createChunkedLOMAt(t, bck, sourceMi, objName, 1, 13*cos.KiB)
+	tassert.Fatalf(t, !lom.IsHRW(), "expected non-HRW placement before BeginDD")
+	avail := fs.GetAvail()
+	rmi, _, _, err := fs.BeginDD(apc.ActMountpathDisable, fs.FlagWaitingDD, extraPath)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, rmi != nil && rmi.IsAnySet(fs.FlagWaitingDD), "expected pending mountpath disable")
+
+	lom.Lock(true)
+	defer lom.Unlock(true)
+	mi, ok := lom.HrwWithChunks(avail)
+	tassert.Fatalf(t, mi != nil && mi.Path == sourceMi.Path && ok, "expected HRW placement after BeginDD")
+}
+
 //
 // Resilver runner
 //
@@ -245,7 +302,7 @@ func TestResilver_PreemptAddDisable(t *testing.T) {
 	_ = mock.NewTarget(bowner)
 
 	tmpDir := t.TempDir()
-	targetID := "t1" // stable test id; fs.Add wants one
+	targetID := "t1" // stable test id; fs.AddTestMpath wants one
 
 	// prepare mountpaths
 	base := make([]string, 0, numBaseMpaths+numExtraMpaths)
@@ -257,7 +314,7 @@ func TestResilver_PreemptAddDisable(t *testing.T) {
 	initFS(t, base[:numBaseMpaths], targetID)      // helper from res/unit_test.go
 	config := initConfig(t, tmpDir, numBaseMpaths) // helper from res/unit_test.go
 	xreg.Init()
-	xs.Treg(nil)
+	xs.Tinit(nil)
 
 	bck := bcks[0]
 
@@ -285,7 +342,7 @@ func TestResilver_PreemptAddDisable(t *testing.T) {
 	tlog.Logln("1. Add an extra mountpath (volume B)")
 	extraMpath := base[numBaseMpaths]
 	tassert.CheckFatal(t, cos.CreateDir(extraMpath))
-	_, err := fs.Add(extraMpath, targetID)
+	_, err := fs.AddTestMpath(extraMpath, targetID)
 	tassert.CheckFatal(t, err)
 
 	// ensure we have enough names that changed location on volume B

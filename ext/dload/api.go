@@ -1,6 +1,7 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
@@ -11,7 +12,6 @@ import (
 	"net/http"
 	"path"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -29,8 +29,6 @@ const (
 	TypeMulti   Type = "multi"
 	TypeBackend Type = "backend"
 )
-
-const PrefixJobID = "dnl-"
 
 const DownloadProgressInterval = 10 * time.Second
 
@@ -174,7 +172,7 @@ func (j *Job) JobFinished() bool {
 	if _isRunning(j.FinishedTime) {
 		return false
 	}
-	debug.Assert(j.Aborted || (j.AllDispatched && j.ScheduledCnt == j.DoneCnt()))
+	debug.AssertFunc(func() bool { return j.Aborted || (j.AllDispatched && j.ScheduledCnt == j.DoneCnt()) })
 	return true
 }
 
@@ -201,11 +199,11 @@ func (j *Job) PendingCnt() int {
 
 func (j *Job) String() string {
 	var (
-		sb       strings.Builder
+		sb       cos.SB
 		pending  = j.PendingCnt()
 		finished = j.JobFinished()
 	)
-	sb.Grow(256)
+	sb.Init(256)
 
 	sb.WriteString(j.ID)
 	if j.Description != "" {
@@ -236,7 +234,7 @@ func (db Body) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	debug.Assert(b[0] == '{' && b[len(b)-1] == '}')
+	debug.AssertFunc(func() bool { return b[0] == '{' && b[len(b)-1] == '}' })
 	s := fmt.Sprintf(`{"type": %q, %s}`, db.Type, string(b[1:len(b)-1]))
 	return []byte(s), nil
 }

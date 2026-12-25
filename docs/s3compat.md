@@ -4,9 +4,9 @@
 
 AIS integrates with Amazon S3 on **three fronts**:
 
-1. **Backend storage** – via the [backend provider abstraction](/docs/overview.md#backend-provider), AIStore can be utiized to access (and cache or reliably store in-cluster) a remote cloud bucket such as `s3://my-bucket` (`aws://` is accepted as an alias). This provides seamless access to existing S3 data.
+1. **Backend storage** – via the [backend provider abstraction](/docs/terminology.md#backend-provider), AIStore can be utiized to access (and cache or reliably store in-cluster) a remote cloud bucket such as `s3://my-bucket` (`aws://` is accepted as an alias). This provides seamless access to existing S3 data.
 
-2. **Front‑end compatibility** – every gateway speaks the S3 REST API. The default endpoint is `http(s)://gw-host:port/s3`, but you can enable the `S3-API-via-Root` [feature flag](/docs/feature_flags.md) to serve requests at the cluster root (`http(s)://gw-host:port/`). The same API works uniformly across all bucket types—native `ais://`, cloud‑backed `s3://`, `gs://`, and more.
+2. **Front‑end compatibility** – every gateway speaks the S3 REST API. The default endpoint is `http(s)://gw-host:port/s3`, but you can enable the `S3-API-via-Root` [feature flag](/docs/feature_flags.md) to serve requests at the cluster root (`http(s)://gw-host:port/`). The same API works uniformly across all bucket types - native `ais://`, cloud‑backed `s3://`, `gs://`, and more.
 
 3. **Presigned request offload** – AIS can receive a presigned S3 URL, execute it, and store the resulting object in the cluster. This lets you leverage S3's authentication while using AIS for storage.
 
@@ -20,8 +20,8 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
 | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | Need drop‑in support for unmodified S3 tools & SDKs (`aws`, `boto3`, `s3cmd`, …)                                        | Want cluster‑wide batch jobs (`ais etl`, `ais prefetch`, `ais copy`, `ais archive`, …)                          |
 | Rely on an existing S3‑centric workflow or third‑party app                                                              | Need fine‑grained control‑plane ops (`ais cluster`, `ais bucket props set`, node lifecycle)                     |
-| Accept MD5‑based ETag semantics—even though MD5 is slower and not crypto‑secure                                         | Value AIS‑native features: virtual directories, adaptive rate‑limiting, WebSocket ETL, streaming cold‑GET, etc. |
-| Accept that some S3 features (CORS, Website hosting, CloudFront) are **not** yet implemented                            | Care about advanced list-objects options (to list [shards](/docs/overview.md#shard)), working with [remote clusters](/docs/overview.md#unified-namespace), non-S3 buckets)                              |
+| Accept MD5‑based ETag semantics - even though MD5 is slower and not crypto‑secure                                         | Value AIS‑native features: virtual directories, adaptive rate‑limiting, WebSocket ETL, streaming cold‑GET, etc. |
+| Accept that some S3 features (CORS, Website hosting, CloudFront) are **not** yet implemented                            | Care about advanced list-objects options (to list [shards](/docs/terminology.md#shard)), working with [remote clusters](/docs/terminology.md#unified-namespace), non-S3 buckets)                              |
 | Are okay with slight performance overhead from the S3‑to‑AIS adaptation layer (MD5 hashing, XML marshaling/translation) | Want full [Prometheus](/docs/monitoring-prometheus.md) visibility with AIS‑rich metrics & labels                                                  |
 
 ---
@@ -31,8 +31,14 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
 * [Quick Start](#quick-start)
   * [aws CLI](#quick-start-with-aws-cli)
   * [s3cmd](#quick-start-with-s3cmd)
+* [S3 Clients: Two Distinct Types](#s3-clients-two-distinct-types)
+  * [Clients that reconstruct S3 endpoints](#clients-that-reconstruct-s3-endpoints)
+  * [Feature flags: S3-Redirect-Rebuild versus S3-Reverse-Proxy](#feature-flags-s3-redirect-rebuild-versus-s3-reverse-proxy)
+* [CopyObject](#copyobject)
 * [Configuring Clients](#configuring-clients)
   * [Finding the AIS endpoint](#finding-the-ais-endpoint)
+  * [Question marks in object names](#question-marks-in-object-names)
+  * [Consecutive slashes in object names](#consecutive-slashes-in-object-names)
   * [Checksum considerations](#checksum-considerations)
   * [HTTPS vs HTTP](#https-vs-http)
 * [Using s3cmd with AIS](#using-s3cmd-with-ais)
@@ -42,14 +48,14 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
   * [JWT authentication](#authentication-jwt-tips)
 * [Supported Operations](#supported-operations)
   * [PUT / GET / HEAD](#put--get--head)
+  * [Conditional writes](#conditional-writes)
+  * [Conditional reads](#conditional-reads)
   * [Range reads](#range-reads)
   * [Multipart uploads (aws CLI)](#multipart-uploads-with-aws-cli)
   * [Presigned requests](#presigned-s3-requests)
-* [S3 Bucket Inventory](#s3-bucket-inventory-support)
-  * [Why inventories matter](#why-inventories-matter)
-  * [Enabling inventory via AWS CLI](#enabling-inventory-via-aws-cli)
-  * [Managing inventories with helper scripts](#managing-inventories-with-helper-scripts)
-  * [Inventory XML example](#inventory-xml-example)
+* [Use Native Bucket Inventory](#use-native-bucket-inventory)
+* [Deleting nonexistent object](#deleting-nonexistent-object)
+* [S3 backend: SDK retries](#s3-backend-sdk-retries)
 * [Compatibility Matrix](#compatibility-matrix)
 * [Boto3 Examples](#boto3-examples)
 * [FAQs & Troubleshooting](#faqs--troubleshooting)
@@ -57,12 +63,12 @@ AIS exposes a *pure* S3 surface for seamless compatibility and a *native* API fo
 
 ---
 
-> **Environment assumption – Local Playground**
-> 
-> The CLI examples below use `localhost:8080`, which is the default endpoint when running AIS in the [Local Playground](/docs/getting_started.md#local-playground).
+> **Environment assumption – Local playground**
 >
-> For other deployment modes (including [Kubernetes Playground](/docs/getting_started.md#kubernetes-playground), Docker Compose, bare-metal cluster, or [Kubernetes for production deployments](https://github.com/NVIDIA/ais-k8s)) — replace the `host:port` with any **AIS gateway** endpoint.
-> 
+> The CLI examples below use `localhost:8080`, which is the default endpoint when running AIS in the [local playground](/docs/getting_started.md#local-playground).
+>
+> For other deployment modes (including [Kubernetes Playground](/docs/getting_started.md#kubernetes-playground), Docker Compose, bare-metal cluster, or [Kubernetes for production deployments](https://github.com/NVIDIA/ais-k8s)) - replace the `host:port` with any **AIS gateway** endpoint.
+>
 > See [Deployment Options](/docs/getting_started.md#multiple-deployment-options) and the main project [Features](https://github.com/NVIDIA/aistore/tree/main?tab=readme-ov-file#features) list for a broader overview.
 
 ---
@@ -95,9 +101,95 @@ s3cmd put README.md s3://demo \
 # 10493 of 10493   100% in    0s     4.20 MB/s  done
 ```
 
-> **Tip — use a cluster‑specific `.s3cfg`** so you can drop the `--host*` flags. See the [Example .s3cfg](#example-s3cfg) section below.
+> **Tip - use a cluster‑specific `.s3cfg`** so you can drop the `--host*` flags. See the [Example .s3cfg](#example-s3cfg) section below.
 
 ---
+
+## S3 Clients: Two Distinct Types
+
+Basic facts first:
+
+* AIS provides an S3-compatible API - there is no need for AIS-specific S3 clients.
+* All AIS clients are expected to follow standard HTTP semantics.
+* In particular, any client that implements standard HTTP redirect handling is fully supported.
+
+The last point drives the distinction between two kinds of S3 clients:
+
+1. those that follow `307 Temporary Redirect` by resending the original request - same method, URI taken verbatim from the `Location` header;
+2. and those that don't.
+
+For the first kind, everything just works. The redirected `Location` URI carries the proxy's signature and all query parameters the designated target needs to authenticate the request.
+
+Conforming redirect handling - see RFC 9110 [Location](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.2), [Redirection 3xx](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4), [307 Temporary Redirect](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.8) -
+preserves both the method and the URI as given. AIStore's signed redirects depend on exactly this behavior.
+
+Known-good clients include:
+
+* Python clients that drive the S3 API directly via [`urllib3`](https://pypi.org/project/urllib3) with redirect handling enabled;
+* [AWS SDK for Go v2](https://github.com/aws/aws-sdk-go-v2), which follows `307` responses to the `Location` URI verbatim;
+* Boto3 and other botocore-based applications using the AIStore [botocore redirect patch](https://github.com/NVIDIA/aistore/tree/main/python/aistore/botocore_patch).
+
+### Clients that reconstruct S3 endpoints
+
+The second kind does not follow `Location` verbatim. Following S3 service conventions rather than HTTP RFC, these clients treat the XML `<Endpoint>` element as a reusable service address and re-derive the request themselves; some additionally refuse to redirect specific methods (notably `HEAD`).
+
+A reconstructed request drops the signed query parameters. It may also arrive directly at a storage node's public endpoint, bypassing the proxy altogether.
+
+Either way, the receiving node cannot distinguish it from unsigned direct access. When the cluster requires proxy mediation - because AuthN or intra-cluster signing is configured - the node must reject it.
+With the feature described below disabled, such requests fail with `AccessDenied` (403) or `InvalidRequest` (400).
+
+The `S3-Redirect-Rebuild` cluster feature exists to support these clients anyway. It is a compatibility mode and an explicit security tradeoff - not an alternative signing mechanism.
+
+When `S3-Redirect-Rebuild` is enabled:
+
+* the XML `<Endpoint>` reverts to its legacy form - bare `host:port/s3` (otherwise, `<Endpoint>` carries the same full signed URI as `Location`);
+* `HEAD(object)` is reverse-proxied to the designated target instead of redirected - HEAD responses carry no body and, hence, no `<Endpoint>` to rebuild from;
+* storage nodes accept unsigned S3 requests on their public endpoints - which, accordingly, must be reachable from the clients;
+* proxy mediation, and any authorization enforced exclusively by the proxy, no longer protect those requests.
+
+Correspondingly, `S3-Redirect-Rebuild` cannot coexist with AuthN or `auth.intra_cluster`: configuration validation rejects the combination.
+
+The feature is disabled by default. Deployments that require strict proxy mediation and authenticated intra-cluster traffic must leave it disabled and use clients that follow the HTTP `Location` URI.
+
+### Feature flags: `S3-Redirect-Rebuild` versus `S3-Reverse-Proxy`
+
+Another supported feature flag, `S3-Reverse-Proxy`, does exactly what its name implies: instead of redirecting an S3 request to the designated target, the AIS proxy forwards the request and relays the response.
+
+The two flags solve the same client-compatibility problem in fundamentally different ways:
+
+* **`S3-Redirect-Rebuild`** preserves the direct client-to-target data path, but permits reconstructed, unsigned S3 requests at target public endpoints. Proxy-enforced authentication and authorization cannot protect those requests.
+
+Consequently, this mode cannot coexist with AuthN or intra-cluster request signing.
+
+* **`S3-Reverse-Proxy`** preserves proxy mediation and is compatible with AuthN and intra-cluster signing.
+
+The proxy forwards each S3 request to the designated target, stamping and signing the internal request as configured. The tradeoff is that user data flows through the proxy, forfeiting the normal direct scale-out path.
+
+These modes have the following consequences:
+
+1. A client that reconstructs S3 endpoints cannot use redirects against a cluster protected by AuthN or intra-cluster signing. For such clients, `S3-Reverse-Proxy` is the compatible mode.
+2. When target endpoints are not reachable from S3 clients—for example, when targets are firewalled from the client network—redirect-based S3 access is unavailable. `S3-Reverse-Proxy` allows S3 clients to communicate exclusively with AIS proxies.
+3. `S3-Redirect-Rebuild` and `S3-Reverse-Proxy` are alternative compatibility modes and cannot be enabled together.
+
+| Mode                        | Supported S3 clients                       | Request path                                                | Proxy mediation                           | Client access to targets | AuthN and intra-cluster signing |
+| --------------------------- | ------------------------------------------ | ----------------------------------------------------------- | ----------------------------------------- | ------------------------ | ------------------------------- |
+| Standard redirect (default) | Clients that follow `Location` verbatim    | Proxy admission, then direct client <=> target              | Admission and redirect signing            | Required                 | Supported                       |
+| `S3-Redirect-Rebuild`       | Conforming and endpoint-rebuilding clients | Direct client <=> target; `HEAD(object)` is reverse-proxied | Not guaranteed for reconstructed requests | Required                 | Incompatible                    |
+| `S3-Reverse-Proxy`          | All supported S3 clients                   | Client <=> proxy <=> target                                 | Complete                                  | Not required             | Supported                       |
+
+In terms of tradeoffs:
+
+1. The default and recommended mode preserves the scalable direct data path, but requires clients that implement standard HTTP redirect semantics.
+2. `S3-Redirect-Rebuild` trades proxy-enforced security for compatibility with clients that reconstruct S3 endpoints.
+3. `S3-Reverse-Proxy` trades the direct scale-out data path for client compatibility, proxy mediation, and support for deployments where targets are not client-reachable.
+
+## CopyObject
+
+CopyObject uses the destination bucket and object in the request path and the URL-encoded source in `x-amz-copy-source`, in the form `[/]bucket/object`. Preserve the source header when following the redirect.
+
+The proxy checks GET access to the source bucket and PUT access to the destination bucket. With `auth.intra_cluster.request_auth` enabled, the redirect signature also binds the source bucket. See [Authentication Boundaries](/docs/auth.md#authentication-boundaries) for configuration and [Upgrade Notes](/docs/relnotes/5.2.md#signed-s3-copyobject-redirects) for rolling-upgrade compatibility.
+
+Version-specific copies (`?versionId=...` in the source header) are unsupported and return HTTP 501 (`NotImplemented`). Empty version IDs, unsupported source-header query parameters, and consecutive slashes in the source return HTTP 400 (`InvalidArgument`).
 
 ## Configuring Clients
 
@@ -106,6 +198,18 @@ s3cmd put README.md s3://demo \
 Choose **any** gateway's `host:port` and append `/s3`, e.g. `10.10.0.1:51080/s3`. All gateways accept reads and writes, so you can connect to any of them.
 
 > In fact, AIS gateways are completely equivalent, [API-wise](/docs/overview.md#aistore-api).
+
+---
+
+### Question marks in object names
+
+An S3 client encodes the object key `a?` as a path ending in `a%3F`. The HTTP server decodes that path before AIS handles the request, so the default S3 behavior preserves `?` as part of the key. Actual query parameters are already separate from the path.
+
+Earlier AIS versions reinterpreted a `?` in the decoded path as the start of a query to accommodate TensorFlow clients that send parameters such as `?uuid=...` as part of an encoded object path. That workaround could instead address a different object for GET, HEAD, PUT, or DELETE. To restore it for a deployment that depends on this TensorFlow behavior, enable the cluster feature `S3-TensorFlow-Query`. It applies to all S3 requests and makes keys containing `?` ambiguous. When setting cluster features, include any other enabled feature names in the same command.
+
+### Consecutive slashes in object names
+
+S3 requests whose path contains consecutive slashes (`//`), including the encoded form `%2F%2F`, are rejected with HTTP 400 (`InvalidArgument`). Earlier versions silently dropped empty path components, so `a//b` and `a/b` addressed the same object. The same rule applies to the CopyObject source header.
 
 ---
 
@@ -246,6 +350,53 @@ ais get ais://demo/obj output.txt
 ais object show ais://demo/obj
 ```
 
+### Conditional writes
+
+AIStore forwards `If-Match` and `If-None-Match` on PUT and multipart completion to Amazon S3, S3-compatible endpoints, and OCI. The remote store evaluates the conditions. For a custom S3 endpoint, enforcement depends on that endpoint's support for conditional writes.
+
+A failed precondition typically returns HTTP 412. A concurrent write can cause HTTP 409 (`ConditionalRequestConflict`).
+
+Other buckets - GCP, Azure, remote AIS, and `ais://` buckets without a backend - ignore write conditions.
+
+A rejected condition leaves the in-cluster copy of the object as is. If that copy is stale - the remote object was updated out of band - a read-modify-write loop through AIS keeps reading the same stale ETag, and each conditional PUT fails again. To read the current version:
+
+- per bucket: enable `versioning.validate_warm_get` - see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates);
+- per request: GET with the latest-version option - see [GET latest version](/docs/out_of_band.md#get-latest-version);
+- per batch: prefetch or copy with `--latest` - see [Lesser scope](/docs/out_of_band.md#lesser-scope).
+
+Conditional PUTs to S3 and OCI always reach the remote store. Any other PUT that supplies a checksum matching the in-cluster object is a no-op, unless the bucket's chunking policy applies to the object.
+
+### Conditional reads
+
+GET and HEAD evaluate `If-Match`, `If-None-Match`, `If-Modified-Since`, and `If-Unmodified-Since` against the `ETag` and `Last-Modified` of the object they return - the same values that GET and HEAD return. Evaluation follows [RFC 9110, section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2), as Amazon S3 does, and takes place before any range is applied:
+
+| Condition | Result |
+| --- | --- |
+| `If-Match` does not match, or (without `If-Match`) the object was modified after `If-Unmodified-Since` | 412 `PreconditionFailed` |
+| `If-None-Match` matches, or (without `If-None-Match`) the object was not modified after `If-Modified-Since` | 304 Not Modified |
+
+The same applies to GET by `partNumber`: the conditions refer to the whole object, not the part. A GET that carries conditions does not use [blob download](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients); it falls back to a regular GET. Conditions are not evaluated for a GET that requests an inline [ETL](/docs/etl.md) transformation (`etl_name`): the transformed content has no stored `ETag` or `Last-Modified` to compare against. A cold HEAD uses the validators available from the backend. Without an `ETag`, an `If-Match` list fails and an `If-None-Match` list cannot match. Wildcards still check existence. Without `Last-Modified`, date conditions are ignored.
+
+The object to evaluate:
+
+- in the cluster: the in-cluster copy;
+- not in the cluster (cold GET and HEAD): the remote object, as described by the metadata that the backend returns with the response;
+  - when backend metadata suffices to evaluate the conditions, cold GET returns 304 or 412 without downloading the object;
+  - when a condition needs a validator that the backend did not return, cold GET downloads the object first and evaluates against the in-cluster copy;
+- with `versioning.validate_warm_get` or `versioning.synchronize` in the bucket (or the native `--latest` option), GET checks the remote object first: if it has changed, GET proceeds as cold GET (above); otherwise, the in-cluster copy is current.
+
+Without these, GET does not consult the remote backend for an object in the cluster: a remote object updated out of band is not seen until the in-cluster copy is updated - see [Out-of-band updates](/docs/out_of_band.md#out-of-band-updates).
+
+### Version IDs on reads
+
+S3 GET and HEAD with `versionId` serve an exact match from the in-cluster copy first. If that copy is absent or differs, `versioning.validate_warm_get` or `versioning.synchronize` in the bucket (or the native `--latest` option) allows AIStore to check the current backend object. A cold GET checks the version from its backend response and returns 501 without downloading the object when the version differs. A HEAD checks the version from backend HEAD metadata.
+
+A version mismatch returns HTTP 501 (`NotImplemented`). If the backend lookup fails, AIStore returns the lookup error. Versioned reads by `partNumber` and requests signed for the backend require a matching in-cluster copy. Inline ETL with `versionId` returns 501.
+
+Native GET and HEAD take the same `versionId` query parameter, with the same rules (Go API: `api.GetArgs.Query` and `api.HeadArgs.VersionID`). A HEAD that asks for in-cluster presence only (`presence`) returns 404 when the in-cluster version differs.
+
+An empty, repeated, or longer than 1KiB `versionId` is rejected with 400; the same applies to the multipart `uploadId`.
+
 ### Range reads
 
 S3 API supports byte range requests for partial object downloads:
@@ -269,12 +420,14 @@ aws s3api get-object \
 
 This would download only the first 100 bytes of the file.
 
+> For an object in a remote bucket that is not yet in the cluster, AIS first fetches the entire object from the backend and then serves the range. For large objects, see [Reading large objects from remote buckets](/docs/howto_large_cold_objects.md).
+
 ---
 
 ### Multipart uploads with aws CLI
 
 ```console
-# 1 — initiate
+# 1 - initiate
 aws s3api create-multipart-upload --bucket demo --key big \
   --endpoint-url "$AWS_EP"
 # Output:
@@ -284,7 +437,7 @@ aws s3api create-multipart-upload --bucket demo --key big \
 #     "UploadId": "xu3DvVzJK"
 # }
 
-# 2 — upload parts individually
+# 2 - upload parts individually
 aws s3api upload-part --bucket demo --key big \
   --part-number 1 --body part1.bin \
   --upload-id "YOUR-UPLOAD-ID" \
@@ -295,7 +448,7 @@ aws s3api upload-part --bucket demo --key big \
 #     "ETag": "\"a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6\""
 # }
 
-# 3 — complete (requires a JSON file listing all parts)
+# 3 - complete (requires a JSON file listing all parts)
 aws s3api complete-multipart-upload --bucket demo --key big \
   --upload-id "YOUR-UPLOAD-ID" --multipart-upload file://parts.json \
   --endpoint-url "$AWS_EP"
@@ -342,102 +495,66 @@ This allows AIS to handle the authenticated S3 request on behalf of the client.
 
 ---
 
-## S3 Bucket Inventory Support
+## Use Native Bucket Inventory
 
-### Why inventories matter
+The older S3-specific inventory integration has been removed in v4.4.
 
-For buckets with millions of objects, using S3's `ListObjectsV2` API can be slow, expensive, and time-consuming. S3 Bucket Inventory provides a manifest file (CSV/ORC/Parquet) of all objects that AIS can process instantly. This is crucial for efficiently working with very large buckets.
+Use [native bucket inventory (NBI)](/docs/nbi.md) for fast, inventory-backed listing of large remote buckets, including (but not limited to) s3 buckets.
 
-For example, listing a 10-million object bucket could take:
-- Without inventory: Minutes of API calls, potentially costing money
-- With inventory: Seconds to parse a pre-generated manifest file
+Note that S3-compatible clients may request NBI-backed listing via `Ais-Bucket-Inventory: true`, and optionally select a specific inventory via `Ais-Inv-Name`.
 
----
+NBI-backed listing supports the `ListObjectsV2` parameters `prefix`, `start-after`, `delimiter` (`/` only), `max-keys`, and `continuation-token`. For `start-after` in a non-recursive listing, see [Start after](/docs/nbi.md#start-after).
 
-### Enabling inventory via AWS CLI
-
-```console
-aws s3api put-bucket-inventory-configuration \
-  --bucket webdataset \
-  --id ais-scan \
-  --inventory-configuration file://inventory.json
-```
-
-**`inventory.json`**
-
-```json
-{
-  "Id": "ais-scan",
-  "IsEnabled": true,
-  "IncludedObjectVersions": "All",
-  "Destination": {
-    "S3BucketDestination": {
-      "Bucket": "arn:aws:s3:::webdataset-inv",
-      "Format": "CSV"
-    }
-  },
-  "Prefix": "",
-  "Schedule": { "Frequency": "Daily" }
-}
-```
-
-### Managing inventories with helper scripts
-
-AIS repo ships ready‑to‑use wrappers in `scripts/s3/`:
-
-| Script                       | Purpose                    |
-| ---------------------------- | -------------------------- |
-| `put-bucket-inventory.sh`    | create/update an inventory |
-| `list-bucket-inventory.sh`   | list existing configs      |
-| `delete-bucket-inventory.sh` | disable inventory          |
-| `get-bucket-inventory.sh`    | show detailed info for a specific inventory |
-| `put-bucket-policy.sh`       | grant access for S3 to store inventory files |
-
-These scripts simplify inventory management with minimal required parameters.
+By default, an inventory stores only the name, size, and cached status, so `ETag` is empty and `LastModified` is the time the inventory was created. To include the actual values, create the inventory with `ais nbi create --all`.
 
 ---
 
-### Inventory XML example
+## Deleting nonexistent object
 
-```xml
-<InventoryConfiguration>
-  <Id>ais-scan</Id>
-  <IsEnabled>true</IsEnabled>
-  <IncludedObjectVersions>All</IncludedObjectVersions>
-  <Schedule>
-    <Frequency>Daily</Frequency>
-  </Schedule>
-  <Destination>
-    <S3BucketDestination>
-      <Bucket>arn:aws:s3:::webdataset-inv</Bucket>
-      <Format>CSV</Format>
-    </S3BucketDestination>
-  </Destination>
-</InventoryConfiguration>
+AIStore does not emulate S3's silent-success delete semantics. In AIS,
+deleting a missing object is reported as "not found" - with a single exception:
+when the bucket has an S3 backend. This does not violate HTTP idempotency:
+a repeated DELETE still has the same intended effect on server state,
+even though the response differs.
+
+When the bucket does have an S3 backend and the object is missing,
+we return whatever the backend gives us - which, for S3, is 204 (no error).
+
+Apart from this single exception, returning an error on delete of a nonexistent
+object is an intentional semantic choice for consistency with the rest of AIS.
+
+---
+
+## S3 backend: SDK retries
+
+AIS makes at most two attempts per S3 request (the initial request and one retry), unless `max_attempts` in the AWS profile or `AWS_MAX_ATTEMPTS` sets a different positive limit. AIS rejects negative values. Each bucket can select its own profile with `extra.aws.profile`, so a named profile sets the limit per bucket. Set the profile in the AWS config file on every target.
+
+```ini
+[profile prod-account]
+region = us-east-2
+max_attempts = 4
 ```
-
-Once inventory lands (typically after 24 hours for the first run), you can instantly list bucket contents:
 
 ```console
-ais ls s3://webdataset --all --inventory
+ais bucket props set s3://#prod/data extra.aws.profile=prod-account
 ```
 
-This is dramatically faster than listing objects via the standard API calls, particularly for large buckets.
+When AIS retries an operation, for example with [backend rate limiting](/docs/rate_limit.md), each S3 SDK request gets one attempt regardless of `max_attempts`. See [v5.3 release notes](/docs/relnotes/5.3.md#sdk-retries).
 
 ---
 
 ## Compatibility Matrix
 
-| S3 feature              | AIS         | s3cmd            | aws CLI                |
-| ----------------------- | ----------- | ---------------- | ---------------------- |
+| S3 feature              | AIS         | s3cmd              | aws CLI                 |
+| ----------------------- | ----------- | ------------------ | ----------------------- |
 | Create/Destroy bucket   | ✅           | ✅ `mb/rb`        | ✅ `mb/rb`              |
 | PUT / GET / HEAD object | ✅           | ✅ `put/get/info` | ✅ `cp/head`            |
-| Range reads             | ✅           | —                | ✅ `get-object --range` |
+| Range reads             | ✅           | —                 | ✅ `get-object --range` |
 | Multipart upload        | ✅           | ✅                | ✅                      |
-| Copy object             | S3 API only | partial          | ✅                      |
-| Inventory listing       | ✅           | —                | —                      |
-| Authentication          | JWT         | modified         | ✅                      |
-| Presigned URLs          | ✅           | —                | ✅                      |
+| Copy object             | S3 API only  | partial           | ✅                      |
+| Inventory listing       | ✅           | —                 | —                       |
+| Authentication          | JWT          | modified          | ✅                      |
+| Presigned URLs          | ✅           | —                 | ✅                      |
 
 > **Not yet supported**: Regions, CORS, Website hosting, CloudFront; full ACL parity (AIS uses its own ACL model).
 
@@ -457,7 +574,7 @@ from aistore.botocore_patch import botocore
 import boto3
 ```
 
-This patch modifies Boto3's HTTP client behavior to handle AIStore's redirect-based load balancing. For details, see the [Boto3 compatibility documentation](/python/aistore/botocore_patch/README.md).
+This patch modifies Boto3's HTTP client behavior to handle AIStore's redirect-based load balancing. For details, see the [Boto3 compatibility documentation](https://docs.nvidia.com/aistore/api-reference/python/aistore/botocore_patch).
 
 ### Client Initialization
 
@@ -565,6 +682,10 @@ response = client.head_object(Bucket=bucket_name, Key=object_key)
 print(f"Successfully uploaded {response['ContentLength']} bytes")
 ```
 
+### Large objects from remote buckets
+
+Boto3 can request parallel (blob) download of large cold objects by adding the `Ais-Blob-Threshold` header with an event hook. See [Reading large objects from remote buckets: Boto3 and other S3 clients](/docs/howto_large_cold_objects.md#boto3-and-other-s3-clients) for the example and caveats.
+
 ---
 
 ## FAQs & Troubleshooting
@@ -576,15 +697,15 @@ print(f"Successfully uploaded {response['ContentLength']} bytes")
 | Presigned URL fails                            | Add header `ais-s3-signed-request-style: path` for path‑style URLs |
 | `Authorization header missing` (s3cmd + AuthN) | Patch `S3.py` to include JWT as shown in [Authentication](#authentication-jwt-tips) |
 | Upload fails with timeout                      | Try with smaller multipart chunks (e.g., `--multipart-chunk-size-mb=5`) |
-| Unable to list large S3 bucket                 | Use [bucket inventory](#s3-bucket-inventory-support) to efficiently list contents |
-| Boto3/TensorFlow integration issues            | See [Boto3 compatibility patch](https://github.com/NVIDIA/aistore/blob/main/python/aistore/botocore_patch/README.md) for redirects |
+| Unable to list large S3 bucket                 | Use [native bucket inventory](#use-native-bucket-inventory) to efficiently list contents |
+| Boto3/TensorFlow integration issues            | See [Boto3 compatibility patch](https://docs.nvidia.com/aistore/api-reference/python/aistore/botocore_patch) for redirects |
 
 ---
 
 ## Further Reading
 
-* [Backend Providers](/docs/overview.md#backend-provider)
+* [Backend Providers](/docs/terminology.md#backend-provider)
 * [AIS CLI reference](/docs/cli.md)
 * [Auth & ACL](/docs/auth.md)
 * [Python SDK](https://github.com/NVIDIA/aistore/tree/main/python/aistore)
-* [Boto3 compatibility](https://github.com/NVIDIA/aistore/blob/main/python/aistore/botocore_patch/README.md)
+* [Boto3 compatibility](https://docs.nvidia.com/aistore/api-reference/python/aistore/botocore_patch)

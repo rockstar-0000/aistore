@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -207,6 +208,11 @@ func (br *ByteUnpack) ReadMapStrUint16() (MapStrUint16, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reject negative counts and counts that cannot fit in the remaining buffer:
+	// each entry requires at least a string-length marker and a uint16 value.
+	if l < 0 || int64(l) > int64(br.Len())/int64(SizeofLen+SizeofI16) {
+		return nil, errBufferUnderrun
+	}
 	mp := make(MapStrUint16, l)
 	for ; l > 0; l-- {
 		key, err := br.ReadString()
@@ -299,10 +305,12 @@ func (bw *BytePack) WriteMapStrUint16(mp MapStrUint16) {
 func (bw *BytePack) WriteAny(st Packer) {
 	prev := bw.off
 	st.Pack(bw)
-	debug.Assertf(
-		bw.off-prev == st.PackedSize(),
-		"%T declared %d, saved %d: %+v", st, st.PackedSize(), bw.off-prev, st,
-	)
+	debug.Func(func() {
+		debug.Assertf(
+			bw.off-prev == st.PackedSize(),
+			"%T declared %d, saved %d: %+v", st, st.PackedSize(), bw.off-prev, st,
+		)
+	})
 }
 
 func (bw *BytePack) Bytes() []byte {

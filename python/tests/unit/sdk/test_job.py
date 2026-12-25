@@ -1,8 +1,13 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch, call
 from aistore.sdk import Bucket
 from aistore.sdk.const import (
+    GO_ZERO_TIME,
     QPARAM_WHAT,
     QPARAM_FORCE,
     HTTP_METHOD_GET,
@@ -10,6 +15,7 @@ from aistore.sdk.const import (
     WHAT_ONE_XACT_STATUS,
     URL_PATH_CLUSTER,
     ACT_START,
+    ACT_XACT_STOP,
     WHAT_QUERY_XACT_STATS,
 )
 from aistore.sdk.errors import JobInfoNotFound, Timeout
@@ -24,6 +30,13 @@ from aistore.sdk.types import (
 )
 from aistore.sdk.utils import probing_frequency
 from aistore.sdk.job import Job
+from aistore.sdk.xact_const import (
+    XACT_KIND_BLOB_DL,
+    XACT_KIND_DELETE_OBJECTS,
+    XACT_KIND_DOWNLOAD,
+    XACT_KIND_LRU,
+    XACT_KIND_RESILVER,
+)
 
 
 # pylint: disable=unused-variable, too-many-public-methods
@@ -104,6 +117,260 @@ class TestJob(unittest.TestCase):
         with self.assertRaises(Timeout):
             self.job.wait()
 
+    def test_wait_verbose_does_not_mutate_shared_logger(self):
+        """Verify terminal waits gate logs without changing global logger state."""
+        job = Job(self.mock_client, self.job_id, XACT_KIND_LRU)
+        status = JobStatus(uuid=self.job_id, end_time=1)
+
+        with (
+            patch.object(job, "status", return_value=status),
+            patch("aistore.sdk.job.logger") as mock_logger,
+        ):
+            original_disabled = object()
+            mock_logger.disabled = original_disabled
+
+            job.wait(verbose=False)
+
+            self.assertIs(mock_logger.disabled, original_disabled)
+            mock_logger.info.assert_not_called()
+            mock_logger.error.assert_not_called()
+
+            job.wait(verbose=True)
+
+            self.assertIs(mock_logger.disabled, original_disabled)
+            mock_logger.info.assert_called_once_with(
+                "Job '%s' finished successfully", self.job_id
+            )
+
+    def test_wait_for_idle_verbose_does_not_mutate_shared_logger(self):
+        """Verify idle waits gate logs without changing global logger state."""
+        details = AggregatedJobSnap.model_validate(
+            {"target": [JobSnap(id=self.job_id, is_idle=True)]}
+        )
+
+        with (
+            patch.object(self.job, "get_details", side_effect=[details, details]),
+            patch("aistore.sdk.job.time.sleep"),
+            patch("aistore.sdk.job.logger") as mock_logger,
+        ):
+            original_disabled = object()
+            mock_logger.disabled = original_disabled
+
+            result = self.job.wait_for_idle(verbose=False)
+
+            self.assertTrue(result.success)
+            self.assertIs(mock_logger.disabled, original_disabled)
+            mock_logger.info.assert_not_called()
+            mock_logger.error.assert_not_called()
+
+    #
+    # Descriptor-aware wait() dispatch (mirrors Go `api.WaitForXaction`).
+    #
+
+    @patch("aistore.sdk.job.time.sleep")
+    @patch("aistore.sdk.job.Job.status")
+    def test_wait_dispatch_terminal_for_non_idle_kind(self, mock_status, mock_sleep):
+        # `delete-listrange` is non-idle in `xact.Table` -> terminal path.
+        job = Job(
+            self.mock_client, job_id=self.job_id, job_kind=XACT_KIND_DELETE_OBJECTS
+        )
+        mock_status.side_effect = [
+            JobStatus(end_time=0),
+            JobStatus(end_time=1),
+        ]
+
+        result = job.wait(timeout=20)
+
+        self.assertTrue(result.success)
+        # Uses Job.status() (terminal path), NOT get_details/request_deserialize.
+        self.assertEqual(2, mock_status.call_count)
+        self.mock_client.request_deserialize.assert_not_called()
+        mock_sleep.assert_called()
+
+    @patch("aistore.sdk.job.time.sleep")
+    @patch("aistore.sdk.job.Job.status")
+    def test_wait_dispatch_idle_for_idle_kind(self, mock_status, mock_sleep):
+        # `download` is an idle kind -> snaps path via `_wait_for_condition`.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind=XACT_KIND_DOWNLOAD)
+        snap_running = JobSnap(id=self.job_id, is_idle=False)
+        snap_idle = JobSnap(id=self.job_id, is_idle=True)
+        idle = AggregatedJobSnap.model_validate({"d1": [snap_idle], "d2": [snap_idle]})
+        self.mock_client.request_deserialize.side_effect = [
+            AggregatedJobSnap.model_validate(
+                {"d1": [snap_running], "d2": [snap_running]}
+            ),
+            idle,
+            idle,
+        ]
+
+        result = job.wait(timeout=20)
+
+        self.assertTrue(result.success)
+        # Uses snaps endpoint (WHAT_QUERY_XACT_STATS), NOT Job.status().
+        mock_status.assert_not_called()
+        # running, idle, idle -> idle must hold for 2 consecutive polls
+        self.assertEqual(3, self.mock_client.request_deserialize.call_count)
+        called_kwargs = self.mock_client.request_deserialize.call_args.kwargs
+        self.assertEqual(called_kwargs["params"], {QPARAM_WHAT: WHAT_QUERY_XACT_STATS})
+        self.assertEqual(called_kwargs["res_model"], AggregatedJobSnap)
+        mock_sleep.assert_called()
+
+    @patch("aistore.sdk.job.Job.status")
+    def test_wait_dispatch_single_target_non_ic_kinds_use_snapshots(self, mock_status):
+        for kind in (XACT_KIND_BLOB_DL, XACT_KIND_RESILVER):
+            with self.subTest(kind=kind):
+                job = Job(self.mock_client, job_id=self.job_id, job_kind=kind)
+                self.mock_client.request_deserialize.return_value = (
+                    AggregatedJobSnap.model_validate(
+                        {
+                            "target": [
+                                JobSnap(
+                                    id=self.job_id,
+                                    end_time="2024-01-01T00:00:00Z",
+                                )
+                            ]
+                        }
+                    )
+                )
+
+                result = job.wait(timeout=20)
+
+                self.assertTrue(result.success)
+                mock_status.assert_not_called()
+                called_kwargs = self.mock_client.request_deserialize.call_args.kwargs
+                self.assertEqual(
+                    called_kwargs["params"], {QPARAM_WHAT: WHAT_QUERY_XACT_STATS}
+                )
+                self.assertEqual(called_kwargs["res_model"], AggregatedJobSnap)
+                self.mock_client.reset_mock()
+
+    @patch("aistore.sdk.job.time.sleep", Mock())
+    def test_wait_idle_requires_two_consecutive(self):
+        # A single idle poll is not enough, and an interleaved running poll
+        # resets the streak -- done only after 2 consecutive idle polls
+        # (mirrors Go's numConsecutiveIdle).
+        job = Job(self.mock_client, job_id=self.job_id, job_kind=XACT_KIND_DOWNLOAD)
+        running = AggregatedJobSnap.model_validate(
+            {"d1": [JobSnap(id=self.job_id, is_idle=False)]}
+        )
+        idle = AggregatedJobSnap.model_validate(
+            {"d1": [JobSnap(id=self.job_id, is_idle=True)]}
+        )
+        self.mock_client.request_deserialize.side_effect = [idle, running, idle, idle]
+
+        result = job.wait(timeout=20)
+
+        self.assertTrue(result.success)
+        # idle, (reset), idle, idle -> 4 polls before completing
+        self.assertEqual(4, self.mock_client.request_deserialize.call_count)
+
+    @patch("aistore.sdk.job.Job.status")
+    def test_wait_no_kind_resolves_then_terminal(self, mock_status):
+        # Empty kind: wait() resolves the kind by id; a terminal kind (lru)
+        # then follows the status path.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind="")
+        self.mock_client.request_deserialize.return_value = (
+            AggregatedJobSnap.model_validate(
+                {"d1": [JobSnap(id=self.job_id, kind=XACT_KIND_LRU)]}
+            )
+        )
+        mock_status.side_effect = [JobStatus(end_time=1)]
+
+        result = job.wait(timeout=20)
+
+        self.assertTrue(result.success)
+        self.assertEqual(XACT_KIND_LRU, job.job_kind)  # resolved + cached
+        mock_status.assert_called_once()
+
+    @patch("aistore.sdk.job.time.sleep", Mock())
+    def test_wait_no_kind_resolves_idle(self):
+        # Empty kind: wait() resolves an idle kind (download) and dispatches
+        # via the snaps/idle path.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind="")
+        idle = AggregatedJobSnap.model_validate(
+            {"d1": [JobSnap(id=self.job_id, kind=XACT_KIND_DOWNLOAD, is_idle=True)]}
+        )
+        self.mock_client.request_deserialize.side_effect = [
+            AggregatedJobSnap.model_validate(
+                {"d1": [JobSnap(id=self.job_id, kind=XACT_KIND_DOWNLOAD)]}
+            ),  # _resolve_kind
+            idle,  # idle poll 1
+            idle,  # idle poll 2 (idle must hold for 2 consecutive polls)
+        ]
+
+        result = job.wait(timeout=20)
+
+        self.assertTrue(result.success)
+        self.assertEqual(XACT_KIND_DOWNLOAD, job.job_kind)
+        self.assertEqual(3, self.mock_client.request_deserialize.call_count)
+
+    def test_wait_no_kind_not_found(self):
+        # Empty kind and id not found -> JobInfoNotFound.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind="")
+        self.mock_client.request_deserialize.return_value = (
+            AggregatedJobSnap.model_validate({})
+        )
+
+        with self.assertRaises(JobInfoNotFound):
+            job.wait(timeout=20)
+
+    @patch("aistore.sdk.job.time.sleep")
+    @patch("aistore.sdk.job.Job.status")
+    def test_wait_dispatch_unknown_kind_uses_terminal(self, mock_status, mock_sleep):
+        # Unknown kind -> SDK falls back to terminal (does not raise).
+        job = Job(self.mock_client, job_id=self.job_id, job_kind="future-xaction-kind")
+        mock_status.side_effect = [JobStatus(end_time=1)]
+
+        result = job.wait(timeout=20)
+
+        self.assertTrue(result.success)
+        self.assertEqual(1, mock_status.call_count)
+        self.mock_client.request_deserialize.assert_not_called()
+        mock_sleep.assert_not_called()
+
+    @patch("aistore.sdk.job.time.sleep", Mock())
+    def test_wait_dispatch_idle_kind_timeout(self):
+        # Idle kind that never reaches idle -> Timeout via snaps path.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind=XACT_KIND_DOWNLOAD)
+        never_idle = AggregatedJobSnap.model_validate(
+            {"d1": [JobSnap(id=self.job_id, is_idle=False)]}
+        )
+        self.mock_client.request_deserialize.return_value = never_idle
+
+        with self.assertRaises(Timeout):
+            job.wait(timeout=1)
+
+    @patch("aistore.sdk.job.time.sleep", Mock())
+    def test_wait_dispatch_idle_kind_aborted_single_target(self):
+        # Idle kind: wait() returns as soon as ANY target reports aborted,
+        # without requiring all targets to converge.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind=XACT_KIND_DOWNLOAD)
+        aborted_mix = AggregatedJobSnap.model_validate(
+            {
+                "d1": [JobSnap(id=self.job_id, aborted=True, abort_err="user abort")],
+                "d2": [JobSnap(id=self.job_id, is_idle=False)],
+            }
+        )
+        self.mock_client.request_deserialize.return_value = aborted_mix
+
+        result = job.wait(timeout=20)
+
+        self.assertFalse(result.success)
+        self.assertEqual("user abort", result.error)
+        # Returned on the first snaps poll; did not wait for d2.
+        self.assertEqual(1, self.mock_client.request_deserialize.call_count)
+
+    @patch("aistore.sdk.job.time.sleep", Mock())
+    def test_wait_dispatch_terminal_kind_lru(self):
+        # `lru` is non-idle -> terminal path, same as default `wait()`.
+        job = Job(self.mock_client, job_id=self.job_id, job_kind=XACT_KIND_LRU)
+        with patch("aistore.sdk.job.Job.status") as mock_status:
+            mock_status.side_effect = [JobStatus(end_time=1)]
+            result = job.wait(timeout=20)
+            self.assertTrue(result.success)
+            mock_status.assert_called_once()
+        self.mock_client.request_deserialize.assert_not_called()
+
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     def wait_exec_assert(
         self,
@@ -147,6 +414,9 @@ class TestJob(unittest.TestCase):
             AggregatedJobSnap.model_validate(
                 {"d1": [snap_job_idle], "d2": [snap_job_idle]}
             ),
+            AggregatedJobSnap.model_validate(
+                {"d1": [snap_job_idle], "d2": [snap_job_idle]}
+            ),
         ]
         timeout = 20
         frequency = probing_frequency(timeout)
@@ -161,15 +431,15 @@ class TestJob(unittest.TestCase):
         )
 
         expected_client_requests = [expected_call for _ in range(2)]
-        expected_sleep_calls = [call(frequency), call(frequency)]
+        expected_sleep_calls = [call(frequency), call(frequency), call(frequency)]
 
         result = self.job.wait_for_idle(timeout=timeout)
         self.assertTrue(result.success)
         self.assertIsInstance(result, WaitResult)
         self.mock_client.request_deserialize.assert_has_calls(expected_client_requests)
         mock_sleep.assert_has_calls(expected_sleep_calls)
-        self.assertEqual(3, self.mock_client.request_deserialize.call_count)
-        self.assertEqual(2, mock_sleep.call_count)
+        self.assertEqual(4, self.mock_client.request_deserialize.call_count)
+        self.assertEqual(3, mock_sleep.call_count)
 
     @patch("aistore.sdk.job.time.sleep")
     # pylint: disable=unused-argument
@@ -268,6 +538,28 @@ class TestJob(unittest.TestCase):
             params=expected_params,
         )
 
+    def test_job_abort(self):
+        # abort issues an `xstop` ActionMsg scoped by id+kind (mirrors
+        # Go api.AbortXaction).
+        expected_action = ActionMsg(
+            action=ACT_XACT_STOP,
+            value=JobArgs(id=self.job_id, kind=self.job_kind).as_dict(),
+        ).model_dump()
+
+        self.job.abort()
+
+        self.mock_client.request.assert_called_with(
+            HTTP_METHOD_PUT,
+            path=URL_PATH_CLUSTER,
+            json=expected_action,
+        )
+
+    def test_job_abort_requires_id_or_kind(self):
+        # A job with neither id nor kind cannot be scoped -> ValueError.
+        with self.assertRaises(ValueError):
+            self.default_job.abort()
+        self.mock_client.request.assert_not_called()
+
     @patch("aistore.sdk.job.time.sleep", Mock())
     def test_wait_single_node_finishes_successfully(self):
         finished_snapshot = AggregatedJobSnap.model_validate(
@@ -320,7 +612,7 @@ class TestJob(unittest.TestCase):
                     JobSnap(
                         id=self.job_id,
                         is_idle=False,
-                        end_time="0001-01-01T00:00:00Z",
+                        end_time=GO_ZERO_TIME,
                         aborted=False,
                     )
                 ]
@@ -422,12 +714,12 @@ class TestJob(unittest.TestCase):
             start_time="2025-03-10T00:00:00.000000000Z",
             # end_time is not set, job is still running
         )
-        self.mock_client.request_deserialize.return_value = (
-            AggregatedJobSnap.model_validate(
-                {"target1": [snapshot1], "target2": [snapshot2]}
-            )
-        )
-
-        total_time = self.job.get_total_time()
-
-        self.assertEqual(total_time, None)
+        for end_time in ("", GO_ZERO_TIME):
+            with self.subTest(end_time=end_time):
+                snapshot2.end_time = end_time
+                self.mock_client.request_deserialize.return_value = (
+                    AggregatedJobSnap.model_validate(
+                        {"target1": [snapshot1], "target2": [snapshot2]}
+                    )
+                )
+                self.assertIsNone(self.job.get_total_time())

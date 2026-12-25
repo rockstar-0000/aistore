@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles object operations.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -75,7 +76,7 @@ func getHandler(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		if bck.Props, err = headBucket(bck, false /* don't add */); err != nil {
 			return err
 		}
@@ -221,14 +222,11 @@ func getMultiObj(c *cli.Context, bck cmn.Bck, outFile string, lsarch, extract bo
 	}
 	msg.PageSize = pageSize
 
-	// setup lsargs
+	// setup list-objects via NBI (flags nbi*)
 	lsargs := api.ListArgs{Limit: limit}
-	if flagIsSet(c, useInventoryFlag) {
-		lsargs.Header = http.Header{
-			apc.HdrInventory: []string{"true"},
-			apc.HdrInvName:   []string{parseStrFlag(c, invNameFlag)},
-			apc.HdrInvID:     []string{parseStrFlag(c, invIDFlag)},
-		}
+	if err := setupLsNBI(c, msg, &lsargs); err != nil {
+		return fmt.Errorf("%s: the request to get objects via native bucket inventory has invalid or unsupported flags: %v",
+			bck.Cname(""), err)
 	}
 
 	// list-objects
@@ -323,7 +321,7 @@ func getMultiObj(c *cli.Context, bck cmn.Bck, outFile string, lsarch, extract bo
 			actionNote(c, "virtual directory '"+en.Name+"' in 'list-objects' results (skipping)")
 			continue
 		}
-		if err := cos.ValidOname(en.Name); err != nil {
+		if err := cos.ValidateRname(en.Name); err != nil {
 			continue
 		}
 
@@ -346,8 +344,7 @@ func getMultiObj(c *cli.Context, bck cmn.Bck, outFile string, lsarch, extract bo
 			}
 			if shardName == "" {
 				// should not be happening
-				warn := fmt.Sprintf("archived file %q: cannot find parent shard in the listed results", en.Name)
-				actionWarn(c, warn)
+				actionWarnf(c, "archived file %q: cannot find parent shard in the listed results", en.Name)
 				continue
 			}
 		}
@@ -536,7 +533,7 @@ func getObject(c *cli.Context, bck cmn.Bck, objName, outFile string, a qparamArc
 	}
 
 	// finally: http query and API call
-	getArgs.Query = a.getQuery(c, &bck)
+	getArgs.Query = a.getQuery(c)
 
 	// encode special symbols if requested
 	encObjName := warnEscapeObjName(c, objName, warned)
@@ -661,16 +658,11 @@ func (a *qparamArch) validate(c *cli.Context) error {
 
 func (a *qparamArch) enabled() bool { return a.archpath != "" || a.archregx != "" }
 
-func (a *qparamArch) getQuery(c *cli.Context, bck *cmn.Bck) (q url.Values) {
+func (a *qparamArch) getQuery(c *cli.Context) (q url.Values) {
 	f := func() {
 		if q == nil {
 			q = make(url.Values, 4)
 		}
-	}
-	if bck.IsHT() {
-		f()
-		uri := c.Args().Get(0)
-		q.Set(apc.QparamOrigURL, uri)
 	}
 	if a.archpath != "" {
 		f()
@@ -707,7 +699,7 @@ var _ archive.ArchRCB = (*extractor)(nil)
 
 type extractor struct {
 	shardName string
-	mime      string
+	root      *os.Root
 }
 
 func doExtract(objName, outFile string, objLen int64) (mime string, err error) {
@@ -721,29 +713,47 @@ func doExtract(objName, outFile string, objLen int64) (mime string, err error) {
 	if rfh, err = os.Open(outFile); err != nil {
 		return
 	}
+	defer cos.Close(rfh)
 	if ar, err = archive.NewReader(mime, rfh, objLen); err != nil {
 		return
 	}
 
-	ex := &extractor{outFile, mime}
+	outDir := strings.TrimSuffix(outFile, mime)
+	if err = cos.CreateDir(outDir); err != nil {
+		return
+	}
+	root, err := os.OpenRoot(outDir) // all subsequent operations stay under outDir
+	if err != nil {
+		return
+	}
+	defer cos.Close(root)
+	ex := &extractor{outFile, root}
 	err = ar.ReadUntil(ex, cos.EmptyMatchAll, "")
-	rfh.Close()
 	return
 }
 
 func (ex *extractor) Call(filename string, reader cos.ReadCloseSizer, _ any) (bool /*stop*/, error) {
-	fqn := filepath.Join(strings.TrimSuffix(ex.shardName, ex.mime), filename)
+	if cos.ValidateArchpath(filename) != nil {
+		reader.Close()
+		return true, fmt.Errorf("invalid archive entry path %q", filename)
+	}
+	if err := ex.root.MkdirAll(filepath.Dir(filename), cos.PermRWXRX); err != nil { // create missing parents under root
+		reader.Close()
+		return true, err
+	}
 
-	wfh, err := cos.CreateFile(fqn)
+	wfh, err := ex.root.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, cos.PermRWR) // stay under root; no clobber
 	if err != nil {
 		reader.Close()
 		return true, err
 	}
 	stop, err := ex._write(filename, reader.Size(), wfh, reader)
 	reader.Close()
-	wfh.Close()
+	if errClose := wfh.Close(); err == nil {
+		err = errClose
+	}
 	if err != nil {
-		os.Remove(fqn)
+		ex.root.Remove(filename)
 	}
 	return stop, err
 }
@@ -767,7 +777,7 @@ func (ex *extractor) _write(filename string, size int64, wfh *os.File, reader io
 func mpdGet(c *cli.Context, bck cmn.Bck, objName string, wfh *os.File, quiet bool) error {
 	var (
 		mpdArgs   api.MultipartDownloadArgs
-		callAfter = 100 * time.Millisecond // default: update progress ~10x per second
+		callEvery = 100 * time.Millisecond // default: update progress ~10x per second
 	)
 	mpdArgs.Writer = wfh
 
@@ -782,7 +792,7 @@ func mpdGet(c *cli.Context, bck cmn.Bck, objName string, wfh *os.File, quiet boo
 		mpdArgs.NumWorkers = parseIntFlag(c, numBlobWorkersFlag)
 	}
 	if flagIsSet(c, refreshFlag) {
-		callAfter = parseDurationFlag(c, refreshFlag)
+		callEvery = parseDurationFlag(c, refreshFlag)
 	}
 
 	// progress bar
@@ -819,12 +829,15 @@ func mpdGet(c *cli.Context, bck cmn.Bck, objName string, wfh *os.File, quiet boo
 				bar.SetTotal(curr, true)
 			}
 		}
-		mpdArgs.CallAfter = callAfter
+		mpdArgs.CallEvery = callEvery
 	}
 
 	err := api.MultipartDownload(apiBP, bck, objName, &mpdArgs)
 
 	if progress != nil {
+		if err != nil {
+			bar.Abort(true) // abort progress bar on error
+		}
 		progress.Wait()
 	}
 	if err != nil {

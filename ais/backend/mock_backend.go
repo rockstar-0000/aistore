@@ -1,6 +1,7 @@
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
@@ -41,7 +42,7 @@ func (*mockbp) HeadBucket(_ context.Context, bck *meta.Bck) (cos.StrKVs, int, er
 	return cos.StrKVs{}, http.StatusNotFound, cmn.NewErrRemoteBckOffline(bck.Bucket())
 }
 
-func (*mockbp) ListObjects(bck *meta.Bck, _ *apc.LsoMsg, _ *cmn.LsoRes) (int, error) {
+func (*mockbp) ListObjects(_ context.Context, bck *meta.Bck, _ *apc.LsoMsg, _ *cmn.LsoRes) (int, error) {
 	return http.StatusNotFound, cmn.NewErrRemoteBckOffline(bck.Bucket())
 }
 
@@ -58,7 +59,7 @@ func (*mockbp) GetObj(_ context.Context, lom *core.LOM, _ cmn.OWT, _ *http.Reque
 	return http.StatusNotFound, cmn.NewErrRemBckNotFound(lom.Bucket())
 }
 
-func (*mockbp) GetObjReader(_ context.Context, lom *core.LOM, _, _ int64) (res core.GetReaderResult) {
+func (*mockbp) GetObjReader(_ context.Context, lom *core.LOM, _, _ int64, _ ...*core.ObjPin) (res core.GetReaderResult) {
 	res.Err = cmn.NewErrRemoteBckOffline(lom.Bucket())
 	res.ErrCode = http.StatusNotFound
 	return

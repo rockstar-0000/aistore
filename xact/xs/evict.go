@@ -1,12 +1,13 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
-	"strings"
+	"context"
 	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -29,6 +30,7 @@ type (
 	evictDelete struct {
 		config *cmn.Config
 		msg    *apc.EvdMsg
+		ctlmsg string
 		lrit
 		xact.Base
 	}
@@ -39,7 +41,6 @@ var (
 	_ core.Xact      = (*evictDelete)(nil)
 	_ xreg.Renewable = (*evdFactory)(nil)
 	_ lrwi           = (*evictDelete)(nil)
-	_ lrxact         = (*evictDelete)(nil)
 )
 
 //
@@ -51,7 +52,7 @@ func (p *evdFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
 		return &evdFactory{RenewBase: xreg.RenewBase{Args: args, Bck: bck}, kind: p.kind}
 	}
 	msg := args.Custom.(*apc.EvdMsg)
-	debug.Assert(!msg.IsList() || !msg.HasTemplate())
+	debug.AssertFunc(func() bool { return !msg.IsList() || !msg.HasTemplate() })
 	return &evdFactory{RenewBase: xreg.RenewBase{Args: args, Bck: bck}, kind: p.kind, msg: msg}
 }
 
@@ -70,7 +71,7 @@ func (*evdFactory) WhenPrevIsRunning(xreg.Renewable) (xreg.WPR, error) {
 func newEvictDelete(xargs *xreg.Args, kind string, bck *meta.Bck, msg *apc.EvdMsg) (*evictDelete, error) {
 	r := &evictDelete{config: cmn.GCO.Get(), msg: msg}
 	if kind == apc.ActEvictRemoteBck {
-		r.InitBase(xargs.UUID, kind, bck)
+		r.InitBase(context.Background(), xargs.UUID, kind, bck)
 		r.Finish()
 		return r, nil
 	}
@@ -82,19 +83,24 @@ func newEvictDelete(xargs *xreg.Args, kind string, bck *meta.Bck, msg *apc.EvdMs
 	if err := r.lrit.init(r, &msg.ListRange, bck, lsflags, msg.NumWorkers, 0 /*burst*/); err != nil {
 		return nil, err
 	}
-	r.InitBase(xargs.UUID, kind, bck)
+	r.InitBase(context.Background(), xargs.UUID, kind, bck)
+	_ = r.CtlMsg()
 
 	return r, nil
 }
 
 func (r *evictDelete) CtlMsg() string {
-	var sb strings.Builder
-	sb.Grow(80)
+	if r.ctlmsg != "" || r.msg == nil {
+		return r.ctlmsg
+	}
+	var sb cos.SB
+	sb.Init(ctlMsgBufSize)
 	r.msg.Str(&sb, r.lrit.lrp == lrpPrefix)
 	if r.msg.NonRecurs {
 		sb.WriteString(", non-recurs")
 	}
-	return sb.String()
+	r.ctlmsg = sb.String()
+	return r.ctlmsg
 }
 
 func (r *evictDelete) Run(wg *sync.WaitGroup) {

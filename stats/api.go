@@ -1,7 +1,8 @@
 // Package stats provides methods and functionality to register, track, log,
 // and export metrics that, for the most part, include "counter" and "latency" kinds.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package stats
 
@@ -13,9 +14,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/fs"
 )
 
 // enum: `statsValue` kinds
@@ -31,14 +30,15 @@ const (
 
 	KindSpecial = "special" // uptime
 
-	KindGauge              = "gauge"  // disk I/O
-	KindComputedThroughput = "compbw" // disk read/write throughput
+	KindGauge              = "gauge"     // disk I/O
+	KindHistogram          = "histogram" // direct latency metrics (no internal aggregation)
+	KindComputedThroughput = "compbw"    // disk read/write throughput
 
 	KindLatency    = "latency" // computed internally over 'periodic.stats_time' (milliseconds)
 	KindThroughput = "bw"      // ditto (MB/s)
 )
 
-// static labels
+// common static labels (see also: stats/go_runtime)
 const (
 	ConstlabNode = "node_id"
 )
@@ -73,13 +73,6 @@ type (
 )
 
 type (
-
-	// REST API
-	Node struct {
-		Snode   *meta.Snode `json:"snode"`
-		Tracker copyTracker `json:"tracker"`
-		Tcdf    fs.Tcdf     `json:"capacity"`
-	}
 	Cluster struct {
 		Proxy  *Node            `json:"proxy"`
 		Target map[string]*Node `json:"target"`
@@ -88,25 +81,6 @@ type (
 		Proxy  *Node           `json:"proxy"`
 		Target cos.JSONRawMsgs `json:"target"`
 	}
-
-	// (includes stats.Node and more; NOTE: direct API call w/ no proxying)
-	NodeStatus struct {
-		RebSnap *core.Snap `json:"rebalance_snap,omitempty"`
-		// assorted props
-		Status         string `json:"status"`
-		DeploymentType string `json:"deployment"`
-		Version        string `json:"ais_version"`  // major.minor.build
-		BuildTime      string `json:"build_time"`   // YYYY-MM-DD HH:MM:SS-TZ
-		K8sPodName     string `json:"k8s_pod_name"` // (via ais-k8s/operator `MY_POD` env var)
-		Reserved1      string `json:"reserved1,omitempty"`
-		Reserved2      string `json:"reserved2,omitempty"`
-		Node
-		Cluster     cos.NodeStateInfo
-		MemCPUInfo  apc.MemCPUInfo `json:"sys_info"`
-		SmapVersion int64          `json:"smap_version,string"`
-		Reserved3   int64          `json:"reserved3,omitempty"`
-		Reserved4   int64          `json:"reserved4,omitempty"`
-	}
 )
 
 type (
@@ -114,7 +88,8 @@ type (
 		Labels  cos.StrKVs // static or (same) constant
 		StrName string
 		Help    string
-		VarLabs []string // variable labels: {VlabBucket, ...}
+		VarLabs []string  // variable labels: {VlabBucket, ...}
+		Buckets []float64 // histogram buckets (optional, defaults provided)
 	}
 )
 

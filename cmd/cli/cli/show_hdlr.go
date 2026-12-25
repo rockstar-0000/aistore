@@ -1,7 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
-// This file contains implementation of the top-level `show` command.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/NVIDIA/aistore/api"
@@ -19,10 +18,26 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/xact"
 
 	"github.com/urfave/cli"
 )
+
+// This file contains most of the implementation of the top-level `show` command.
+
+const showClusterUsage = "" +
+	"Show cluster summary by default: health, version/build, and nodes including capacity, memory, CPU utilization, and alerts.\n" +
+	"\tUse subcommands to drill down into specific views (Smap, BMD, config, stats, CPU, memory).\n" +
+	"\tExamples:\n" +
+	indent1 + "\t- ais show cluster\t- show the default cluster summary;\n" +
+	indent1 + "\t- ais show cluster t[abc]\t- same as above, but only for the selected target;\n" +
+	indent1 + "\t- ais show cluster proxy\t- show proxies only;\n" +
+	indent1 + "\t- ais show cluster proxy p[xyz]\t- show specific proxy;\n" +
+	indent1 + "\t- ais show cluster smap\t- show cluster map (Smap);\n" +
+	indent1 + "\t- ais show cluster smap t[xyz]\t- ask selected target to show its copy of the Smap;\n" +
+	indent1 + "\t- ais show cluster config\t- show cluster and node configuration;\n" +
+	indent1 + "\t- ais show cluster stats\t- show performance counters and related stats;\n" +
+	indent1 + "\t- ais show cluster cpu\t- show detailed CPU view for all nodes;\n" +
+	indent1 + "\t- ais show cluster memory t[abc]\t- show detailed memory view for the selected target."
 
 var (
 	showCmdsFlags = map[string][]cli.Flag{
@@ -50,6 +65,18 @@ var (
 		cmdBMD: append(
 			longRunFlags,
 			jsonFlag,
+			noHeaderFlag,
+		),
+		cmdCPU: append(
+			longRunFlags,
+			jsonFlag,
+			unitsFlag,
+			noHeaderFlag,
+		),
+		cmdMemory: append(
+			longRunFlags,
+			jsonFlag,
+			unitsFlag,
 			noHeaderFlag,
 		),
 		cmdBucket: {
@@ -85,6 +112,7 @@ var (
 			showCmdObject,
 			showCmdBucket,
 			showCmdCluster,
+			showCmdPlacement,
 			showCmdDashboard,
 			showCmdPerformance,
 			showCmdStorage,
@@ -96,6 +124,7 @@ var (
 			showCmdLog,
 			showTLS,
 			makeAlias(&showCmdETL, &mkaliasOpts{newName: commandETL}),
+			makeAlias(&cmdShowNBI, &mkaliasOpts{newName: commandNBI}),
 		},
 	}
 
@@ -122,12 +151,13 @@ var (
 	}
 	showCmdCluster = cli.Command{
 		Name:         cmdCluster,
-		Usage:        "Show cluster: health, version and build, and nodes (including capacity and memory, load averages and alerts)",
+		Usage:        showClusterUsage,
 		ArgsUsage:    showClusterArgument,
 		Flags:        sortFlags(showCmdsFlags[cmdCluster]),
 		Action:       showClusterHandler,
 		BashComplete: showClusterCompletions, // NOTE: level 0 hardcoded
 		Subcommands: []cli.Command{
+			showCmdPlacement,
 			{
 				Name:         cmdSmap,
 				Usage:        "Show cluster map (Smap)",
@@ -156,6 +186,23 @@ var (
 				newName:  cmdShowStats,
 				aliasFor: joinCommandWords(commandShow, commandPerf),
 			}),
+
+			{
+				Name:         cmdCPU,
+				Usage:        "Show CPU details: entire cluster or selected node",
+				ArgsUsage:    optionalNodeIDArgument,
+				Flags:        sortFlags(showCmdsFlags[cmdCPU]),
+				Action:       showCPUHandler,
+				BashComplete: suggestAllNodes,
+			},
+			{
+				Name:         cmdMemory,
+				Usage:        "Show memory details: entire cluster or selected node",
+				ArgsUsage:    optionalNodeIDArgument,
+				Flags:        sortFlags(showCmdsFlags[cmdMemory]),
+				Action:       showMemHandler,
+				BashComplete: suggestAllNodes,
+			},
 		},
 	}
 	showCmdBucket = cli.Command{
@@ -206,28 +253,6 @@ var (
 		},
 	}
 )
-
-// part of "Usage:" (via 'ais show job --help')
-func formatJobNames() string {
-	const (
-		maxPerLine = 6
-	)
-	var (
-		sb    strings.Builder
-		names = xact.ListDisplayNames(false)
-	)
-	for i, name := range names {
-		if i > 0 && i%maxPerLine == 0 {
-			sb.WriteString("\n\t")
-		}
-		sb.WriteString(name)
-		if i != len(names)-1 {
-			sb.WriteByte('\t')
-		}
-	}
-	sb.WriteByte('\n')
-	return sb.String()
-}
 
 func showClusterHandler(c *cli.Context) error {
 	var (
@@ -363,8 +388,7 @@ func showBMDHandler(c *cli.Context) error {
 		return teb.Print(bmd, "", teb.Jopts(usejs))
 	}
 
-	tw := &tabwriter.Writer{}
-	tw.Init(c.App.Writer, 0, 8, 2, ' ', 0)
+	tw := newTabWriter(c)
 	if !flagIsSet(c, noHeaderFlag) {
 		fmt.Fprintln(tw, "PROVIDER\tNAMESPACE\tNAME\tBACKEND\tCOPIES\tEC\tCREATED")
 	}
@@ -435,8 +459,8 @@ func showRemoteConfigHandler(c *cli.Context) error {
 func clusterDashboardHandler(c *cli.Context) error {
 	var (
 		smap       *meta.Smap
-		tstatusMap teb.StstMap
-		pstatusMap teb.StstMap
+		tstatusMap teb.NodeStatusMap
+		pstatusMap teb.NodeStatusMap
 		what, sid  string
 	)
 	if c.NArg() > 0 {
@@ -692,12 +716,11 @@ func createRemoteBaseParams(ra *meta.RemAis) api.BaseParams {
 		UA:    ua,
 	}
 	cargs := cmn.TransportArgs{
-		DialTimeout: gcfg.Timeout.TCPTimeout,
-		Timeout:     gcfg.Timeout.HTTPTimeout,
+		DialTimeout:   gcfg.Timeout.TCPTimeout,
+		ClientTimeout: gcfg.Timeout.HTTPTimeout,
 	}
 	if cos.IsHTTPS(bp.URL) {
-		sargs := cmn.TLSArgs{SkipVerify: true}
-		bp.Client = cmn.NewClientTLS(cargs, sargs, false)
+		bp.Client = cmn.NewClientTLS(cargs, clientTLSArgs(), false)
 	} else {
 		if clientH == nil {
 			clientH = cmn.NewClient(cargs)
@@ -705,6 +728,12 @@ func createRemoteBaseParams(ra *meta.RemAis) api.BaseParams {
 		bp.Client = clientH
 	}
 	return bp
+}
+
+func remoteHealthUptime(bp api.BaseParams) (string, string, error) {
+	// Do not send the local cluster token to a remote health endpoint.
+	bp.Token = ""
+	return api.HealthUptime(bp)
 }
 
 // ais show remote cluster
@@ -720,8 +749,7 @@ For details and usage examples, see: docs/cli/config.md`
 		return err
 	}
 
-	tw := &tabwriter.Writer{}
-	tw.Init(c.App.Writer, 0, 8, 2, ' ', 0)
+	tw := newTabWriter(c)
 	if !flagIsSet(c, noHeaderFlag) {
 		fmt.Fprintln(tw, "UUID\tURL\tAlias\tPrimary\tSmap\tTargets\tUptime")
 	}
@@ -730,7 +758,7 @@ For details and usage examples, see: docs/cli/config.md`
 		uptime := teb.UnknownStatusVal
 		bp := bpMap[ra.UUID]
 
-		if clutime, _, err := api.HealthUptime(bp); err == nil {
+		if clutime, _, err := remoteHealthUptime(bp); err == nil {
 			ns, _ := strconv.ParseInt(clutime, 10, 64)
 			uptime = time.Duration(ns).String()
 		}
@@ -782,14 +810,14 @@ func showRemoteDashboardHandler(c *cli.Context) error {
 			fmt.Fprint(c.App.Writer, dashStr)
 			fmt.Fprintln(c.App.Writer)
 		} else {
-			actionWarn(c, fmt.Sprintf("Failed to get dashboard for %s: %v", ra.Alias, err))
+			actionWarnf(c, "Failed to get dashboard for %s: %v", ra.Alias, err)
 		}
 	}
 	return nil
 }
 
 func getRemoteClusterDashboard(c *cli.Context, bp api.BaseParams, smap *meta.Smap, units string) (string, error) {
-	tstatusMap := make(teb.StstMap, smap.CountTargets())
+	tstatusMap := make(teb.NodeStatusMap, smap.CountTargets())
 	for _, tnode := range smap.Tmap {
 		if ds, err := api.GetStatsAndStatus(bp, tnode); err == nil {
 			tstatusMap[tnode.ID()] = ds

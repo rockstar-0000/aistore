@@ -1,6 +1,7 @@
 // Package transport provides long-lived http/tcp connections for intra-cluster communications
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package transport
 
@@ -119,6 +120,11 @@ func odel(trname string) (err error) {
 
 func IsErrDuplicateTrname(e error) bool {
 	_, ok := e.(*errDuplicateTrname)
+	return ok
+}
+
+func IsErrAlreadyRemovedTrname(err error) bool {
+	_, ok := err.(*errAlreadyRemovedTrname)
 	return ok
 }
 

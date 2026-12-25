@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2022-2023, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import sys
 import re
@@ -13,7 +14,7 @@ from aistore.sdk.const import (
     HTTP_METHOD_POST,
     HTTP_METHOD_PUT,
     URL_PATH_ETL,
-    UTF_ENCODING,
+    URL_PATH_ETL_LOGS,
     QPARAM_UUID,
 )
 from aistore.sdk.etl.etl_const import (
@@ -26,7 +27,7 @@ from aistore.sdk.etl.etl_const import (
 
 from aistore.sdk.types import (
     ETLDetails,
-    InitSpecETLArgs,
+    ETLNodeLogs,
     ETLSpecMsg,
     EnvVar,
     ETLRuntimeSpec,
@@ -112,49 +113,6 @@ class Etl:
         return self._name
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
-    def init_spec(
-        self,
-        template: str,
-        communication_type: str = DEFAULT_ETL_COMM,
-        init_timeout: str = DEFAULT_ETL_TIMEOUT,
-        obj_timeout: str = DEFAULT_ETL_OBJ_TIMEOUT,
-    ) -> str:
-        """
-        Initializes ETL based on Kubernetes pod spec template.
-
-        Args:
-            template (str): Kubernetes pod spec template
-                Existing templates can be found at `sdk.etl_templates`
-                For more information visit: https://github.com/NVIDIA/ais-etl/tree/main/transformers
-            communication_type (str): Communication type of the ETL (options: hpull, hpush)
-            init_timeout (str, optional): Timeout of the ETL job (e.g., "5m" for 5 minutes). Default is "5m".
-            obj_timeout (str, optional): Timeout for transforming a single object (e.g., "45s"). Default is "45s".
-
-        Returns:
-            str: Job ID string associated with this ETL
-        """
-        _validate_comm_type(communication_type, ETL_COMM_OPTIONS)
-
-        # spec
-        spec_encoded = base64.b64encode(template.encode(UTF_ENCODING)).decode(
-            UTF_ENCODING
-        )
-
-        value = InitSpecETLArgs(
-            spec=spec_encoded,
-            name=self._name,
-            comm_type=communication_type,
-            init_timeout=init_timeout,
-            obj_timeout=obj_timeout,
-        ).as_dict()
-
-        return self._client.request(
-            HTTP_METHOD_PUT,
-            path=URL_PATH_ETL,
-            timeout=convert_to_seconds(init_timeout),
-            json=value,
-        ).text
-
     def init(
         self,
         image: str,
@@ -163,6 +121,7 @@ class Etl:
         init_timeout: str = DEFAULT_ETL_TIMEOUT,
         obj_timeout: str = DEFAULT_ETL_OBJ_TIMEOUT,
         direct_put: bool = False,
+        direct_file_access: bool = False,
         **kwargs,
     ) -> str:
         """
@@ -175,6 +134,8 @@ class Etl:
             init_timeout (str, optional): ETL job timeout (e.g., "5m").
             obj_timeout (str, optional): Per-object transform timeout (e.g., "45s").
             direct_put (bool, optional): Enable direct-put optimization.
+            direct_file_access (bool, optional): Pass the local file path to transform()
+                as str instead of loading bytes. Requires hpush and a co-located pod.
             **kwargs: Additional key-value pairs → env vars in the ETL container.
 
         Returns:
@@ -188,7 +149,10 @@ class Etl:
             command = command.split()
 
         # 3. Build env var list (None if no extras)
-        env_vars = [EnvVar(name=k, value=v) for k, v in kwargs.items()] or None
+        env_vars = [EnvVar(name=k, value=v) for k, v in kwargs.items()]
+        if direct_file_access:
+            env_vars.append(EnvVar(name="ETL_DIRECT_FQN", value="true"))
+        env_vars = env_vars or None
 
         # 4. Create the runtime spec (command/env omitted if None)
         runtime = ETLRuntimeSpec(
@@ -226,6 +190,7 @@ class Etl:
         init_timeout: str = DEFAULT_ETL_TIMEOUT,
         obj_timeout: str = DEFAULT_ETL_OBJ_TIMEOUT,
         direct_put: bool = True,
+        direct_file_access: bool = False,
         **kwargs,
     ):
         """
@@ -259,6 +224,25 @@ class Etl:
             direct_put (bool, optional):
                 When doing a bucket-to-bucket transform, set to `True` to enable “direct put”
                 optimization. Defaults to `True`.
+            direct_file_access (bool, optional):
+                When True, sets `ETL_DIRECT_FQN=true` in the pod so that
+                `transform()` receives the object's local filesystem path as
+                `str` instead of loading the file into memory. Defaults to False.
+
+                **Pipeline caveat:** FQN is only available for the first
+                pipeline stage. Intermediate stages always receive `bytes`
+                (the previous stage's output) — there is no on-disk file for
+                half-transformed data. If the ETL may run in both positions,
+                `transform()` must handle both types::
+
+                    def transform(self, data, path, etl_args):
+                        if isinstance(data, str):
+                            # first stage: filepath
+                            ...
+                        else:
+                            # intermediate stage: bytes
+                            ...
+                        return ...
             **kwargs:
                 Any other keyword arguments become environment-variables inside the ETL pod.
                 To configure concurrency, set env-var `NUM_WORKERS` to specify the number of worker
@@ -295,6 +279,7 @@ class Etl:
                 init_timeout=init_timeout,
                 obj_timeout=obj_timeout,
                 direct_put=direct_put,
+                direct_file_access=direct_file_access,
                 **env_kwargs,
             )
             return cls
@@ -355,6 +340,32 @@ class Etl:
             path=f"{URL_PATH_ETL}/{self._name}",
             timeout=convert_to_seconds(DEFAULT_ETL_TIMEOUT),
         )
+
+    def logs(self, target_id: str = "") -> List[ETLNodeLogs]:
+        """
+        Get logs from ETL pods.
+
+        Args:
+            target_id (str, optional): Target node ID to get logs from a specific pod.
+                If empty, returns logs from all pods.
+
+        Returns:
+            List[ETLNodeLogs]: Logs from each target node. The `logs` field
+                contains the decoded plaintext log output.
+        """
+        path = f"{URL_PATH_ETL}/{self._name}/{URL_PATH_ETL_LOGS}"
+        if target_id:
+            path = f"{path}/{target_id}"
+        entries = self._client.request_deserialize(
+            HTTP_METHOD_GET,
+            path=path,
+            res_model=List[ETLNodeLogs],
+            timeout=convert_to_seconds(DEFAULT_ETL_TIMEOUT),
+        )
+        # AIS returns logs as base64-encoded strings; decode them
+        for entry in entries:
+            entry.logs = base64.b64decode(entry.logs).decode("utf-8", errors="replace")
+        return entries
 
     @staticmethod
     def validate_etl_name(name: str):

@@ -207,18 +207,34 @@ $ ais get aws://imagenet/imagenet_train-000010.tgz -
 
 We say that "an object is _cached_" to indicate two separate things:
 
-* The object was originally downloaded from a remote (e.g., 3rd party Cloud) bucket, a bucket in a remote AIS cluster, or a HTTP(s) based dataset;
+* The object was originally downloaded from a remote (e.g., 3rd party Cloud) bucket or a bucket in a remote AIS cluster;
 * The object is stored in the AIS cluster.
 
 In other words, the term "cached" is simply a **shortcut** to indicate the object's immediate availability without the need to go to the object's original location.
 Being "cached" does not have any implications on an object's persistence: "cached" objects, similar to objects that originated in a given AIS cluster, are stored with arbitrary (per bucket configurable) levels of redundancy, etc. In short, the same storage policies apply to "cached" and "non-cached".
 
-The following example checks whether `imagenet_train-000010.tgz` is "cached" in the bucket `imagenet`:
+Use `--check-cached` to check whether a named object is present in the cluster when its bucket has a remote backend.
+This is a metadata-only HEAD/presence check: it does not read or fetch the object payload.
+
+The following example assumes `ais://imagenet` has a configured remote backend, such as `s3://imagenet` (refer to [creating backend relationships](/docs/bucket.md#creating-backend-relationships)):
 
 ```console
-$ ais get --cached ais://imagenet/imagenet_train-000010.tgz
-Cached: true
+$ ais get ais://imagenet/imagenet_train-000010.tgz --check-cached
 ```
+
+If the object is present, the CLI prints:
+
+```text
+ais://imagenet/imagenet_train-000010.tgz is present (is cached)
+```
+
+If the object is absent, the CLI prints:
+
+```text
+ais://imagenet/imagenet_train-000010.tgz is not present ("not cached") in cluster
+```
+
+The same check works with a remote bucket URI, for example, `ais get s3://imagenet/imagenet_train-000010.tgz --check-cached`. `--cached` instead filters multi-object GETs with `--prefix` to in-cluster objects; it is not a single-object presence check.
 
 ## Read range
 
@@ -339,7 +355,7 @@ GET B.tar.lz4 from ais://dst as "/tmp/w/B.tar.lz4" (247.88KiB) and extract as /t
 For starters, we recursively archive all aistore docs:
 
 ```console
-$ ais put docs ais://A.tar --archive -r
+$ ais archive put docs ais://nnn/A.tar -r
 ```
 
 To list a virtual subdirectory _inside_ this newly created shard (e.g.):
@@ -550,7 +566,7 @@ OPTIONS:
    --compute-checksum   Compute client-side checksum - one of the supported checksum types that is currently configured for the destination bucket -
                         and provide it as part of the PUT request for subsequent validation on the server side
                         (see also: "end-to-end protection")
-   --cont-on-err        Keep running archiving xaction (job) in presence of errors in a any given multi-object transaction
+   --cont-on-err        Continue processing after individual object failures
    --crc32c value       compute client-side crc32c checksum
                         and provide it as part of the PUT request for subsequent validation on the server side
    --dry-run            Preview the results without really running the action
@@ -755,11 +771,11 @@ $ ais put "/home/user/bck/img1.tar" ais://mybucket/img-set-1.tar --xxhash 05967d
 # PUT /home/user/bck/img1.tar => ais://mybucket/img-set-1.tar
 ```
 
-Optionally, the user can choose to provide a `--compute-cksum` flag for the checksum flag and
-let the API take care of the computation.
+Use `--compute-checksum` to compute the checksum using the algorithm configured for the destination bucket
+and send it with the PUT request for server-side validation.
 
 ```console
-$ ais put "/home/user/bck/img1.tar" ais://mybucket/img-set-1.tar --compute-cksum
+$ ais put "/home/user/bck/img1.tar" ais://mybucket/img-set-1.tar --compute-checksum
 # PUT /home/user/bck/img1.tar => ais://mybucket/img-set-1.tar
 ```
 
@@ -1292,10 +1308,7 @@ Waiting time may be even greater if you are copying data to an AIStore `s3://`, 
 
 Copying, or generally, working in any shape and form with many (millions of) small files comes with significant and unavoidable overhead, both networking and storage-wise.
 
-Use our `ishard` tool to convert and serialize your data using the preferred formatting (a.k.a. WebDataset convention):
-
-* [`ishard` readme](https://github.com/NVIDIA/aistore/blob/main/cmd/ishard/README.md)
-* [`ishard` blog](https://aistore.nvidia.com/blog/2024/08/16/ishard)
+Use the Python SDK [dataset writer](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/dataset/README.md#writing-datasets) to create WebDataset-formatted shards from local files.
 
 # Promote files and directories
 
@@ -1304,16 +1317,16 @@ Inline help follows below:
 ```console
 $ ais object promote --help
 NAME:
-   ais object promote - PROMOTE target-accessible files and directories.
-   The operation is intended for copying NFS and SMB shares mounted on any/all targets
-   but can be also used to copy local files (again, on any/all targets in the cluster).
+   ais object promote - PROMOTE files and directories under /var/lib/ais/promote.
+   A system administrator can place local files there or mount NFS and SMB shares beneath this root.
+   Symbolic links are not supported as promote sources.
    Copied files and directories become regular stored objects that can be further listed and operated upon.
    Destination naming is consistent with 'ais put' command, e.g.:
-     - 'promote /tmp/subdir/f1 ais://nnn'        - ais://nnn/f1
-     - 'promote /tmp/subdir/f2 ais://nnn/aaa'    - ais://nnn/aaa
-     - 'promote /tmp/subdir/f3 ais://nnn/aaa/'   - ais://nnn/aaa/f3
-     - 'promote /tmp/subdir ais://nnn'           - ais://nnn/f1, ais://nnn/f2, ais://nnn/f3
-     - 'promote /tmp/subdir ais://nnn/aaa/'      - ais://nnn/aaa/f1, ais://nnn/aaa/f2, ais://nnn/aaa/f3
+     - 'promote /var/lib/ais/promote/subdir/f1 ais://nnn'        - ais://nnn/f1
+     - 'promote /var/lib/ais/promote/subdir/f2 ais://nnn/aaa'    - ais://nnn/aaa
+     - 'promote /var/lib/ais/promote/subdir/f3 ais://nnn/aaa/'   - ais://nnn/aaa/f3
+     - 'promote /var/lib/ais/promote/subdir ais://nnn'           - ais://nnn/f1, ais://nnn/f2, ais://nnn/f3
+     - 'promote /var/lib/ais/promote/subdir ais://nnn/aaa/'      - ais://nnn/aaa/f1, ais://nnn/aaa/f2, ais://nnn/aaa/f3
    Other supported options follow below.
 
 USAGE:
@@ -1323,7 +1336,7 @@ OPTIONS:
    --recursive, -r      recursive operation
    --overwrite-dst, -o  overwrite destination, if exists
    --not-file-share     each target must act autonomously skipping file-share auto-detection and promoting the entire source (as seen from the target)
-   --delete-src         delete successfully promoted source
+   --delete-src         delete source files after successful processing
    --target-id value    ais target designated to carry out the entire operation
    --verbose, -v        verbose output
    --help, -h           show help
@@ -1335,23 +1348,23 @@ OPTIONS:
 $ ais object promote --help
 
 NAME:
-   ais object promote - PROMOTE target-accessible files and directories.
-   The operation is intended for copying NFS and SMB shares mounted on any/all targets
-   but can be also used to copy local files (again, on any/all targets in the cluster).
+   ais object promote - PROMOTE files and directories under /var/lib/ais/promote.
+   A system administrator can place local files there or mount NFS and SMB shares beneath this root.
+   Symbolic links are not supported as promote sources.
    Copied files and directories become regular stored objects that can be further listed and operated upon.
    Destination naming is consistent with 'ais put' command, e.g.:
-     - 'promote /tmp/subdir/f1 ais://nnn'        - ais://nnn/f1
-     - 'promote /tmp/subdir/f2 ais://nnn/aaa'    - ais://nnn/aaa
-     - 'promote /tmp/subdir/f3 ais://nnn/aaa/'   - ais://nnn/aaa/f3
-     - 'promote /tmp/subdir ais://nnn'           - ais://nnn/f1, ais://nnn/f2, ais://nnn/f3
-     - 'promote /tmp/subdir ais://nnn/aaa/'      - ais://nnn/aaa/f1, ais://nnn/aaa/f2, ais://nnn/aaa/f3
+     - 'promote /var/lib/ais/promote/subdir/f1 ais://nnn'        - ais://nnn/f1
+     - 'promote /var/lib/ais/promote/subdir/f2 ais://nnn/aaa'    - ais://nnn/aaa
+     - 'promote /var/lib/ais/promote/subdir/f3 ais://nnn/aaa/'   - ais://nnn/aaa/f3
+     - 'promote /var/lib/ais/promote/subdir ais://nnn'           - ais://nnn/f1, ais://nnn/f2, ais://nnn/f3
+     - 'promote /var/lib/ais/promote/subdir ais://nnn/aaa/'      - ais://nnn/aaa/f1, ais://nnn/aaa/f2, ais://nnn/aaa/f3
    Other supported options follow below.
 
 USAGE:
    ais object promote FILE|DIRECTORY[/PATTERN] BUCKET[/OBJECT_NAME_or_PREFIX] [command options]
 
 OPTIONS:
-   --delete-src         Delete successfully promoted source
+   --delete-src         Delete source files after successful processing
    --not-file-share     Each target must act autonomously skipping file-share auto-detection and promoting the entire source (as seen from the target)
    --overwrite-dst, -o  Overwrite destination, if exists
    --recursive, -r      Recursive operation
@@ -1368,44 +1381,51 @@ OPTIONS:
 
 See above.
 
+## Source location
+
+Promote reads only from the `/var/lib/ais/promote` directory on targets.
+A system administrator populates that directory.
+See [Promote permissions](/docs/auth.md#promote) for the associated ACLs.
+
 ## Promote a single file
 
-Promote `/tmp/examples/example1.txt` without specified object name.
+Promote `/var/lib/ais/promote/examples/example1.txt` without specifying an object name.
 
 ```console
-$ ais object promote /tmp/examples/example1.txt ais://mybucket --keep=true
-# PROMOTE /tmp/examples/example1.txt => ais://mybucket/example1.txt
+$ ais object promote /var/lib/ais/promote/examples/example1.txt ais://mybucket
+# PROMOTE /var/lib/ais/promote/examples/example1.txt => ais://mybucket/example1.txt
 ```
 
 ## Promote file while specifying custom (resulting) name
 
-Promote /tmp/examples/example1.txt as object with name `example1.txt`.
+Promote `/var/lib/ais/promote/examples/example1.txt` as an object named `example1.txt`.
 
 ```console
-$ ais object promote /tmp/examples/example1.txt ais://mybucket/example1.txt --keep=true
-# PROMOTE /tmp/examples/example1.txt => ais://mybucket/example1.txt
+$ ais object promote /var/lib/ais/promote/examples/example1.txt ais://mybucket/example1.txt
+# PROMOTE /var/lib/ais/promote/examples/example1.txt => ais://mybucket/example1.txt
 ```
 
 ## Promote a directory
 
-Make AIS objects out of `/tmp/examples` files (**one file = one object**).
-`/tmp/examples` is a directory present on some (or all) of the deployed storage nodes.
+Make AIS objects out of `/var/lib/ais/promote/examples` files (**one file = one object**).
+The directory is present on some (or all) of the deployed storage nodes.
 
 ```console
-$ ais object promote /tmp/examples ais://mybucket/ -r --keep=true
+$ ais object promote /var/lib/ais/promote/examples ais://mybucket/ -r
 ```
 
 ## Promote directory with custom prefix
 
-Promote `/tmp/examples` files to AIS objects. Object names will have `examples/` prefix.
+Promote `/var/lib/ais/promote/examples` files to AIS objects, delete the source files
+after processing, and prepend `examples/` to the resulting object names.
 
 ```console
-$ ais object promote /tmp/examples ais://mybucket/examples/ -r --keep=false
+$ ais object promote /var/lib/ais/promote/examples ais://mybucket/examples/ -r --delete-src
 ```
 
 ## Promote invalid path
 
-Try to promote a file that does not exist.
+A path under the promote root that does not exist fails on the target.
 
 ```console
 $ ais create ais://testbucket
@@ -1414,8 +1434,8 @@ $ ais show cluster
 TARGET          MEM USED %  MEM AVAIL   CAP USED %  CAP AVAIL   CPU USED %  REBALANCE
 1014646t8081    0.00%	    4.00GiB	59%         375.026GiB  0.00%	    finished
 ...
-$ ais object promote /target/1014646t8081/nonexistent/dir/ ais://testbucket --target 1014646t8081 --keep=false
-(...) Bad Request: stat /target/1014646t8081/nonexistent/dir: no such file or directory
+$ ais object promote /var/lib/ais/promote/nonexistent/dir ais://testbucket --target-id 1014646t8081
+(...) Bad Request: stat /var/lib/ais/promote/nonexistent/dir: no such file or directory
 ```
 
 # Multipart upload
@@ -1957,9 +1977,11 @@ Generally, AIS objects have two kinds of properties: system and, optionally, cus
 
 Custom properties are not impacted by object updates (PUTs) -- a new version of an object simply inherits custom properties of the previous version as is with no changes.
 
+Custom metadata has a 2 KiB limit, measured as the sum of key and value lengths in bytes. An update validates the merged result of existing and incoming keys, including replacements, before changing any metadata. If validation fails, the existing metadata remains unchanged. Reserved internal keys cannot be set by clients.
+
 The command's syntax is similar to the one used to assign [bucket properties](/docs/cli/bucket.md#set-bucket-properties)
 
-`ais object set-custom BUCKET/OBJECT_NAME JSON_SPECIFICATION|KEY=VALUE [KEY=VALUE...]`, [command options]
+`ais object set-custom BUCKET/OBJECT_NAME JSON_SPECIFICATION|NAME=VALUE [NAME=VALUE...]`, [command options]
 
 for example:
 
@@ -2021,62 +2043,75 @@ NAME:
      - 'prefetch gs://abc --template images/'                       - same as above;
      - 'prefetch gs://abc/images/'                                  - same as above;
      - 'prefetch gs://abc --template "shard-{0000..9999}.tar.lz4"'  - prefetch the matching range (prefix + brace expansion);
-     - 'prefetch "gs://abc/shard-{0000..9999}.tar.lz4"'             - same as above (notice double quotes)
+     - 'prefetch "gs://abc/shard-{0000..9999}.tar.lz4"'             - same as above (notice double quotes);
+     - 'prefetch gs://abc --targets t[abc],t[xyz]'                  - prefetch only the objects that the two specified targets own;
 
 USAGE:
    ais prefetch BUCKET[/OBJECT_NAME_or_TEMPLATE] [BUCKET[/OBJECT_NAME_or_TEMPLATE] ...] [command options]
 
 OPTIONS:
-   --blob-threshold value  Utilize built-in blob-downloader for remote objects greater than the specified (threshold) size
-                           in IEC or SI units, or "raw" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')
-   --dry-run               Preview the results without really running the action
-   --latest                Check in-cluster metadata and, possibly, GET, download, prefetch, or otherwise copy the latest object version
-                           from the associated remote bucket;
-                           the option provides operation-level control over object versioning (and version synchronization)
-                           without the need to change the corresponding bucket configuration: 'versioning.validate_warm_get';
-                           see also:
-                             - 'ais show bucket BUCKET versioning'
-                             - 'ais bucket props set BUCKET versioning'
-                             - 'ais ls --check-versions'
-                           supported commands include:
-                             - 'ais cp', 'ais prefetch', 'ais get'
-   --list value            Comma-separated list of object or file names, e.g.:
-                           --list 'o1,o2,o3'
-                           --list "abc/1.tar, abc/1.cls, abc/1.jpeg"
-                           or, when listing files and/or directories:
-                           --list "/home/docs, /home/abc/1.tar, /home/abc/1.jpeg"
-   --non-recursive, --nr   Non-recursive operation, e.g.:
-                           - 'ais ls gs://bucket/prefix --nr'   - list objects and/or virtual subdirectories with names starting with the specified prefix;
-                           - 'ais ls gs://bucket/prefix/ --nr'  - list contained objects and/or immediately nested virtual subdirectories _without_ recursing into the latter;
-                           - 'ais prefetch s3://bck/abcd --nr'  - prefetch a single named object (see 'ais prefetch --help' for details);
-                           - 'ais rmo gs://bucket/prefix --nr'  - remove a single object with the specified name (see 'ais rmo --help' for details)
-   --num-workers value     Number of concurrent workers (readers); defaults to a number of target mountpaths if omitted or zero;
-                           use (-1) to indicate single-threaded serial execution (ie., no workers);
-                           any positive value will be adjusted _not_ to exceed the number of target CPUs (default: 0)
-   --prefix value          Select virtual directories or objects with names starting with the specified prefix, e.g.:
-                           '--prefix a/b/c'   - matches names 'a/b/c/d', 'a/b/cdef', and similar;
-                           '--prefix a/b/c/'  - only matches objects from the virtual directory a/b/c/
-   --progress              Show progress bar(s) and progress of execution in real time
-   --refresh value         Time interval for continuous monitoring; can be also used to update progress bar (at a given interval);
-                           valid time units: ns, us (or µs), ms, s (default), m, h
-   --skip-lookup           Do not execute HEAD(bucket) request to lookup remote bucket and its properties; possible usage scenarios include:
-                            1) adding remote bucket to aistore without first checking the bucket's accessibility
-                               (e.g., to configure the bucket's aistore properties with alternative security profile and/or endpoint)
-                            2) listing public-access Cloud buckets where certain operations (e.g., 'HEAD(bucket)') may be disallowed
-   --template value        Template to match object or file names; may contain prefix (that could be empty) with zero or more ranges
-                           (with optional steps and gaps), e.g.:
-                           --template "" # (an empty or '*' template matches everything)
-                           --template 'dir/subdir/'
-                           --template 'shard-{1000..9999}.tar'
-                           --template "prefix-{0010..0013..2}-gap-{1..2}-suffix"
-                           and similarly, when specifying files and directories:
-                           --template '/home/dir/subdir/'
-                           --template "/abc/prefix-{0010..9999..2}-suffix"
-   --timeout value         Maximum time to wait for a job to finish; if omitted: wait forever or until Ctrl-C;
-                           valid time units: ns, us (or µs), ms, s (default), m, h
-   --wait                  Wait for an asynchronous operation to finish (optionally, use '--timeout' to limit the waiting time)
-   --yes, -y               Assume 'yes' to all questions
-   --help, -h              Show help
+   blob-chunk-size   Preferred chunk size for each blob-download started by prefetch (in IEC or SI units, or "raw" bytes; e.g.: 4mb, 1MiB, 1048576);
+                     silently clamped by the server to a permitted range;
+                     only takes effect with '--blob-threshold' when bucket auto-chunking is disabled; otherwise, 'chunks.chunk_size' applies
+   blob-num-workers  Preferred number of workers for each blob-download started by prefetch; auto-tuned when omitted or zero;
+                     otherwise, at least two; the server may use fewer, based on the object size and available system resources;
+                     only takes effect together with '--blob-threshold'
+   blob-threshold    Utilize built-in blob-downloader for remote objects at or above the specified (threshold) size
+                     in IEC or SI units, or "raw" bytes (e.g.: 4mb, 1MiB, 1048576, 128k; see '--units')
+   dry-run           Preview the results without really running the action
+   latest            Check in-cluster metadata and, possibly, GET, download, prefetch, or otherwise copy the latest object version
+                     from the associated remote bucket;
+                     the option provides operation-level control over object versioning (and version synchronization)
+                     without the need to change the corresponding bucket configuration: 'versioning.validate_warm_get';
+                     see also:
+                       - 'ais show bucket BUCKET versioning'
+                       - 'ais bucket props set BUCKET versioning'
+                       - 'ais ls --check-versions'
+                     supported commands include:
+                       - 'ais cp', 'ais prefetch', 'ais get', 'ais start rebalance', 'ais etl inspect'
+   list              Comma-separated list of object or file names, e.g.:
+                     --list 'o1,o2,o3'
+                     --list "abc/1.tar, abc/1.cls, abc/1.jpeg"
+                     or, when listing files and/or directories:
+                     --list "/home/docs, /home/abc/1.tar, /home/abc/1.jpeg"
+   non-recursive,nr  Non-recursive operation, e.g.:
+                     - 'ais ls gs://bck/sub --nr'               - list objects and/or virtual subdirectories with names starting with the specified prefix;
+                     - 'ais ls gs://bck/sub/ --nr'              - list only immediate contents of 'sub/' subdirectory (non-recursive);
+                     - 'ais prefetch s3://bck/abcd --nr'        - prefetch a single named object;
+                     - 'ais evict gs://bck/sub/ --nr'           - evict only immediate contents of 'sub/' subdirectory (non-recursive);
+                     - 'ais evict gs://bck --prefix=sub/ --nr'  - same as above
+   num-workers       Number of concurrent workers; auto-computed (from system resources and storage media type) if omitted or zero;
+                     use (-1) to indicate single-threaded serial execution (ie., no workers);
+                     any positive value will be adjusted _not_ to exceed the number of target CPUs
+   prefix            Select virtual directories or objects with names starting with the specified prefix, e.g.:
+                     '--prefix a/b/c'   - matches names 'a/b/c/d', 'a/b/cdef', and similar;
+                     '--prefix a/b/c/'  - only matches objects from the virtual directory a/b/c/
+   progress          Show progress bar(s) and progress of execution in real time; 'object get' with multiple objects: show number of objects processed
+   refresh           Time interval for continuous monitoring; can be also used to update progress bar (at a given interval);
+                     valid time units: ns, us (or µs), ms, s (default), m, h
+   skip-lookup       Do not execute HEAD(bucket) request to lookup remote bucket and its properties; possible usage scenarios include:
+                      1) adding remote bucket to aistore without first checking the bucket's accessibility
+                         (e.g., to configure the bucket's aistore properties with alternative security profile and/or endpoint)
+                      2) listing public-access Cloud buckets where certain operations (e.g., 'HEAD(bucket)') may be disallowed
+   targets           Comma-separated list of targets to run prefetch on (press <TAB-TAB> to select);
+                     each selected target fetches only the objects it owns; when omitted, prefetch runs on all targets, e.g.:
+                     --targets t[abc]
+                     --targets 't[abc],t[xyz]'
+   template          Template to match object or file names; may contain prefix (that could be empty) with zero or more ranges
+                     (with optional steps and gaps), e.g.:
+                     --template "" # (an empty or '*' template matches everything)
+                     --template 'dir/subdir/'
+                     --template 'shard-{1000..9999}.tar'
+                     --template "prefix-{0010..0013..2}-gap-{1..2}-suffix"
+                     and similarly, when specifying files and directories:
+                     --template '/home/dir/subdir/'
+                     --template "/abc/prefix-{0010..9999..2}-suffix"
+   timeout           Maximum time to wait for a job to finish; if omitted: wait forever or until Ctrl-C;
+                     valid time units: ns, us (or µs), ms, s (default), m, h
+   wait              Wait for an asynchronous operation to finish (optionally, use '--timeout' to limit the waiting time)
+   yes,y             Assume 'yes' to all questions
+   help, h           Show help
+
 ```
 
 Note usage examples above. You can always run `--help` option to see the most recently updated inline help.
@@ -2132,6 +2167,18 @@ prefetch-objects[MV4ex8u6h]: prefetch "10" from s3://cloud-bucket. To monitor th
 
 > The prefix in the example is "10"
 
+To run the same job only on selected targets, each fetching the objects it owns:
+
+```console
+$ ais prefetch s3://cloud-bucket --prefix 10 --targets t[KactABCD],t[XXytEFGH]
+
+prefetch-objects[URTstyvxY]: prefetch "10" from s3://cloud-bucket. To monitor the progress, run 'ais show job URTstyvxY'
+```
+
+> Press `<TAB-TAB>` after `--targets` to select from the cluster's targets. When the option is omitted, prefetch runs on all targets.
+
+> `--targets` requires AIStore v5.3 or later. An older cluster ignores the option and runs prefetch on all targets.
+
 ### Monitoring progress
 
 You can monitor the progress of the prefetch operation using the `ais show job prefetch` command. Add the `--refresh` flag followed by a time in seconds to get automatic updates:
@@ -2139,7 +2186,7 @@ You can monitor the progress of the prefetch operation using the `ais show job p
 ```console
 $ ais show job prefetch
 
-prefetch-objects[MV4ex8u6h] (run options: prefix:10, workers: 16, parallelism: w[16] chan-full[0,6])
+prefetch-objects[MV4ex8u6h] (ctl: prefix:10, workers: 16, parallelism: w[16] chan-full[0,6])
 NODE             ID              KIND                    BUCKET          OBJECTS         BYTES           START           END     STATE
 KactABCD         MV4ex8u6h       prefetch-listrange      s3://cloud-bucket 5               5.00MiB         18:28:55        -       Running
 XXytEFGH         MV4ex8u6h       prefetch-listrange      s3://cloud-bucket 4               4.00MiB         18:28:55        -       Running
@@ -2168,7 +2215,7 @@ You can see the progress over time with automatic refresh:
 ```console
 $ ais show job prefetch --refresh 10
 
-prefetch-objects[MV4ex8u6h] (run options: prefix:10, workers: 16, parallelism: w[16] chan-full[8,32])
+prefetch-objects[MV4ex8u6h] (ctl: prefix:10, workers: 16, parallelism: w[16] chan-full[8,32])
 NODE             ID              KIND                    BUCKET          OBJECTS         BYTES           START           END     STATE
 KactABCD         MV4ex8u6h       prefetch-listrange      s3://cloud-bucket 27              27.00MiB        18:28:55        -       Running
 XXytEFGH         MV4ex8u6h       prefetch-listrange      s3://cloud-bucket 23              23.00MiB        18:28:55        -       Running
@@ -2368,12 +2415,12 @@ removed files in the range 'test-{001..003}' from ais://mybucket bucket
 And one other example (that also includes generating .tar shards):
 
 ```console
-$ ais archive gen-shards "ais://dsort-testing/shard-{001..999}.tar" --fcount 256
+$ ais archive gen-shards "ais://archive-testing/shard-{001..999}.tar" --fcount 256
 Shards created: 999/999 [==============================================================] 100 %
 
 # NOTE: make sure to use double or single quotations to specify the template (aka "range")
-$ ais object rm ais://dsort-testing --template 'shard-{900..999}.tar'
-removed from ais://dsort-testing objects in the range "shard-{900..999}.tar", use 'ais job show xaction EH291ljOy' to monitor the progress
+$ ais object rm ais://archive-testing --template 'shard-{900..999}.tar'
+removed from ais://archive-testing objects in the range "shard-{900..999}.tar", use 'ais job show xaction EH291ljOy' to monitor the progress
 ```
 
 ### See also:

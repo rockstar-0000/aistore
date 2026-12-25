@@ -1,12 +1,17 @@
-// Package test provides E2E tests of AIS CLI
+// Package test_test provides E2E tests of AIS CLI
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package test_test
 
 import (
+	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/NVIDIA/aistore/tools"
@@ -27,6 +32,8 @@ func TestE2E(t *testing.T) {
 
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "E2E")
+	// restore default SIGINT/SIGTERM (ginkgo never stops its interrupt handler)
+	signal.Reset(os.Interrupt, syscall.SIGTERM)
 }
 
 var _ = Describe("E2E CLI Tests", func() {
@@ -36,9 +43,10 @@ var _ = Describe("E2E CLI Tests", func() {
 		args     = make([]any, 0, len(files)+1)
 	)
 	args = append(args, f.RunE2ETest)
-	for _, fileName := range files {
-		fileName = fileName[:len(fileName)-len(filepath.Ext(fileName))]
-		args = append(args, Entry(fileName, fileName))
+	for _, path := range files {
+		base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+
+		args = append(args, Entry(base, base))
 	}
 	DescribeTable("e2e-cli", args...)
 })

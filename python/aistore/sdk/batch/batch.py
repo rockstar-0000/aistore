@@ -1,13 +1,17 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import base64
 from io import BytesIO
-from typing import Generator, List, Tuple, Union, Optional
+from typing import Generator, List, Tuple, Union, Optional, cast
+
+from requests import Response
 from urllib3.response import HTTPResponse
 
-from aistore.sdk.batch.extractor.extractor_manager import ExtractorManager
+from aistore.sdk.batch.extractor.extractor_registry import get_extractor
+from aistore.sdk.batch.extractor.tar_stream_extractor import TarStreamExtractor
 from aistore.sdk.batch.multipart.multipart_decoder import MultipartDecoder
 from aistore.sdk.batch.types import MossIn, MossOut, MossReq, MossResp
 from aistore.sdk.bucket import Bucket
@@ -16,9 +20,11 @@ from aistore.sdk.const import (
     HEADER_CONTENT_TYPE,
     HTTP_METHOD_GET,
     JSON_CONTENT_TYPE,
+    QPARAM_COLOC,
     QPARAM_PROVIDER,
     URL_PATH_GB,
 )
+from aistore.sdk.enums import Colocation
 from aistore.sdk.obj.object import Object
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.utils import get_logger
@@ -28,6 +34,24 @@ logger = get_logger(__name__)
 
 # Type alias for batch get results: generator yielding (metadata, content) pairs
 BatchResult = Generator[Tuple[MossOut, bytes], None, None]
+
+
+def _with_response_cleanup(response: Response, entries: BatchResult) -> BatchResult:
+    """Return a generator that closes its response even before the first read."""
+
+    def generate() -> Generator[Optional[Tuple[MossOut, bytes]], None, None]:
+        try:
+            yield None
+        except BaseException:
+            response.close()
+            raise
+        # The extractor owns response cleanup after iteration starts.
+        yield from entries
+
+    result = generate()
+    # Enter the cleanup handler without starting archive extraction.
+    next(result)
+    return cast(BatchResult, result)
 
 
 class Batch:
@@ -48,6 +72,7 @@ class Batch:
         cont_on_err: bool = True,
         only_obj_name: bool = False,
         streaming_get: bool = True,
+        colocation: Colocation = Colocation.NONE,
     ):
         """
         Initialize Batch request.
@@ -60,12 +85,25 @@ class Batch:
                 - Single Object instance
                 - List of Object instances
                 - None (add objects later via add())
-                Note: if objects are specified as raw names (str or list of str), bucket must be provided
+            Note:
+                - If objects are specified as raw names (str or list of str), bucket must be provided
+                - This is a convenience path for the common case of a flat list of names/Objects
+                    sharing the default bucket. It does not carry per-item metadata: archpath, byte
+                    ranges (start/length), opaque data, or a per-item bck/provider override. For any of
+                    that, use add() per object instead.
             bucket (Bucket): Default bucket for all objects
             output_format (str): Archive format (tar, tgz, zip)
             cont_on_err (bool): Continue on errors (missing files under __404__/). Defaults to True
             only_obj_name (bool): Use only obj name in archive path. Defaults to False
             streaming_get (bool): Stream resulting archive prior to finalizing it in memory. Defaults to True
+            colocation (Colocation): Colocation hint for optimization. Defaults to Colocation.NONE.
+                - Colocation.NONE: no optimization - suitable for uniformly distributed data
+                - Colocation.TARGET_AWARE: target-aware - objects are collocated on few targets
+                - Colocation.TARGET_AND_SHARD_AWARE: implies TARGET_AWARE; also enables archive handle
+                  reuse when multiple archpaths come from the same shard (not yet implemented)
+
+        Raises:
+            NotImplementedError: If colocation is Colocation.TARGET_AND_SHARD_AWARE.
 
         Example:
             # Quick batch with string names
@@ -81,6 +119,19 @@ class Batch:
         self.request_client = request_client
         self.bucket = bucket
 
+        # Validate colocation parameter
+        if (
+            colocation < Colocation.NONE
+            or colocation > Colocation.TARGET_AND_SHARD_AWARE
+        ):
+            raise ValueError(
+                f"Invalid colocation value: {colocation}. Must be a Colocation enum member."
+            )
+        if colocation == Colocation.TARGET_AND_SHARD_AWARE:
+            raise NotImplementedError(
+                "Colocation.TARGET_AND_SHARD_AWARE is not yet implemented on the server side."
+            )
+
         # Initialize MossReq
         self.request = MossReq(
             moss_in=[],
@@ -88,67 +139,28 @@ class Batch:
             cont_on_err=cont_on_err,
             only_obj_name=only_obj_name,
             streaming_get=streaming_get,
+            colocation=colocation if colocation > Colocation.NONE else None,
         )
 
         # Process initial objects if provided
         if objects is not None:
-            self._add_objects(objects)
-
-        self.extractor = ExtractorManager().get_extractor(output_format)
-
-    def _add_objects(self, objects: Union[List[Object], Object, str, List[str]]):
-        """
-        Internal helper to add objects in bulk.
-        Supports strings, Object instances, or lists of either.
-        """
-        if isinstance(objects, list):
-            for obj in objects:
-                if isinstance(obj, Object):
-                    self.request.add(
-                        MossIn(
-                            obj_name=obj.name,
-                            bck=obj.bucket_name,
-                            provider=obj.bucket_provider.value,
-                        )
-                    )
-                elif isinstance(obj, str):
-                    if not self.bucket:
-                        logger.error(
-                            "Cannot add string object '%s': no bucket provided", obj
-                        )
-                        raise ValueError(_BUCKET_REQUIRED_MSG)
-                    self.request.add(
-                        MossIn(
-                            obj_name=obj,
-                            bck=self.bucket.name,
-                            provider=self.bucket.provider.value,
-                        )
-                    )
+            for obj in objects if isinstance(objects, list) else [objects]:
+                if isinstance(obj, (Object, str)):
+                    self.add(obj)
                 else:
                     logger.error("Unsupported object type: %s", type(obj))
                     raise ValueError(f"Unsupported object type: {type(obj)}")
-        elif isinstance(objects, Object):
-            self.request.add(
-                MossIn(
-                    obj_name=objects.name,
-                    bck=objects.bucket_name,
-                    provider=objects.bucket_provider.value,
-                )
-            )
-        elif isinstance(objects, str):
-            if not self.bucket:
-                logger.error(
-                    "Cannot add string object '%s': no bucket provided", objects
-                )
-                raise ValueError(_BUCKET_REQUIRED_MSG)
-            self.request.add(
-                MossIn(
-                    obj_name=objects,
-                    bck=self.bucket.name,
-                    provider=self.bucket.provider.value,
-                )
-            )
 
+        self.extractor = get_extractor(output_format)
+
+    @property
+    def requests_list(self) -> List[MossIn]:
+        """
+        Return the list of MossIn requests in the batch.
+        """
+        return self.request.moss_in
+
+    # pylint: disable=too-many-arguments, too-many-positional-arguments
     def add(
         self,
         obj: Union[Object, str],
@@ -156,65 +168,120 @@ class Batch:
         archpath: Optional[str] = None,
         start: Optional[int] = None,
         length: Optional[int] = None,
+        bck: Optional[str] = None,
+        provider: Optional[str] = None,
     ) -> "Batch":
         """
         Add object with advanced parameters (archpath, byte ranges, opaque data).
 
         For simple objects, prefer passing them to __init__ instead.
 
-        Note: if objects are specified as raw names (str), default bucket must be provided in __init__
+        Note: if objects are specified as raw names (str), a bucket must be resolved either
+        from the default bucket provided in __init__, or per-call via bck/provider.
 
         Args:
             obj (Union[Object, str]): Object or object name string
             opaque (Optional[bytes]): User-provided binary identifier (returned unchanged)
             archpath (Optional[str]): Extract file from archive (e.g., "images/photo.jpg")
-            start (Optional[int]): Byte range start offset
-            length (Optional[int]): Byte range length
+            start (Optional[int]): Byte range start offset. When archpath is empty the range
+                applies to the object bytes as stored; when archpath is set it applies to the
+                extracted archived file. A non-zero start requires a length.
+            length (Optional[int]): Number of bytes to read starting at start. Pass -1 to read
+                from start to the end of the object (open-ended); a positive value reads exactly
+                that many bytes (and the corresponding MossOut.size equals length).
+            bck (Optional[str]): Bucket name for this object, overriding the default bucket.
+                Only valid when obj is a string, and must be paired with provider (both or
+                neither). Use this (instead of bucket.object(obj_name)) for batches spanning
+                multiple buckets/providers, since it skips constructing an Object/BucketDetails
+                wrapper per call.
+            provider (Optional[str]): Provider for this object (e.g. "s3", "ais"). Only valid
+                when obj is a string; must be paired with bck (both or neither).
 
         Returns:
             Batch: Self for method chaining
 
+        Raises:
+            ValueError: If the byte range is invalid (negative start, length < -1, or a
+                non-zero start without a length), if bck/provider is combined with an
+                Object instance, or if exactly one of bck/provider is set without the other.
+
         Example:
-            batch = Batch(client, ["simple1.txt", "simple2.txt"])
+            batch = client.batch(["simple1.txt", "simple2.txt"], bucket=bucket)
             batch.add("shard.tar", archpath="data/file.json")  # Archive extraction
             batch.add("tracked.txt", opaque=b"user-id-123")  # With tracking data
+            batch.add("large.bin", start=1024, length=2048)  # Byte range read
+            batch.add("large.bin", start=1024, length=-1)  # Open-ended range: offset 1024 to EOF
+            batch.add("shard.tar", archpath="data/file.json", start=128, length=512)  # Range within an archived file
+            batch.add("other.txt", bck="other-bucket", provider="s3")  # Object in a different bucket
         """
-        # TODO: Implement byte range support on server-side
+        # Skip when there's nothing to validate since we requires
+        # start or length to be nonzero (negative numbers are truthy)
         if start or length:
-            logger.warning(
-                "Byte range request not yet supported: start=%s, length=%s",
-                start,
-                length,
-            )
-            raise NotImplementedError("Batch byte range support is not yet implemented")
+            self._validate_byte_range(start, length)
 
-        # Build MossIn
+        if (bck is None) != (provider is None):
+            raise ValueError("bck and provider must be set together, or not at all")
+
+        # Build MossIn (frozen, so optional fields must be passed at construction time)
+        extra = {}
+        if opaque:
+            extra["opaque"] = base64.b64encode(opaque).decode("utf-8")
+        if archpath:
+            extra["archpath"] = archpath
+        if start:
+            extra["start"] = start
+        if length:
+            extra["length"] = length
+
         if isinstance(obj, Object):
+            if bck is not None or provider is not None:
+                raise ValueError(
+                    "bck/provider cannot be combined with an Object instance"
+                )
             moss_in = MossIn(
                 obj_name=obj.name,
                 bck=obj.bucket_name,
                 provider=obj.bucket_provider.value,
+                **extra,
             )
         else:
-            if not self.bucket:
-                logger.error("Cannot add string object '%s': no bucket provided", obj)
-                raise ValueError(_BUCKET_REQUIRED_MSG)
+            # Per-call bck/provider let callers with heterogeneous buckets skip building an
+            # Object/BucketDetails wrapper (bucket.object(obj_name)) for every add() call
+            if bck is None:
+                if not self.bucket:
+                    logger.error(
+                        "Cannot add string object '%s': no bucket provided", obj
+                    )
+                    raise ValueError(_BUCKET_REQUIRED_MSG)
+                bck = self.bucket.name
+                provider = self.bucket.provider.value
             moss_in = MossIn(
-                obj_name=obj, bck=self.bucket.name, provider=self.bucket.provider.value
+                obj_name=obj,
+                bck=bck,
+                provider=provider,
+                **extra,
             )
-
-        # Add optional parameters
-        if opaque:
-            moss_in.opaque = base64.urlsafe_b64encode(opaque).decode("utf-8")
-        if archpath:
-            moss_in.archpath = archpath
-        if start:
-            moss_in.start = start
-        if length:
-            moss_in.length = length
 
         self.request.add(moss_in)
         return self  # Allow chaining
+
+    @staticmethod
+    def _validate_byte_range(start: Optional[int], length: Optional[int]) -> None:
+        """Mirrors server-side apc.MossIn checks: start must be >= 0; length is
+        either > 0 (bounded) or -1 to read from start to the end of the object.
+        A non-zero start requires an explicit length (use length=-1 to read to
+        the end)."""
+        if start and start < 0:
+            raise ValueError(f"Invalid byte range: start={start} must be >= 0")
+        if length is not None and length < -1:
+            raise ValueError(
+                f"Invalid byte range: length={length} must be > 0, or -1 to read to the end"
+            )
+        if start and (length is None or length == 0):
+            raise ValueError(
+                f"Invalid byte range: start={start} requires length > 0 or -1 "
+                "(use -1 to read to the end)"
+            )
 
     def clear(self) -> "Batch":
         """
@@ -234,6 +301,8 @@ class Batch:
         raw: bool = False,
         decode_as_stream: bool = False,
         clear_batch: bool = True,
+        *,
+        tar_buffer_size: Optional[int] = None,
     ) -> Union[BatchResult, HTTPResponse]:
         """
         Execute the Get-Batch request.
@@ -256,22 +325,47 @@ class Batch:
                     enabling reuse with new objects.
                 - False: Retains the batch objects, allowing repeated get() calls or adding more objects
                     before execution.
+            tar_buffer_size (Optional[int]): TAR read buffer size in bytes. None uses
+                the 64 KiB default. Must be a positive integer when supplied; supported
+                only for .tar, .tgz, and .tar.gz extraction with raw=False. This does
+                not control multipart buffering or the size of returned objects.
 
         Returns:
             Union[BatchResult, HTTPResponse]:
                 - If raw=True: HTTPResponse object (caller must close)
-                - If raw=False: Generator yielding (MossOut, file_content) tuples
+                - If raw=False: Generator yielding (MossOut, file_content) tuples.
+                  Close it if you stop before consuming all entries.
 
         Raises:
-            ValueError: If no objects added to batch
+            ValueError: If no objects are added, or tar_buffer_size is invalid or
+                supplied for ZIP or raw mode.
+            BatchTruncatedError: While iterating the result (raw=False) with
+                cont_on_err=False, if archive iteration ends normally before all
+                requested entries are processed. Entries received before the end are
+                yielded first. With cont_on_err=True the shortfall is only logged.
+            RuntimeError: While iterating the result (raw=False), if archive parsing
+                fails, or entry extraction fails with cont_on_err=False. This includes
+                TAR data ending within a file.
         """
-        if not self.request.moss_in:
+        if not self.requests_list:
             logger.error("Cannot execute batch: no objects added")
             raise ValueError("No objects added to batch")
 
+        if tar_buffer_size is not None:
+            if (
+                isinstance(tar_buffer_size, bool)
+                or not isinstance(tar_buffer_size, int)
+                or tar_buffer_size <= 0
+            ):
+                raise ValueError("tar_buffer_size must be a positive integer")
+            if raw or not isinstance(self.extractor, TarStreamExtractor):
+                raise ValueError(
+                    "tar_buffer_size requires TAR extraction with raw=False"
+                )
+
         logger.debug(
             "Executing batch get: objects=%d, format=%s, streaming=%s, raw=%s",
-            len(self.request.moss_in),
+            len(self.requests_list),
             self.request.output_format,
             self.request.streaming_get,
             raw,
@@ -285,6 +379,9 @@ class Batch:
             url_path = f"{URL_PATH_GB}/{self.bucket.name}"
             params[QPARAM_PROVIDER] = self.bucket.provider.value
 
+        if self.request.colocation and self.request.colocation > Colocation.NONE:
+            params[QPARAM_COLOC] = str(self.request.colocation)
+
         # Execute HTTP request
         response = self.request_client.request(
             method=HTTP_METHOD_GET,
@@ -295,25 +392,34 @@ class Batch:
             json=self.request.dict(),
         )
 
-        if clear_batch:
-            # Create a deep copy of the request for the extractor to use.
-            # This allows us to clear the batch immediately while the generator
-            # (which may be consumed later) still has access to the request data.
-            request_snapshot = self.request.model_copy(deep=True)
-            self.clear()
-        else:
-            request_snapshot = self.request
-
         if raw:
+            if clear_batch:
+                self.clear()
             # Returns raw batch stream, user must close
             return response.raw
 
-        # TODO: Handle error response, create customized errors
-        if self.request.streaming_get:
-            return self._extract_streaming(response, request_snapshot)
-        return self._extract_multipart(response, decode_as_stream, request_snapshot)
+        request_snapshot = self.request.model_copy()
+        if clear_batch:
+            # clear() replaces the live list and the snapshot keeps the original
+            self.clear()
+        else:
+            # Retained requests need an independent list, but entries are frozen
+            request_snapshot.moss_in = self.requests_list.copy()
 
-    def _extract_streaming(self, response, request_snapshot: MossReq) -> BatchResult:
+        # TODO: Handle error response, create customized errors
+        if request_snapshot.streaming_get:
+            entries = self._extract_streaming(
+                response, request_snapshot, tar_buffer_size
+            )
+        else:
+            entries = self._extract_multipart(
+                response, decode_as_stream, request_snapshot, tar_buffer_size
+            )
+        return _with_response_cleanup(response, entries)
+
+    def _extract_streaming(
+        self, response, request_snapshot: MossReq, tar_buffer_size: Optional[int] = None
+    ) -> BatchResult:
         """
         Extract from streaming response (no metadata).
         Infer MossOut from request data.
@@ -321,16 +427,24 @@ class Batch:
         Args:
             response (Response): HTTP response object
             request_snapshot (MossReq): Snapshot of the request for this batch
+            tar_buffer_size (Optional[int]): Override the TAR read buffer size in bytes.
 
         Returns:
             BatchResult: Generator yielding (MossOut, content) tuples
         """
 
-        return self.extractor.extract(response, response.raw, request_snapshot, None)
+        options = {} if tar_buffer_size is None else {"buffer_size": tar_buffer_size}
+        return self.extractor.extract(
+            response, response.raw, request_snapshot, None, **options
+        )
 
     # TODO: revisit
     def _extract_multipart(
-        self, response, decode_as_stream: bool, request_snapshot: MossReq
+        self,
+        response,
+        decode_as_stream: bool,
+        request_snapshot: MossReq,
+        tar_buffer_size: Optional[int] = None,
     ) -> BatchResult:
         """
         Extract from multipart response (with metadata).
@@ -340,6 +454,7 @@ class Batch:
             response (Response): HTTP response object
             decode_as_stream (bool): Whether to decode multipart as stream
             request_snapshot (MossReq): Snapshot of the request for this batch
+            tar_buffer_size (Optional[int]): Override the TAR read buffer size in bytes.
 
         Returns:
             BatchResult: Generator yielding (MossOut, content) tuples
@@ -365,8 +480,11 @@ class Batch:
                 data_stream = BytesIO(next(parts_iter)[1])
 
             # Extract archive and pair with metadata
+            options = (
+                {} if tar_buffer_size is None else {"buffer_size": tar_buffer_size}
+            )
             return self.extractor.extract(
-                response, data_stream, request_snapshot, moss_resp
+                response, data_stream, request_snapshot, moss_resp, **options
             )
 
         except Exception as e:
@@ -383,7 +501,7 @@ class Batch:
         Returns:
             int: Number of objects in the batch
         """
-        return len(self.request.moss_in)
+        return len(self.requests_list)
 
     def __repr__(self) -> str:
         """

@@ -1,10 +1,12 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -40,6 +42,11 @@ type (
 		objName    string
 		link       string
 		fromRemote bool
+	}
+
+	slicePayload interface {
+		Describe() string
+		ExtractPayload() (cos.StrKVs, error)
 	}
 
 	jobif interface {
@@ -229,6 +236,19 @@ func (j *sliceDlJob) init(bck *meta.Bck, objects cos.StrKVs) error {
 	return nil
 }
 
+// common constructor part: single and multi
+func (j *sliceDlJob) initPayload(id string, bck *meta.Bck, base *Base, payload slicePayload, xdl *Xact) error {
+	j.baseDlJob.init(id, bck, base.Timeout, payload.Describe(), base.Limits, base.Headers, xdl, base.ETLName, base.ETLArgs)
+	objs, err := payload.ExtractPayload()
+	if err == nil {
+		err = j.init(bck, objs)
+	}
+	if err != nil {
+		j.throt.stop() // started by baseDlJob.init; the job is being dropped
+	}
+	return err
+}
+
 func (j *sliceDlJob) Len() int { return len(j.objs) }
 
 func (j *sliceDlJob) genNext() (objs []dlObj, ok bool, err error) {
@@ -246,32 +266,22 @@ func (j *sliceDlJob) genNext() (objs []dlObj, ok bool, err error) {
 	return objs, true, nil
 }
 
-func newMultiDlJob(id string, bck *meta.Bck, payload *MultiBody, xdl *Xact) (mj *multiDlJob, err error) {
-	var objs cos.StrKVs
-
-	mj = &multiDlJob{}
-	mj.baseDlJob.init(id, bck, payload.Timeout, payload.Describe(), payload.Limits, payload.Headers, xdl, payload.ETLName, payload.ETLArgs)
-
-	if objs, err = payload.ExtractPayload(); err != nil {
+func newMultiDlJob(id string, bck *meta.Bck, payload *MultiBody, xdl *Xact) (*multiDlJob, error) {
+	mj := &multiDlJob{}
+	if err := mj.sliceDlJob.initPayload(id, bck, &payload.Base, payload, xdl); err != nil {
 		return nil, err
 	}
-	err = mj.sliceDlJob.init(bck, objs)
-	return
+	return mj, nil
 }
 
 func (j *multiDlJob) String() (s string) { return "multi-" + j.baseDlJob.String() }
 
-func newSingleDlJob(id string, bck *meta.Bck, payload *SingleBody, xdl *Xact) (sj *singleDlJob, err error) {
-	var objs cos.StrKVs
-
-	sj = &singleDlJob{}
-	sj.baseDlJob.init(id, bck, payload.Timeout, payload.Describe(), payload.Limits, payload.Headers, xdl, payload.ETLName, payload.ETLArgs)
-
-	if objs, err = payload.ExtractPayload(); err != nil {
+func newSingleDlJob(id string, bck *meta.Bck, payload *SingleBody, xdl *Xact) (*singleDlJob, error) {
+	sj := &singleDlJob{}
+	if err := sj.sliceDlJob.initPayload(id, bck, &payload.Base, payload, xdl); err != nil {
 		return nil, err
 	}
-	err = sj.sliceDlJob.init(bck, objs)
-	return
+	return sj, nil
 }
 
 func (j *singleDlJob) String() (s string) {
@@ -288,9 +298,14 @@ func newRangeDlJob(id string, bck *meta.Bck, payload *RangeBody, xdl *Xact) (rj 
 	if rj.pt, err = cos.ParseBashTemplate(payload.Template); err != nil {
 		return nil, err
 	}
+	// NOTE: keep the expansion limit for the legacy downloader, which is no longer actively maintained.
+	if err = rj.pt.CheckCount(); err != nil {
+		return nil, err
+	}
 	rj.baseDlJob.init(id, bck, payload.Timeout, payload.Describe(), payload.Limits, payload.Headers, xdl, payload.ETLName, payload.ETLArgs)
 
 	if rj.count, err = countObjects(rj.pt, payload.Subdir, rj.bck); err != nil {
+		rj.throt.stop()
 		return nil, err
 	}
 	rj.pt.InitIter()
@@ -347,8 +362,6 @@ func (j *rangeDlJob) getNextObjs() error {
 func newBackendDlJob(id string, bck *meta.Bck, payload *BackendBody, xdl *Xact) (bj *backendDlJob, err error) {
 	if !bck.IsRemote() {
 		return nil, errors.New("bucket download requires a remote bucket")
-	} else if bck.IsHT() {
-		return nil, errors.New("bucket download does not support HTTP buckets")
 	}
 	bj = &backendDlJob{}
 	bj.baseDlJob.init(id, bck, payload.Timeout, payload.Describe(), payload.Limits, nil, xdl, payload.ETLName, payload.ETLArgs)
@@ -395,7 +408,8 @@ func (j *backendDlJob) getNextObjs() error {
 			lst = &cmn.LsoRes{}
 			msg = &apc.LsoMsg{Prefix: j.prefix, ContinuationToken: j.continuationToken, PageSize: j.bck.MaxPageSize()}
 		)
-		_, err := backend.ListObjects(j.bck, msg, lst)
+		// TODO: plumb the downloader xaction context.
+		_, err := backend.ListObjects(context.Background(), j.bck, msg, lst)
 		if err != nil {
 			return err
 		}

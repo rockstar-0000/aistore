@@ -1,9 +1,15 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import logging
+import warnings
 import time
 import json
 from typing import Dict, Union
 from pathlib import Path
 from dateutil.parser import isoparse
+import yaml
 
 from aistore.sdk.const import (
     HTTP_METHOD_POST,
@@ -26,10 +32,18 @@ from aistore.sdk.utils import validate_file, probing_frequency
 
 class Dsort:
     """
-    Class for managing jobs for the dSort extension: https://github.com/NVIDIA/aistore/blob/main/docs/cli/dsort.md
+    Deprecated: retained for AIStore before 5.3; removal is planned for a future SDK release.
+
+    Class for managing dSort jobs on older AIStore servers.
     """
 
     def __init__(self, client: RequestClient, dsort_id: str = ""):
+        warnings.warn(
+            "dSort is deprecated in the Python SDK and will be removed in a future release. "
+            "AIStore 5.3 and later do not support dSort.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._client = client
         self._dsort_id = dsort_id
 
@@ -42,18 +56,33 @@ class Dsort:
 
     def start(self, spec: Union[str, Path, DsortFramework]) -> str:
         """
-        Start a dSort job with a provided spec file location or defined framework
+        Start a dSort job with a provided spec file location or defined framework.
+
+        JSON and YAML file settings are sent unchanged for server-side validation.
 
         Args:
             spec (Union[str, Path, DsortFramework]): Path to the spec file or a DsortFramework instance
 
         Returns:
-            dSort job ID
+            str: dSort job ID
+
+        Raises:
+            ValueError: If the input is invalid, the file is missing, the extension is unsupported,
+                or the file does not contain a mapping.
+            json.JSONDecodeError: If the JSON file cannot be parsed.
+            yaml.YAMLError: If the YAML file cannot be parsed.
+            OSError: If the file cannot be read.
         """
         if isinstance(spec, (Path, str)):
-            validate_file(spec)
-            dsort_framework = DsortFramework.from_file(spec)
-            spec = dsort_framework.to_spec()
+            spec_path = Path(spec)
+            validate_file(spec_path)
+            ext = spec_path.suffix.lower()
+            if ext not in (".json", ".yaml", ".yml"):
+                raise ValueError("Specification must be a JSON or YAML file")
+            with open(spec_path, "r", encoding="utf-8") as stream:
+                spec = json.load(stream) if ext == ".json" else yaml.safe_load(stream)
+            if not isinstance(spec, dict):
+                raise ValueError("Specification must contain a mapping")
         elif isinstance(spec, DsortFramework):
             dsort_framework = spec
             spec = dsort_framework.to_spec()
@@ -120,12 +149,11 @@ class Dsort:
         Raises:
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.ReadTimeout: Timed out waiting response from AIStore
             errors.Timeout: Timeout while waiting for the job to finish
         """
         logger = logging.getLogger(f"{__name__}.wait")
-        logger.disabled = not verbose
         passed = 0
         sleep_time = probing_frequency(timeout)
 
@@ -133,12 +161,13 @@ class Dsort:
             job_info_dict = self.get_job_info()
 
             if passed > timeout:
-                logger.error(
-                    "Timeout waiting for dsort job '%s' after %ds. Job info: %s",
-                    self._dsort_id,
-                    timeout,
-                    job_info_dict,
-                )
+                if verbose:
+                    logger.error(
+                        "Timeout waiting for dsort job '%s' after %ds. Job info: %s",
+                        self._dsort_id,
+                        timeout,
+                        job_info_dict,
+                    )
                 raise Timeout(f"dsort job '{self._dsort_id}'", f"after {timeout}s")
 
             if not job_info_dict:

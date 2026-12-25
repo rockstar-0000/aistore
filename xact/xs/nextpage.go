@@ -1,13 +1,14 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
-// core next-page and next-remote-page methods for object listing
-
 import (
+	"context"
+
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -15,36 +16,49 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
+
+	onexxh "github.com/OneOfOne/xxhash"
 )
+
+// core next-page and next-remote-page methods for object listing
+
+// TODO: x-list R-flow stats: total(objects, bytes) vs in-cluster(objects, bytes)
+//
+// total:
+//   - per page from resp.Lst.Entries; count = len, bytes = sum(en.Size)
+// in-cluster: need a separate pair of counters
+//   - increment in filterAddLmeta
+//   - deliver via CtlMsg (generic Objs/InObjs/OutObjs unlikely)
 
 type npgCtx struct {
 	bp   core.Backend
 	bck  *meta.Bck
-	ctx  *core.LsoInvCtx
+	ubuf []byte // reusable uname buffer
 	wi   walkInfo
 	page cmn.LsoRes
 	idx  int
 }
 
-func newNpgCtx(bck *meta.Bck, msg *apc.LsoMsg, cb lomVisitedCb, ctx *core.LsoInvCtx, bp core.Backend) (npg *npgCtx) {
+func newNpgCtx(bck *meta.Bck, msg *apc.LsoMsg, bp core.Backend) (npg *npgCtx) {
 	npg = &npgCtx{
 		bp:  bp,
 		bck: bck,
 		wi: walkInfo{
 			msg:          msg.Clone(),
-			lomVisitedCb: cb,
 			wanted:       wanted(msg),
 			smap:         core.T.Sowner().Get(),
+			lomVisitedCb: nil,
 		},
-		ctx: ctx,
 	}
 	if msg.IsFlagSet(apc.LsDiff) {
-		npg.wi.custom = make(cos.StrKVs) // TODO: move to parent x-lso; clear and reuse here
+		npg.wi.custom = make(cos.StrKVs)
 	}
+	npg.ubuf = bck.MakeUname("", true /*with extra cap*/)
 	return npg
 }
 
-// limited usage: lrit (compare w/ LsoXact.doWalk)
+// A-flow by list-range (lrit) xactions
+// (compare w/ LsoXact.doWalk)
 func (npg *npgCtx) nextPageA() error {
 	npg.page.UUID = npg.wi.msg.UUID
 	npg.idx = 0
@@ -54,10 +68,9 @@ func (npg *npgCtx) nextPageA() error {
 	}
 	opts.WalkOpts.Bck.Copy(npg.bck.Bucket())
 	err := fs.WalkBck(opts)
-	if err != nil {
-		freeLsoEntries(npg.page.Entries)
-	} else {
+	if err == nil {
 		npg.page.Entries = npg.page.Entries[:npg.idx]
+		return nil
 	}
 	return err
 }
@@ -98,28 +111,18 @@ func (npg *npgCtx) cb(fqn string, de fs.DirEntry) error {
 	return nil
 }
 
-// Returns the next page from the remote bucket's "list-objects" result set.
-func (npg *npgCtx) nextPageR(nentries cmn.LsoEntries) (lst *cmn.LsoRes, err error) {
-	debug.Assert(!npg.wi.msg.IsFlagSet(apc.LsCached))
-	lst = &cmn.LsoRes{Entries: nentries}
-	if npg.ctx != nil {
-		if npg.ctx.Lom == nil {
-			_, err = npg.bp.GetBucketInv(npg.bck, npg.ctx)
-		}
-		if err == nil {
-			err = npg.bp.ListObjectsInv(npg.bck, npg.wi.msg, lst, npg.ctx)
-		}
-	} else {
-		_, err = npg.bp.ListObjects(npg.bck, npg.wi.msg, lst)
-	}
-	if err != nil {
-		freeLsoEntries(nentries)
+// R-flow:
+// returns next page from the remote bucket's "list-objects" result set
+func (npg *npgCtx) nextPageR(ctx context.Context, entries cmn.LsoEntries) (*cmn.LsoRes, error) {
+	debug.AssertFunc(func() bool { return !npg.wi.msg.IsFlagSet(apc.LsCached) })
+	lst := &cmn.LsoRes{Entries: entries}
+
+	if _, err := npg.bp.ListObjects(ctx, npg.bck, npg.wi.msg, lst); err != nil {
 		return nil, err
 	}
-
 	debug.Assert(lst.UUID == "" || lst.UUID == npg.wi.msg.UUID)
 	lst.UUID = npg.wi.msg.UUID
-	return lst, err
+	return lst, nil
 }
 
 // - filter entries to keep only mine
@@ -127,14 +130,14 @@ func (npg *npgCtx) nextPageR(nentries cmn.LsoEntries) (lst *cmn.LsoRes, err erro
 // - see also: cmn.ConcatLso
 func (npg *npgCtx) filterAddLmeta(lst *cmn.LsoRes) error {
 	var (
-		bck  = npg.bck
-		post = npg.wi.lomVisitedCb
-		msg  = npg.wi.msg
-		i    int
+		bck = npg.bck
+		msg = npg.wi.msg
+		i   int
 	)
 
 	for _, en := range lst.Entries {
-		si, err := npg.wi.smap.HrwName2T(npg.bck.MakeUname(en.Name))
+		uname := append(npg.ubuf, en.Name...) //nolint:gocritic // reusing ubuf - intentionally not assigning
+		si, err := npg.wi.smap.HrwObjHash2T(bck, onexxh.Checksum64S(uname, cos.MLCG32))
 		if err != nil {
 			return err
 		}
@@ -176,10 +179,8 @@ func (npg *npgCtx) filterAddLmeta(lst *cmn.LsoRes) error {
 		if lom.IsChunked() {
 			en.SetFlag(apc.EntryIsChunked)
 		}
-		if post != nil {
-			post(lom)
-		}
 
+		debug.Assert(npg.wi.lomVisitedCb == nil) // not counting R-flow stats via this callback
 	keep:
 		core.FreeLOM(lom)
 		lst.Entries[i] = en

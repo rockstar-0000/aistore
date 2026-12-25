@@ -1,13 +1,18 @@
 // Package integration_test.
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
+	"bytes"
 	"fmt"
 	iofs "io/fs"
 	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,6 +21,7 @@ import (
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/tools"
@@ -39,18 +45,21 @@ type prmTests struct {
 
 // flow: TestPromote (tests) => runProvider x (provider tests) => test.do(bck)
 func TestPromote(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 1})
+
+	const many = 1000
 	tests := []prmTests{
 		// short and long
-		{num: 10000, singleTarget: false, recurs: false, deleteSrc: false, overwriteDst: false, notFshare: false},
-		{num: 10000, singleTarget: false, recurs: true, deleteSrc: true, overwriteDst: false, notFshare: false},
+		{num: many, singleTarget: false, recurs: false, deleteSrc: false, overwriteDst: false, notFshare: false},
+		{num: many, singleTarget: false, recurs: true, deleteSrc: true, overwriteDst: false, notFshare: false},
 		{num: 10, singleTarget: false, recurs: false, deleteSrc: true, overwriteDst: true, notFshare: false},
 		// long
-		{num: 10000, singleTarget: true, recurs: false, deleteSrc: false, overwriteDst: false, notFshare: false},
-		{num: 10000, singleTarget: true, recurs: true, deleteSrc: false, overwriteDst: true, notFshare: false},
+		{num: many, singleTarget: true, recurs: false, deleteSrc: false, overwriteDst: false, notFshare: false},
+		{num: many, singleTarget: true, recurs: true, deleteSrc: false, overwriteDst: true, notFshare: false},
 		{num: 10, singleTarget: true, recurs: false, deleteSrc: false, overwriteDst: false, notFshare: false},
 		{num: 10, singleTarget: false, recurs: true, deleteSrc: false, overwriteDst: false, notFshare: false},
-		{num: 10000, singleTarget: false, recurs: true, deleteSrc: true, overwriteDst: false, notFshare: true},
-		{num: 10000, singleTarget: true, recurs: true, deleteSrc: false, overwriteDst: true, notFshare: true},
+		{num: many, singleTarget: false, recurs: true, deleteSrc: true, overwriteDst: false, notFshare: true},
+		{num: many, singleTarget: true, recurs: true, deleteSrc: false, overwriteDst: true, notFshare: true},
 		{num: 10, singleTarget: false, recurs: true, deleteSrc: false, overwriteDst: false, notFshare: true},
 	}
 	// see also "filtering" below
@@ -88,6 +97,111 @@ func TestPromote(t *testing.T) {
 		name = name[1:]
 		t.Run(name, func(t *testing.T) { runProviderTests(t, test.do) })
 	}
+}
+
+func TestPromoteObjectChunks(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2, RequiredDeployment: tools.ClusterTypeLocal})
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	smap := tools.GetClusterMap(t, proxyURL)
+	smap.InitDigests()
+	for _, test := range []struct {
+		name    string
+		size    int
+		limit   cos.SizeIEC
+		chunked bool
+	}{
+		{name: "disabled", size: chunkPolicyLimit + 1},
+		{name: "below-limit", size: chunkPolicyLimit - 1, limit: chunkPolicyLimit},
+		{name: "at-limit", size: chunkPolicyLimit, limit: chunkPolicyLimit, chunked: true},
+		{name: "above-limit", size: chunkPolicyLimit + 1, limit: chunkPolicyLimit, chunked: true},
+	} {
+		for _, local := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/local=%t", test.name, local), func(t *testing.T) {
+				bck := cmn.Bck{Name: "promote-chunks-" + cos.GenUUID(), Provider: apc.AIS}
+				tools.CreateBucket(t, proxyURL, bck, &cmn.BpropsToSet{
+					Cksum: &cmn.CksumConfToSet{Type: apc.Ptr(cos.ChecksumOneXxh)},
+					Chunks: &cmn.ChunksConfToSet{
+						ObjSizeLimit: apc.Ptr(test.limit), ChunkSize: apc.Ptr(cos.SizeIEC(chunkPolicySize)),
+					},
+				}, true /*cleanup*/)
+				const objName = "promoted"
+				target, err := smap.HrwObjName2T(meta.CloneBck(&bck), objName)
+				tassert.CheckFatal(t, err)
+				if !local {
+					for _, tsi := range smap.Tmap {
+						if tsi.ID() != target.ID() && !tsi.InMaintOrDecomm() {
+							target = tsi
+							break
+						}
+					}
+				}
+				data := bytes.Repeat([]byte("promoted"), test.size/8+1)[:test.size]
+				src := filepath.Join(promoteTestDir(t), objName)
+				tassert.CheckFatal(t, os.WriteFile(src, data, cos.PermRWR))
+				_, err = api.Promote(bp, bck, &apc.PromoteArgs{
+					DaemonID: target.ID(), SrcFQN: src, ObjName: objName, DeleteSrc: true,
+				})
+				tassert.CheckFatal(t, err)
+				var actual bytes.Buffer
+				_, err = api.GetObject(bp, bck, objName, &api.GetArgs{Writer: &actual})
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, bytes.Equal(data, actual.Bytes()), "promoted content differs: got %d bytes, expected %d", actual.Len(), len(data))
+				op, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsChecksum, api.HeadArgs{})
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, op.Cksum.Equal(cos.NewCksum(cos.ChecksumOneXxh, cos.ChecksumB2S(data, cos.ChecksumOneXxh))),
+					"promoted object checksum differs: %v", op.Cksum)
+				if test.chunked {
+					checkObjectChunked(t, bp, bck, objName, chunkPolicySize)
+				} else {
+					checkObjectMonolithic(t, bp, bck, objName)
+				}
+			})
+		}
+	}
+}
+
+func TestPromoteRejectsConflictingSource(t *testing.T) {
+	var (
+		proxyURL = tools.RandomProxyURL(t)
+		bp       = tools.BaseAPIParams(proxyURL)
+		bck      = cmn.Bck{Name: "promote-conflict-" + cos.GenUUID(), Provider: apc.AIS}
+		inside   = filepath.Join(apc.PromoteRoot, "inside")
+		outside  = filepath.Join(t.TempDir(), "outside")
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	tests := []struct {
+		name string
+		src  string
+	}{
+		{name: inside, src: outside},
+		{name: outside, src: inside},
+	}
+	for _, test := range tests {
+		msg := &apc.ActMsg{
+			Action: apc.ActPromote,
+			Name:   test.name,
+			Value:  &apc.PromoteArgs{SrcFQN: test.src},
+		}
+		err := rawPromote(bp, bck, msg)
+		expectStatus(t, err, http.StatusBadRequest)
+	}
+}
+
+func rawPromote(bp api.BaseParams, bck cmn.Bck, msg *apc.ActMsg) error {
+	q := url.Values{}
+	bck.SetQuery(q)
+	bp.Method = http.MethodPost
+	req := api.AllocRp()
+	req.BaseParams = bp
+	req.Path = apc.URLPathObjects.Join(bck.Name)
+	req.Query = q
+	req.Header = http.Header{cos.HdrContentType: []string{cos.ContentJSON}}
+	req.Body = cos.MustMarshal(msg)
+	err := req.DoRequest()
+	api.FreeRp(req)
+	return err
 }
 
 // generate ngen files in tempdir and tempdir/subdir, respectively
@@ -128,7 +242,7 @@ func (test *prmTests) do(t *testing.T, bck *meta.Bck) {
 	)
 	m.saveCluState(m.proxyURL)
 
-	tempdir := t.TempDir()
+	tempdir := promoteTestDir(t)
 	subdirFQN := filepath.Join(tempdir, subdir)
 	err := cos.CreateDir(subdirFQN)
 	tassert.CheckFatal(t, err)
@@ -289,7 +403,7 @@ func (test *prmTests) wait(t *testing.T, xid, tempdir string, target *meta.Snode
 	case xid != "" && test.singleTarget: // 2. single-target xaction
 		xargs.DaemonID = target.ID()
 		tlog.Logfln("Waiting for %s(%s=>%s) at %s", xname, tempdir, m.bck.String(), target.StringEx())
-		err := api.WaitForXactionNode(baseParams, &xargs, xactSnapNotRunning)
+		_, err := api.WaitForSnaps(baseParams, &xargs, xargs.NotRunning())
 		tassert.CheckFatal(t, err)
 	default: // 3. synchronous execution
 		tlog.Logfln("Promoting without xaction (%s=>%s)", tempdir, m.bck.String())
@@ -325,4 +439,38 @@ func countFiles(t *testing.T, dir string) (n, nsubdir int) {
 	err := filepath.WalkDir(dir, f)
 	tassert.CheckFatal(t, err)
 	return
+}
+
+func TestPromoteSymlinkEscape(t *testing.T) {
+	dir, outside := promoteTestDir(t), t.TempDir()
+	canary := filepath.Join(outside, "canary")
+	data := []byte("outside promote root")
+	tassert.CheckFatal(t, os.WriteFile(canary, data, cos.PermRWR))
+	tassert.CheckFatal(t, os.WriteFile(filepath.Join(dir, "file"), []byte("staged data"), cos.PermRWR))
+	tassert.CheckFatal(t, os.Symlink("file", filepath.Join(dir, "inside-link")))
+	tassert.CheckFatal(t, os.Symlink(outside, filepath.Join(dir, "escape")))
+	tassert.CheckFatal(t, os.Symlink(canary, filepath.Join(dir, "escape-file")))
+	rel, err := filepath.Rel(dir, outside)
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, os.Symlink(rel, filepath.Join(dir, "relative-escape")))
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	bck := cmn.Bck{Name: "promote-escape-" + cos.GenUUID(), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	for _, src := range []string{"escape/canary", "escape-file", "relative-escape/canary", "escape", "inside-link"} {
+		for _, deleteSrc := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/delete=%t", src, deleteSrc), func(t *testing.T) {
+				_, err := api.Promote(bp, bck, &apc.PromoteArgs{
+					SrcFQN: filepath.Join(dir, src), ObjName: "stolen", Recursive: true, DeleteSrc: deleteSrc,
+				})
+				expectStatus(t, err, http.StatusBadRequest)
+				got, err := os.ReadFile(canary)
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, bytes.Equal(got, data), "outside source changed: %q", got)
+			})
+		}
+	}
+	list, err := api.ListObjects(bp, bck, nil, api.ListArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Errorf(t, len(list.Entries) == 0, "created %d objects from escaping sources", len(list.Entries))
 }

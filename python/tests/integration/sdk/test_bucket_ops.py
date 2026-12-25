@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import io
 import random
@@ -17,18 +18,18 @@ from aistore.sdk.const import (
     DUIS,
     UTF_ENCODING,
 )
-from aistore.sdk.etl.etl_templates import ECHO
-from aistore.sdk.etl.etl_const import ETL_COMM_HPUSH
 from aistore.sdk.dataset.data_attribute import DataAttribute
 from aistore.sdk.dataset.dataset_config import DatasetConfig
 from aistore.sdk.dataset.label_attribute import LabelAttribute
 from aistore.sdk.enums import FLTPresence
 from aistore.sdk.errors import (
     AISError,
+    ErrBckAlreadyExists,
     ErrBckNotFound,
     InvalidBckProvider,
 )
 from aistore.sdk.provider import Provider
+from aistore.sdk.namespace import Namespace
 from tests.integration.sdk.parallel_test_base import ParallelTestBase
 
 from tests.utils import (
@@ -43,7 +44,7 @@ from tests.const import (
     SUFFIX_NAME,
     TEST_TIMEOUT,
 )
-from tests.integration import REMOTE_SET, AWS_BUCKET
+from tests.integration import REMOTE_SET, AWS_BUCKET, GCP_BUCKET
 
 INNER_DIR = "directory"
 DATASET_DIR = "dataset"
@@ -74,6 +75,19 @@ class TestBucketOps(ParallelTestBase):
         res = self.client.cluster().list_buckets()
         bucket_names = {bck.name for bck in res}
         self.assertIn(new_bck.name, bucket_names)
+
+    @cases(None, Namespace(name="test-ns"))
+    def test_bucket_namespace_errors(self, namespace):
+        bck = self.client.bucket(self.obj_prefix, namespace=namespace)
+        with self.assertRaises(ErrBckNotFound):
+            bck.delete()
+        bck.delete(missing_ok=True)
+
+        bck.create()
+        self.addCleanup(bck.delete, missing_ok=True)
+        bck.create(exist_ok=True)
+        with self.assertRaises(ErrBckAlreadyExists):
+            bck.create()
 
     @cases(
         "*",
@@ -409,6 +423,90 @@ class TestBucketOps(ParallelTestBase):
             obj_names.remove(obj.name)
         self.assertEqual(0, len(obj_names))
 
+    @unittest.skipIf(not REMOTE_SET, "Remote bucket is not set")
+    def test_list_object_iter_over_a_page_the_filter_empties(self):
+        """A remote listing filter can leave a page with no entries and a token.
+
+        Evicting six objects and then caching the two that land on the second
+        page makes NOT_CACHED return that page empty while the listing
+        continues. The iterator used to stop there and raise IndexError.
+        """
+        obj_names = sorted(self._create_objects(num_obj=6).keys())
+
+        evict_job_id = self.bucket.objects(obj_names=obj_names).evict()
+        self.assertTrue(
+            self.client.job(evict_job_id).wait(timeout=TEST_TIMEOUT).success
+        )
+
+        # Pull the middle two back in, so page two of a page_size=2 listing is
+        # the one the filter empties.
+        cached = obj_names[2:4]
+        for name in cached:
+            self.bucket.object(name).get_reader().read_all()
+
+        listed = [
+            entry.name
+            for entry in self.bucket.list_objects_iter(
+                prefix=self.obj_prefix,
+                page_size=2,
+                flags=[ListObjectFlag.NOT_CACHED],
+            )
+        ]
+
+        self.assertEqual(sorted(set(obj_names) - set(cached)), sorted(listed))
+
+    @unittest.skipIf(
+        REMOTE_SET and not (AWS_BUCKET or GCP_BUCKET),
+        "start_after requires an AIS, S3, or GCS bucket",
+    )
+    def test_list_objects_start_after(self):
+        all_names = sorted(self._create_objects(num_obj=10))
+        marker_idx = len(all_names) // 2
+        marker = all_names[marker_idx]
+        # `start_after` is exclusive: everything strictly after the marker.
+        expected = all_names[marker_idx + 1 :]
+
+        # Single-page listing honors start_after.
+        page = self.bucket.list_objects(prefix=self.obj_prefix, start_after=marker)
+        self.assertEqual(expected, [entry.name for entry in page.entries])
+
+        # Aggregated listing honors start_after.
+        after_names = [
+            entry.name
+            for entry in self.bucket.list_all_objects(
+                prefix=self.obj_prefix, page_size=2, start_after=marker
+            )
+        ]
+        self.assertEqual(expected, after_names)
+
+        # Paginated iterator with a small page size exercises the "first page only"
+        # handling of start_after (continuation pages resume via the token).
+        iter_names = [
+            obj.name
+            for obj in self.bucket.list_objects_iter(
+                prefix=self.obj_prefix, page_size=2, start_after=marker
+            )
+        ]
+        self.assertEqual(expected, iter_names)
+
+        objects = self.bucket.list_all_objects_iter(
+            prefix=self.obj_prefix, start_after=marker
+        )
+        self.assertEqual(expected, [obj.name for obj in objects])
+        self.assertEqual(
+            [],
+            list(
+                self.bucket.list_objects_iter(
+                    prefix=self.obj_prefix, page_size=2, start_after=all_names[-1]
+                )
+            ),
+        )
+
+    def test_list_objects_start_after_with_diff(self):
+        with self.assertRaises(AISError) as ctx:
+            self.bucket.list_objects(start_after="x", flags=[ListObjectFlag.DIFF])
+        self.assertEqual(501, ctx.exception.status_code)
+
     def test_list_object_flags_combined(self):
         self._create_objects()
         # Test a single flag
@@ -597,8 +695,10 @@ class TestBucketOps(ParallelTestBase):
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
 
-        # Upload the tar object
         arch_bck.object(archive_name).get_writer().put_content(buf.getvalue())
+        arch_bck.object(archive_name + "-1.tar").get_writer().put_content(
+            buf.getvalue()
+        )
 
         # List without parent
         children_only = arch_bck.list_archive(archive_name, include_archive_obj=False)
@@ -608,7 +708,19 @@ class TestBucketOps(ParallelTestBase):
 
         # List with parent
         with_parent = arch_bck.list_archive(archive_name, include_archive_obj=True)
-        self.assertEqual(len(with_parent), len(content_map) + 1)
+        self.assertSetEqual({e.name for e in with_parent}, names_only | {archive_name})
+
+        in_arch = arch_bck.list_all_objects(
+            prefix=archive_name, flags=[ListObjectFlag.IN_ARCH_ONLY]
+        )
+        self.assertSetEqual(
+            {e.name for e in in_arch},
+            {
+                a + "/" + k
+                for a in (archive_name, archive_name + "-1.tar")
+                for k in content_map
+            },
+        )
 
     def test_copy_dry_run(self):
         src_bck = self._create_bucket(prefix="src-copy-dry")
@@ -635,8 +747,7 @@ class TestBucketOps(ParallelTestBase):
         src_bck.object(obj_name).get_writer().put_content(b"dummy")
         etl_name = f"etl-dry-{random_string(5)}"
         etl = self.client.etl(etl_name)
-        echo_template = ECHO.format(communication_type=ETL_COMM_HPUSH)
-        etl.init_spec(template=echo_template)
+        etl.init(image="aistorage/transformer_echo:latest")
         job_id = src_bck.transform(
             etl_name=etl.name,
             to_bck=dst_bck,

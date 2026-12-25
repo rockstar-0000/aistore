@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -40,19 +41,6 @@ type (
 		get() (etlMD *etlMD)
 		putPersist(etlMD *etlMD, payload msPayload) error
 		persist(clone *etlMD, payload msPayload) error
-		modify(*etlMDModifier) (*etlMD, error)
-	}
-
-	etlMDModifier struct {
-		msg etl.InitMsg // interface
-
-		pre   func(ctx *etlMDModifier, clone *etlMD) (err error)
-		final func(ctx *etlMDModifier, clone *etlMD)
-
-		podMap  etl.PodMap
-		etlName string
-		stage   etl.Stage
-		wait    bool
 	}
 
 	etlMDOwnerBase struct {
@@ -106,6 +94,7 @@ func (e *etlMD) clone() *etlMD {
 	return dst
 }
 
+//nolint:unused,nolintlint // compiled with 'build_tags: etl'
 func (e *etlMD) add(msg etl.InitMsg, stage etl.Stage, podMap etl.PodMap) error {
 	if stage == etl.Running && podMap == nil {
 		return fmt.Errorf("podMap must be provided for stage %s", stage)
@@ -120,6 +109,7 @@ func (e *etlMD) add(msg etl.InitMsg, stage etl.Stage, podMap etl.PodMap) error {
 	return nil
 }
 
+//nolint:unused,nolintlint // compiled with 'build_tags: etl'
 func (e *etlMD) get(id string) (msg etl.InitMsg, stage etl.Stage) {
 	if en, ok := e.ETLs[id]; ok {
 		return en.InitMsg, en.Stage
@@ -127,6 +117,7 @@ func (e *etlMD) get(id string) (msg etl.InitMsg, stage etl.Stage) {
 	return nil, etl.Unknown
 }
 
+//nolint:unused,nolintlint // compiled with 'build_tags: etl'
 func (e *etlMD) del(id string) (exists bool) {
 	_, exists = e.ETLs[id]
 	delete(e.ETLs, id)
@@ -194,28 +185,6 @@ func (eo *etlMDOwnerPrx) putPersist(etlMD *etlMD, payload msPayload) (err error)
 
 func (*etlMDOwnerPrx) persist(_ *etlMD, _ msPayload) (err error) { debug.Assert(false); return }
 
-func (eo *etlMDOwnerPrx) _pre(ctx *etlMDModifier) (clone *etlMD, err error) {
-	eo.Lock()
-	defer eo.Unlock()
-	etlMD := eo.get()
-	clone = etlMD.clone()
-	if err = ctx.pre(ctx, clone); err != nil {
-		return
-	}
-	err = eo.putPersist(clone, nil)
-	return
-}
-
-func (eo *etlMDOwnerPrx) modify(ctx *etlMDModifier) (clone *etlMD, err error) {
-	if clone, err = eo._pre(ctx); err != nil {
-		return
-	}
-	if ctx.final != nil {
-		ctx.final(ctx, clone)
-	}
-	return
-}
-
 ///////////////////
 // etlMDOwnerTgt //
 ///////////////////
@@ -266,11 +235,6 @@ func (*etlMDOwnerTgt) persist(clone *etlMD, payload msPayload) (err error) {
 	err = fmt.Errorf("failed to store %s on any of the mountpaths (%d)", clone, availCnt)
 	nlog.Errorln(err)
 	return
-}
-
-func (*etlMDOwnerTgt) modify(_ *etlMDModifier) (*etlMD, error) {
-	debug.Assert(false)
-	return nil, nil
 }
 
 //nolint:dupl // EtlMD vs BMD: similar code, different types

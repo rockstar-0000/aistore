@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """Unit tests for ObjectClient with full coverage."""
 
 import unittest
@@ -6,7 +10,15 @@ from unittest.mock import Mock, patch
 import requests
 from requests import PreparedRequest
 
-from aistore.sdk.const import HTTP_METHOD_HEAD, HTTP_METHOD_GET, HEADER_RANGE
+from aistore.sdk.const import (
+    HTTP_METHOD_HEAD,
+    HTTP_METHOD_GET,
+    HEADER_RANGE,
+    QPARAM_ARCHMODE,
+    QPARAM_ARCHPATH,
+    QPARAM_ARCHREGX,
+    QPARAM_ETL_NAME,
+)
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.obj.object_client import ObjectClient
 from aistore.sdk.errors import ErrObjNotFound
@@ -14,9 +26,7 @@ from aistore.sdk.errors import ErrObjNotFound
 from tests.utils import cases
 
 
-class TestObjectClient(
-    unittest.TestCase
-):  # pylint: disable=too-many-instance-attributes
+class TestObjectClient(unittest.TestCase):  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """Unit tests for ObjectClient."""
 
     def setUp(self) -> None:
@@ -49,6 +59,39 @@ class TestObjectClient(
             params=self.params,
         )
         self.get_exec_assert(object_client, stream=True, offset=0, expected_headers={})
+
+    def _offset_exec_assert(self, expected, present=True, **kwargs):
+        object_client = ObjectClient(
+            request_client=self.request_client,
+            path=self.path,
+            **kwargs,
+        )
+        with patch.object(
+            ObjectClient, "head", return_value=Mock(present=present)
+        ) as mock_head:
+            self.assertEqual(expected, object_client.can_get_at_offset())
+        return mock_head
+
+    @cases(True, False)
+    def test_can_get_at_offset_follows_presence(self, present):
+        """A GET the target can serve at an offset needs the object to be cached."""
+        self._offset_exec_assert(present, present=present, params=self.params)
+
+    @cases(
+        {QPARAM_ARCHPATH: "dir/file.txt"},
+        {QPARAM_ARCHREGX: "log", QPARAM_ARCHMODE: "suffix"},
+        {QPARAM_ETL_NAME: "my-etl"},
+    )
+    def test_unsupported_params_never_get_at_offset(self, params):
+        """A target serves neither an archive selection nor a transform at an offset."""
+        mock_head = self._offset_exec_assert(False, params={**self.params, **params})
+        mock_head.assert_not_called()
+
+    @cases(((100, 200), True), ((None, 200), False))
+    def test_suffix_range_never_gets_at_offset(self, case):
+        """A range that gives only an end can return the whole object."""
+        byte_range, expected = case
+        self._offset_exec_assert(expected, params=self.params, byte_range=byte_range)
 
     @cases(
         {"byte_range_tuple": (None, None), "expected_range": "bytes=50-"},
@@ -105,17 +148,31 @@ class TestObjectClient(
         )
 
     @patch("aistore.sdk.obj.object_client.ObjectAttributes", autospec=True)
-    def test_head(self, mock_attr):
+    def test_head_with_props(self, mock_attributes):
         mock_response = Mock(spec=requests.Response, headers=self.response_headers)
         self.request_client.request.return_value = mock_response
 
-        res = self.object_client.head()
+        res = self.object_client.head(props="chunked")
 
-        self.assertEqual(mock_attr.return_value, res)
+        self.assertEqual(mock_attributes.return_value, res)
+        expected_params = self.params.copy()
+        expected_params["props"] = "chunked"
         self.request_client.request.assert_called_once_with(
-            HTTP_METHOD_HEAD, path=self.path, params=self.params
+            HTTP_METHOD_HEAD, path=self.path, params=expected_params
         )
-        mock_attr.assert_called_with(self.response_headers)
+        mock_attributes.assert_called_with(self.response_headers)
+
+    def test_head_default_props(self):
+        mock_response = Mock(spec=requests.Response, headers=self.response_headers)
+        self.request_client.request.return_value = mock_response
+
+        self.object_client.head()
+
+        expected_params = self.params.copy()
+        expected_params["props"] = "checksum,atime,version,custom"
+        self.request_client.request.assert_called_once_with(
+            HTTP_METHOD_HEAD, path=self.path, params=expected_params
+        )
 
     @patch("aistore.sdk.obj.object_client.ObjectClient._retry_with_new_smap")
     def test_obj_not_found_retry(self, mock_retry_with_new_smap):
@@ -220,6 +277,40 @@ class TestObjectClient(
         cloned_rc.get_smap.assert_called_with(True)
         self.assertIs(result, good_resp)
 
+    def test_get_content(self):
+        self.request_client.request_content.return_value = b"data"
+
+        self.assertEqual(self.object_client.get_content(), b"data")
+        self.request_client.request_content.assert_called_once_with(
+            HTTP_METHOD_GET, self.path, self.params, self.headers
+        )
+
+    def test_get_content_not_found_no_uname(self):
+        self.request_client.request_content.side_effect = ErrObjNotFound(
+            404, "nf", "url", Mock(spec=PreparedRequest)
+        )
+        with self.assertRaises(ErrObjNotFound):
+            self.object_client.get_content()
+        self.request_client.get_smap.assert_not_called()
+
+    def test_get_content_retries_after_404(self):
+        oc, _, cloned_rc, _ = self._create_client_with_uname()
+        cloned_rc.request_content.side_effect = [
+            ErrObjNotFound(404, "nf", "url", Mock(spec=PreparedRequest)),
+            b"data",
+        ]
+        smap2 = Mock()
+        smap2.get_target_for_object.return_value.public_net.direct_url = (
+            "http://target-2:8081"
+        )
+        cloned_rc.get_smap.return_value = smap2
+        cloned_rc.clone.return_value = cloned_rc
+
+        self.assertEqual(oc.get_content(), b"data")
+        cloned_rc.get_smap.assert_called_with(True)
+        cloned_rc.clone.assert_called_with(base_url="http://target-2:8081")
+        self.assertEqual(cloned_rc.request_content.call_count, 2)
+
     def test_get_raises_err_obj_not_found_no_uname(self):
         obj = ObjectClient(
             request_client=self.request_client,
@@ -303,22 +394,3 @@ class TestObjectClient(
     def test_path_property(self):
         """Path property should return the request path."""
         self.assertEqual(self.object_client.path, self.path)
-
-    def test_get_chunk(self):
-        """Test get_chunk() fetches specific byte range."""
-        mock_response = Mock(spec=requests.Response)
-        mock_response.content = b"chunk_data"
-        self.request_client.request.return_value = mock_response
-
-        result = self.object_client.get_chunk(100, 200)
-
-        self.assertEqual(result, b"chunk_data")
-        expected_headers = self.headers.copy()
-        expected_headers[HEADER_RANGE] = "bytes=100-199"
-        self.request_client.request.assert_called_once_with(
-            HTTP_METHOD_GET,
-            path=self.path,
-            params=self.params,
-            stream=False,
-            headers=expected_headers,
-        )

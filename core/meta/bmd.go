@@ -1,6 +1,7 @@
 // Package meta: cluster-level metadata
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package meta
 
@@ -15,8 +16,7 @@ import (
 )
 
 type (
-	// interface to Get current (versioned, immutable) BMD instance
-	// (for implementation, see ais/bucketmeta.go)
+	// access the current immutable BMD (implemented in ais/bucketmeta.go)
 	Bowner interface {
 		Get() (bmd *BMD)
 	}
@@ -84,19 +84,6 @@ func (m *BMD) Set(bck *Bck, p *cmn.Bprops) {
 	buckets[bck.Name] = p
 }
 
-func (m *BMD) Exists(bck *Bck, bckID uint64) (exists bool) {
-	p, present := m.Get(bck)
-	if present {
-		bck.Props = p
-		if bck.IsAIS() {
-			exists = bckID != 0 && p.BID == bckID
-		} else {
-			exists = p.BID == bckID
-		}
-	}
-	return
-}
-
 func (m *BMD) Add(bck *Bck) {
 	var (
 		namespaces Namespaces
@@ -120,17 +107,58 @@ func (m *BMD) IsEmpty() bool {
 	return na+nar+nc+no == 0
 }
 
-func (m *BMD) IsECUsed() (yes bool) {
-	m.Range(nil, nil, func(bck *Bck) (stop bool) {
-		if bck.Props.EC.Enabled {
-			yes, stop = true, true
+// return whether any bucket has EC enabled
+func (m *BMD) IsECUsed() bool {
+	var used bool
+	m.RangeProps(func(_, _ string, _ cmn.Ns, props *cmn.Bprops) bool {
+		if props.EC.Enabled {
+			used = true
+			return true // stop
 		}
-		return
+		return false
 	})
-	return
+	return used
 }
 
-// providerQuery == nil: all providers; nsQuery == nil: all namespaces
+func (m *BMD) GetBucketWithPlacement() (found *Bck) {
+	m.RangeProps(func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool {
+		if props.Placement != nil {
+			found = NewBck(name, provider, ns, props)
+			return true // stop
+		}
+		return false
+	})
+	return found
+}
+
+func (m *BMD) GetBucketWithBackendOnDemand() (found *Bck) {
+	m.RangeProps(func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool {
+		if props.RateLimit.Backend.OnDemand {
+			found = NewBck(name, provider, ns, props)
+			return true
+		}
+		return false
+	})
+	return found
+}
+
+// visit immutable bucket properties without constructing buckets; stop when the callback returns true
+func (m *BMD) RangeProps(callback func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool) {
+	for provider, namespaces := range m.Providers {
+		for nsUname, buckets := range namespaces {
+			ns := cmn.ParseNsUname(nsUname)
+			for name, props := range buckets {
+				if callback(name, provider, ns, props) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// visit matching buckets until the callback returns true
+// - nil filter matches all providers (namespaces)
+// - every iteration allocates meta.Bck; callback may retain the latter
 func (m *BMD) Range(providerQuery *string, nsQuery *cmn.Ns, callback func(*Bck) bool) {
 	var qname string
 	if nsQuery != nil {
@@ -144,10 +172,10 @@ func (m *BMD) Range(providerQuery *string, nsQuery *cmn.Ns, callback func(*Bck) 
 			if nsQuery != nil && nsUname != qname {
 				continue
 			}
+			ns := cmn.ParseNsUname(nsUname)
 			for name, props := range buckets {
-				ns := cmn.ParseNsUname(nsUname)
 				bck := NewBck(name, provider, ns, props)
-				if callback(bck) { // break?
+				if callback(bck) {
 					return
 				}
 			}
@@ -155,24 +183,31 @@ func (m *BMD) Range(providerQuery *string, nsQuery *cmn.Ns, callback func(*Bck) 
 	}
 }
 
-func (m *BMD) Select(qbck *cmn.QueryBcks) cmn.Bcks {
-	var (
-		cp   *string
-		bcks = cmn.Bcks{} // (json representation: nil slice != empty slice)
-	)
-	if qbck.Provider != "" {
-		cp = &qbck.Provider
-	}
-	m.Range(cp, nil, func(bck *Bck) bool {
-		b := bck.Bucket()
-		if qbck.Equal(b) || qbck.Contains(b) {
-			if len(bcks) == 0 {
-				bcks = make(cmn.Bcks, 0, 8)
-			}
-			bcks = append(bcks, bck.Clone())
+// return matching buckets in sorted order, optionally including system buckets
+func (m *BMD) Select(qbck *cmn.QueryBcks, includeSystem bool) cmn.Bcks {
+	bcks := cmn.Bcks{} // nil slice != empty slice
+	for provider, namespaces := range m.Providers {
+		if qbck.Provider != "" && provider != qbck.Provider {
+			continue
 		}
-		return false
-	})
+		for nsUname, buckets := range namespaces {
+			ns := cmn.ParseNsUname(nsUname)
+			for name, props := range buckets {
+				bck := cmn.Bck{Name: name, Provider: provider, Ns: ns, Props: props}
+				if !qbck.Equal(&bck) && !qbck.Contains(&bck) {
+					continue
+				}
+				if !includeSystem && bck.IsSystem() {
+					continue
+				}
+
+				if len(bcks) == 0 {
+					bcks = make(cmn.Bcks, 0, 16)
+				}
+				bcks = append(bcks, bck)
+			}
+		}
+	}
 	sort.Sort(bcks)
 	return bcks
 }
@@ -213,7 +248,7 @@ func (m *BMD) numBuckets(checkEmpty bool) (na, nar, nc, no int) {
 	return na, nar, nc, no
 }
 
-// ais:// and cloud buckets with implicit global namespace
+// initialize AIS and cloud buckets in the global namespace
 func (m *BMD) initBckGlob(bck *Bck) bool {
 	namespaces, ok := m.Providers[bck.Provider]
 	if !ok {
@@ -225,10 +260,17 @@ func (m *BMD) initBckGlob(bck *Bck) bool {
 	}
 	p, present := buckets[bck.Name]
 	if present {
-		debug.Assert(bck.Ns.IsGlobal())
+		debug.AssertFunc(func() bool { return bck.Ns.IsGlobal() })
 		bck.Props = p
 	}
 	return present
+}
+
+func CheckCanCreateByNameOnly(bckName string, bowner Bowner) error {
+	if all := bowner.Get().getAllByName(bckName); len(all) > 0 {
+		return newErrBckNameConflict(bckName, all, true /*creating*/)
+	}
+	return nil
 }
 
 func (m *BMD) getAllByName(bckName string) (all []Bck) {

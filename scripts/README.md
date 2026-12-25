@@ -8,23 +8,20 @@ Separately, there's also root of the repository that contains:
 
 Script names and respective descriptions follow below.
 
-## github_release.sh
+## upgrade-oss.sh
 
-Given a release tag, add *release assets* to an existing (and tagged) github release at [AIStore releases](https://github.com/NVIDIA/aistore/releases).
+Upgrade the root Go module's dependencies, then remove and restore the Kubernetes
+requirements so MVS selects their required `kube-openapi` version. Remove the Go
+patch version from `go.mod` and run `go mod tidy`.
 
-Currently, this will build and [upload](https://github.com/actions/upload-release-asset) **ais** and **aisloader** binaries along with their respective sha256 checksums.
-
-### Usage
-
-Once a new AIS release is posted, run the following command:
-
-Command
 ```console
-$ GITHUB_OWNER="NVIDIA" GITHUB_REPO="aistore" GITHUB_OAUTH_TOKEN=<oauth token> GITHUB_RELEASE_TAG=<release tag> ./github_release.sh
+$ ./scripts/upgrade-oss.sh
 ```
 
-> This will require [GITHUB_OAUTH_TOKEN](https://docs.github.com/en/github/authenticating-to-github/creating-a-personal-access-token) and, again, the corresponding [GITHUB_RELEASE_TAG](https://git-scm.com/book/en/v2/Git-Basics-Tagging).
-> WARNING: Choose all the permission options while creating the token and then delete the token post the release.
+## github-release/
+
+Release scripts: root module checksums before tagging (`gosum.sh`) and release assets (`upload-assets.sh`).
+See [github-release/README.md](github-release/README.md).
 
 ## bench.sh
 
@@ -51,6 +48,16 @@ $ ./clean_deploy.sh <directory used for $AIS_DIR>
 ```
 
 [More details on usage can be found here.](/docs/development.md#clean-deploy)
+
+## check-ktls.sh
+
+Check that a Linux host or container can run AIS targets with kTLS transmit offload ([docs](/docs/https.md#ktls-transmit-offload)).
+After a test run, `--armed` fails if no connection armed kTLS. The CI jobs `test:short:https` and `test:long:https` run both checks.
+
+```console
+$ ./scripts/check-ktls.sh
+$ ./scripts/check-ktls.sh --armed
+```
 
 ## bootstrap.sh
 

@@ -1,0 +1,161 @@
+// Package namegetter
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
+package namegetter
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"testing"
+
+	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/tools/tassert"
+)
+
+const (
+	objNamesSize    = 200000
+	smallSampleSize = 1000
+	batchSize       = 512
+)
+
+var objNames []string
+
+func TestMain(m *testing.M) {
+	objNames = make([]string, objNamesSize)
+	for i := range objNamesSize {
+		objNames[i] = fmt.Sprintf("test-%d", i)
+	}
+	os.Exit(m.Run())
+}
+
+//
+// Benchmarks
+//
+
+func BenchmarkPermShuffle(b *testing.B) {
+	ng := &PermShuffle{}
+	ng.Init(objNames, cos.NowRand())
+	for b.Loop() {
+		_ = ng.Pick()
+	}
+}
+
+func BenchmarkPermAffinePrime(b *testing.B) {
+	ng := &PermAffinePrime{}
+	ng.Init(objNames, cos.NowRand())
+	for b.Loop() {
+		_ = ng.Pick()
+	}
+}
+
+//
+// Tests
+//
+
+func TestPermShuffle(t *testing.T) {
+	ng := &PermShuffle{}
+	checkGetsAllOncePerEpoch(t, ng, "PermShuffle")
+	checkSmallSampleRandomness(t, ng, "PermShuffle")
+	checkIterBatchUniqueness(t, ng, "PermShuffle")
+}
+
+func TestPermAffinePrime(t *testing.T) {
+	ng := &PermAffinePrime{}
+	checkGetsAllOncePerEpoch(t, ng, "PermAffinePrime")
+	checkSmallSampleRandomness(t, ng, "PermAffinePrime")
+	checkIterBatchUniqueness(t, ng, "PermAffinePrime")
+}
+
+//
+// Helpers
+//
+
+// verify the getter visits every element exactly once
+func checkGetsAllOncePerEpoch(t *testing.T, getter Basic, name string) {
+	t.Helper()
+
+	getter.Init(objNames, cos.NowRand())
+
+	seen := make(map[string]struct{}, objNamesSize)
+	for range objNamesSize {
+		seen[getter.Pick()] = struct{}{}
+	}
+	tassert.Fatalf(t, len(seen) == objNamesSize, "%s did not visit all elements; got=%d want=%d", name, len(seen), objNamesSize)
+
+	// new epoch (same instance): should again cover all elements exactly once
+	seen = make(map[string]struct{}, objNamesSize)
+	for range objNamesSize {
+		seen[getter.Pick()] = struct{}{}
+	}
+	tassert.Fatalf(t, len(seen) == objNamesSize, "%s failed on second epoch; got=%d want=%d", name, len(seen), objNamesSize)
+}
+
+// basic “is it random enough” sanity
+func checkSmallSampleRandomness(t *testing.T, getter Basic, name string) {
+	t.Helper()
+
+	rnd := cos.NowRand()
+
+	s1 := make([]string, smallSampleSize)
+	getter.Init(objNames, rnd)
+	for i := range smallSampleSize {
+		s1[i] = getter.Pick()
+	}
+
+	s2 := make([]string, smallSampleSize)
+	getter.Init(objNames, rnd)
+	for i := range smallSampleSize {
+		s2[i] = getter.Pick()
+	}
+
+	tassert.Fatal(t, !reflect.DeepEqual(s1, s2), name+" sequence appears deterministic with same RNG instance")
+}
+
+// ensures IterBatch:
+// - yields <= requested
+// - tolerates epoch rollover mid-batch and across batches
+// - guarantees per-epoch uniqueness (we track epochs via seen-set resets)
+func checkIterBatchUniqueness(t *testing.T, getter Basic, name string) {
+	t.Helper()
+
+	rnd := cos.NowRand()
+	getter.Init(objNames, rnd)
+
+	seen := make(map[string]struct{}, objNamesSize)
+	epochs := 0
+
+	maxBatches := (objNamesSize/batchSize + 8)
+	for b := 0; epochs < 1 && b < maxBatches; b++ {
+		count := 0
+		getter.IterBatch(batchSize, func(objName string) bool {
+			count++
+
+			if _, dup := seen[objName]; dup {
+				// Count a completed epoch if we actually covered all N; then reset.
+				if len(seen) == objNamesSize {
+					epochs++
+				}
+				seen = make(map[string]struct{}, objNamesSize)
+			}
+
+			seen[objName] = struct{}{}
+
+			if len(seen) == objNamesSize {
+				epochs++
+				seen = make(map[string]struct{}, objNamesSize)
+			}
+
+			return true
+		})
+
+		if count > batchSize {
+			t.Fatalf("%s IterBatch yielded=%d exceeds requested=%d", name, count, batchSize)
+		}
+	}
+	if epochs < 1 {
+		t.Fatalf("%s IterBatch did not complete a full epoch (epochs=%d)", name, epochs)
+	}
+}

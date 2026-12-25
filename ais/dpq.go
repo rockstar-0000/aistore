@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -18,47 +19,30 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
-// Data Path Query parameters (DPQ)
-
-// DPQ is a performance-motivated alternative to the conventional url.Query.
-// The parsing follows 7 distinct categories:
+// Data Path Query parameters (DPQ): performance-motivated alternative to url.Query
+// keys are matched literally; unescaping below applies to values
+// parsing categories:
+//  1. no unescaping (MptPartNo, FltPresence, BinfoWithOrWithoutRemote, et al.): map, as is
+//  2. archive (path, mime, regx, mode): struct members; specialized parsing and validation
+//  3. bucket (provider, namespace): struct members; namespace unescaped
+//  4. system (ptime, pid, uuid, owt, objto): struct members; some unescaped
+//  5. CSK/HMAC sign/verify (nonce, Smap version, signature): struct members
+//  6. booleans (skipVC, isGFN, dontAddRemote, silent, et al.): struct members
+//  7. VersionID and MptUploadID: map, unescaped; reject duplicate and empty
+//  8. all the rest: map, unescaped (skip X-Amz-* and _except)
 //
-// 1. Parameters that don't need unescaping (MptPartNo, FltPresence, BinfoWithOrWithoutRemote) -
-//    stored directly in the map as-is to avoid unnecessary processing.
-//
-// 2. Archive fields (path, mime, regx, mode) - retain dedicated struct members and
-//    specialized parsing logic including validation.
-//
-// 3. Bucket (provider, namespace) - receive special handling due to their
-//    fundamental role. Provider stays as-is, namespace gets URL-unescaped.
-//
-// 4. Special system fields (ptime, pid, uuid, owt, origURL, objto) - system
-//    parameters that are used throughout the codebase. Some require URL unescaping.
-//
-// 5. CSK/HMAC signature verification fields.
-//
-// 6. Boolean fields (skipVC, isGFN, dontAddRemote, silent, et al.) -
-//    remain as struct members for zero memory cost, direct access
-//    performance, and type safety. No unescaping.
-//
-// 7. All other parameters - stored in the map with URL unescaping applied by default.
-//    This includes ETL parameters, multipart upload parameters, append parameters,
-//    and any future additions. Exceptions are made for S3 headers (X-Amz-* prefix)
-//    and explicitly listed exceptions in the _except_ map.
-//
-// Note: it's always a good idea to explicitly add each and every new query into one of the
-// non-default categories, potentially 3, 4, or 5.
+// add each new query to one of the non-default categories
 
 const dpqTag = "dpq"
 
 type (
-	cskgrp struct {
+	svgrp struct {
 		nonce   uint64 // QparamNonce
 		smapVer int64  // QparamSmapVer
-		hmacSig string // QparamHMAC
+		sig     string // QparamSig
 	}
 	dpq struct {
-		m    cos.StrKVs // see groups 1 and 7 above
+		m    cos.StrKVs // categories 1, 7, 8 above
 		arch struct {
 			path, mime, regx, mmode string // QparamArchpath et al. (plus archmode below) - keep as-is
 		}
@@ -66,14 +50,13 @@ type (
 			provider, namespace string // bucket
 		}
 		sys struct {
-			pid     string // QparamPID
-			ptime   string // req timestamp at calling/redirecting proxy (QparamUnixTime)
-			uuid    string // xaction
-			origURL string // ht://url->
-			owt     string // object write transaction { OwtPut, ... }
-			objto   string // uname of the destination object
+			pid   string // QparamPID
+			ptime string // req timestamp at calling/redirecting proxy (QparamUnixTime)
+			uuid  string // xaction
+			owt   string // object write transaction { OwtPut, ... }
+			objto string // uname of the destination object
 		}
-		csk cskgrp // csk envelope (group CSK/HMAC)
+		sv svgrp
 
 		// boolean fields
 		skipVC        bool // QparamSkipVC (skip loading existing object's metadata)
@@ -82,20 +65,18 @@ type (
 		silent        bool // QparamSilent
 		latestVer     bool // QparamLatestVer
 		sync          bool // QparamSync
+		system        bool // QparamSystem (allow system buckets)
 
 		// Special use (internal context)
 		isS3 bool // frontend S3 API
+
+		// GetBatch apc.ColocLevel
+		coloc uint8
 	}
 )
 
 var _except = map[string]bool{
 	apc.QparamDontHeadRemote: false,
-
-	// flows that utilize the following query parameters perform conventional r.URL.Query()
-	// TODO -- FIXME: multipart must definitely transition to dpq
-	s3.QparamMptUploadID: false,
-	s3.QparamMptUploads:  false,
-	s3.QparamMptPartNo:   false,
 
 	s3.QparamAccessKeyID: false,
 	s3.QparamExpires:     false,
@@ -137,6 +118,11 @@ func dpqFree(d *dpq) {
 }
 
 func (dpq *dpq) get(qparam string) string { return dpq.m[qparam] }
+
+func (dpq *dpq) has(qparam string) bool {
+	_, ok := dpq.m[qparam]
+	return ok
+}
 
 func (dpq *dpq) parse(rawQuery string) error {
 	var (
@@ -182,6 +168,13 @@ func (dpq *dpq) parse(rawQuery string) error {
 			dpq.latestVer = cos.IsParseBool(value)
 		case apc.QparamSync:
 			dpq.sync = cos.IsParseBool(value)
+		case apc.QparamSystem:
+			dpq.system = cos.IsParseBool(value)
+
+		case apc.QparamColoc:
+			var coloc uint64
+			coloc, err = strconv.ParseUint(value, 10, 8)
+			dpq.coloc = uint8(coloc)
 
 		// System fields
 		case apc.QparamUnixTime:
@@ -192,27 +185,42 @@ func (dpq *dpq) parse(rawQuery string) error {
 			dpq.sys.uuid = value
 		case apc.QparamOWT:
 			dpq.sys.owt = value
-		case apc.QparamOrigURL:
-			dpq.sys.origURL, err = _unescape(value)
 		case apc.QparamObjTo:
 			dpq.sys.objto, err = _unescape(value)
 
-		// CSK/HMAC fields
+		// sign/verify fields
 		case apc.QparamNonce:
-			dpq.csk.nonce, err = strconv.ParseUint(value, cskBase, 64)
+			dpq.sv.nonce, err = strconv.ParseUint(value, svNumBase, 64)
 		case apc.QparamSmapVer:
-			dpq.csk.smapVer, err = strconv.ParseInt(value, cskBase, 64)
-		case apc.QparamHMAC:
-			dpq.csk.hmacSig = value // (base64.RawURLEncoding)
+			dpq.sv.smapVer, err = strconv.ParseInt(value, svNumBase, 64)
+		case apc.QparamSig:
+			dpq.sv.sig = value // (base64.RawURLEncoding)
+
+		// Version and upload IDs - unescape; reject duplicate and empty
+		case apc.QparamVersionID, apc.QparamMptUploadID:
+			if dpq.has(key) {
+				return fmt.Errorf("%s: duplicate %s", dpqTag, key)
+			}
+			var v string
+			if v, err = _unescape(value); err == nil {
+				if err := apc.ValidateOpaqueID(key, v); err != nil {
+					return fmt.Errorf("%s: %w", dpqTag, err)
+				}
+				dpq.m[key] = v
+			}
 
 		// Parameters that don't need unescaping
-		case apc.QparamMptUploadID, apc.QparamMptPartNo, apc.QparamFltPresence, apc.QparamBinfoWithOrWithoutRemote,
-			apc.QparamAppendType, apc.QparamETLName, apc.QparamETLTransformArgs:
+		case apc.QparamMptUploads, apc.QparamMptPartNo,
+			apc.QparamFltPresence, apc.QparamBinfoWithOrWithoutRemote,
+			apc.QparamETLName,
+			apc.QparamAppendType,
+			apc.QparamNewCustom,
+			apc.QparamKeepRemote,
+			apc.QparamTID:
 			dpq.m[key] = value
 
-		// Finally, assorted named exceptions that we simply skip, and b) all the rest parameters
+		// All the rest - skip exceptions; unescape and store in the map
 		default:
-			// Check for exceptions first
 			if strings.HasPrefix(key, s3.HeaderPrefix) {
 				continue
 			}
@@ -220,7 +228,7 @@ func (dpq *dpq) parse(rawQuery string) error {
 				continue
 			}
 
-			// Default: unescape and store in map
+			// e.g., apc.QparamETLTransformArgs (arbitrary JSON encoded via url.Values)
 			dpq.m[key], err = _unescape(value)
 		}
 
@@ -289,13 +297,6 @@ func (dpq *dpq) _arch(key, val string) (err error) {
 
 func (dpq *dpq) isArch() bool { return dpq.arch.path != "" || dpq.arch.mmode != "" }
 
-func (dpq *dpq) isRedirect() (ptime string) {
-	if dpq.sys.pid == "" || dpq.sys.ptime == "" {
-		return
-	}
-	return dpq.sys.ptime
-}
-
 // err & log
 func (dpq *dpq) _archstr() string {
 	if dpq.arch.path != "" {
@@ -305,29 +306,29 @@ func (dpq *dpq) _archstr() string {
 }
 
 //
-// url.Values => cskgrp
+// url.Values => svgrp
 //
 
-func cskFromQ(q url.Values) (*cskgrp, error) {
+func svgrpFromQ(q url.Values) (*svgrp, error) {
 	const tag = "from-q"
-	sig := q.Get(apc.QparamHMAC)
+	sig := q.Get(apc.QparamSig)
 	if sig == "" {
 		return nil, nil
 	}
-	if len(sig) != cskSigLen {
+	if len(sig) != sigLen() {
 		return nil, fmt.Errorf("%s: invalid signature length: %d", tag, len(sig))
 	}
 
 	s := q.Get(apc.QparamNonce)
-	nonce, err := strconv.ParseUint(s, cskBase, 64)
+	nonce, err := strconv.ParseUint(s, svNumBase, 64)
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid nonce '%s=%s': %v", tag, apc.QparamNonce, s, err)
 	}
 
 	s = q.Get(apc.QparamSmapVer)
-	smapVer, err := strconv.ParseInt(s, cskBase, 64)
+	smapVer, err := strconv.ParseInt(s, svNumBase, 64)
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid Smap version %q: %v", tag, s, err)
 	}
-	return &cskgrp{nonce: nonce, smapVer: smapVer, hmacSig: sig}, nil
+	return &svgrp{nonce: nonce, smapVer: smapVer, sig: sig}, nil
 }

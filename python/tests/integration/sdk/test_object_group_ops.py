@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import hashlib
 import io
@@ -14,8 +15,9 @@ from aistore.sdk.const import LOREM, DUIS
 from aistore.sdk.provider import Provider
 from aistore.sdk.errors import InvalidBckProvider, AISError, JobInfoNotFound
 from aistore.sdk.etl.webserver.http_multi_threaded_server import HTTPMultiThreadedServer
+from aistore.sdk.multiobj import ObjectRange
 from tests.const import (
-    MEDIUM_FILE_SIZE,
+    BLOB_FILE_SIZE,
     OBJECT_COUNT,
     PREFIX_NAME,
     SUFFIX_NAME,
@@ -28,6 +30,7 @@ from tests.integration.sdk.parallel_test_base import ParallelTestBase
 from tests.utils import (
     random_string,
     assert_with_retries,
+    call_with_busy_retry,
 )
 
 
@@ -48,7 +51,7 @@ class TestObjectGroupOps(ParallelTestBase):
     # Use a slightly larger file size to allow for blob threshold (must be > 1MiB)
     def _create_blob_objects(self):
         self.obj_dict = self._create_objects(
-            suffix=self.suffix, obj_size=MEDIUM_FILE_SIZE
+            suffix=self.suffix, obj_size=BLOB_FILE_SIZE
         )
         return self._get_obj_group()
 
@@ -94,7 +97,7 @@ class TestObjectGroupOps(ParallelTestBase):
     def test_evict_objects_local(self):
         local_bucket = self.client.bucket(random_string(), provider=Provider.AIS)
         with self.assertRaises(InvalidBckProvider):
-            local_bucket.objects(obj_names=[]).evict()
+            local_bucket.objects(obj_names=["test-object"]).evict()
 
     def _prefetch_objects_test_helper(self, num_workers=None):
         obj_group = self._create_small_objects()
@@ -134,12 +137,47 @@ class TestObjectGroupOps(ParallelTestBase):
         not REMOTE_SET,
         "Remote bucket is not set",
     )
+    def test_prefetch_selected_targets(self):
+        targets = [
+            tsi
+            for tsi in self.client.cluster().get_info().tmap.values()
+            if not tsi.in_maint_or_decomm()
+        ]
+        if len(targets) < 2:
+            self.skipTest("Requires at least two active targets")
+        obj_group = self._create_small_objects()
+        self._evict_objects(obj_group)
+
+        # One target, given as a cluster-map node: only that target runs the job
+        # and caches the objects it owns
+        selected = targets[0]
+        job = self.client.job(obj_group.prefetch(targets=[selected]))
+        self.assertTrue(job.wait(timeout=TEST_TIMEOUT).success)
+        snaps = job.get_details().root
+        self.assertEqual([selected.daemon_id], list(snaps.keys()))
+        self.assertEqual(
+            snaps[selected.daemon_id][0].stats.objects, self._count_cached()
+        )
+
+        with self.assertRaises(AISError):
+            obj_group.prefetch(targets=["no-such-target"])
+
+    def _count_cached(self) -> int:
+        objects = self.bucket.list_objects(
+            props="name,cached", prefix=self.obj_prefix
+        ).entries
+        return sum(1 for obj in objects if obj.is_cached())
+
+    @unittest.skipIf(
+        not REMOTE_SET,
+        "Remote bucket is not set",
+    )
     def test_prefetch_blob_download(self):
         obj_group = self._create_blob_objects()
         self._evict_objects(obj_group)
         start_time = datetime.now(timezone.utc) - timedelta(seconds=1)
         # Use a threshold that's just low enough for our object size to require blob
-        job_id = obj_group.prefetch(blob_threshold=MEDIUM_FILE_SIZE)
+        job_id = obj_group.prefetch(blob_threshold=BLOB_FILE_SIZE)
         result = self.client.job(job_id=job_id).wait(timeout=TEST_TIMEOUT_LONG)
         self.assertTrue(result.success)
 
@@ -166,7 +204,7 @@ class TestObjectGroupOps(ParallelTestBase):
         obj_group = self._create_blob_objects()
         self._evict_objects(obj_group)
         start_time = datetime.now(timezone.utc) - timedelta(seconds=1)
-        job_id = obj_group.prefetch(blob_threshold=MEDIUM_FILE_SIZE + 1)
+        job_id = obj_group.prefetch(blob_threshold=BLOB_FILE_SIZE + 1)
         result = self.client.job(job_id=job_id).wait(timeout=TEST_TIMEOUT_LONG)
         self.assertTrue(result.success)
 
@@ -181,7 +219,7 @@ class TestObjectGroupOps(ParallelTestBase):
     def test_prefetch_objects_local(self):
         local_bucket = self.client.bucket(random_string(), provider=Provider.AIS)
         with self.assertRaises(InvalidBckProvider):
-            local_bucket.objects(obj_names=[]).prefetch()
+            local_bucket.objects(obj_names=["test-object"]).prefetch()
 
     def _copy_objects_test_helper(self, num_workers=None):
         self._create_small_objects()
@@ -196,9 +234,8 @@ class TestObjectGroupOps(ParallelTestBase):
         if num_workers is not None:
             copy_kwargs["num_workers"] = num_workers
 
-        copy_job_ids = self.bucket.objects(obj_names=self._get_obj_names()[1:5]).copy(
-            to_bck, **copy_kwargs
-        )
+        obj_group = self.bucket.objects(obj_names=self._get_obj_names()[1:5])
+        copy_job_ids = call_with_busy_retry(obj_group.copy, to_bck, **copy_kwargs)
         for job_id in copy_job_ids:
             result = self.client.job(job_id=job_id).wait_for_idle(
                 timeout=TEST_TIMEOUT_LONG
@@ -214,6 +251,22 @@ class TestObjectGroupOps(ParallelTestBase):
         # NOTE: Force local bucket for CI stability (override remote bucket if set)
         self.bucket = self._create_bucket() if REMOTE_SET else self.bucket
         self._copy_objects_test_helper()
+
+    def test_copy_single_element_range(self):
+        """Copy exactly one object when the range endpoints are equal."""
+        source = self._create_bucket() if REMOTE_SET else self.bucket
+        for name in ("item-5", "item-6"):
+            source.object(name).get_writer().put_content(b"test")
+        destination = self._create_bucket()
+        group = source.objects(obj_range=ObjectRange.from_string("item-{5..5}"))
+        self.assertEqual(group.list_names(), ["item-5"])
+
+        for job_id in call_with_busy_retry(group.copy, destination):
+            result = self.client.job(job_id=job_id).wait_for_idle(timeout=TEST_TIMEOUT)
+            self.assertTrue(result.success)
+        self.assertEqual(
+            [entry.name for entry in destination.list_all_objects()], ["item-5"]
+        )
 
     def test_copy_objects_with_num_workers(self):
         # NOTE: Force local bucket for CI stability (override remote bucket if set)
@@ -367,9 +420,8 @@ class TestObjectGroupOps(ParallelTestBase):
     def _copy_and_check_with_latest(
         self, from_bck, to_bck, obj_name, expected, latest_flag
     ):
-        copy_job_ids = from_bck.objects(obj_names=[obj_name]).copy(
-            to_bck, latest=latest_flag
-        )
+        obj_group = from_bck.objects(obj_names=[obj_name])
+        copy_job_ids = call_with_busy_retry(obj_group.copy, to_bck, latest=latest_flag)
         for job_id in copy_job_ids:
             result = self.client.job(job_id=job_id).wait_for_idle(
                 timeout=TEST_TIMEOUT_LONG
@@ -379,8 +431,6 @@ class TestObjectGroupOps(ParallelTestBase):
         content = to_bck.object(obj_name).get_reader().read_all()
         self.assertEqual(expected, content.decode("utf-8"))
 
-    # TODO: Fix transport stream race condition (NSVISCS-10608)
-    @unittest.skip("archive job transport race condition")
     def test_archive_objects_without_copy(self):
         # NOTE: Force local bucket for CI stability (override remote bucket if set)
         self.bucket = self._create_bucket() if REMOTE_SET else self.bucket
@@ -398,14 +448,14 @@ class TestObjectGroupOps(ParallelTestBase):
         self._create_small_objects()
         archived_obj = dict(list(self.obj_dict.items())[1:5])
 
+        obj_group = src_bck.objects(obj_names=list(archived_obj.keys()))
         if src_bck.name != res_bck.name:
-            arch_job_ids = src_bck.objects(obj_names=list(archived_obj.keys())).archive(
-                archive_name=arch_name,
-                to_bck=res_bck,
+            arch_job_ids = call_with_busy_retry(
+                obj_group.archive, archive_name=arch_name, to_bck=res_bck
             )
         else:
-            arch_job_ids = src_bck.objects(obj_names=list(archived_obj.keys())).archive(
-                archive_name=arch_name
+            arch_job_ids = call_with_busy_retry(
+                obj_group.archive, archive_name=arch_name
             )
 
         for job_id in arch_job_ids:

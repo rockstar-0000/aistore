@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -223,9 +224,10 @@ func abortDownload(t *testing.T, id string) {
 	tassert.Fatalf(t, len(status.CurrentTasks) == 0, "current tasks should be empty")
 }
 
-func verifyProps(t *testing.T, bck cmn.Bck, objName string, size int64, version string) *cmn.ObjectProps {
+func verifyProps(t *testing.T, bck cmn.Bck, objName string, size int64, version string) *cmn.ObjectPropsV2 {
 	hargs := api.HeadArgs{FltPresence: apc.FltPresent}
-	objProps, err := api.HeadObject(tools.BaseAPIParams(), bck, objName, hargs)
+	props := apc.JoinProps(apc.GetPropsSize, apc.GetPropsVersion, apc.GetPropsAtime)
+	objProps, err := api.HeadObjectV2(tools.BaseAPIParams(), bck, objName, props, hargs)
 	tassert.CheckFatal(t, err)
 
 	tassert.Errorf(
@@ -494,7 +496,6 @@ func TestDownloadRemote(t *testing.T) {
 		baseParams = tools.BaseAPIParams(proxyURL)
 
 		fileCnt = 5
-		prefix  = "imagenet/imagenet_train-"
 		suffix  = ".tgz"
 	)
 
@@ -517,7 +518,6 @@ func TestDownloadRemote(t *testing.T) {
 			},
 		},
 	}
-	defer tools.CleanupRemoteBucket(t, proxyURL, cliBck, prefix)
 	for i := range tests {
 		test := tests[i]
 		t.Run(test.name, func(t *testing.T) {
@@ -529,7 +529,9 @@ func TestDownloadRemote(t *testing.T) {
 				tools.CreateBucket(t, proxyURL, test.dstBck, nil, true /*cleanup*/)
 			}
 
-			tools.CleanupRemoteBucket(t, proxyURL, test.srcBck, prefix)
+			prefix := "download-remote/" + trand.String(12) + "/imagenet_train-"
+			m := ioContext{t: t, bck: test.srcBck, prefix: prefix}
+			t.Cleanup(func() { m.del(-1, 0) })
 
 			tlog.Logfln("putting %d objects into remote bucket %s...", fileCnt, test.srcBck.String())
 
@@ -538,7 +540,7 @@ func TestDownloadRemote(t *testing.T) {
 				reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: 256, CksumType: cos.ChecksumNone})
 				tassert.CheckFatal(t, err)
 
-				objName := fmt.Sprintf("%s%0*d%s", prefix, 5, i, suffix)
+				objName := fmt.Sprintf("%s%05d%s", prefix, i, suffix)
 				_, err = api.PutObject(&api.PutArgs{
 					BaseParams: baseParams,
 					Bck:        test.srcBck,
@@ -555,7 +557,7 @@ func TestDownloadRemote(t *testing.T) {
 			xid, err := api.EvictMultiObj(baseParams, test.srcBck, evdMsg)
 			tassert.CheckFatal(t, err)
 			args := xact.ArgsMsg{ID: xid, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-			_, err = api.WaitForXactionIC(baseParams, &args)
+			err = api.WaitForXaction(baseParams, &args)
 			tassert.CheckFatal(t, err)
 
 			if test.dstBck.IsAIS() {
@@ -637,7 +639,7 @@ func TestDownloadStatus(t *testing.T) {
 
 	var (
 		shortFileName = "shortFile"
-		longFileName  = tools.GenerateNotConflictingObjectName(shortFileName, "longFile", bck, m.smap)
+		longFileName  = tools.GenerateObjectNameForTarget(shortFileName, "longFile", bck, m.smap, false /*wantSameTarget*/)
 	)
 
 	// NOTE Dec 1/23: gs://nvdata-openimages started to return 403
@@ -1018,7 +1020,7 @@ func TestDownloadOverrideObjectWeb(t *testing.T) {
 		objName = trand.String(10)
 		link    = "https://raw.githubusercontent.com/NVIDIA/aistore/main/LICENSE"
 
-		expectedSize int64 = 1075
+		expectedSize int64 = 1110 // LICENSE at the link (update when LICENSE changes)
 		newSize      int64 = 10
 	)
 
@@ -1158,12 +1160,14 @@ func TestDownloadSync(t *testing.T) {
 			Provider: apc.AIS,
 		}
 		dlBody = dload.BackendBody{
-			Base: dload.Base{Bck: bck},
+			Base:   dload.Base{Bck: bck},
+			Prefix: "download-sync/" + cos.GenTie() + "/",
 		}
 		m = &ioContext{
 			t:                   t,
 			num:                 10,
 			bck:                 cliBck,
+			prefix:              dlBody.Prefix,
 			deleteRemoteBckObjs: true,
 		}
 		objsToDelete = 4
@@ -1304,6 +1308,7 @@ func TestDownloadJobLimitConnections(t *testing.T) {
 	}
 	if status, err := api.DownloadStatus(baseParams, id, false /*onlyActive*/); err == nil {
 		if len(status.Errs) > 0 {
+			// TODO: status.Errs[].Err is string-only; prefer checking an error/status code when available.
 			if strings.Contains(status.Errs[0].Err, "does not exist") {
 				return
 			}

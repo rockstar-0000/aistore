@@ -1,16 +1,19 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
 import (
+	"reflect"
 	"sync"
 	ratomic "sync/atomic"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 )
 
 // GCO (Global Config Owner) is responsible for updating and notifying
@@ -30,7 +33,12 @@ var GCO *gco
 
 func _initGCO() {
 	GCO = &gco{}
-	GCO.c.Store(&Config{})
+
+	// bootstrap config: hydrate the default-omittable sections up front
+	config := &Config{}
+	err := config.ClusterConfig.HydrateOmittables()
+	debug.AssertNoErr(err)
+	GCO.c.Store(config)
 
 	Rom.init()
 }
@@ -70,28 +78,140 @@ func (gco *gco) SetLocalFSPaths(toUpdate *ConfigToSet) (overrideConfig *ConfigTo
 	return
 }
 
-// NOTE:
-//   - CopyStruct is a shallow copy. Pointer fields (Auth.*, Tracing)
-//     are deep-copied explicitly below to break aliasing.
-//   - Not cloning (read-only) FSPaths and BackendConf
+// NOTE [backward compatibility] and pointerization of config sections =============================================
+//
+// When pointerizing additional sections:
+// - update the corresponding <section>.Validate() to normalize zero/unset fields to their AIStore defaults;
+// - review/skip fields where zero has an intentional user-visible meaning such as "disabled" or "" (for "none", etc).
+// - implement `defaultOmittable()` interface
+//
+// Release notes for the intervening TBD releases (v5.0, v5.1) must carry a disclaimer.
+//
+// Note that allocOmittables() keeps in-memory sections non-nil (zero-valued -
+// section defaults come from the subsequent Validate); PruneOmittables()
+// strips all-default sections at encode time - see ais/gconfig.go `_encode`.
+// Join/handshake `cluMeta` and apc.WhatNodeConfig/apc.WhatClusterConfig queries stay fully populated (not sparse).
+// =================================================================================================================
+
 func (gco *gco) Clone() *Config {
 	src := gco.Get()
 	dst := &Config{}
-	cos.CopyStruct(dst, src) // shallow
+	cos.CopyStruct(dst, src) // shallow-copy
 
 	// clone assorted pointers to structs
 	src.Auth.CopyTo(&dst.Auth)
 
-	if src.Tracing != nil {
-		v := *src.Tracing
-		dst.Tracing = &v
+	dst.clonePtrs() // deep-copy
 
-		// 4.1 update: pointer and `omitempty`
-		if !dst.Tracing.Enabled && dst.Tracing.ExporterEndpoint == "" {
-			dst.Tracing = nil
+	return dst
+}
+
+// deep-copy pointerized sections (to break aliasing)
+func (c *ClusterConfig) clonePtrs() {
+	// optional configuration
+	if c.Tracing != nil {
+		v := *c.Tracing
+		c.Tracing = &v
+	}
+	if pub := c.Net.HTTP.Pub; pub != nil {
+		v := *pub
+		c.Net.HTTP.Pub = &v
+	}
+
+	// default-omittable sections
+	c.rangeDefaultOmittable(func(_ *reflect.StructField, field reflect.Value) {
+		if field.IsNil() {
+			return
+		}
+		clone := reflect.New(field.Type().Elem())
+		clone.Elem().Set(field.Elem())
+		field.Set(clone)
+	})
+}
+
+// Allocate absent default-omittable sections. Their Validate methods run later
+// as part of Config.Validate.
+func (c *ClusterConfig) allocOmittables() {
+	c.rangeDefaultOmittable(func(_ *reflect.StructField, field reflect.Value) {
+		if field.IsNil() {
+			field.Set(reflect.New(field.Type().Elem()))
+		}
+	})
+}
+
+// Allocate absent default-omittable sections and validate every section,
+// including those already present. This applies defaults before merging
+// an override into the config.
+func (c *ClusterConfig) HydrateOmittables() (err error) {
+	c.rangeDefaultOmittable(func(_ *reflect.StructField, field reflect.Value) {
+		if err != nil {
+			return
+		}
+		if field.IsNil() {
+			field.Set(reflect.New(field.Type().Elem()))
+		}
+		err = field.Interface().(defaultOmittable).Validate()
+	})
+	return err
+}
+
+// Convert cluster config to its persistence/metasync sparse form.
+// The caller must invoke it only on a private copy (shallow is fine), never on the live config.
+//
+// A default-omittable section is removed when its validated value equals the
+// current AIStore default produced by validating a zero value. Any non-default
+// section remains unchanged, including its zero-valued fields.
+//
+// Configuration GET APIs (apc.WhatClusterConfig, apc.WhatNodeConfig)
+// deliberately return the fully materialized effective configuration, so
+// clients need not resolve server-side defaults. The asymmetry is intentional:
+// do not make those paths sparse.
+//
+// See also: allocOmittables, HydrateOmittables, and clonePtrs - all driven by the
+// defaultOmittable marker interface.
+func (c *ClusterConfig) PruneOmittables() {
+	c.rangeDefaultOmittable(c.prune)
+}
+
+func (*ClusterConfig) prune(_ *reflect.StructField, field reflect.Value) {
+	if field.IsNil() {
+		return
+	}
+
+	curr := reflect.New(field.Type().Elem())
+	curr.Elem().Set(field.Elem())
+	if err := curr.Interface().(defaultOmittable).Validate(); err != nil {
+		debug.AssertNoErr(err)
+		return
+	}
+
+	dflt := reflect.New(field.Type().Elem())
+	if err := dflt.Interface().(defaultOmittable).Validate(); err != nil {
+		debug.AssertNoErr(err)
+		return
+	}
+
+	if reflect.DeepEqual(curr.Elem().Interface(), dflt.Elem().Interface()) {
+		field.SetZero()
+	}
+}
+
+// internal utility function driving clonePtrs(), allocOmittables(),
+// HydrateOmittables(), and PruneOmittables()
+// - see also cmn/iter_fields for "Two reflection walks over config (brief-summary and documentation)"
+func (c *ClusterConfig) rangeDefaultOmittable(visit func(*reflect.StructField, reflect.Value)) {
+	v := reflect.ValueOf(c).Elem()
+
+	for i := range v.NumField() {
+		field := v.Field(i)
+		if field.Kind() != reflect.Pointer || !field.CanInterface() {
+			continue
+		}
+		if _, ok := reflect.TypeAssert[defaultOmittable](field); ok {
+			sf := v.Type().Field(i)
+			visit(&sf, field)
 		}
 	}
-	return dst
 }
 
 // When updating we need to make sure that the update is transaction and no
@@ -122,8 +242,20 @@ func (gco *gco) SetInitialGconfPath(path string) { gco.confPath.Store(&path) }
 func (gco *gco) GetInitialGconfPath() string     { return *gco.confPath.Load() }
 
 func (gco *gco) Update(cluConfig *ClusterConfig) (err error) {
+	// copy
 	config := gco.Clone()
 	config.ClusterConfig = *cluConfig
+	config.ClusterConfig.clonePtrs()
+
+	// post-4.1 fixup: pointer and `omitempty`
+	if config.Tracing != nil {
+		if !config.Tracing.Enabled && config.Tracing.ExporterEndpoint == "" {
+			config.Tracing = nil
+		}
+	}
+	// dsort is removed; drop its (deprecated) config section, if present
+	config.Dsort = nil
+
 	override := gco.GetOverride()
 	if override != nil {
 		err = config.UpdateClusterConfig(override, apc.Daemon, CopyPropsOpts{Transient: false, IgnoreScope: true}) // update and validate
@@ -131,8 +263,8 @@ func (gco *gco) Update(cluConfig *ClusterConfig) (err error) {
 		err = config.Validate()
 	}
 	if err != nil {
-		return
+		return err
 	}
 	gco.Put(config)
-	return
+	return nil
 }

@@ -1,10 +1,9 @@
 // Package main contains the independent authentication server for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package main
-
-import "time"
 
 const (
 	ClusterOwnerRole = "ClusterOwner"
@@ -13,14 +12,12 @@ const (
 )
 
 const (
-	usersCollection    = "user"
-	rolesCollection    = "role"
-	revokedCollection  = "revoked"
-	clustersCollection = "cluster"
+	usersCollection     = "user"
+	rolesCollection     = "role"
+	roleUsersCollection = "role_user"
+	revokedCollection   = "revoked"
+	clustersCollection  = "cluster"
+	metaCollection      = "meta"
 
 	adminUserID = "admin"
-
-	// ForeverTokenTime is a duration of 20 years, used to define, effectively, no expiration on tokens
-	// Used when user-provided token expiration time is zero
-	foreverTokenTime = 20 * 365 * 24 * time.Hour
 )

@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file contains util functions and types.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -18,6 +19,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/sys"
 
+	jsoniter "github.com/json-iterator/go"
 	"github.com/urfave/cli"
 )
 
@@ -185,13 +187,13 @@ func parseRetriesFlag(c *cli.Context, flag cli.IntFlag, warn bool) (retries int)
 	retries = parseIntFlag(c, flag)
 	if retries < 0 {
 		if warn {
-			actionWarn(c, fmt.Sprintf(efmt, flprn(flag), retries))
+			actionWarnf(c, efmt, flprn(flag), retries)
 		}
 		return 0
 	}
 	if retries > maxr {
 		if warn {
-			actionWarn(c, fmt.Sprintf(efmt, flprn(flag), retries))
+			actionWarnf(c, efmt, flprn(flag), retries)
 		}
 		return maxr
 	}
@@ -206,9 +208,8 @@ func parseNumWorkersFlag(c *cli.Context, flag cli.IntFlag) (n int, err error) {
 	}
 	mp := 2 * sys.MaxParallelism() // NOTE: imposing (hard-coded) limit
 	if n > mp {
-		warn := fmt.Sprintf("%s exceeds allowed maximum (2 * CPU cores) = %d - proceeding with %d workers...",
+		actionWarnf(c, "%s exceeds allowed maximum (2 * CPU cores) = %d - proceeding with %d workers...",
 			qflprn(flag), mp, mp)
-		actionWarn(c, warn)
 		n = mp
 	}
 	return n, nil
@@ -253,4 +254,32 @@ func parseLhotseBatchFlags(c *cli.Context) (batchSize int, pt *cos.ParsedTemplat
 		return 0, nil, err
 	}
 	return batchSize, pt, nil
+}
+
+func parseExtFlag(c *cli.Context, ext *cos.StrKVs) error {
+	if !flagIsSet(c, etlExtFlag) {
+		return nil
+	}
+	mapStr := parseStrFlag(c, etlExtFlag)
+	extMap := make(cos.StrKVs, 1)
+	err := jsoniter.UnmarshalFromString(mapStr, &extMap)
+	if err != nil {
+		// The flag accepts a shell-friendly, quote-free syntax (e.g. {jpg:txt})
+		// that is not valid JSON. Attempt to normalise it into proper JSON by
+		// wrapping every key and value token in double-quotes before retrying.
+		tmp := strings.ReplaceAll(mapStr, " ", "")
+		tmp = strings.ReplaceAll(tmp, "{", "{\"")
+		tmp = strings.ReplaceAll(tmp, "}", "\"}")
+		tmp = strings.ReplaceAll(tmp, ":", "\":\"")
+		tmp = strings.ReplaceAll(tmp, ",", "\",\"")
+		if jsoniter.UnmarshalFromString(tmp, &extMap) == nil {
+			err = nil
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("invalid format --%s=%q. Usage examples: {jpg:txt}, \"{in1:out1,in2:out2}\"",
+			etlExtFlag.GetName(), mapStr)
+	}
+	*ext = extMap
+	return nil
 }

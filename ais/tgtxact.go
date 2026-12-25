@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -28,18 +29,26 @@ import (
 
 // verb /v1/xactions
 func (t *target) xactHandler(w http.ResponseWriter, r *http.Request) {
-	if _, err := t.parseURL(w, r, apc.URLPathXactions.L, 0, true); err != nil {
+	if !t.ensureIntraControl(w, r, nil /*smap*/, false /* from primary */) {
+		return
+	}
+	items, err := t.parseURL(w, r, apc.URLPathXactions.L, 0, true)
+	if err != nil {
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
-		t.httpxget(w, r)
+		t.httpxget(w, r) // x-show
 	case http.MethodPut:
-		t.httpxput(w, r)
+		t.httpxput(w, r) // x-start, x-stop
 	case http.MethodPost:
-		t.httpxpost(w, r)
+		if len(items) == 0 {
+			t.writeErrURL(w, r)
+			return
+		}
+		t.httpxpost(w, r, items) // T2T control, special
 	default:
-		cmn.WriteErr405(w, r, http.MethodGet, http.MethodPut)
+		cmn.WriteErr405(w, r, http.MethodGet, http.MethodPut, http.MethodPost)
 	}
 }
 
@@ -129,14 +138,16 @@ func (t *target) httpxput(w http.ResponseWriter, r *http.Request) {
 			t.writeErrf(w, r, "%v: %s", err, xargs.String())
 			return
 		}
+
 		if xargs.Kind == apc.ActPrefetchObjects {
-			ecode, err := t.runPrefetch(xargs.ID, bck, &apc.PrefetchMsg{})
-			if err != nil {
-				t.writeErr(w, r, err, ecode)
-			}
+			// v5.3 or later: two-phase prefetch
+			err := fmt.Errorf("%s: cannot start %q via generic x-start (sender: %s)", t, xargs.Kind, r.Header.Get(apc.HdrSenderName))
+			debug.AssertNoErr(err)
+			t.writeErr(w, r, err)
 			return
 		}
-		// all other _startable_ xactions
+
+		// all _startable_ xactions - see xact/api_table.go
 		xid, err := t.xstart(&xargs, bck, msg)
 		if err != nil {
 			t.writeErr(w, r, err)
@@ -163,9 +174,8 @@ func (t *target) httpxput(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		err := cos.Ternary(msg.Name == cmn.ErrXactICNotifAbort.Error(), cmn.ErrXactICNotifAbort, cmn.ErrXactUserAbort)
 		flt := xreg.Flt{ID: xargs.ID, Kind: xargs.Kind, Bck: bck}
-		xreg.DoAbort(&flt, err)
+		xreg.DoAbort(&flt, cmn.ErrXactUserAbort)
 	default:
 		t.writeErrAct(w, r, msg.Action)
 	}
@@ -249,6 +259,11 @@ func (t *target) xstart(args *xact.ArgsMsg, bck *meta.Bck, msg *apc.ActMsg) (xid
 		go t.runLRU(args.ID, wg, args.Force, args.Buckets...)
 		wg.Wait()
 	case apc.ActStoreCleanup:
+		// refuse to start while rebalance/resilver is running on this target
+		// (paired with `ConflictRebRes: true` in xact.Table[apc.ActStoreCleanup])
+		if err := xreg.LimitedCoexistence(t.si, nil, apc.ActStoreCleanup); err != nil {
+			return xid, err
+		}
 		wg := &sync.WaitGroup{}
 		wg.Add(1)
 		if len(args.Buckets) == 0 && !args.Bck.IsEmpty() {
@@ -271,39 +286,39 @@ func (t *target) xstart(args *xact.ArgsMsg, bck *meta.Bck, msg *apc.ActMsg) (xid
 		wg.Add(1)
 		if args.ID == "" {
 			args.ID = cos.GenUUID()
-			xid = args.ID
 		}
+		xid = args.ID
 		resargs := &res.Args{
 			UUID:  args.ID,
 			Notif: notif,
 			Custom: xreg.ResArgs{
 				Config: cmn.GCO.Get(),
 			},
-			WG: wg,
+			WG:       wg,
+			AdminAPI: true,
 		}
+
 		go t.runResilver(resargs)
 		wg.Wait()
 	case apc.ActRechunk:
-		return t.runRechunk(args.ID, bck, &xreg.RechunkArgs{
-			ObjSizeLimit: int64(bck.Props.Chunks.ObjSizeLimit),
-			ChunkSize:    int64(bck.Props.Chunks.ChunkSize),
-		})
+		return t.runRechunk(args.ID, bck, &apc.RechunkMsg{})
 	case apc.ActLoadLomCache:
 		rns := xreg.RenewBckLoadLomCache(args.ID, bck)
 		return xid, rns.Err
 	case apc.ActBlobDl:
 		debug.Assert(msg.Name != "")
-		lom := core.AllocLOM(msg.Name)
+		lom := &core.LOM{ObjName: msg.Name}
 		err := lom.InitCmnBck(&args.Bck)
 		if err == nil {
 			params := &core.BlobParams{
-				Lom: lom,
-				Msg: &apc.BlobMsg{}, // default tunables when executing via x-start API
+				Lom:    lom,
+				Msg:    &apc.BlobMsg{},      // default tunables when executing via x-start API
+				Parent: xs.BlobParentXStart, // generic start-xaction path (compare with dedicated api.BlobDownload)
 			}
-			xid, _, err = t.blobdl(params, nil /*oa*/, nil /*object headers*/)
-		}
-		if err != nil {
-			core.FreeLOM(lom)
+			xid, _, err = t.blobdlBackground(params, nil /*oa*/)
+			if xs.IsErrBlobDlAdmission(err) {
+				err = cmn.NewErrTooManyRequests(err, http.StatusTooManyRequests)
+			}
 		}
 		return xid, err
 	// 3. cannot start
@@ -321,22 +336,39 @@ func (t *target) xstart(args *xact.ArgsMsg, bck *meta.Bck, msg *apc.ActMsg) (xid
 }
 
 //
-// POST
+// POST /v1/xactions/"continueTCO" => apc.ActMsg path
+// or
+// POST /v1/xactions/"t2tctrl"/{xkind}/{xid}/{wid}/{opcode} => T2T control path for a given xaction
 //
 
-// client: plstcx.go
-func (t *target) httpxpost(w http.ResponseWriter, r *http.Request) {
-	var (
-		err    error
-		xctn   core.Xact
-		amsg   *apc.ActMsg
-		tcomsg cmn.TCOMsg
-	)
-	if amsg, err = t.readActionMsg(w, r); err != nil {
+func (t *target) httpxpost(w http.ResponseWriter, r *http.Request, items []string) {
+	switch items[0] {
+	case proxyToContTCO:
+		t.continueTCO(w, r)
+	case xact.T2TCtrl:
+		if len(items) < xact.NumT2TCtrlItems {
+			t.writeErrURL(w, r)
+			return
+		}
+		kind, xid, wid, opcode := items[1], items[2], items[3], items[4]
+		t.xactCtrl(w, r, kind, xid, wid, opcode)
+	default:
+		t.writeErrURL(w, r)
+	}
+}
+
+// client: proxy (via plstcx.go)
+func (t *target) continueTCO(w http.ResponseWriter, r *http.Request) {
+	amsg, err := t.readActionMsg(w, r)
+	if err != nil {
 		return
 	}
 
-	xactID := amsg.Name
+	var (
+		xctn   core.Xact
+		tcomsg cmn.TCOMsg
+		xactID = amsg.Name
+	)
 	if strings.IndexByte(xactID, xact.SepaID[0]) > 0 {
 		for xid := range strings.SplitSeq(xactID, xact.SepaID) {
 			if xctn, err = xreg.GetXact(xid); err == nil {
@@ -358,8 +390,52 @@ func (t *target) httpxpost(w http.ResponseWriter, r *http.Request) {
 	debug.Assert(ok)
 
 	if err = cos.MorphMarshal(amsg.Value, &tcomsg); err != nil {
-		t.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, t.si, "special", amsg.Value, err)
+		t.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, t.si, "cmn.TCOMsg", amsg.Value, err)
 		return
 	}
 	xtco.ContMsg(&tcomsg)
+}
+
+// client: target running the same xaction ID or primary
+func (t *target) xactCtrl(w http.ResponseWriter, r *http.Request, kind, xid, wid, opcode string) {
+	xctn, err := xreg.GetXact(xid)
+	if err != nil || xctn == nil {
+		xname := xact.Cname(kind, xid)
+		t.writeErr(w, r, cos.NewErrNotFound(t, xname), http.StatusNotFound, Silent)
+		return
+	}
+
+	if xctn.Kind() != kind {
+		t.writeErrf(w, r, "%s: unexpected T2T control [%q, %q, %q]", xctn.Name(), kind, wid, opcode)
+		return
+	}
+
+	body, err := cmn.ReadBytes(r)
+	if err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
+	sid := r.Header.Get(apc.HdrSenderID)
+
+	// status and abort are generic; other opcodes are kind-specific
+
+	switch opcode {
+	case xact.OpcodeStatus: // all kinds (x-moss included)
+		w.Header().Set(cos.HdrContentType, cos.ContentBinary)
+		if _, err := w.Write(xact.StatusReply(xctn)); err != nil {
+			nlog.Warningln(t.String(), xctn.Name(), opcode, err)
+		}
+		return
+	case xact.OpcodeAbortXact: // all kinds
+		xact.RecvAbortXact(xctn, string(body))
+	default: // kind-specific
+		if p, ok := xctn.(xact.Peer); ok {
+			err = p.RecvCtrl(wid, sid, opcode, body)
+		} else {
+			err = fmt.Errorf("%s: unsupported T2T control [%q, %q]", xctn.Name(), wid, opcode)
+		}
+	}
+	if err != nil {
+		t.writeErr(w, r, err)
+	}
 }

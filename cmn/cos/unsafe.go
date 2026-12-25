@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -51,10 +52,30 @@ func UnsafeBptr(s *string) *[]byte {
 // (see cmn/gco.Clone() for special handling)
 func CopyStruct(dst, src any) {
 	x := reflect.ValueOf(src)
-	debug.Assert(x.Kind() == reflect.Ptr)
+	debug.AssertFunc(func() bool { return x.Kind() == reflect.Pointer })
 	starX := x.Elem()
 	y := reflect.New(starX.Type())
 	starY := y.Elem()
 	starY.Set(starX)
 	reflect.ValueOf(dst).Elem().Set(y.Elem())
+}
+
+// whether v.Kind() supports IsNil()
+func Nilable(k reflect.Kind) bool {
+	switch k {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return true
+	default:
+		return false
+	}
+}
+
+// return true if `v` is a typed nil
+// holding a nil pointer of some concrete type
+func IsTypedNil(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	return Nilable(rv.Kind()) && rv.IsNil()
 }

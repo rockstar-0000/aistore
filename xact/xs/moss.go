@@ -1,21 +1,24 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
 	"archive/tar"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"os"
-	"strconv"
+	"runtime"
 	"strings"
 	"sync"
+	ratomic "sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -45,53 +48,74 @@ import (
 // For background and usage, refer to:
 // 1. GetBatch: Multi-Object Retrieval API, at https://github.com/NVIDIA/aistore/blob/main/docs/get_batch.md
 // 2. Monitoring GetBatch Performance,      at https://github.com/NVIDIA/aistore/blob/main/docs/monitoring-get-batch.md
+// ----------------------------------------------------------------------
+// Flow:
+//  1. client -> ais/ml -> DT (phase 1)
+//  2. redirected client -> ais/ml -> DT (phase 2)
+//  3. ais/ml proxy -> senders (phase 3)
+//     run asynchronously; each active target sends OpcodeStartedWI => DT
+//      then pushes its local entries
+//
+// DT assembly does the heavy lifting:
+//    local entries      -> wi.next()
+//    remote entries     -> recv.m[] / flushRx()
+//    missing/soft errs  -> addMissing(); optional GFN recovery
+// ----------------------------------------------------------------------
+// Soft errors: any execution path that invokes addMissing() is classified as a _soft_ error,
+//    irrespective of its original cause; these include:
+//    a) missing data (404) - object or archived file doesn't exist;
+//    b) remote stream-break (`ErrSBR`) - a temporary failure of a long-lived;
+//       peer-to-peer connection that gets converted into a special missing entry
+//    c) timeout waiting for peer to "push" next data item (object or archived file),
+//       with subsequent recovery via direct target-to-target GET dubbed GFN (get-from-neighbor).
+// Per-request max-number-soft-errors and GFN are separately
+// configurable (https://github.com/NVIDIA/aistore/blob/main/docs/get_batch.md)
 // -----------------------------------------------------------------------
-
-/* ---------------------------------------------------------------------------------------------------------
-   client →  any proxy →  randomly selected designated-target (DT (= T0))
-                      │
-                      ├── basewi.next()      ←  local data-items
-                      │
-                      ├── shared-dm.recvd[i] = ...     ←  data-items from other targets via recv()
-                      │
-                      └── stream TAR         ←  in-order via flushRx()
-
-   senders (T1..Tn)
-       └── shared-DM.Send(req, smap, DT)
-              └── for locality(data-item) == self:
-                       shared-dm.Send(data-item, hdr.Opaque = [wid, oname, emsg, index, missing]) → DT
-
-   where data-item = (object | archived file)
-
-   Peer-to-peer stream drops/terminations manifest themselves as `transport.ErrSBR` and
-   are handled by shared-DM
-
-   Soft errors: any path in the flow that does addMissing() is a soft error irrespective of its
-   original cause that may include:
-   a) missing data (404)
-   b) network error (ErrSBR) with subsequent successful recovery via GFN
-
-TBD:
-   - throttle maybe more aggressively (see load.Advice below)
-   - perf. feature: return unsorted batch
-   - range read
--------------------------------------------------------------------------------------------------------------*/
+// TODO:
+// - throttle senders
+// -----------------------------------------------------------------------
 
 // hardcoded tunables
 const (
-	sparseLog    = time.Minute // low-level stats: total processed files, objects, etc.
-	sparseAdvice = time.Minute // initial interval to check memory, CPU, etc.
+	mossIdleTime = xact.IdleDefault // xact.Demand idle-ness
 
-	// bewarm is a small-size worker pool per x-moss instance - unless under heavy load
+	// when work item is subject to GC
+	mossAbandonTime = max(mossIdleTime, 5*time.Minute) // max age (see gcAbandoned)
+
+	// max time inRx may remain non-zero before cleanup forces
+	// sized for large-batch workloads (e.g. 1G+ objects under contention)
+	inRxTimeout = min(90*time.Second, mossAbandonTime>>1)
+	// quiesce window when finishing/aborting
+	noRxWindow = 100 * time.Millisecond
+
+	// senders to announce themselves
+	sendersStartupWarn = 30 * time.Second
+	sendersStartupFail = max(mossAbandonTime>>2, sendersStartupWarn*3)
+
+	// log
+	sparseAdvice    = time.Minute // initial interval to check memory, CPU, etc.
+	sparseLogWIMask = 0xff        // verbose mode: log an already assembled work item every 256 requests
+
+	// via OpcodeAbortWI from DT
+	gcWIsAbortedByDT = time.Minute
+
+	// small-size worker pool per x-moss instance - unless under heavy load
 	// - created at init time
-	// - stays enabled for the entire lifetime
+	// - stays enabled for the entire x-moss lifetime
 	bewarmSize = cos.MiB
 
-	// the number of GFN recovery requests by a work item = min(gfnMaxCount, config.GetBatch.MaxSoftErrs)
-	gfnMaxCount = 3
-
-	// next(i) poll interval: a fraction of configured timeout
+	// asm() size Rx poll
 	pollDiv = 8
+
+	// additional admission control
+	pendingHighWm   = 96                  // high-watermark to start throttling
+	pendingCritWm   = 256                 // critical-watermark to return 429
+	pendingThrottle = cos.DfltRateMinBtwn // 10ms (see cos/rate_limit.go)
+
+	// response controller (streaming mode only)
+	// purpose: detect a stuck client (extremely slow reader, dead connection, broken TLS session)
+	streamingWriteTimeout = max(30*time.Second, cmn.GetBatchWaitMin<<2) // max(30s, 4s) - see pollIval
+	streamingFlushIval    = 5 * time.Second
 )
 
 type (
@@ -122,30 +146,49 @@ type (
 			cnt  int64
 		}
 		wait int64 // Rx wait: time spent waiting to receive entries from peers
-		ngfn int   // num successful GFN requests by this wi
+		ngfn int   // total num GFN requests by this wi
+		errn int   // GFN failures; converted to missing-entry when ContinueOnErr=true
 	}
+
+	// work item
 	basewi struct {
-		// Tx/Rx shared state
-		recv struct {
+		aw     archive.Writer
+		resp   *apc.MossResp
+		sgl    *memsys.SGL // multipart (buffered) only
+		timer  *time.Timer
+		r      *XactMoss
+		config *cmn.Config
+		smap   *meta.Smap
+		req    *apc.MossReq
+		wctrl  *http.ResponseController
+		wid    string   // work item ID
+		sid    string   // current sender ID
+		recv   struct { // Tx/Rx shared state
 			ch   chan int
 			m    []rxentry
 			next int
-			mtx  *sync.Mutex
+			mtx  sync.Mutex
 		}
-		timer   *time.Timer
-		stats   moss
-		aw      archive.Writer
-		r       *XactMoss
-		smap    *meta.Smap
-		req     *apc.MossReq
-		resp    *apc.MossResp
-		sgl     *memsys.SGL // multipart (buffered) only
-		wid     string      // work item ID
-		sid     string      // current sender ID
-		started int64       // (mono)
-		soft    int         // number of soft errors must be <= maxSoftErrs; see definition above
-		clean   atomic.Bool
-		awfin   atomic.Bool
+		startup struct { // (since senders run async via phase 3)
+			nat  int64         // number of active targets including self
+			refc atomic.Int64  // number of ACKs received
+			warn time.Duration // last time warned
+		}
+		stats   moss         // internal stats (-> CtlMsg)
+		started int64        // (mono)
+		soft    int          // number of soft errors must be <= maxSoftErrs; see definition above
+		idx     int          // current position in outgoing batch
+		clean   atomic.Bool  // true: wi.cleanup() in progress or done
+		owned   atomic.Int32 // ownership: asm() path vs gc; Inc/DecPending() symmetry
+		awfin   atomic.Bool  // true: is closed; false: need to close (outgoing) archive writer
+
+		// Rx atomic state vs: (abandoned) | (Abort) | late arrival on a completed work item (with 404s)
+		inRx      atomic.Int32 // ref-count
+		lastRx    atomic.Int64 // (mono)
+		abandoned ratomic.Pointer[errAbandonedWI]
+
+		// asm() path: last progress (but gets initialized to wi.started in PrepRx prior to asm())
+		lastAsm atomic.Int64 // (mono)
 	}
 	buffwi struct {
 		*basewi
@@ -157,39 +200,32 @@ type (
 
 type (
 	XactMoss struct {
-		gmm     *memsys.MMSA
-		smm     *memsys.MMSA
-		config  *cmn.Config
-		bewarm  *work.Pool
-		pending sync.Map // [wid => *basewi]
+		gmm         *memsys.MMSA
+		smm         *memsys.MMSA
+		bewarm      *work.Pool
+		pending     sync.Map // [wid => *basewi]
+		abortedWIDs sync.Map // wid => error from DT
 		xact.DemandBase
-		activeWG sync.WaitGroup // when pending
-		lastLog  atomic.Int64   // last log timestamp (sparse)
-		gfn      struct {       // counts
-			ok   atomic.Int32
-			fail atomic.Int32
-		}
+		activeWG     sync.WaitGroup // active asm()
+		logged       cos.SparseLog  // CtlMsg snapshot
+		warned       cos.SparseLog  // throttle warning
 		advNextCheck atomic.Int64
+		pendingCnt   atomic.Int64
+		lastAbrtWID  atomic.Int64 // mon-time(abortedWIDs.Store)
 	}
-)
-
-type (
-	_archSentCmpl struct {
-		lom *core.LOM
-		lh  cos.LomReader
-		buf []byte
-	}
-)
-
-const (
-	mossIdleTime = xact.IdleDefault
 )
 
 // interface guard
 var (
 	_ xreg.Renewable     = (*mossFactory)(nil)
 	_ core.Xact          = (*XactMoss)(nil)
+	_ xact.Peer          = (*XactMoss)(nil)
 	_ transport.Receiver = (*XactMoss)(nil)
+)
+
+var (
+	errMossRecvStopped = errors.New("x-moss Rx stopped")
+	errMossXactStopped = errors.New("x-moss stopped")
 )
 
 func (*mossFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
@@ -201,7 +237,7 @@ func (*mossFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
 }
 
 func (p *mossFactory) Start() error {
-	debug.Assert(cos.IsValidUUID(p.Args.UUID), p.Args.UUID)
+	debug.AssertFunc(func() bool { return cos.IsValidUUID(p.Args.UUID) }, p.Args.UUID)
 
 	p.xctn = newMoss(p)
 
@@ -228,6 +264,13 @@ func (p *mossFactory) WhenPrevIsRunning(prev xreg.Renewable) (xreg.WPR, error) {
 		prevBck = r.Bck()
 		currBck = p.Bck
 	)
+	if prevBck != nil && prevBck.IsEmpty() { // normalize (x-base has cmn.Bck in its state)
+		prevBck = nil
+	}
+	if currBck != nil && currBck.IsEmpty() { // (unlikely)
+		debug.Assert(false)
+		currBck = nil
+	}
 
 	switch {
 	case prevBck == nil && currBck == nil:
@@ -235,14 +278,14 @@ func (p *mossFactory) WhenPrevIsRunning(prev xreg.Renewable) (xreg.WPR, error) {
 	case (prevBck == nil) != (currBck == nil):
 		return xreg.WprKeepAndStartNew, nil
 	default:
-		if !prevBck.Equal(currBck, true, true) {
+		if !prevBck.Equal(currBck, true /*same BID*/, true) {
 			return xreg.WprKeepAndStartNew, nil
 		}
 		// reuse
 	}
 
 	if cmn.Rom.V(5, cos.ModXs) {
-		nlog.Infoln(core.T.String(), "DT prev:", r.Name(), "curr:", p.UUID(), "- using prev...")
+		nlog.Infoln(core.T.String(), "DT prev:", r.Cname(), "curr:", p.UUID(), "- using prev...")
 	}
 	// reset DemandBase.last timestamp to prevent idle timeout between now and Assemble()
 	r.DemandBase.IncPending()
@@ -252,17 +295,17 @@ func (p *mossFactory) WhenPrevIsRunning(prev xreg.Renewable) (xreg.WPR, error) {
 
 func newMoss(p *mossFactory) *XactMoss {
 	r := &XactMoss{
-		gmm:    memsys.PageMM(),
-		smm:    memsys.ByteMM(),
-		config: cmn.GCO.Get(),
+		gmm: core.T.PageMM(),
+		smm: core.T.ByteMM(),
 	}
 	r.DemandBase.Init(p.UUID(), p.Kind(), p.Bck, mossIdleTime, r.fini)
 
 	// best-effort `bewarm` for pagecache warming-up
 	s := "without"
 	v := "[]"
-	if num := r.config.GetBatch.WarmupWorkers(); num > 0 {
-		adv := r.newAdvice()
+	config := cmn.GCO.Get()
+	if num := config.GetBatch.WarmupWorkers(); num > 0 {
+		adv := newAdvice(config)
 		if adv.Load < load.High {
 			r.bewarm = work.New(num, num /*work-chan cap*/, r.bewarmFQN, r.ChanAbort())
 			s = "with"
@@ -271,36 +314,55 @@ func newMoss(p *mossFactory) *XactMoss {
 	}
 	r.advNextCheck.Store(mono.NanoTime())
 
+	hk.Reg(r.hkName(), r.housekeep, mossAbandonTime)
+
 	nlog.Infoln(core.T.String(), "run:", r.Name(), s, "\"bewarm\"", v)
 	return r
 }
 
+//
+// secondary HK: GC path
+//
+
+func (r *XactMoss) hkName() string { return r.ID() + "/aband" + hk.NameSuffix }
+
+func (r *XactMoss) housekeep(now int64) time.Duration {
+	if r.IsAborted() || r.IsDone() {
+		return hk.UnregInterval
+	}
+
+	r.gcAbortedByDT(now)
+
+	// abandoned work items
+	if r.pendingCnt.Load() > 0 {
+		gc := mossGC{
+			r:      r,
+			now:    now,
+			cutoff: now - mossAbandonTime.Nanoseconds(),
+		}
+		gc.do()
+	}
+	return mossAbandonTime >> 1
+}
+
 func (*XactMoss) Run(*sync.WaitGroup) { debug.Assert(false) }
 
-func (r *XactMoss) IncPending() {
+//
+// DemandBase idle logic and asm() wait-group
+//
+
+func (r *XactMoss) incPending() {
 	r.DemandBase.IncPending()
 	r.activeWG.Add(1)
 }
 
-func (r *XactMoss) DecPending() {
+func (r *XactMoss) decPending() {
 	r.DemandBase.DecPending()
 	r.activeWG.Done()
 }
 
-func (r *XactMoss) BcastAbort(err error) {
-	if isErrRecvAbort(err) {
-		return
-	}
-	o := transport.AllocSend()
-	o.Hdr.Opcode = transport.OpcAbort
-	o.Hdr.Demux = r.ID()
-	o.Hdr.ObjName = err.Error()
-	e := bundle.SDM.Bcast(o, nil /*roc*/) // receive via sntl.rxAbort
-	if cmn.Rom.V(4, cos.ModXs) {
-		nlog.Infoln(r.Name(), core.T.String(), "bcast abort [", err, e, "]")
-	}
-}
-
+// base abort + more
+// (do NOT call from the asm() path - activeWG must be done)
 func (r *XactMoss) Abort(err error) bool {
 	if !r.DemandBase.Abort(err) {
 		return false
@@ -308,78 +370,75 @@ func (r *XactMoss) Abort(err error) bool {
 	// stop receiving
 	bundle.SDM.UnregRecv(r.ID())
 
-	nlog.Infoln(r.Name(), "aborting:", err)
+	hk.UnregIf(r.hkName(), func(int64) time.Duration { return 0 })
 
-	// make sure all asm() and Send() exited
+	// unreg idle callback prior to quiesce
+	r.DemandBase.Stop()
+
+	if xact.ShouldLogAbort(err, cos.ModXs) {
+		nlog.Infoln(r.Name(), "aborting:", err)
+	}
+
 	r.activeWG.Wait()
+	r._abortQuiesce()
 
 	r.pending.Range(r.cleanup)
+	r.pending.Clear()
+	r.pendingCnt.Store(0)
 
-	r.DemandBase.Stop()
+	r.abortedWIDs.Clear()
 
 	r.bewarmStop()
 	return true
 }
 
-// pending (sync.Map's) callback to cleanup all pending work items
-func (r *XactMoss) cleanup(key, value any) bool {
-	wi := value.(*basewi)
-	if wi.cleanup() {
-		r.pending.Delete(key)
+// best-effort: quiesce prior to cleanups
+func (r *XactMoss) _abortQuiesce() {
+	const pollIval = cos.PollSleepShort // 100ms
+	var (
+		total   time.Duration
+		maxWait = max(cmn.Rom.MaxKeepalive(), 8*time.Second)
+	)
+	for r.Pending() > 0 && total < maxWait {
+		time.Sleep(pollIval)
+		total += pollIval
 	}
+	if p := r.Pending(); p > 0 {
+		nlog.Warningln(r.Name(), "abort: still", p, "demand-pending after", maxWait, "- proceeding anyway")
+	}
+}
+
+// (Abort, fini) => pending (sync.Map's) callback to cleanup all pending work items
+func (*XactMoss) cleanup(_, value any) bool {
+	wi := value.(*basewi)
+	wi.cleanup(true /*xdone*/)
 	return true
 }
 
-func (r *XactMoss) gcAbandoned(now int64, maxIters int) {
-	var (
-		iters  int
-		tout   = max(mossIdleTime, time.Minute)
-		cutoff = now - tout.Nanoseconds()
-	)
-	debug.Assert(maxIters > 0)
-	r.pending.Range(func(k, v any) bool {
-		iters++
-		cont := iters < maxIters
-		wi := v.(*basewi)
-		// old enough
-		if wi.started != 0 && wi.started < cutoff {
-			if wi.cleanup() {
-				// not r.DecPending here (these wi-s never incremented)
-				r.pending.Delete(k)
-				if cmn.Rom.V(4, cos.ModXs) {
-					nlog.Infof("%s: GC abandoned wi %q", r.Name(), wi.wid)
-				}
-			}
-		}
-		return cont
-	})
-}
-
-// terminate via (<-- xact.Demand <-- hk)
-func (r *XactMoss) fini(now int64) (d time.Duration) {
-	if cmn.Rom.V(5, cos.ModXs) {
-		if ok, fail := r.gfn.ok.Load(), r.gfn.fail.Load(); ok+fail > 0 {
-			nlog.Infoln(r.Name(), "GFN: [", ok, fail, "]")
-		}
-	}
-
-	// cleanup abandoned wi-s
-	r.gcAbandoned(now, 32 /*max-iters*/)
-
+// graceful termination via (<-- xact.Demand <-- hk)
+func (r *XactMoss) fini(int64) (d time.Duration) {
 	switch {
 	case r.IsAborted() || r.IsDone():
 		return hk.UnregInterval
 	case r.Pending() > 0:
 		return mossIdleTime
 	default:
-		r.SetStopping()
+		if !r.SetStopping() {
+			return hk.UnregInterval
+		}
+
+		hk.UnregIf(r.hkName(), func(int64) time.Duration { return 0 })
 		// stop receiving
 		bundle.SDM.UnregRecv(r.ID())
 
 		msg := r.CtlMsg()
-		nlog.Infoln(r.Name(), "idle expired [", msg, "]")
+		nlog.Infoln(r.Cname(), "idle expired [", msg, "]")
 
 		r.pending.Range(r.cleanup)
+		r.pending.Clear()
+		r.pendingCnt.Store(0)
+
+		r.abortedWIDs.Clear()
 
 		r.bewarmStop()
 		r.Finish()
@@ -393,7 +452,7 @@ func (r *XactMoss) bewarmStop() {
 	}
 	r.bewarm.Stop()
 	if n := r.bewarm.NumDone(); n > 0 {
-		nlog.Infoln(r.Name(), "bewarm count:", n)
+		nlog.Infoln(r.Cname(), "bewarm count:", n)
 	}
 	r.bewarm.Wait()
 }
@@ -413,122 +472,265 @@ func (r *XactMoss) bewarmStop() {
 //    - asm() refreshes as prescribed (adv.ShouldCheck(i)) ---------------
 
 // (phase 1)
-func (r *XactMoss) PrepRx(req *apc.MossReq, smap *meta.Smap, wid string, receiving, usingPrev bool) error {
-	var (
-		now  = mono.NanoTime()
-		resp = &apc.MossResp{UUID: r.ID()}
-		wi   = basewi{r: r, smap: smap, req: req, resp: resp, wid: wid}
-	)
+func (r *XactMoss) PrepRx(req *apc.MossReq, config *cmn.Config, smap *meta.Smap, wid string, nat int, usingPrev bool) error {
+	now := mono.NanoTime()
 
-	// refresh load.Advice periodically; when under stress return 429 or throttle
-	if next := r.advNextCheck.Load(); now >= next {
-		// benign race: temporarily set far-future value to minimize duplicate adv.Refresh()
-		r.advNextCheck.Store(now + int64(time.Hour))
-
-		adv := r.newAdvice()
-		ival := advIval(adv.Load)
-		r.advNextCheck.Store(now + int64(ival))
-
-		// DT's admission control
-		tstats := core.T.StatsUpdater()
-		if adv.MemLoad() == load.Critical {
-			tstats.Inc(stats.ErrGetBatchCount)
-			err := fmt.Errorf("%s: work item %q rejected due to resource pressure (%s)", r.Name(), wid, adv.String())
-			return cmn.NewErrTooManyRequests(err, http.StatusTooManyRequests)
-		}
-		if adv.Sleep > 0 && adv.Load == load.Critical {
-			if cmn.Rom.V(4, cos.ModXs) || time.Duration(now-r.lastLog.Load()) > sparseLog {
-				nlog.Warningln("resource pressure:", adv.String(), "- sleeping/delaying:", adv.Sleep)
-			}
-			time.Sleep(adv.Sleep)
-			tstats.Add(stats.GetBatchThrottleTotal, int64(adv.Sleep))
-			now += adv.Sleep.Nanoseconds()
-		}
+	// admission control
+	throttled, err429 := r.admit(config, wid, now)
+	if err429 != nil {
+		return err429
+	}
+	if throttled {
+		now = mono.NanoTime()
 	}
 
-	// for receiving (DT) and GC (all)
-	wi.started = now
+	// DT's work item
+	var (
+		resp = &apc.MossResp{UUID: r.ID()}
+		wi   = allocMossWi()
+	)
+	{
+		wi.r = r
+		wi.config = cmn.GCO.Get()
+		wi.smap = smap
+		wi.req = req
+		wi.resp = resp
+		wi.wid = wid
+		wi.started = now
+		wi.lastAsm.Store(now)
+	}
 
-	if receiving {
+	// receiving
+	if nat > 1 {
+		// insert self to properly demux => receive data (to assemble)
 		if usingPrev {
 			bundle.SDM.UseRecv(r)
 		} else {
 			bundle.SDM.RegRecv(r)
 		}
 		// Rx state
-		wi.recv.m = make([]rxentry, len(req.In))    // preallocate
-		wi.recv.ch = make(chan int, len(req.In)<<1) // extra cap
-		wi.recv.mtx = &sync.Mutex{}
-
-		if time.Duration(wi.started-r.lastLog.Load()) > sparseLog {
-			// log and `ais show job`
-			if msg := r.CtlMsg(); msg != "" {
-				nlog.Infoln(r.Name(), "ctlmsg (", msg, ")")
-			}
-			r.lastLog.Store(wi.started)
+		l := len(req.In)
+		if cap(wi.recv.m) < l {
+			wi.recv.m = make([]rxentry, len(req.In))
+		} else {
+			wi.recv.m = wi.recv.m[:l]
 		}
+		wi.recv.ch = make(chan int, len(req.In)<<1) // extra cap
+
+		if r.logged.Due(wi.started, config.Log.JobIval(), cmn.Rom.V(4, cos.ModXs)) {
+			nlog.Infoln(r.Cname(), "ctlmsg (", r.CtlMsg(), ")")
+		}
+
+		wi.startup.nat = int64(nat)
 
 		wi.timer = time.NewTimer(time.Hour)
 		wi.timer.Stop()
 	}
 
-	if a, loaded := r.pending.LoadOrStore(wid, &wi); loaded {
+	if a, loaded := r.pending.LoadOrStore(wid, wi); loaded {
 		old := a.(*basewi)
 		age := mono.Since(old.started)
-		err := fmt.Errorf("%s: work item %q already exists for %v (duplicate WID generated?)", r.Name(), wid, age)
-		if age > mossIdleTime {
+		err := fmt.Errorf("%s: wid=%q already exists for %v (duplicate?)", r.Name(), wid, age)
+		if age >= mossAbandonTime {
 			nlog.Errorln(core.T.String(), err)
 		}
 		return err
 	}
+
+	r.pendingCnt.Inc()
 	wi.awfin.Store(true)
 
 	return nil
 }
 
-// gather other requested data (local and remote); emit resulting archive
-// (phase 3)
-func (r *XactMoss) Assemble(req *apc.MossReq, w http.ResponseWriter, wid string) error {
+// DT admission control:
+// - pendingCritWm is enforced immediately => 429
+// - load-based decisions are refreshed periodically via load.Advice:
+//   - mem-critical  OR  disk-critical    => 429
+//   - mem-high      AND pending-high-wm  => 429
+//   - mem-high      OR  pending-high-wm  => throttle
+func (r *XactMoss) admit(config *cmn.Config, wid string, now int64) (throttled bool, _ error) {
+	var (
+		tstats   = core.T.StatsUpdater()
+		pdt      = r.pendingCnt.Load()
+		critical = pdt >= pendingCritWm
+	)
+	if critical {
+		tstats.Inc(stats.ErrGetBatchCount)
+		err := fmt.Errorf("%s: wid=%q rejected: pending=%d", r.Name(), wid, pdt)
+		return false, cmn.NewErrTooManyRequests(err, http.StatusTooManyRequests)
+	}
+
+	// refresh load.Advice periodically
+	next := r.advNextCheck.Load()
+	if now < next {
+		return false, nil
+	}
+	// benign race: temporarily set far-future value to minimize duplicate adv.Refresh()
+	r.advNextCheck.Store(now + int64(time.Hour))
+
+	adv := newAdvice(config)
+	ival := advIval(adv.Load)
+	r.advNextCheck.Store(now + int64(ival))
+
+	critical = adv.MemLoad() == load.Critical || (adv.DskLoad() == load.Critical && !cmn.Rom.TestingEnv()) ||
+		(adv.MemLoad() >= load.High && pdt >= pendingHighWm)
+	if critical {
+		tstats.Inc(stats.ErrGetBatchCount)
+		err := fmt.Errorf("%s: wid=%q rejected due to resource pressure (%s, pending=%d)", r.Name(), wid, adv.String(), pdt)
+		return false, cmn.NewErrTooManyRequests(err, http.StatusTooManyRequests)
+	}
+
+	sleep := adv.Sleep
+	if (sleep > 0 && adv.MemLoad() >= load.High) || pdt >= pendingHighWm {
+		sleep = cos.NonZero(sleep, pendingThrottle)
+		if r.warned.Due(now, config.Log.JobIval(), cmn.Rom.V(4, cos.ModXs)) {
+			nlog.Warningln(r.Name(), "pending:", pdt, "resource pressure:", adv.String(), "throttle:", sleep)
+		}
+		time.Sleep(sleep)
+		tstats.Add(stats.GetBatchThrottleTotal, int64(sleep))
+		throttled = true
+	}
+	return throttled, nil
+}
+
+// as xact.Peer
+func (r *XactMoss) RecvCtrl(wid, sid, opcode string, body []byte) error {
+	switch opcode {
+	case xact.OpcodeStartedWI:
+		debug.Assert(wid != xact.NoneWID)
+		debug.Assert(len(body) == 0)
+		wi := r._pinwi(wid, sid, true)
+		if wi == nil {
+			return nil
+		}
+		defer wi.unpin()
+		wi.startup.refc.Inc()
+	case xact.OpcodeAbortWI:
+		debug.Assert(wid != xact.NoneWID)
+		var errCause string
+		if len(body) > 0 {
+			errCause = string(body)
+		}
+		err := r.NewErrRecvAbortWI(sid, wid, errCause)
+		r.abortedWIDs.Store(wid, err)
+		r.lastAbrtWID.Store(mono.NanoTime())
+	default:
+		debug.Assert(false, "unexpected opcode: ", opcode)
+		return fmt.Errorf("%s: unknown ctrl opcode %q", r.Name(), opcode)
+	}
+	return nil
+}
+
+func (*XactMoss) StatusFlags() xact.StatusFlags { return 0 }
+
+// (phase 2)
+// assemble requested data (local and remote); emit resulting archive
+// a note on error handling:
+// - buffered mode: full error propagation, real HTTP status, client sees the error
+// - streaming: truncated TAR on the wire, user sees the error via CLI 'ais show job' ex post facto
+func (r *XactMoss) Assemble(w http.ResponseWriter, wid string) error {
 	a, loaded := r.pending.Load(wid)
 	if !loaded {
-		err := fmt.Errorf("%s: work item %q not found (prep-rx not done?)", r.Name(), wid)
-		if cmn.Rom.V(4, cos.ModXs) {
-			nlog.Errorln(core.T.String(), err)
+		if err := r.AbortErr(); err != nil {
+			return err
 		}
+		err := cos.NewErrNotFoundFmt(r, "wid=%q (prep-rx not done?)", wid)
+		debug.AssertFunc(func() bool { return r.IsDone() || r.IsAborted() || err == nil })
 		return err
 	}
 	wi := a.(*basewi)
+
+	if !wi.owned.CAS(wiownNone, wiownAsm) {
+		if err := wi.errAbandoned(); err != nil {
+			return err
+		}
+		err := fmt.Errorf("%s: wid=%q claimed but not abandoned", r.Name(), wid)
+		debug.AssertNoErr(err)
+		return err
+	}
+
+	if r.IsAborted() || r.IsDone() {
+		wi.owned.CAS(wiownAsm, wiownNone) // Abort/fini owns final cleanup
+		return nil
+	}
+
+	// asm() path owns wi; DecPending below
+	r.incPending()
+	defer r.decPending()
+	if r.IsAborted() || r.IsDone() {
+		wi.owned.CAS(wiownAsm, wiownNone) // ditto
+		return nil
+	}
+
 	debug.Assert(wid == wi.wid)
-
-	if wi.clean.Load() {
-		return fmt.Errorf("%s: work item %q is no longer available (stale)", r.Name(), wid)
-	}
-
-	r.IncPending()
-
-	err := r.asm(req, w, wi)
+	err := r.asm(w, wi)
 	if err != nil {
-		core.T.StatsUpdater().Inc(stats.ErrGetBatchCount)
+		if r.shouldBcastAbortWI(wi) {
+			r.BcastCtrl(wi.smap, wi.wid, xact.OpcodeAbortWI, err)
+		}
+		tstats := core.T.StatsUpdater()
+		tstats.Inc(stats.ErrGetBatchCount)
+		nerr := tstats.Get(stats.ErrGetBatchCount)
+		if cmn.Rom.SuperV(4, cos.ModXs) || nerr < 5 || (nerr < 100 && nerr%10 == 0) || (nerr&sparseLogWIMask) == 0 {
+			nlog.Warningln(r.Cname(), "err:", err, "[", wi.ctlMsg(), "] streaming:", wi.req.StreamingGet)
+		}
+	} else if cmn.Rom.V(5, cos.ModXs) {
+		tstats := core.T.StatsUpdater()
+		nreq := tstats.Get(stats.GetBatchCount)
+		if cmn.Rom.SuperV(5, cos.ModXs) || (nreq&sparseLogWIMask) == 0 {
+			nlog.Infoln(r.Cname(), "[", wi.ctlMsg(), "] streaming:", wi.req.StreamingGet)
+		}
 	}
-	wi.cleanup()
 
-	r.DecPending()
+	ok := wi.cleanup(false /*xdone*/)
+	debug.AssertFunc(func() bool { return wi.owned.Load() == wiownAsm })
+
+	if ok {
+		freeMossWi(wi)
+	} else {
+		owned := wi.owned.CAS(wiownAsm, wiownNone)
+		debug.Assert(owned)
+	}
 	return err
 }
 
-func (r *XactMoss) asm(req *apc.MossReq, w http.ResponseWriter, basewi *basewi) error {
-	opts := archive.Opts{TarFormat: tar.FormatUnknown} // default tar format
+func (r *XactMoss) shouldBcastAbortWI(wi *basewi) bool {
+	if r.IsAborted() || r.IsDone() {
+		return false
+	}
+	nat := int(wi.startup.nat) // number of active targets in wi.smap (write-once in PrepRx, read via pending sync.Map)
+	if nat <= 1 {
+		return false
+	}
+
+	var (
+		pdt = r.pendingCnt.Load()
+		rem = len(wi.req.In) - wi.idx
+	)
+	switch {
+	case pdt >= pendingCritWm:
+		return rem > 0
+	case pdt >= pendingHighWm:
+		return rem >= nat-1
+	default:
+		return rem >= nat*4
+	}
+}
+
+// (req: installed by the proxy's phase-1 request - see PrepRx)
+func (r *XactMoss) asm(w http.ResponseWriter, basewi *basewi) error {
+	var (
+		req  = basewi.req
+		opts = archive.Opts{TarFormat: tar.FormatUnknown} // default tar format
+	)
 
 	// streaming
 	if req.StreamingGet {
 		wi := streamwi{basewi: basewi}
 		wi.aw = archive.NewWriter(req.OutputFormat, w, nil /*checksum*/, &opts)
 		wi.awfin.Store(false)
-		err := wi.asm(w)
-		if cmn.Rom.V(5, cos.ModXs) {
-			nlog.Infoln(r.Name(), core.T.String(), "done streaming Assemble", basewi.wid, "err", err)
-		}
-		return err
+		return wi.asm(w)
 	}
 
 	// buffered
@@ -540,38 +742,32 @@ func (r *XactMoss) asm(req *apc.MossReq, w http.ResponseWriter, basewi *basewi) 
 	wi.resp.Out = make([]apc.MossOut, 0, len(req.In))
 	wi.aw = archive.NewWriter(req.OutputFormat, sgl, nil /*checksum*/, &opts)
 	wi.awfin.Store(false)
-	err := wi.asm(w)
-
-	if cmn.Rom.V(5, cos.ModXs) {
-		nlog.Infoln(r.Name(), core.T.String(), "done multipart Assemble", basewi.wid, "err", err)
-	}
-	return err
+	return wi.asm(w)
 }
 
 // send all requested local data => DT (`tsi`)
-// (phase 2)
-func (r *XactMoss) Send(req *apc.MossReq, smap *meta.Smap, dt *meta.Snode /*DT*/, wid string, usingPrev bool) error {
-	// reg recv with a single purpose: to receive transport.OpcAbort
-	if usingPrev {
-		bundle.SDM.UseRecv(r)
-	} else {
-		bundle.SDM.RegRecv(r)
+// (phase 3)
+func (r *XactMoss) Send(req *apc.MossReq, smap *meta.Smap, dt *meta.Snode /*DT*/, wid string) error {
+	// announce oneself
+	if _, err := r.SendCtrl(dt, wid, xact.OpcodeStartedWI, nil /*body*/); err != nil {
+		return err
 	}
 
-	// note optional future tuning:
-	// init sender's own load.Advice and check periodically inside the loop
+	// note:
+	// - throttle sender as well: init load.Advice and check periodically inside the loop
+	// - IncPending/DecPending is done by the caller
 
-	r.IncPending()
-	defer r.DecPending()
-
+	defer r.abortedWIDs.Delete(wid)
 	for i := range req.In {
 		if r.IsAborted() || r.IsDone() {
 			return nil
 		}
-		in := &req.In[i]
-		if err := _assertNoRange(in); err != nil {
+		if e, ok := r.abortedWIDs.LoadAndDelete(wid); ok {
+			err := e.(error)
+			debug.Func(func() { debug.Assertf(xact.IsErrRecvAbortWI(err), "%v (%T)", e, e) })
 			return err
 		}
+		in := &req.In[i]
 		lom, tsi, err := r._lom(in, smap)
 		if err != nil {
 			return err
@@ -582,41 +778,75 @@ func (r *XactMoss) Send(req *apc.MossReq, smap *meta.Smap, dt *meta.Snode /*DT*/
 
 		var (
 			nameInArch = in.NameInRespArch(lom.Bck().Name, req.OnlyObjName)
+			handedOff  bool
 		)
-		lom.Lock(false) // (always unlocked by _sendreg/_sendarch)
+		// success: unlock via transport completion
+		// error: unlock below unless SDM took ownership
+		lom.Lock(false)
 
 		if in.ArchPath == "" {
-			err = r._sendreg(dt, lom, wid, nameInArch, i)
+			handedOff, err = r._sendreg(dt, lom, wid, nameInArch, in, i)
 		} else {
-			err = r._sendarch(dt, lom, wid, nameInArch, in.ArchPath, i)
+			handedOff, err = r._sendarch(dt, lom, wid, nameInArch, in, i)
 		}
 		if err != nil {
+			if !handedOff {
+				lom.Unlock(false)
+			}
 			return err
 		}
 	}
 
-	if cmn.Rom.V(5, cos.ModXs) {
-		nlog.Infoln(r.Name(), core.T.String(), "done Send", wid)
+	if cmn.Rom.SuperV(5, cos.ModXs) {
+		nlog.Infoln(r.Cname(), core.T.String(), "done Send", wid)
 	}
 	return nil
 }
 
-func (r *XactMoss) _sendreg(tsi *meta.Snode, lom *core.LOM, wid, nameInArch string, index int) error {
-	var (
-		oah      = lom.ObjAttrs()
-		roc, err = lom.NewDeferROC(false /*loaded*/)
-	)
-	mopaque := &mossOpaque{
-		wid:   wid,
-		oname: lom.ObjName,
-		index: int32(index),
+type (
+	// anySentCmpl: SentCB completion arg for moss sends
+	anySentCmpl struct {
+		lom    *core.LOM
+		lh     *core.LomHandle
+		opaque []byte
+		ok     bool // = mopaque.ok()
 	}
+)
+
+// called under r-lock
+func (r *XactMoss) _sendreg(tsi *meta.Snode, lom *core.LOM, wid, nameInArch string, in *apc.MossIn, index int) (bool, error) {
+	var (
+		lh      cos.LomReader
+		roc     cos.ReadOpenCloser
+		oah     cos.OAH
+		mopaque = &mossOpaque{wid: wid, oname: lom.ObjName, index: int32(index)}
+	)
+
+	err := lom.Load(false /*cache it*/, true)
+	if err == nil {
+		if lh, err = lom.Open(); err != nil {
+			return false, fmt.Errorf("%s: failed to open already loaded %s under r-lock: %w", r.Name(), lom.Cname(), err)
+		}
+	}
+
 	if err != nil {
-		mopaque.missing = true
-		mopaque.emsg = err.Error()
+		mopaque.setErr(err)
 		nameInArch = apc.MossMissingDir + cos.PathSeparator + nameInArch
 		oah = &cmn.ObjAttrs{}
-		roc = nil
+	} else {
+		oah = lom.ObjAttrs()
+		off, length, errRng := in.CheckRange(lom.Lsize()) // note: (0,0) => full object
+		if errRng != nil {
+			cos.Close(lh)
+			return false, errRng
+		}
+		if length != lom.Lsize() {
+			oah = &cmn.ObjAttrs{Size: length} // range length
+		}
+		roc, err = lom.NewSectionHandle(lh, off, length) // owns lh (mono + chunked)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	opaque := r.packOpaque(mopaque)
@@ -630,49 +860,77 @@ func (r *XactMoss) _sendreg(tsi *meta.Snode, lom *core.LOM, wid, nameInArch stri
 		hdr.Opaque = opaque
 	}
 
-	o.SentCB, o.CmplArg = r.regSent, opaque
-	return bundle.SDM.Send(o, roc, tsi, r)
+	// roc owns lh (closed via transport.Stream completion); sent-callback unlocks + frees
+	o.SentCB = r.anySent
+	o.CmplArg = &anySentCmpl{lom: lom, opaque: opaque, ok: mopaque.ok()}
+
+	return true /*handedOff*/, bundle.SDM.Send(o, roc, tsi, r)
 }
 
-func (r *XactMoss) regSent(hdr *transport.ObjHdr, _ io.ReadCloser, arg any, err error) {
-	opaque, ok := arg.([]byte)
+func (r *XactMoss) anySent(hdr *transport.ObjHdr, _ io.ReadCloser, arg any, err error) {
+	ctx, ok := arg.(*anySentCmpl)
 	debug.Assert(ok)
-	r.smm.Free(opaque)
+	debug.AssertFunc(func() bool { return ctx.lom.IsLocked() == apc.LockRead })
 
-	if err == nil && hdr.ObjAttrs.Size > 0 {
+	if ctx.lh != nil {
+		cos.Close(ctx.lh)
+	}
+	ctx.lom.Unlock(false)
+	r.smm.Free(ctx.opaque)
+
+	// failed entries must not contribute to transfer counters
+	if err == nil && ctx.ok {
+		debug.AssertFunc(func() bool { return hdr.ObjAttrs.Size >= 0 }, hdr.ObjName, " size: ", hdr.ObjAttrs.Size)
+		// generic (xaction-level) counters do not contain file and range stats -
+		// using `OutObjs` to count num transmissions
 		r.OutObjsAdd(1, hdr.ObjAttrs.Size)
 	}
 }
 
-func (r *XactMoss) _sendarch(tsi *meta.Snode, lom *core.LOM, wid, nameInArch, archpath string, index int) error {
+// called under r-lock
+func (r *XactMoss) _sendarch(tsi *meta.Snode, lom *core.LOM, wid, nameInArch string, in *apc.MossIn, index int) (bool, error) {
 	var (
 		roc     cos.ReadOpenCloser
 		oah     cos.SimpleOAH
 		mopaque = &mossOpaque{
 			wid:   wid,
-			oname: lom.ObjName + "/" + archpath,
+			oname: lom.ObjName + "/" + in.ArchPath,
 			index: int32(index),
 		}
 	)
-	nameInArch += cos.PathSeparator + archpath
+	nameInArch += cos.PathSeparator + in.ArchPath
 
 	lh, err := lom.NewHandle(false /*loaded*/)
 	if err != nil {
-		mopaque.missing = true
-		mopaque.emsg = err.Error()
+		mopaque.setErr(err)
 		nameInArch = apc.MossMissingDir + cos.PathSeparator + nameInArch
 	} else {
-		csl, err := lom.NewArchpathReader(lh, archpath, "" /*mime*/)
+		// Note: This will use the shard index fast path if available.
+		csl, err := lom.NewArchpathReader(lh, in.ArchPath, "" /*mime*/)
 		if err != nil {
 			nameInArch = apc.MossMissingDir + cos.PathSeparator + nameInArch
-			mopaque.missing = true
-			mopaque.emsg = err.Error()
+			mopaque.setErr(err)
 			cos.Close(lh)
 			lh = nil
 		} else {
-			// csl is cos.ReadCloseSizer; see transport/bundle/shared_dm for InitSDM
+			size := csl.Size()
+			off, length, errRng := in.CheckRange(size)
+			if errRng != nil {
+				cos.Close(csl)
+				cos.Close(lh)
+				return false, errRng
+			}
+			// range reader over archived file
+			if length != size {
+				csl, err = archive.RangeReader(csl, off, length)
+				if err != nil {
+					cos.Close(lh)
+					return false, err
+				}
+				size = length
+			}
 			roc = cos.NopOpener(csl)
-			oah.Size = csl.Size()
+			oah.Size = size
 		}
 	}
 
@@ -686,26 +944,10 @@ func (r *XactMoss) _sendarch(tsi *meta.Snode, lom *core.LOM, wid, nameInArch, ar
 		hdr.Demux = r.ID()
 		hdr.Opaque = opaque
 	}
-	o.SentCB = r.archSent
-	o.CmplArg = &_archSentCmpl{lom, lh, opaque}
+	o.SentCB = r.anySent
+	o.CmplArg = &anySentCmpl{lom: lom, lh: lh, opaque: opaque, ok: mopaque.ok()}
 
-	return bundle.SDM.Send(o, roc, tsi, r)
-}
-
-func (r *XactMoss) archSent(hdr *transport.ObjHdr, _ io.ReadCloser, arg any, _ error) {
-	ctx, ok := arg.(*_archSentCmpl)
-	debug.Assert(ok)
-	debug.Assert(ctx.lom.IsLocked() == apc.LockRead)
-
-	if lh, ok := ctx.lh.(*core.LomHandle); ok && lh != nil {
-		cos.Close(lh)
-	}
-	ctx.lom.Unlock(false)
-	r.smm.Free(ctx.buf)
-
-	if hdr.ObjAttrs.Size > 0 {
-		r.OutObjsAdd(1, hdr.ObjAttrs.Size) // counting archived file as an "object"
-	}
+	return true /*handedOff*/, bundle.SDM.Send(o, roc, tsi, r)
 }
 
 func (r *XactMoss) packOpaque(data *mossOpaque) []byte {
@@ -731,7 +973,7 @@ func (r *XactMoss) unpackOpaque(opaque []byte) (*mossOpaque, error) {
 }
 
 // demux -> wi.recv()
-// note convention: received hdr.ObjName is `nameInArch` (ie., filename in resulting TAR)
+// [convention:] received hdr.ObjName is `nameInArch` (ie., filename in resulting TAR)
 func (r *XactMoss) RecvObj(hdr *transport.ObjHdr, reader io.Reader, err error) error {
 	defer transport.DrainAndFreeReader(reader)
 	if err != nil {
@@ -741,61 +983,73 @@ func (r *XactMoss) RecvObj(hdr *transport.ObjHdr, reader io.Reader, err error) e
 		return nil
 	}
 
-	// control
+	// not expecting transport control opcodes (utilizing t2tctrl instead)
 	if hdr.Opcode != 0 {
-		switch hdr.Opcode {
-		case transport.OpcAbort:
-			sntl := &sentinel{r: r}
-			sntl.rxAbort(hdr)
-			return nil
-		default:
-			return abortOpcode(r, hdr.Opcode)
-		}
+		return abortOpcode(r, hdr.Opcode)
 	}
 
 	// data
-	if err := r._recvObj(hdr, reader, err); err != nil {
-		nlog.Errorln(r.Name(), core.T.String(), "RecvObj:", err)
-		r.BcastAbort(err)
+	if err := r._recvObj(hdr, reader); err != nil {
+		smap := core.T.Sowner().Get()
+		r.BcastCtrl(smap, "" /*wid*/, xact.OpcodeAbortXact, err)
 		r.Abort(err)
 		return err
-	}
-	if hdr.ObjAttrs.Size > 0 {
-		r.InObjsAdd(1, hdr.ObjAttrs.Size)
 	}
 	return nil
 }
 
-// (note: ObjHdr and its fields must be consumed synchronously)
-func (r *XactMoss) _recvObj(hdr *transport.ObjHdr, reader io.Reader, err error) error {
-	if err != nil {
-		return err
-	}
-	mopaque, err := r.unpackOpaque(hdr.Opaque)
-	if err != nil {
-		return err
-	}
-	a, loaded := r.pending.Load(mopaque.wid)
+// callers must wi.unpin()
+func (r *XactMoss) _pinwi(wid, sid string, warn bool) *basewi {
+	a, loaded := r.pending.Load(wid)
 	if !loaded {
-		// stale or unknown WID: drop quietly
-		if cmn.Rom.V(4, cos.ModXs) {
-			nlog.Infof("%s: wi %q not pending - dropping", r.Name(), mopaque.wid)
+		if warn || cmn.Rom.V(4, cos.ModXs) {
+			nlog.Warningln(r.Name(), "stale or unknown wid", wid, "from", meta.Tname(sid), "[ warn:", warn, "]")
 		}
 		return nil
 	}
 	wi := a.(*basewi)
+	debug.Assertf(wi.wid == wid, "%q vs %q", wi.wid, wid)
 
-	// already cleaned-up via gcAbandoned()? drop as well
-	if wi.clean.Load() {
-		if cmn.Rom.V(4, cos.ModXs) {
-			nlog.Infof("%s: wi %q is already clean/done - dropping", r.Name(), wi.wid)
-		}
+	if wi.clean.Load() || wi.errAbandoned() != nil {
+		return nil
+	}
+	wi.inRx.Inc()
+	if wi.clean.Load() || wi.errAbandoned() != nil {
+		wi.inRx.Dec()
 		return nil
 	}
 
-	debug.Assert(mopaque.wid == wi.wid)
-	debug.Assert(wi.receiving())
-	return wi.recvObj(int(mopaque.index), hdr, reader, mopaque)
+	// vs cleanup's quiesce (marks Rx activity)
+	wi.lastRx.Store(mono.NanoTime())
+	return wi
+}
+
+func (wi *basewi) unpin() { wi.inRx.Dec() }
+
+// (note: ObjHdr and its fields must be consumed synchronously)
+func (r *XactMoss) _recvObj(hdr *transport.ObjHdr, reader io.Reader) error {
+	mopaque, err := r.unpackOpaque(hdr.Opaque)
+	if err != nil {
+		return err
+	}
+
+	wi := r._pinwi(mopaque.wid, hdr.SID, false /*warn*/)
+	if wi == nil {
+		return nil // stale or unknown wid: dropped, not received (not counted)
+	}
+	defer wi.unpin()
+
+	debug.AssertFunc(func() bool { return wi.receiving() })
+	added, err := wi.recvObj(int(mopaque.index), hdr, reader, mopaque)
+	if err != nil {
+		return err
+	}
+
+	if added && mopaque.ok() {
+		debug.AssertFunc(func() bool { return hdr.ObjAttrs.Size >= 0 }, hdr.ObjName, " size: ", hdr.ObjAttrs.Size)
+		r.InObjsAdd(1, hdr.ObjAttrs.Size)
+	}
+	return nil
 }
 
 func (*mossFactory) Kind() string     { return apc.ActGetBatch }
@@ -823,34 +1077,18 @@ func (r *XactMoss) _lom(in *apc.MossIn, smap *meta.Smap) (lom *core.LOM, tsi *me
 
 // per-object override, if specified
 func (r *XactMoss) _bucket(in *apc.MossIn) (*meta.Bck, error) {
+	if bck, err := meta.BckFromUBP(in.Uname, in.Bucket, in.Provider); bck != nil || err != nil {
+		return bck, err
+	}
 	// default
 	bck := r.Bck()
-
-	// uname override
-	if in.Uname != "" {
-		b, _, err := meta.ParseUname(in.Uname, false)
-		if err != nil {
-			return nil, err
-		}
-		return b, nil
+	if bck != nil {
+		return bck, nil
 	}
-
-	// (bucket, provider) override
-	if in.Bucket != "" {
-		np, err := cmn.NormalizeProvider(in.Provider)
-		if err != nil {
-			return nil, err
-		}
-		return &meta.Bck{Name: in.Bucket, Provider: np}, nil
+	if in.ArchPath == "" {
+		return nil, fmt.Errorf("%s: missing bucket specification for object %q", r.Name(), in.ObjName)
 	}
-
-	if bck == nil {
-		if in.ArchPath == "" {
-			return nil, fmt.Errorf("%s: missing bucket specification for object %q", r.Name(), in.ObjName)
-		}
-		return nil, fmt.Errorf("%s: missing bucket specification for archived file %s/%s", r.Name(), in.ObjName, in.ArchPath)
-	}
-	return bck, nil
+	return nil, fmt.Errorf("%s: missing bucket specification for archived file %s/%s", r.Name(), in.ObjName, in.ArchPath)
 }
 
 func (*XactMoss) bewarmFQN(fqn string) {
@@ -860,79 +1098,158 @@ func (*XactMoss) bewarmFQN(fqn string) {
 	}
 }
 
-// read from StatsUpdater and report:
-// 1) _global_ target metrics, and
-// 2) this xaction's just-in-time _pending_ and bewarm
+// CtlMsg
+// - this xaction's just-in-time pending counts and bewarm ("job:" prefix)
+// - this target's kind=get-batch counters ("node:" prefix)
+const (
+	ctlMaxLen = 256
+)
+
 func (r *XactMoss) CtlMsg() string {
+	var sb cos.SB
+	sb.Init(ctlMaxLen)
+	r._ctlMsg(&sb)
+	return sb.String()
+}
+
+func (r *XactMoss) _ctlMsg(sb *cos.SB) {
 	tstats := core.T.StatsUpdater()
 	nreq := tstats.Get(stats.GetBatchCount)
-	if nreq == 0 {
-		return ""
+	nerr := tstats.Get(stats.ErrGetBatchCount)
+	if nreq == 0 && nerr == 0 {
+		return
 	}
 
-	var sb strings.Builder
-	sb.Grow(256)
-
-	// (e.g.: pending:2 objs:576730 files:391284 size:8.70GiB avg-wait:2.3ms reqs:123 bewarm:on)
-
-	if pending := r.Pending(); pending > 0 {
-		sb.WriteString("pending:")
-		sb.WriteString(strconv.FormatInt(pending, 10))
+	// [this target]
+	sb.WriteString(core.T.String())
+	sb.WriteString(":[")
+	sb.WriteString("reqs:")
+	sb.WriteInt64(nreq)
+	if nerr > 0 {
+		sb.WriteString(" errs:")
+		sb.WriteInt64(nerr)
 	}
-
-	sb.WriteString(" reqs:")
-	sb.WriteString(strconv.FormatInt(nreq, 10))
-
-	ocnt := tstats.Get(stats.GetBatchObjCount)
-	if ocnt > 0 {
-		if sb.Len() > 0 {
-			sb.WriteByte(' ')
-		}
-		sb.WriteString("objs: [")
-		sb.WriteString(strconv.FormatInt(ocnt, 10))
-		sb.WriteByte(' ')
-		osize := tstats.Get(stats.GetBatchObjSize)
-		sb.WriteString(cos.IEC(osize, 2))
-		sb.WriteByte(']')
+	if ocnt := tstats.Get(stats.GetBatchObjCount); ocnt > 0 {
+		sb.WriteString(" objs:(")
+		sb.WriteInt64(ocnt)
+		sb.WriteUint8(',')
+		sb.WriteString(cos.IEC(tstats.Get(stats.GetBatchObjSize), 2))
+		sb.WriteUint8(')')
 	}
-	fcnt := tstats.Get(stats.GetBatchFileCount)
-	if fcnt > 0 {
-		if sb.Len() > 0 {
-			sb.WriteByte(' ')
-		}
-		sb.WriteString("files: [")
-		sb.WriteString(strconv.FormatInt(fcnt, 10))
-		sb.WriteByte(' ')
-		fsize := tstats.Get(stats.GetBatchFileSize)
-		sb.WriteString(cos.IEC(fsize, 2))
-		sb.WriteByte(']')
+	if fcnt := tstats.Get(stats.GetBatchFileCount); fcnt > 0 {
+		sb.WriteString(" files:(")
+		sb.WriteInt64(fcnt)
+		sb.WriteUint8(',')
+		sb.WriteString(cos.IEC(tstats.Get(stats.GetBatchFileSize), 2))
+		sb.WriteUint8(')')
 	}
-
-	sb.WriteString(", bewarm:")
-	bewarm := cos.Ternary(r.bewarm != nil, "on", "off")
-	sb.WriteString(bewarm)
-
 	if wait := tstats.Get(stats.GetBatchRxWaitTotal); wait > 0 {
-		avg := time.Duration(wait / nreq)
 		sb.WriteString(" avg-wait:")
-		sb.WriteString(avg.String())
+		sb.WriteString((time.Duration(wait / nreq)).String())
 	}
+	sb.WriteUint8(']')
 
-	msg := sb.String()
-	return msg
+	// [this xaction]
+	pdemand, pdt := r.Pending(), r.pendingCnt.Load()
+	hasJob := pdemand != 0 || pdt != 0 || r.bewarm != nil
+	if !hasJob {
+		return
+	}
+	sb.WriteString(" job:[")
+	if pdemand != 0 || pdt != 0 {
+		sb.WriteString("pending:(")
+		sb.WriteInt64(pdemand)
+		sb.WriteUint8(',')
+		sb.WriteInt64(pdt)
+		sb.WriteUint8(')')
+	}
+	if r.bewarm != nil {
+		if pdemand != 0 || pdt != 0 {
+			sb.WriteUint8(' ')
+		}
+		sb.WriteString("bewarm:(")
+		sb.WriteInt(r.bewarm.NumWorkers())
+		sb.WriteUint8(',')
+		sb.WriteInt64(r.bewarm.NumDone())
+		sb.WriteUint8(')')
+	}
+	sb.WriteUint8(']')
 }
 
 ////////////
 // basewi //
 ////////////
 
+func (wi *basewi) ctlMsg() string {
+	var sb cos.SB
+	sb.Init(ctlMaxLen)
+	wi._ctlMsg(&sb)
+	return sb.String()
+}
+
+func (wi *basewi) _ctlMsg(sb *cos.SB) {
+	sb.WriteString("work:wid=\"")
+	sb.WriteString(wi.wid)
+	sb.WriteUint8('"')
+
+	if c := wi.stats.obj.cnt; c > 0 {
+		sb.WriteString(" objs:[")
+		sb.WriteInt64(c)
+		sb.WriteUint8(' ')
+		sb.WriteString(cos.IEC(wi.stats.obj.size, 2))
+		sb.WriteUint8(']')
+	}
+	if c := wi.stats.fil.cnt; c > 0 {
+		sb.WriteString(" files:[")
+		sb.WriteInt64(c)
+		sb.WriteUint8(' ')
+		sb.WriteString(cos.IEC(wi.stats.fil.size, 2))
+		sb.WriteUint8(']')
+	}
+	if n := wi.inRx.Load(); n > 0 {
+		sb.WriteString(" in-rx:")
+		sb.WriteInt(int(n))
+	}
+	if n := wi.stats.ngfn; n > 0 {
+		sb.WriteString(" gfn:")
+		sb.WriteInt(n)
+	}
+	if n := wi.stats.errn; n > 0 {
+		sb.WriteString(" gfn-err:")
+		sb.WriteInt(n)
+	}
+	if wi.started > 0 {
+		sb.WriteString(" age:")
+		sb.WriteString(mono.Since(wi.started).String())
+	}
+}
+
 func (wi *basewi) receiving() bool { return wi.recv.m != nil }
 
-func (wi *basewi) cleanup() bool {
+func (wi *basewi) cleanup(xdone bool) bool {
 	if !wi.clean.CAS(false, true) {
 		return false
 	}
+
 	r := wi.r
+	if !wi.quiesce(xdone) {
+		// TODO: unlikely(rxentry SGLs, rxStuck state) :TODO
+		if !xdone {
+			if _, loaded := r.pending.LoadAndDelete(wi.wid); loaded {
+				r.pendingCnt.Dec()
+			}
+		}
+		return false
+	}
+
+	if !xdone { // when xdone == true: full cleanup via parent's Range(r.cleanup)
+		_, loaded := r.pending.LoadAndDelete(wi.wid)
+		debug.Assertf(loaded, "wid=%q not found", wi.wid)
+		if loaded {
+			r.pendingCnt.Dec()
+		}
+	}
+
 	tstats := core.T.StatsUpdater()
 	tstats.Inc(stats.GetBatchCount)
 	tstats.Add(stats.GetBatchObjCount, wi.stats.obj.cnt)
@@ -945,11 +1262,17 @@ func (wi *basewi) cleanup() bool {
 	if wi.stats.wait > 0 {
 		tstats.Add(stats.GetBatchRxWaitTotal, wi.stats.wait)
 	}
+	if wi.stats.ngfn > 0 {
+		tstats.Add(stats.GetBatchCountGFN, int64(wi.stats.ngfn))
+	}
+	if wi.stats.errn > 0 {
+		tstats.Add(stats.GetBatchErrCountGFN, int64(wi.stats.errn))
+	}
 
 	// TODO: core.Xact to count archived files separately
 	wi.r.ObjsAdd(int(wi.stats.obj.cnt+wi.stats.fil.cnt), wi.stats.obj.size+wi.stats.fil.size)
 
-	if wi.awfin.CAS(false, true) {
+	if wi.aw != nil && wi.awfin.CAS(false, true) {
 		err := wi.aw.Fini()
 		wi.aw = nil
 		if err != nil {
@@ -958,9 +1281,16 @@ func (wi *basewi) cleanup() bool {
 			}
 		}
 	}
+
+	if wi.resp != nil {
+		clear(wi.resp.Out)
+		wi.resp.Out = nil
+	}
+
 	if !wi.receiving() {
 		return true
 	}
+
 	if !wi.req.StreamingGet && wi.sgl != nil { // wi.sgl nil upon early term (e.g. invalid bucket)
 		wi.sgl.Free()
 		wi.sgl = nil
@@ -992,9 +1322,81 @@ func (wi *basewi) cleanup() bool {
 	return true
 }
 
+//
+// work-item quiescence
+//
+
+// wait for inRx to drain and remain zero for noRxWindow
+// brief mode skips the noRxWindow wait
+func (wi *basewi) quiesce(brief bool) bool {
+	if brief {
+		return wi._quiesce(true)
+	}
+
+	started := mono.NanoTime()
+
+	for {
+		if !wi._quiesce(false) {
+			return false // inner timed out
+		}
+
+		now := mono.NanoTime()
+		if time.Duration(now-wi.lastRx.Load()) >= noRxWindow {
+			return true // ok
+		}
+		if dur := time.Duration(now - started); dur >= inRxTimeout {
+			err := fmt.Errorf("wi.quiesce timed out (stable) [%s, %q, %v > %v timeout]", wi.r.Name(), wi.wid, dur, inRxTimeout)
+			wi.r.AddErr(err, 0)
+			return false
+		}
+		time.Sleep(noRxWindow / 4)
+	}
+}
+
+func (wi *basewi) _quiesce(brief bool) bool {
+	const numSpins = 10
+
+	r := wi.r
+	var started int64
+	for spins := 0; wi.inRx.Load() > 0; spins++ {
+		if brief {
+			if spins >= numSpins {
+				err := fmt.Errorf("wi.quiesce: inRx still busy on brief cleanup [%s, %q, spins=%d > %d limit]",
+					r.Name(), wi.wid, spins, numSpins)
+				r.AddErr(err, 0)
+				return false
+			}
+			time.Sleep(min(time.Second, time.Millisecond*time.Duration(spins)))
+			continue
+		}
+		switch {
+		case spins < numSpins:
+			runtime.Gosched()
+		case spins == numSpins:
+			started = mono.NanoTime()
+			fallthrough
+		case spins < 10*numSpins:
+			time.Sleep(min(time.Second, time.Millisecond*time.Duration(spins)))
+		default:
+			debug.Assert(started != 0)
+			if dur := mono.Since(started); dur >= inRxTimeout {
+				err := fmt.Errorf("wi.quiesce timed out waiting for inRx to drain [%s, %q, %v >= %v timeout]",
+					r.Name(), wi.wid, dur, inRxTimeout)
+				r.AddErr(err, 0)
+				return false
+			}
+			time.Sleep(time.Second)
+		}
+	}
+
+	return true // ok
+}
+
 // receive work item at [index]
 // (note: ObjHdr and its fields must be consumed synchronously)
-func (wi *basewi) recvObj(index int, hdr *transport.ObjHdr, reader io.Reader, mopaque *mossOpaque) (err error) {
+// returns `added` to tell an accepted entry from a benign drop (duplicate, out-of-bounds,
+// or already-local via gfn)
+func (wi *basewi) recvObj(index int, hdr *transport.ObjHdr, reader io.Reader, mopaque *mossOpaque) (added bool, err error) {
 	var (
 		sgl  *memsys.SGL
 		size int64
@@ -1012,12 +1414,12 @@ func (wi *basewi) recvObj(index int, hdr *transport.ObjHdr, reader io.Reader, mo
 		sgl.Free()
 		err = fmt.Errorf("%s %s failed to receive %s from %s: %w", r.Name(), core.T.String(), hdr.ObjName, meta.Tname(hdr.SID), err)
 		nlog.Warningln(err)
-		return err
+		return false, err
 	}
-	debug.Assert(size == sgl.Len(), size, " vs ", sgl.Len())
+	debug.Func(func() { debug.Assert(size == sgl.Len(), size, " vs ", sgl.Len()) })
 
 add:
-	var added, freegl bool
+	var freegl bool
 
 	wi.recv.mtx.Lock()
 	added, freegl, err = wi._recvObj(index, hdr, mopaque, sgl)
@@ -1030,16 +1432,16 @@ add:
 		wi.recv.ch <- index
 	}
 	if err == nil {
-		if cmn.Rom.V(5, cos.ModXs) {
-			nlog.Infoln(r.Name(), core.T.String(), "Rx [ wid:", wi.wid, "index:", index, "oname:", hdr.ObjName, "size:", size, "]")
+		if cmn.Rom.SuperV(5, cos.ModXs) {
+			nlog.Infoln(r.Cname(), core.T.String(), "Rx [ wid:", wi.wid, "index:", index, "oname:", hdr.ObjName, "size:", size, "]")
 		}
-		return nil
+		return added, nil
 	}
 
 	if cmn.Rom.V(4, cos.ModXs) {
 		nlog.Warningln(r.Name(), core.T.String(), "Rx error [ wid:", wi.wid, "index:", index, "oname:", hdr.ObjName, "err:", err, "]")
 	}
-	return err
+	return added, err
 }
 
 // under receive mutex
@@ -1049,7 +1451,7 @@ func (wi *basewi) _recvObj(index int, hdr *transport.ObjHdr, mopaque *mossOpaque
 		if r.IsAborted() || r.IsDone() {
 			return false, sgl != nil, nil
 		}
-		return false, sgl != nil, fmt.Errorf("%s %s out-of-bounds index %d (recv'd len=%d, wid=%s)",
+		return false, sgl != nil, fmt.Errorf("%s %s out-of-bounds index %d (recv'd len=%d, wid=%q)",
 			r.Name(), core.T.String(), index, len(wi.recv.m), wi.wid)
 	}
 
@@ -1077,10 +1479,24 @@ func (wi *basewi) waitFlushRx(i int) (int, error) {
 	var (
 		elapsed        time.Duration
 		recvDrainBurst = cos.ClampInt(8, 1, cap(wi.recv.ch)>>1)
-		timeout        = wi.r.config.GetBatch.MaxWait.D()
-		pollIval       = cos.Ternary(timeout > pollDiv*cmn.GetBatchWaitMin, timeout/pollDiv, cmn.GetBatchWaitMin)
+		timeout        = wi.config.GetBatch.MaxWait.D()
+		pollIval       = cos.ClampDuration(timeout/pollDiv, cmn.GetBatchWaitMin, streamingWriteTimeout>>1)
+		lastDeadline   int64
 	)
+	const refreshIval = streamingWriteTimeout / 3
 	for {
+		if err := wi.termErr(); err != nil {
+			return 0, err
+		}
+		// refresh response-controller (streaming) deadline
+		if wi.wctrl != nil {
+			if now := mono.NanoTime(); now-lastDeadline >= int64(refreshIval) {
+				erd := wi.wctrl.SetWriteDeadline(time.Now().Add(streamingWriteTimeout))
+				debug.AssertNoErr(erd)
+				lastDeadline = now
+			}
+		}
+
 		wi.recv.mtx.Lock()
 		err := wi.flushRx()
 		next := wi.recv.next
@@ -1100,7 +1516,7 @@ func (wi *basewi) waitFlushRx(i int) (int, error) {
 			select {
 			case _, ok := <-wi.recv.ch:
 				if !ok {
-					return 0, errStopped
+					return 0, errMossRecvStopped
 				}
 				received = true
 			default:
@@ -1119,14 +1535,19 @@ func (wi *basewi) waitFlushRx(i int) (int, error) {
 		debug.Assert(rem > 0)
 		switch err := wi.waitAnyRx(rem); err {
 		case nil:
-			continue // TODO: elapsed (stats) won't be very precise
-		case errStopped:
-			return 0, errStopped
+			continue
+		case errMossRecvStopped, errMossXactStopped:
+			return 0, err
 		default:
 			debug.Assert(err == context.DeadlineExceeded)
 		}
+		if err := wi.termErr(); err != nil {
+			return 0, err
+		}
 
+		// TODO: not a true wall-clock elapsed time
 		elapsed += pollIval
+		// timeout
 		if elapsed >= timeout {
 			return 0, wi.newErrHole(timeout, nil)
 		}
@@ -1139,7 +1560,7 @@ func (wi *basewi) waitAnyRx(timeout time.Duration) error {
 	select {
 	case _, ok := <-wi.recv.ch:
 		if !ok {
-			return errStopped
+			return errMossRecvStopped
 		}
 		if !wi.timer.Stop() {
 			select {
@@ -1152,7 +1573,7 @@ func (wi *basewi) waitAnyRx(timeout time.Duration) error {
 		return context.DeadlineExceeded
 	case <-wi.r.ChanAbort():
 		wi.timer.Stop()
-		return errStopped
+		return errMossXactStopped
 	}
 }
 
@@ -1161,11 +1582,11 @@ func (wi *basewi) waitAnyRx(timeout time.Duration) error {
 func (wi *basewi) newErrHole(total time.Duration, err error) error {
 	index := wi.recv.next
 	if err == nil {
-		s := fmt.Sprintf("%s: timed out waiting for missing entry at index %d [ %s, wid=%s, total-wait=%v ]",
+		s := fmt.Sprintf("%s: timed out waiting for missing entry at index %d [ %s, wid=%q, total-wait=%v ]",
 			wi.r.Name(), index, core.T.String(), wi.wid, total)
 		return &errHole{s}
 	}
-	s := fmt.Sprintf("%s: network error while retrieving entry at index %d [ %s, wid=%s, err=%v ]",
+	s := fmt.Sprintf("%s: network error while retrieving entry at index %d [ %s, wid=%q, err=%v ]",
 		wi.r.Name(), index, core.T.String(), wi.wid, err)
 	return &errHole{s}
 }
@@ -1175,18 +1596,16 @@ func (wi *basewi) next(i int) (int, error) {
 		r  = wi.r
 		in = &wi.req.In[i]
 	)
-	if err := _assertNoRange(in); err != nil {
-		return 0, err
-	}
-
 	lom, tsi, err := r._lom(in, wi.smap)
 	if err != nil {
 		return 0, err
 	}
 
 	if tsi != nil {
-		debug.Assertf(wi.receiving(),
-			"%s: unexpected non-local %s when _not_ receiving [%s, %s]", r.Name(), lom.Cname(), wi.wid, wi.smap)
+		debug.Func(func() {
+			debug.Assertf(wi.receiving(),
+				"%s: unexpected non-local %s when _not_ receiving [%s, %s]", r.Name(), lom.Cname(), wi.wid, wi.smap)
+		})
 
 		// set current sender
 		wi.sid = tsi.ID()
@@ -1218,14 +1637,14 @@ func (wi *basewi) next(i int) (int, error) {
 				return 0, err
 			}
 			out, nameInArch := wi._out(lom, in)
-			if e := wi.addMissing(err, nameInArch, out); e != nil {
+			if e := wi.addMissingIn(err, in, out, nameInArch); e != nil {
 				return 0, e
 			}
 			return i + 1, nil
 		case !isErrHole(err):
 			return nextIdx, err
 		default:
-			if wi.stats.ngfn >= min(gfnMaxCount, r.config.GetBatch.MaxSoftErrs) {
+			if wi.config.GetBatch.IsDisabledGFN() || wi.stats.ngfn >= wi.config.GetBatch.MaxGFN {
 				return nextIdx, err
 			}
 		}
@@ -1233,9 +1652,12 @@ func (wi *basewi) next(i int) (int, error) {
 
 	out, nameInArch := wi._out(lom, in)
 	if isErrHole(err) {
+		if errClu := wi._checkSameTargets(); errClu != nil {
+			return 0, errClu
+		}
+
 		wi.stats.ngfn++
-		wi.soft++
-		err = wi.gfn(lom, tsi, in, out, nameInArch, err)
+		err = wi.gfn(lom, tsi, in, out, nameInArch) // direct GFN
 	} else {
 		err = wi.write(lom, in, out, nameInArch)
 	}
@@ -1244,6 +1666,9 @@ func (wi *basewi) next(i int) (int, error) {
 	}
 
 	if wi.req.StreamingGet {
+		// unlike waitFlushRx(), the local path does not re-set streamingWriteTimeout
+		// while processing; long no-progress gaps here are treated as a stuck
+		// client
 		if err := wi.aw.Flush(); err != nil {
 			return 0, err
 		}
@@ -1261,6 +1686,11 @@ func (wi *basewi) next(i int) (int, error) {
 	return i + 1, nil
 }
 
+func (wi *basewi) _checkSameTargets() error {
+	smapCurr := core.T.Sowner().Get()
+	return wi.smap.CheckSameTargets(smapCurr, wi.r.Name())
+}
+
 func (wi *basewi) _out(lom *core.LOM, in *apc.MossIn) (*apc.MossOut, string) {
 	bck := lom.Bck()
 	out := apc.MossOut{
@@ -1274,36 +1704,48 @@ func (wi *basewi) _out(lom *core.LOM, in *apc.MossIn) (*apc.MossOut, string) {
 	return &out, nameInArch
 }
 
-func (wi *basewi) gfn(lom *core.LOM, tsi *meta.Snode, in *apc.MossIn, out *apc.MossOut, nameInArch string, errHole error) error {
+func (wi *basewi) gfn(lom *core.LOM, tsi *meta.Snode, in *apc.MossIn, out *apc.MossOut, nameInArch string) error {
 	debug.Assert(tsi != nil)
 	params := &core.GfnParams{
 		Lom:      lom,
 		Tsi:      tsi,
 		ArchPath: in.ArchPath,
 		Size:     wi.avgSize(),
+		// give it a double-MaxWait, but do not inherit the generic data-client long timeout
+		Timeout: wi.config.GetBatch.MaxWait.D() << 1,
 	}
 
-	resp, err := core.T.GetFromNeighbor(params) //nolint:bodyclose // closed below
+	resp, err := core.T.GetFromNeighbor(params)
 
 	if err != nil {
-		nlog.Warningln(wi.r.Name(), wi.wid, "GFN fail:", nameInArch, err)
-		wi.r.gfn.fail.Inc()
-		if wi.req.ContinueOnErr {
-			return wi.write(lom, in, out, nameInArch)
+		if cmn.Rom.V(4, cos.ModXs) {
+			nlog.Warningln("GFN failure:", wi.r.Name(), wi.wid, nameInArch, err)
 		}
-		return errHole // remains orig err
+		wi.stats.errn++
+		if errClu := wi._checkSameTargets(); errClu != nil {
+			return errClu
+		}
+		if !wi.req.ContinueOnErr {
+			return err // instead of the original errHole
+		}
+		if !cmn.IsErrHTTPNotFound(err) {
+			return err
+		}
+		return wi.addMissingIn(err, in, out, nameInArch)
 	}
+
 	defer cos.Close(resp.Body)
+	debug.Func(func() {
+		debug.AssertFunc(func() bool { return resp.ContentLength >= 0 }, "GFN: negative Content-Length for ", lom.Cname(), " ", in.ArchPath)
+	})
 
 	if cmn.Rom.V(4, cos.ModXs) {
-		nlog.Infoln(wi.r.Name(), wi.wid, "GFN ok:", nameInArch)
+		nlog.Infoln(wi.r.Cname(), wi.wid, "GFN ok:", nameInArch)
 	}
-	wi.r.gfn.ok.Inc()
 	if in.ArchPath == "" {
 		oah := cos.SimpleOAH{Size: resp.ContentLength}
 		err = wi._txreg(oah, resp.Body, out, nameInArch)
 	} else {
-		debug.Assert(resp.ContentLength >= 0, "GFN(arch): negative Content-Length for ", lom.Cname()+"/"+in.ArchPath)
 		nameInArch = _withArchpath(nameInArch, in.ArchPath)
 		err = wi._txarch(resp.Body, out, nameInArch, resp.ContentLength)
 	}
@@ -1312,9 +1754,7 @@ func (wi *basewi) gfn(lom *core.LOM, tsi *meta.Snode, in *apc.MossIn, out *apc.M
 		return err
 	}
 
-	if resp.ContentLength > 0 {
-		wi.updStats(in, resp.ContentLength)
-	}
+	wi.updStats(in, resp.ContentLength)
 	return nil
 }
 
@@ -1341,59 +1781,95 @@ func (wi *basewi) updStats(in *apc.MossIn, size int64) {
 
 func (wi *basewi) write(lom *core.LOM, in *apc.MossIn, out *apc.MossOut, nameInArch string) error {
 	lom.Lock(false)
-	size, err := wi._write(lom, in, out, nameInArch)
+	lh, rcs, size, err := wi._write(lom, in, out, nameInArch)
 	lom.Unlock(false)
 
-	if err == nil && size > 0 {
+	if rcs != nil {
+		cos.Close(rcs)
+	}
+	if lh != nil {
+		cos.Close(lh)
+	}
+
+	// count on success (zero-size included)
+	if err == nil && out.ErrMsg == "" {
 		wi.updStats(in, size)
 	}
 	return err
 }
 
 // (under rlock)
-func (wi *basewi) _write(lom *core.LOM, in *apc.MossIn, out *apc.MossOut, nameInArch string) (size int64, _ error) {
+func (wi *basewi) _write(lom *core.LOM, in *apc.MossIn, out *apc.MossOut, nameInArch string) (cos.LomReader, cos.ReadCloseSizer, int64, error) {
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
 		if cos.IsNotExist(err) && wi.req.ContinueOnErr {
 			err = wi.addMissing(err, nameInArch, out)
 		}
-		return 0, err
+		return nil, nil, 0, err
 	}
 
-	lmfh, err := lom.Open()
+	lh, err := lom.Open()
 	if err != nil {
 		if cos.IsNotExist(err) && wi.req.ContinueOnErr {
 			err = wi.addMissing(err, nameInArch, out)
 		}
-		return 0, err
+		return nil, nil, 0, err
 	}
 
-	switch {
-	case in.ArchPath != "":
+	var (
+		reader io.Reader = lh
+		oah    cos.OAH   = lom
+		rcs    cos.ReadCloseSizer
+		size   = lom.Lsize() // (may change below)
+	)
+
+	// archived file
+	if in.ArchPath != "" {
 		nameInArch = _withArchpath(nameInArch, in.ArchPath)
-		var csl cos.ReadCloseSizer
-		csl, err = lom.NewArchpathReader(lmfh, in.ArchPath, "" /*mime*/)
+
+		// note: use shard index (fast path) if available
+		rcs, err = lom.NewArchpathReader(lh, in.ArchPath, "" /*mime*/)
 		if err != nil {
 			if cos.IsNotExist(err) && wi.req.ContinueOnErr {
 				err = wi.addMissing(err, nameInArch, out)
 			}
-		} else {
-			size = csl.Size()
-			err = wi._txarch(csl, out, nameInArch, csl.Size())
-			csl.Close()
+			return lh, nil, 0, err
 		}
-	default:
-		size = lom.Lsize()
-		err = wi._txreg(lom, lmfh, out, nameInArch)
-	}
-	cos.Close(lmfh)
-	return size, err
-}
 
-func _withArchpath(nameInArch, archpath string) string {
-	if archpath[0] == '/' {
-		return nameInArch + archpath
+		size = rcs.Size()
+		reader = rcs
+		oah = cos.SimpleOAH{Size: size}
 	}
-	return nameInArch + cos.PathSeparator + archpath
+
+	off, length, errRng := in.CheckRange(size)
+	if errRng != nil {
+		return lh, rcs, 0, errRng
+	}
+
+	// range
+	if length != size {
+		size = length
+		oah = cos.SimpleOAH{Size: size}
+
+		if in.ArchPath == "" {
+			// over plain object
+			reader, err = lom.NewSectionReader(lh, off, size)
+		} else {
+			// over archived file
+			var rcs2 cos.ReadCloseSizer
+			rcs2, err = archive.RangeReader(rcs, off, size)
+			if err == nil {
+				reader, rcs = rcs2, rcs2
+			} else {
+				rcs = nil // already closed
+			}
+		}
+		if err != nil {
+			return lh, rcs, size, err
+		}
+	}
+
+	err = wi._txreg(oah, reader, out, nameInArch)
+	return lh, rcs, size, err
 }
 
 func (wi *basewi) _txreg(oah cos.OAH, reader io.Reader, out *apc.MossOut, nameInArch string) error {
@@ -1413,6 +1889,20 @@ func (wi *basewi) _txarch(reader io.Reader, out *apc.MossOut, nameInArch string,
 	return nil
 }
 
+func (wi *basewi) addMissingIn(err error, in *apc.MossIn, out *apc.MossOut, nameInArch string) error {
+	if in.ArchPath != "" {
+		nameInArch = _withArchpath(nameInArch, in.ArchPath)
+	}
+	return wi.addMissing(err, nameInArch, out)
+}
+
+func _withArchpath(nameInArch, archpath string) string {
+	if archpath[0] == '/' {
+		return nameInArch + archpath
+	}
+	return nameInArch + cos.PathSeparator + archpath
+}
+
 func (wi *basewi) addMissing(err error, nameInArch string, out *apc.MossOut) error {
 	var (
 		missingName = apc.MossMissingDir + cos.PathSeparator + nameInArch
@@ -1423,27 +1913,84 @@ func (wi *basewi) addMissing(err error, nameInArch string, out *apc.MossOut) err
 		return err
 	}
 
-	// NOTE: always inc number of soft errors
 	out.ErrMsg = err.Error()
+
+	// soft err-s include a), b), and c) GFN
+	// see cmn/config comment
 	wi.soft++
 	return nil
 }
 
+func (wi *basewi) _errSoft(limit int) error {
+	return fmt.Errorf("%s: wid=%q exceeded soft-errors limit: %d (max: %d)", wi.r.Name(), wi.wid, wi.soft, limit)
+}
+
+func (wi *basewi) errAbandoned() error {
+	err := wi.abandoned.Load()
+	if err == nil {
+		return nil // to return error(nil)
+	}
+	return err // errAbandonedWI
+}
+
+func (wi *basewi) termErr() error {
+	if wi.r.IsAborted() || wi.r.IsDone() {
+		return errMossXactStopped
+	}
+	return wi.errAbandoned()
+}
+
 func (wi *basewi) asm() error {
-	r := wi.r
-	adv := r.newAdvice()
-	l := len(wi.req.In)
+	var (
+		adv       = newAdvice(wi.config)
+		l         = len(wi.req.In)
+		started   = mono.NanoTime()
+		nextFlush = started + int64(streamingFlushIval)
+		sendersOk bool
+	)
 	for i := 0; i < l; {
-		if r.IsAborted() || r.IsDone() {
-			return nil
+		if err := wi.termErr(); err != nil {
+			if err == errMossXactStopped {
+				err = nil
+			}
+			return err
 		}
-		if limit := r.config.GetBatch.MaxSoftErrs; wi.soft > limit {
-			return fmt.Errorf("%s: work item %q exceeded soft-errors limit: %d (max: %d)", r.Name(), wi.wid, wi.soft, limit)
+		if limit := wi.config.GetBatch.MaxSoftErrs; wi.soft > limit {
+			return wi._errSoft(limit)
 		}
 		j, err := wi.next(i)
 		if err != nil {
+			if err == errMossXactStopped {
+				return nil
+			}
 			return err
 		}
+		wi.idx = j
+
+		now := mono.NanoTime()
+		wi.lastAsm.Store(now)
+
+		if wi.wctrl != nil {
+			if now >= nextFlush {
+				// note:
+				// set streaming write deadline; waitFlushRx()
+				// refreshes it while blocked waiting for peer data
+				erd := wi.wctrl.SetWriteDeadline(time.Now().Add(streamingWriteTimeout))
+				debug.AssertNoErr(erd)
+				if err := wi.wctrl.Flush(); err != nil {
+					return err
+				}
+				nextFlush = now + int64(streamingFlushIval)
+			}
+		}
+
+		if !sendersOk {
+			sendersOk, err = wi._allStarted(time.Duration(now - started))
+			if err != nil {
+				return err // (req.ContinueOnErr does not apply)
+			}
+		}
+
 		debug.Assert(j > i && j <= l, i, " vs ", j, " vs ", l)
 		i = j
 
@@ -1456,6 +2003,32 @@ func (wi *basewi) asm() error {
 		}
 	}
 	return nil
+}
+
+// all expected senders must announce themselves within the sendersStartupFail interval
+func (wi *basewi) _allStarted(since time.Duration) (ok bool, err error) {
+	const fmtErr = "%s: %d of %d senders did not ack start within %v"
+	var (
+		cnt      = wi.startup.refc.Load()
+		expected = wi.startup.nat - 1
+	)
+	switch {
+	case expected <= 0:
+		return true, nil // not receiving
+	case cnt >= expected:
+		if cnt > expected {
+			nlog.Warningln(wi.r.Name(), "extra startup acks:", cnt, "expected:", expected)
+		}
+		return true, nil // ok
+	case since < sendersStartupWarn:
+		// do nothing
+	case since >= sendersStartupFail:
+		return false, fmt.Errorf(fmtErr, wi.r.Name(), expected-cnt, expected, sendersStartupFail)
+	case since-wi.startup.warn >= sendersStartupWarn:
+		nlog.Warningf(fmtErr, wi.r.Name(), expected-cnt, expected, since)
+		wi.startup.warn = since
+	}
+	return false, nil
 }
 
 // drains recv.m[] in strict input order
@@ -1481,12 +2054,28 @@ func (wi *basewi) flushRx() error {
 			debug.Assert(entry.mopaque == nil)
 			return nil
 		}
+		if !entry.mopaque.ok() {
+			if !wi.req.ContinueOnErr {
+				if entry.mopaque.status == mossNotFound {
+					return cos.NewErrNotFound(nil, entry.mopaque.emsg)
+				}
+				return errors.New(entry.mopaque.emsg)
+			}
+			wi.soft++
+			if limit := wi.config.GetBatch.MaxSoftErrs; wi.soft > limit {
+				return wi._errSoft(limit)
+			}
+		}
 
 		wi.recv.mtx.Unlock() //--------------
 
 		switch {
-		case entry.mopaque.missing:
-			debug.Assert(strings.HasPrefix(entry.nameInArch, apc.MossMissingDir+"/"), entry.nameInArch)
+		case !entry.mopaque.ok():
+			debug.AssertFunc(func() bool { return strings.HasPrefix(entry.nameInArch, apc.MossMissingDir+"/") }, entry.nameInArch)
+			err = wi.aw.Write(entry.nameInArch, cos.SimpleOAH{Size: 0}, nopROC{})
+		case entry.sgl == nil:
+			// zero-size objects are transmitted header-only
+			debug.Assert(entry.mopaque.emsg == "", entry.mopaque.emsg)
 			err = wi.aw.Write(entry.nameInArch, cos.SimpleOAH{Size: 0}, nopROC{})
 		default:
 			debug.Assert(entry.mopaque.emsg == "", entry.mopaque.emsg)
@@ -1523,8 +2112,8 @@ func (wi *basewi) flushRx() error {
 
 		// this "hole" is plugged
 		wi.recv.next++
-		if size > 0 {
-			wi.updStats(in, size)
+		if entry.mopaque.ok() {
+			wi.updStats(in, size) // count on success (zero-size included)
 		}
 	}
 	return nil
@@ -1553,7 +2142,7 @@ func (wi *buffwi) asm(w http.ResponseWriter) error {
 	mpw := multipart.NewWriter(w)
 	w.Header().Set(cos.HdrContentType, "multipart/mixed; boundary="+mpw.Boundary())
 
-	written, erw := wi.multipart(mpw, wi.resp)
+	_, erw := wi.multipart(mpw, wi.resp)
 	if err := mpw.Close(); err != nil && erw == nil {
 		erw = err
 	}
@@ -1563,10 +2152,6 @@ func (wi *buffwi) asm(w http.ResponseWriter) error {
 	}
 
 	wi.sgl.Reset()
-
-	if cmn.Rom.V(5, cos.ModXs) {
-		nlog.Infoln(wi.r.Name(), "done buffered: [ count:", len(wi.resp.Out), "written:", written, "format:", wi.req.OutputFormat, "]")
-	}
 	return nil
 }
 
@@ -1594,9 +2179,18 @@ func (wi *buffwi) multipart(mpw *multipart.Writer, resp *apc.MossResp) (int64, e
 
 func (wi *streamwi) asm(w http.ResponseWriter) error {
 	debug.Assert(wi.req.StreamingGet)
+
+	wi.wctrl = http.NewResponseController(w)
 	w.Header().Set(cos.HdrContentType, archive.ContentTypeFromExt(wi.req.OutputFormat))
+
+	erd := wi.wctrl.SetWriteDeadline(time.Now().Add(streamingWriteTimeout))
+	debug.AssertNoErr(erd)
+	if err := wi.wctrl.Flush(); err != nil {
+		nlog.Warningln(wi.r.Name(), "client gone before first write:", err)
+		return cmn.ErrGetTxBenign
+	}
+
 	if err := wi.basewi.asm(); err != nil {
-		nlog.Warningln(wi.r.Name(), cmn.ErrGetTxBenign, "[", err, "]")
 		return cmn.ErrGetTxBenign
 	}
 
@@ -1611,13 +2205,6 @@ func (wi *streamwi) asm(w http.ResponseWriter) error {
 	}
 
 	return nil
-}
-
-func _assertNoRange(in *apc.MossIn) (err error) {
-	if in.Length != 0 {
-		err = cmn.NewErrNotImpl("range read", "moss")
-	}
-	return
 }
 
 ////////////
@@ -1639,12 +2226,34 @@ func (nopROC) Close() error                      { return nil }
 // mossOpaque (not to confuse with apc.MossIn/Out Opaque)
 /////////////////
 
+const (
+	mossOK uint8 = iota
+	mossNotFound
+	mossFailed
+)
+
 type mossOpaque struct {
-	wid     string
-	oname   string
-	emsg    string
-	index   int32
-	missing bool
+	wid   string
+	oname string
+	emsg  string
+	index int32
+
+	// retrieval outcome, independent of payload size
+	status uint8
+}
+
+func (o *mossOpaque) ok() bool {
+	debug.AssertFunc(func() bool { return o != nil })
+	return o != nil && o.status == mossOK
+}
+
+func (o *mossOpaque) setErr(err error) {
+	debug.Assert(err != nil)
+	o.status = mossFailed
+	if cmn.IsErrObjNought(err) {
+		o.status = mossNotFound
+	}
+	o.emsg = err.Error()
 }
 
 // interface guard
@@ -1658,7 +2267,7 @@ func (o *mossOpaque) Pack(packer *cos.BytePack) {
 	packer.WriteString(o.oname)
 	packer.WriteString(o.emsg)
 	packer.WriteInt32(o.index)
-	packer.WriteBool(o.missing)
+	packer.WriteUint8(o.status)
 }
 
 func (o *mossOpaque) PackedSize() int {
@@ -1678,7 +2287,7 @@ func (o *mossOpaque) Unpack(unpacker *cos.ByteUnpack) (err error) {
 	if o.index, err = unpacker.ReadInt32(); err != nil {
 		return err
 	}
-	o.missing, err = unpacker.ReadBool()
+	o.status, err = unpacker.ReadByte()
 	return err
 }
 
@@ -1697,12 +2306,29 @@ func isErrHole(err error) bool {
 	return ok
 }
 
+////////////////////
+// errAbandonedWI //
+////////////////////
+
+type errAbandonedWI struct {
+	wid string
+	age time.Duration
+}
+
+func (e *errAbandonedWI) Error() string {
+	return fmt.Sprintf("wi %q abandoned (age %v)", e.wid, e.age)
+}
+
+func newErrAbandonedWI(wid string, age time.Duration) *errAbandonedWI {
+	return &errAbandonedWI{wid: wid, age: age}
+}
+
 //
 // load.Advice helpers
 //
 
-func (r *XactMoss) newAdvice() (adv load.Advice) {
-	adv.Init(load.FlMem|load.FlCla|load.FlDsk, &load.Extra{Cfg: &r.config.Disk, RW: true})
+func newAdvice(config *cmn.Config) (adv load.Advice) {
+	adv.Init(load.FlMem|load.FlCla|load.FlDsk, &load.Extra{Cfg: config.Disk, RW: true})
 	adv.Refresh()
 	return
 }
@@ -1715,5 +2341,151 @@ func advIval(l load.Load) time.Duration {
 		return sparseAdvice >> 2
 	default:
 		return sparseAdvice
+	}
+}
+
+//
+// GC abandoned work items
+//
+
+const (
+	gcAbandonedMaxIters = 16 // to limit the time spent in HK callback
+)
+
+const (
+	wiownNone int32 = iota
+	wiownAsm
+	wiownGC
+)
+
+type (
+	mossGC struct {
+		r      *XactMoss
+		now    int64
+		cutoff int64
+		iters  int
+		warn1  bool
+		warn2  bool
+	}
+)
+
+func (gc *mossGC) do() {
+	debug.Assert(gc.r != nil)
+	gc.r.pending.Range(gc.visit)
+}
+
+func (gc *mossGC) recycled(wi *basewi) bool {
+	return wi.wid == "" || wi.started == 0 || wi.lastAsm.Load() > gc.cutoff // skip it
+}
+
+func (gc *mossGC) visit(_, value any) bool {
+	gc.iters++
+	cont := gc.iters < gcAbandonedMaxIters
+
+	wi := value.(*basewi)
+	if gc.recycled(wi) {
+		return cont
+	}
+
+	age := time.Duration(gc.now - wi.lastAsm.Load())
+	if gc.mark(wi, age) {
+		return cont
+	}
+	return gc.cleanup(wi, age, cont)
+}
+
+// pass 1: mark abandoned, stop new Rx/asm admissions
+func (gc *mossGC) mark(wi *basewi, age time.Duration) bool {
+	if wi.errAbandoned() != nil {
+		return false
+	}
+
+	err := newErrAbandonedWI(wi.wid, age)
+	if !wi.abandoned.CompareAndSwap(nil, err) {
+		return false
+	}
+	if gc.recycled(wi) {
+		wi.abandoned.CompareAndSwap(err, nil) // undo
+		return false
+	}
+
+	r := gc.r
+	r.AddErr(err)
+	if !gc.warn1 || cmn.Rom.V(4, cos.ModXs) {
+		nlog.Warningln(r.Name(), err)
+		gc.warn1 = true
+	}
+	return true
+}
+
+// pass 2: cleanup
+func (gc *mossGC) cleanup(wi *basewi, age time.Duration, cont bool) bool {
+	r := gc.r
+
+	if r.IsAborted() || r.IsDone() {
+		return false // stop #1
+	}
+	if gc.recycled(wi) {
+		return cont
+	}
+
+	// in-flight Rx => stuck Rx
+	if wi.inRx.Load() > 0 {
+		go r._fatal(wi.wid, "Rx", age)
+		return false // stop #2
+	}
+
+	if !wi.owned.CAS(wiownNone, wiownGC) {
+		if wi.clean.Load() {
+			return cont
+		}
+		// asm still owns it => stuck asm
+		go r._fatal(wi.wid, "asm", age)
+		return false // stop #3
+	}
+
+	// gc claims ownership (no IncPending was done, so no DecPending owed)
+	if gc.recycled(wi) {
+		wi.owned.CAS(wiownGC, wiownNone)
+		return cont
+	}
+	if !wi.cleanup(false) {
+		// benign: asm cleaned/recycled after gc.Range observed it
+		wi.owned.CAS(wiownGC, wiownNone)
+		return cont
+	}
+	if !gc.warn2 || cmn.Rom.V(4, cos.ModXs) {
+		nlog.Warningln(r.Name(), "GC cleaned abandoned wi", wi.wid, "age:", age)
+		gc.warn2 = true
+	}
+	freeMossWi(wi)
+	return cont
+}
+
+func (r *XactMoss) _fatal(wid, reason string, age time.Duration) {
+	err := fmt.Errorf("wedged %s for wi %q, age %v", reason, wid, age)
+	if r.Abort(err) {
+		nlog.Errorln(r.Name(), err)
+	}
+}
+
+// via xact.OpcodeAbortWI from DT
+func (r *XactMoss) gcAbortedByDT(now int64) {
+	last := r.lastAbrtWID.Load()
+	if last == 0 || time.Duration(now-last) < gcWIsAbortedByDT {
+		return
+	}
+
+	const iniCap = 8
+	keys := make([]string, 0, iniCap)
+	r.abortedWIDs.Range(func(k, _ any) bool {
+		keys = append(keys, k.(string))
+		return true
+	})
+	if !r.lastAbrtWID.CAS(last, 0) {
+		return
+	}
+	for _, k := range keys {
+		r.abortedWIDs.Delete(k)
 	}
 }

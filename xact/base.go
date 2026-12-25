@@ -1,13 +1,14 @@
 // Package xact provides core functionality for the AIStore eXtended Actions (xactions).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xact
 
 import (
+	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	ratomic "sync/atomic"
 	"time"
@@ -28,17 +29,22 @@ import (
 // - IsRunning: accepting work
 // - IsDone:    not accepting work (stopping OR finished)
 // - EndTime:   non-zero iff fully finished
+// - see "Finishing and aborting" in README.md in this package
 const finishSentinel = uint64(1)
 
 type (
+	// Base must be initialized via InitBase before use.
 	Base struct {
-		notif *NotifXact
-		bck   meta.Bck
-		abort struct {
-			ch     chan error
-			err    ratomic.Pointer[error]
-			done   atomic.Bool
-			closed atomic.Bool
+		ctx    context.Context    // backend calls only (see BackendCtx)
+		cancel context.CancelFunc // (abort, finish)
+		notif  *NotifXact
+		bck    meta.Bck
+		abort  struct {
+			ch      chan error
+			err     ratomic.Pointer[error]
+			done    atomic.Bool
+			closed  atomic.Bool
+			cluster atomic.Bool // every target gets this abort on its own
 		}
 		id   string
 		kind string
@@ -57,8 +63,6 @@ type (
 	}
 )
 
-var IncFinished func()
-
 // common helper to go-run and wait until it actually starts running
 func GoRunW(xctn core.Xact) {
 	wg := &sync.WaitGroup{}
@@ -71,12 +75,16 @@ func GoRunW(xctn core.Xact) {
 // Base - partially implements `core.Xact` interface
 //////////////
 
-func (xctn *Base) InitBase(id, kind string, bck *meta.Bck) {
-	debug.Assert(kind == apc.ActETLInline || cos.IsValidUUID(id) || IsValidRebID(id), id)
-	debug.Assert(IsValidKind(kind), kind)
+func (xctn *Base) InitBase(parent context.Context, id, kind string, bck *meta.Bck) {
+	debug.AssertFunc(func() bool { return kind == apc.ActETLInline || IsValidUUID(id) }, id)
+	debug.AssertFunc(func() bool { return IsValidKind(kind) }, kind)
 
 	xctn.id, xctn.kind = id, kind
 
+	if parent == nil {
+		parent = context.Background()
+	}
+	xctn.ctx, xctn.cancel = context.WithCancel(parent)
 	xctn.err = cos.NewErrs()
 	xctn.abort.ch = make(chan error, 1)
 	if bck != nil {
@@ -96,15 +104,23 @@ func (xctn *Base) Kind() string { return xctn.kind }
 
 func (xctn *Base) Bck() *meta.Bck { return &xctn.bck }
 
+// context for backend calls - canceled upon abort and finish
+// - not a lifecycle signal: use ChanAbort, IsAborted, IsDone
+func (xctn *Base) BackendCtx() context.Context { return xctn.ctx }
+
 // return true if 'stopping' OR 'finished'
 func (xctn *Base) IsDone() bool { return xctn.eutime.Load() != 0 }
 
-// mark the xaction as stopping (and finishing soon); EndTime remains zero until Finish()
-func (xctn *Base) SetStopping() { xctn.eutime.CAS(0, cos.MSB64) } // i.e., not running vis-à-vis xreg
+// mark the xaction as stopping (and finishing soon);
+// callers that perform terminal cleanup can use the return value to decide
+// whether they own that cleanup path
+func (xctn *Base) SetStopping() bool {
+	return xctn.eutime.CAS(0, cos.MSB64)
+}
 
 func (xctn *Base) IsRunning() (yes bool) {
 	yes = xctn.sutime.Load() != 0 && !xctn.IsDone() && !xctn.IsAborted()
-	debug.Assert(!yes || xctn.ID() != "", xctn.String())
+	debug.Func(func() { debug.Assert(!yes || xctn.ID() != "", xctn.String()) })
 	return
 }
 
@@ -115,15 +131,32 @@ func (xctn *Base) IsRunning() (yes bool) {
 // * this MAY change in the future
 func (xctn *Base) IsIdle() bool { return !xctn.IsRunning() }
 
+// return current run state in order of precedence: aborted, finished, running
+// (see DemandBase.RunState for idle)
+func (xctn *Base) RunState() core.RunState {
+	switch {
+	case xctn.IsAborted():
+		return core.RunStateAborted
+	case !xctn.EndTime().IsZero(): // not IsDone: tco and archive call Stop before Quiesce
+		return core.RunStateFinished
+	default:
+		return core.RunStateRunning
+	}
+}
+
 func (*Base) FromTo() (*meta.Bck, *meta.Bck) { return nil, nil }
 
 //
 // aborting
+// - outside callers vs owner path: see "Ownership" in README.md in this package
 //
 
 func (xctn *Base) ChanAbort() <-chan error { return xctn.abort.ch }
 
 func (xctn *Base) IsAborted() bool { return xctn.abort.done.Load() }
+
+func (xctn *Base) SetClusterAbort()     { xctn.abort.cluster.Store(true) }
+func (xctn *Base) IsClusterAbort() bool { return xctn.abort.cluster.Load() }
 
 func (xctn *Base) AbortErr() error {
 	if !xctn.IsAborted() {
@@ -156,7 +189,25 @@ func (xctn *Base) AbortedAfter(d time.Duration) (err error) {
 }
 
 func (xctn *Base) Abort(err error) bool {
-	if xctn.IsDone() || !xctn.abort.done.CAS(false, true) {
+	if xctn.IsDone() {
+		return false
+	}
+	return xctn._abort(err)
+}
+
+// record abort on behalf of the path responsible for calling Finish
+// - includes helpers joined by that path; does not perform teardown
+// - accepted while running or stopping, rejected once finishing
+// - outside callers must use Abort
+func (xctn *Base) AbortByOwner(err error) bool {
+	if end := xctn.eutime.Load(); end != 0 && end != cos.MSB64 {
+		return false
+	}
+	return xctn._abort(err)
+}
+
+func (xctn *Base) _abort(err error) bool {
+	if !xctn.abort.done.CAS(false, true) {
 		return false
 	}
 	xctn.SetStopping()
@@ -169,24 +220,29 @@ func (xctn *Base) Abort(err error) bool {
 		}
 	}
 	perr := xctn.abort.err.Swap(&err)
-	debug.Assert(perr == nil, xctn.String())
-	debug.Assert(len(xctn.abort.ch) == 0, xctn.String()) // CAS above
+	debug.Func(func() { debug.Assert(perr == nil, xctn.String()) })
+	debug.Func(func() { debug.Assert(len(xctn.abort.ch) == 0, xctn.String()) }) // CAS above
+	xctn.cancel()
 
 	if xctn.abort.closed.CAS(false, true) {
 		xctn.abort.ch <- err
 		close(xctn.abort.ch)
 	}
 
-	if !Table[xctn.kind].QuietBrief {
+	if (!Table[xctn.kind].Quiet || cmn.Rom.V(4, cos.ModXs)) && ShouldLogAbort(err, cos.ModXs) {
 		nlog.InfoDepth(1, xctn.Name(), err)
 	}
 	return true
 }
 
 func (xctn *Base) Finish() {
+	// - CAS 0 -> finishSentinel: running => finishing
+	// - CAS MSB int64 -> finishSentinel: stopping => finishing
+	// - otherwise, nothing to do
 	if !xctn.eutime.CAS(0, finishSentinel) && !xctn.eutime.CAS(cos.MSB64, finishSentinel) {
 		return
 	}
+	xctn.cancel()
 
 	// serialized path
 	var (
@@ -215,14 +271,20 @@ func (xctn *Base) Finish() {
 	xctn.onFinished(err, aborted)
 
 	// log
+	quiet := Table[xctn.kind].Quiet && !cmn.Rom.V(4, cos.ModXs)
 	switch {
 	case err == nil:
 		debug.Assert(n == 0, n)
-		nlog.Infoln(xname, "finished") // TODO: consider skipping QuietBrief as well
+		if !quiet {
+			nlog.Infoln(xname, "finished")
+		}
 		return
-	case Table[xctn.kind].QuietBrief:
-		// skip
+	case quiet:
+		return
 	case aborted:
+		if xerr == nil && !ShouldLogAbort(err, cos.ModXs) {
+			return
+		}
 		nlog.Warningln(xname, "aborted:", err)
 	default:
 		nlog.Warningln(xname, "finished w/err: [", err, "]")
@@ -323,13 +385,13 @@ func (xctn *Base) Name() string { return xctn._nam }
 
 func (xctn *Base) String() string {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = 256
 	)
-	sb.Grow(l)
+	sb.Init(l)
 
 	sb.WriteString(xctn._nam)
-	sb.WriteByte('-')
+	sb.WriteUint8('-')
 	sb.WriteString(cos.FormatTime(xctn.StartTime(), cos.StampMicro))
 
 	if !xctn.IsDone() { // ok to (rarely) miss _aborted_ state as this is purely informational
@@ -339,7 +401,7 @@ func (xctn *Base) String() string {
 	if xctn.IsAborted() {
 		sb.WriteString(fmt.Sprintf("-[abrt: %v]", xctn.AbortErr()))
 	}
-	sb.WriteByte('-')
+	sb.WriteUint8('-')
 	sb.WriteString(etime)
 
 	return sb.String()
@@ -376,13 +438,13 @@ func (xctn *Base) onFinished(err error, aborted bool) {
 		fs.CapRefresh(cmn.GCO.Get(), nil /*tcdf*/)
 	}
 
-	IncFinished() // in re: HK cleanup long-time finished
+	g.incFinished() // in re: HK cleanup long-time finished
 }
 
 func (xctn *Base) AddNotif(n core.Notif) {
 	xctn.notif = n.(*NotifXact)
-	debug.Assert(xctn.notif.Xact != nil && xctn.notif.F != nil)     // always fin-notif and points to self
-	debug.Assert(!n.Upon(core.UponProgress) || xctn.notif.P != nil) // progress notification is optional
+	debug.Assert(xctn.notif.Xact != nil && xctn.notif.F != nil)                                // always fin-notif and points to self
+	debug.AssertFunc(func() bool { return !n.Upon(core.UponProgress) || xctn.notif.P != nil }) // progress notification is optional
 }
 
 //

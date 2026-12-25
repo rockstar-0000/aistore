@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 from typing import Literal, Union, Optional
 from pathlib import Path
 
@@ -14,6 +18,8 @@ from aistore.sdk.dsort.ekm import ExternalKeyMap
 # pylint: disable=redefined-builtin,too-few-public-methods
 class DsortShardsGroup:
     """
+    Deprecated: retained for AIStore before 5.3; removal is planned for a future SDK release.
+
     Represents the configuration for the input or output of a shard group in a dSort job
     """
 
@@ -56,6 +62,8 @@ class DsortShardsGroup:
 
 class DsortAlgorithm(BaseModel):
     """
+    Deprecated: retained for AIStore before 5.3; removal is planned for a future SDK release.
+
     Represents the algorithm used in a Dsort job
     """
 
@@ -100,6 +108,8 @@ class DsortAlgorithm(BaseModel):
 
 class DsortFramework:
     """
+    Deprecated: retained for AIStore before 5.3; removal is planned for a future SDK release.
+
     Represents the framework for a dSort job, including input and output shard configurations.
     """
 
@@ -126,7 +136,10 @@ class DsortFramework:
     @classmethod
     def from_file(cls, spec):
         """
-        Class method to create a DsortFramework instance from a JSON or YAML file
+        Class method to create a DsortFramework instance from a JSON or YAML file.
+
+        Only fields represented by this class are loaded. Pass the file path directly
+        to Dsort.start() to preserve all server settings, including dry_run and max_mem_usage.
 
         Args:
             spec (str or Path): The path to the JSON or YAML file containing the specification
@@ -190,7 +203,7 @@ class DsortFramework:
             )
 
             framework.ekm_file = spec_data.get("ekm_file", "")
-            framework.ekm_sep = spec_data.get("ekm_sep", "")
+            framework.ekm_sep = spec_data.get("ekm_file_sep", "")
 
             return framework
 
@@ -209,6 +222,6 @@ class DsortFramework:
 
         if self.ekm_file:
             spec["ekm_file"] = self.ekm_file
-            spec["ekm_sep"] = self.ekm_sep
+            spec["ekm_file_sep"] = self.ekm_sep
 
         return spec

@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file contains util functions and types.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -21,6 +22,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/core"
+	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/xact"
 
 	"github.com/urfave/cli"
@@ -29,6 +31,8 @@ import (
 const (
 	fmtXactFailed    = "Failed to %s (%q => %q)\n"
 	fmtXactSucceeded = "Done.\n"
+
+	maxDisplayJobErrs = 3 // checkXactErrs: max per-target errors to show inline (with `ais show job` for the rest)
 )
 
 type (
@@ -40,6 +44,19 @@ type (
 		running bool
 	}
 )
+
+// TODO -- FIXME: consolidate job-starting cases into actionX (which already encapsulates
+// "Started X[xid]. To monitor..."). Would also enable --non-verbose to work uniformly
+// across xstart paths, and is a natural place to add a script-friendly short-output flag.
+
+func actionX(c *cli.Context, xargs *xact.ArgsMsg, s string) {
+	if flagIsSet(c, nonverboseFlag) {
+		fmt.Fprintln(c.App.Writer, xargs.ID)
+		return
+	}
+	msg := fmt.Sprintf("Started %s%s. %s", xact.Cname(xargs.Kind, xargs.ID), s, toMonitorMsg(c, xargs.ID, ""))
+	actionDone(c, msg)
+}
 
 func toMonitorMsg(c *cli.Context, xjid, suffix string) (out string) {
 	out = toShowMsg(c, xjid, "To monitor the progress", false)
@@ -71,32 +88,83 @@ func toShowMsg(c *cli.Context, xjid, prompt string, verbose bool) string {
 	return ""
 }
 
-// Wait for the caller's started xaction to run until finished _or_ idle (NOTE),
-// warn if aborted
+// Wait for the started xaction using the generic dispatcher, then report
+// per-target errors or aborts that the generic wait result does not return.
 func waitXact(args *xact.ArgsMsg) error {
-	debug.Assert(args.ID == "" || xact.IsValidUUID(args.ID))
+	debug.AssertFunc(func() bool { return args.ID == "" || xact.IsValidUUID(args.ID) })
 
-	// NOTE: relying on the Kind to decide between waiting APIs
+	// Kind is required by the generic wait.
 	debug.Assert(args.Kind != "")
-	kind, xname := xact.GetKindName(args.Kind)
+	kind, _ := xact.GetKindName(args.Kind)
 	debug.Assert(kind != "")
 
-	if kind == apc.ActBlobDl {
-		return waitXactBlob(args)
-	}
+	// normalize: args.Kind may be display-name
+	// (for usability, CLI must support kind and display-name interchangeably)
+	args.Kind = kind
 
-	if xact.IdlesBeforeFinishing(kind) {
-		return api.WaitForXactionIdle(apiBP, args)
+	err := api.WaitForXaction(apiBP, args)
+	return checkXactErrs(args, err)
+}
+
+// report the way the job ended: per-target errors (first few), abort, or nothing;
+// `waitErr` == not-found is ok (job finished, no longer tracked) - proceed to check snaps;
+// return any other `waitErr` (e.g., timeout) as is
+func checkXactErrs(xargs *xact.ArgsMsg, waitErr error) error {
+	if waitErr != nil && !cmn.IsErrHTTPNotFound(waitErr) {
+		return waitErr
 	}
-	// otherwise, IC
-	status, err := api.WaitForXactionIC(apiBP, args)
+	if xargs.ID == "" {
+		// cannot reliably attribute errors without the job ID
+		return nil
+	}
+	xargs.OnlyRunning = false // (the idle wait sets it) include the job that finished or aborted
+	xs, err := api.QueryXactionSnaps(apiBP, xargs)
 	if err != nil {
 		return V(err)
 	}
-	if status.IsAborted() {
-		return fmt.Errorf("%s aborted", xact.Cname(xname, status.UUID))
+
+	// 1. collect per-target errors
+	var errs []string // nil on the common (no errors) path
+	for tid, snaps := range xs {
+		for _, snap := range snaps {
+			if snap.ID != xargs.ID || snap.Err == "" {
+				continue
+			}
+			e := snap.Err
+			if tname := meta.Tname(tid); !strings.HasPrefix(e, tname) {
+				e = tname + ": " + e
+			}
+			errs = append(errs, e)
+		}
 	}
-	return nil
+
+	// 2. check for job abort or unknown job
+	if len(errs) == 0 {
+		aborted, _, notstarted := xs.AggregateState(xargs.ID)
+		switch {
+		case aborted:
+			_, xname := xact.GetKindName(xargs.Kind)
+			return fmt.Errorf("%s aborted", xact.Cname(xname, xargs.ID))
+		case notstarted && waitErr != nil:
+			return waitErr // job unknown (or not tracked anymore)
+		}
+		return nil
+	}
+	sort.Strings(errs) // (deterministic order)
+
+	// 3. report the errors
+	_, xname := xact.GetKindName(xargs.Kind)
+	var sb strings.Builder
+	sb.WriteString(xact.Cname(xname, xargs.ID) + " finished with errors:\n")
+	num := min(len(errs), maxDisplayJobErrs)
+	for i := range num {
+		sb.WriteString("    " + errs[i] + "\n")
+	}
+	if len(errs) > num {
+		sb.WriteString("    ...\n")
+	}
+	fmt.Fprintf(&sb, "Use '%s %s %s %s' to view all errors.", cliName, commandShow, commandJob, xargs.ID)
+	return errors.New(sb.String())
 }
 
 // (x-blob doesn't do nofif listener - see ais/prxclu xstart)
@@ -111,7 +179,7 @@ func waitXactBlob(xargs *xact.ArgsMsg) error {
 		if snap.IsAborted() {
 			return errors.New(snap.AbortErr)
 		}
-		debug.Assert(snap.ID == xargs.ID)
+		debug.Assert(snap.ID == xargs.ID || xargs.ID == "")
 		if snap.IsFinished() {
 			return nil
 		}
@@ -127,7 +195,7 @@ func getKindNameForID(xid string, otherKind ...string) (kind, xname string, rerr
 		return
 	}
 	if herr, ok := err.(*cmn.ErrHTTP); ok && herr.Status == http.StatusNotFound {
-		// 2nd attempt assuming xaction in question `IdlesBeforeFinishing`
+		// 2nd attempt via target snapshots
 		briefPause(1)
 		xs, _, err := queryXactions(&xargs, false /*summarize*/)
 		if err != nil {
@@ -136,7 +204,7 @@ func getKindNameForID(xid string, otherKind ...string) (kind, xname string, rerr
 		}
 		for _, snaps := range xs {
 			if len(snaps) > 0 {
-				debug.Assert(snaps[0].ID == xid)
+				debug.AssertFunc(func() bool { return snaps[0].ID == xid })
 				kind = snaps[0].Kind
 				_, xname = xact.GetKindName(kind)
 				return
@@ -277,7 +345,7 @@ func queryXactions(xargs *xact.ArgsMsg, summarize bool) (xs xact.MultiSnap, cms 
 				cms.aborted, cms.running = snap.IsAborted(), snap.IsRunning()
 				if cms.bck.IsEmpty() {
 					notBck = true
-					debug.Assert(xargs.Bck.IsEmpty())
+					debug.AssertFunc(func() bool { return xargs.Bck.IsEmpty() })
 				}
 				if cms.xid == "" {
 					notID = true
@@ -306,6 +374,23 @@ func queryXactions(xargs *xact.ArgsMsg, summarize bool) (xs xact.MultiSnap, cms 
 	}
 
 	return xs, cms, nil
+}
+
+// isRebRunning reports whether any global rebalance is currently running, cluster-wide.
+// Returns the xaction ID when known; xid may be empty if multiple rebalances with
+// different IDs are running concurrently (unusual, but the summarize path handles it).
+// Best-effort: on query error, returns (false, "") and lets the caller proceed —
+// the authoritative check belongs on the primary.
+//
+// Callers: 'ais start rebalance --cleanup' preflight, and (TODO) any operation that
+// places new content or otherwise conflicts with a rebalance in flight.
+func isRebRunning() (bool, string) {
+	qargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true}
+	_, cms, err := queryXactions(&qargs, true /*summarize*/)
+	if err != nil {
+		return false, ""
+	}
+	return cms.running, cms.xid
 }
 
 //

@@ -1,15 +1,13 @@
 // Package stats provides methods and functionality to register, track, log,
 // and export metrics that, for the most part, include "counter" and "latency" kinds.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package stats
 
 import (
 	"encoding/json"
-	iofs "io/fs"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -46,9 +44,7 @@ import (
 // defaults and tunables
 const (
 	dfltKaliveClearAlert  = 5 * time.Minute      // clear `cos.KeepAliveErrors` alert when `ErrKaliveCount` doesn't inc that much time
-	dfltPeriodicFlushTime = time.Minute          // when `config.Log.FlushTime` is 0 (zero)
 	dfltPeriodicTimeStamp = time.Hour            // extended date/time complementary to log timestamps (e.g., "11:29:11.644596")
-	dfltStatsLogInterval  = int64(time.Minute)   // stats logging interval when not idle; `config.Log.StatsTime` takes precedence if defined
 	dlftCapLogInterval    = int64(4 * time.Hour) // capacity logging interval
 	dlftFDsLogInterval    = dlftCapLogInterval   // size of FD table in the kernel
 )
@@ -60,8 +56,8 @@ const (
 )
 
 const (
-	NgrPrompt   = "Number of goroutines"
-	ngrHighTime = 10 * time.Minute // log a warning if the number of goroutines remains high
+	SchedPrompt   = "scheduler latency"
+	schedHighTime = 10 * time.Minute // log a warning if scheduler latency remains high
 )
 
 // Naming conventions: error counters' prefixes
@@ -159,7 +155,8 @@ type (
 		prev      string      // prev ctracker.write
 		sorted    []string    // sorted names
 		mem       sys.MemStat
-		next      int64 // mono.Nano
+		sched     load.SchedWin // alerts: one window per periodic.stats_time
+		next      int64         // mono.Nano
 		startedUp atomic.Bool
 	}
 )
@@ -344,8 +341,9 @@ func (r *runner) regCommon(snode *meta.Snode) {
 // as cos.StatsUpdater
 //
 
-func (r *runner) Inc(name string)            { r.core.inc(name) }
-func (r *runner) Add(name string, val int64) { r.core.add(name, val) }
+func (r *runner) Inc(name string)                  { r.core.inc(name) }
+func (r *runner) Add(name string, val int64)       { r.core.add(name, val) }
+func (r *runner) Observe(name string, val float64) { r.core.observe(name, val) }
 
 // (prometheus with variable labels)
 func (r *runner) AddWith(nvs ...cos.NamedVal64) {
@@ -399,11 +397,7 @@ func (r *runner) nodeStateFlags() cos.NodeStateFlags {
 }
 
 func (r *runner) _next(config *cmn.Config, now int64) {
-	if config.Log.StatsTime >= config.Periodic.StatsTime {
-		r.next = now + int64(config.Log.StatsTime)
-	} else {
-		r.next = now + dfltStatsLogInterval
-	}
+	r.next = now + int64(config.Log.StatsTime)
 }
 
 func (r *runner) _run(logger statsLogger) error {
@@ -412,14 +406,14 @@ func (r *runner) _run(logger statsLogger) error {
 		sleep   = startupSleep
 		ticker  = time.NewTicker(sleep)
 
-		// NOTE: the maximum time we agree to wait for r.daemon.ClusterStarted()
+		// NOTE: the maximum time we agree to wait for r.daemon.ClusterStarted();
+		// the grace (one join request plus one retry sleep) lets the node's own join
+		// fail first, with its real error
 		config   = cmn.GCO.Get()
-		deadline = config.Timeout.JoinAtStartup.D()
+		deadline = config.Timeout.JoinTimeout() + config.Client.Timeout.D() + max(2*time.Second, cmn.Rom.MaxKeepalive())
 	)
 	if logger.standingBy() {
 		deadline = hk.DayInterval
-	} else if deadline == 0 {
-		deadline = 2 * config.Timeout.Startup.D()
 	}
 waitStartup:
 	for {
@@ -464,14 +458,17 @@ waitStartup:
 
 	statsTime := config.Periodic.StatsTime.D() // (NOTE: not to confuse with config.Log.StatsTime)
 	r.ticker = time.NewTicker(statsTime)
+	r.sched.Init()
+	r.sched.Grade(true) // baseline
 	r.startedUp.Store(true)
 
 	var (
-		lastNgr           int64
+		lastSched         int64
 		lastKaliveErrInc  int64
 		kaliveErrs        int64
 		startTime         = mono.NanoTime() // uptime henceforth
-		lastDateTimestamp = startTime       // RFC822
+		lastSchedRead     = startTime
+		lastDateTimestamp = startTime // RFC822
 		lastFDs           = startTime
 	)
 	for {
@@ -481,8 +478,11 @@ waitStartup:
 			config = cmn.GCO.Get()
 			logger.log(now, time.Duration(now-startTime) /*uptime*/, config)
 
-			// 1. "High number of"
-			lastNgr = r.checkNgr(now, lastNgr)
+			// 1. scheduler latency
+			now = mono.NanoTime() // logger.log may have blocked
+			discard := time.Duration(now-lastSchedRead) > 2*statsTime
+			lastSched = r.checkSched(now, lastSched, discard)
+			lastSchedRead = now
 
 			if statsTime != config.Periodic.StatsTime.D() {
 				statsTime = config.Periodic.StatsTime.D()
@@ -491,7 +491,8 @@ waitStartup:
 			}
 
 			// 2. flush logs (NOTE: stats runner is solely responsible)
-			flushTime := cos.NonZero(config.Log.FlushTime.D(), dfltPeriodicFlushTime)
+			debug.Assert(config.Log.FlushTime > 0)
+			flushTime := config.Log.FlushTime.D()
 			if nlog.Since(now) > flushTime || nlog.OOB() {
 				nlog.Flush(nlog.ActNone)
 			}
@@ -570,11 +571,11 @@ func (r *runner) _memload(mm *memsys.MMSA, set, clr cos.NodeStateFlags) {
 func _load(sname string, flags, set, clr cos.NodeStateFlags) (cos.NodeStateFlags, cos.NodeStateFlags) {
 	const tag = "CPU utilization:"
 	var (
-		load, isExtreme = sys.MaxLoad2()
-		ncpu            = sys.NumCPU()
+		load, isExtreme = sys.CPU(true /*periodic*/)
+		ncpu            = int64(sys.NumCPU())
 	)
 	// 1. normal
-	if load < float64(ncpu>>1) { // 50%
+	if load < ncpu>>1 { // 50%
 		if flags.IsAnySet(cos.LowCPU | cos.OOCPU) {
 			clr |= cos.OOCPU | cos.LowCPU
 			nlog.Infoln(sname, tag, "back to normal")
@@ -592,7 +593,7 @@ func _load(sname string, flags, set, clr cos.NodeStateFlags) (cos.NodeStateFlags
 	}
 	// 3. high
 	highcpu := ncpu * sys.HighLoad / 100
-	if load > float64(highcpu) {
+	if load > highcpu {
 		clr |= cos.OOCPU
 		if !flags.IsSet(cos.LowCPU) {
 			set |= cos.LowCPU
@@ -625,22 +626,23 @@ func (r *runner) GetMetricNames() cos.StrKVs {
 }
 
 // TODO: add Prometheus metric
-func (r *runner) checkNgr(now, lastNgr int64) int64 {
-	var (
-		ngr     = runtime.NumGoroutine()
-		ngrLoad = load.Gor(ngr)
-	)
-	if ngrLoad < load.High {
-		if lastNgr != 0 {
+func (r *runner) checkSched(now, lastSched int64, discard bool) int64 {
+	if discard {
+		r.sched.Grade(true) // rebase; keep current alerts
+		return lastSched
+	}
+	lsch, p99 := r.sched.Grade(false)
+	if lsch < load.High {
+		if lastSched != 0 {
 			r.ClrFlag(NodeAlerts, cos.HighNumGoroutines|cos.NumGoroutines)
-			nlog.Infoln(NgrPrompt, "is now back to normal:", ngr)
+			nlog.Infoln(SchedPrompt, "is now back to normal:", p99)
 		}
 		return 0
 	}
 
 	var set, clr cos.NodeStateFlags
 	tag := "(red alert)"
-	if ngrLoad == load.High { // yellow
+	if lsch == load.High { // yellow
 		clr = cos.HighNumGoroutines
 		set = cos.NumGoroutines
 		tag = "(yellow alert)"
@@ -650,11 +652,11 @@ func (r *runner) checkNgr(now, lastNgr int64) int64 {
 	}
 	r.SetClrFlag(NodeAlerts, set, clr)
 
-	if lastNgr == 0 || time.Duration(now-lastNgr) >= ngrHighTime {
-		lastNgr = now
-		nlog.Warningln(NgrPrompt, ngr, tag)
+	if lastSched == 0 || time.Duration(now-lastSched) >= schedHighTime {
+		lastSched = now
+		nlog.Warningln(SchedPrompt, p99, tag, "num-goroutines:", runtime.NumGoroutine())
 	}
-	return lastNgr
+	return lastSched
 }
 
 func _checkFDs(now, lastFDs int64) int64 {
@@ -671,11 +673,10 @@ func (r *runner) Stop(err error) {
 	close(r.stopCh)
 }
 
-// [log] serialize itself (slightly more efficiently than JSON)
+// [log] serialize periodic counters (exclude per-disk metrics; those are logged separately)
 func (r *runner) write(sgl *memsys.SGL, target, idle bool) {
 	var (
-		next  bool
-		disks bool // whether to write target disk metrics
+		next bool
 	)
 	// sort names
 	if len(r.sorted) != len(r.ctracker) {
@@ -695,10 +696,8 @@ func (r *runner) write(sgl *memsys.SGL, target, idle bool) {
 		if v.Value == 0 || n == Uptime { // always skip zeros and uptime
 			continue
 		}
-		if isDiskMetric(n) {
-			if isDiskUtilMetric(n) && v.Value > minLogDiskUtil {
-				disks = true // not idle - all
-			}
+		debug.AssertFunc(func() bool { return (isDiskMetric(n) && target) || !isDiskMetric(n) })
+		if target && isDiskMetric(n) {
 			continue
 		}
 		if idle && n == KeepAliveLatency {
@@ -712,18 +711,6 @@ func (r *runner) write(sgl *memsys.SGL, target, idle bool) {
 		sgl.WriteByte(':')
 		sgl.Write(cos.UnsafeB(strconv.FormatInt(v.Value, 10))) // raw value
 		next = true
-	}
-	if disks {
-		debug.Assert(target)
-		for n, v := range r.ctracker {
-			if v.Value == 0 || !isDiskMetric(n) {
-				continue
-			}
-			sgl.WriteByte(',')
-			sgl.Write(cos.UnsafeB(n))
-			sgl.WriteByte(':')
-			sgl.Write(cos.UnsafeB(strconv.FormatInt(v.Value, 10))) // ditto
-		}
 	}
 	sgl.WriteByte('}')
 }
@@ -760,104 +747,11 @@ func (v *copyValue) UnmarshalJSON(b []byte) error      { return jsoniter.Unmarsh
 // log rotation and GC
 //
 
-const gcLogs = "GC logs:"
-
 // keep total log size below the configured max
 func hkLogs(int64) time.Duration {
-	var (
-		config   = cmn.GCO.Get()
-		maxtotal = int64(config.Log.MaxTotal)
-		logdir   = config.LogDir
-	)
-	dentries, err := os.ReadDir(logdir)
-	if err != nil {
-		nlog.Errorln(gcLogs, "cannot read log dir", logdir, "err:", err)
-		_ = cos.CreateDir(logdir) // (local non-containerized + kill/restart under test)
-		return maxLogSizeCheckTime
-	}
-
-	var (
-		tot     int64
-		n       = len(dentries)
-		nn      = n - n>>2
-		finfos  = make([]iofs.FileInfo, 0, nn)
-		verbose = cmn.Rom.V(4, cos.ModStats)
-	)
-	for i, logtype := range []string{".INFO.", ".ERROR."} {
-		finfos, tot = _sizeLogs(dentries, logtype, finfos)
-		l := len(finfos)
-		switch {
-		case tot < maxtotal:
-			if verbose {
-				nlog.Infoln(gcLogs, "skipping:", logtype, "total:", tot, "max:", maxtotal)
-			}
-		case l > 1:
-			go _rmLogs(tot, maxtotal, logdir, logtype, finfos)
-			if i == 0 {
-				finfos = make([]iofs.FileInfo, 0, nn)
-			}
-		default:
-			nlog.Warningln(gcLogs, "cannot cleanup a single large", logtype, "size:", tot, "configured max:", maxtotal)
-			debug.Assert(l == 1)
-			for _, finfo := range finfos {
-				nlog.Warningln("\t>>>", gcLogs, filepath.Join(logdir, finfo.Name()))
-			}
-		}
-	}
-
+	config := cmn.GCO.Get()
+	cos.GCLogs(config.LogDir, int64(config.Log.MaxTotal), cmn.Rom.V(4, cos.ModStats))
 	return maxLogSizeCheckTime
-}
-
-// e.g. name: ais.ip-10-0-2-19.root.log.INFO.20180404-031540.2249
-// see also: nlog.InfoLogName, nlog.ErrLogName
-func _sizeLogs(dentries []os.DirEntry, logtype string, finfos []iofs.FileInfo) (_ []iofs.FileInfo, tot int64) {
-	clear(finfos)
-	finfos = finfos[:0]
-	for _, dent := range dentries {
-		if !dent.Type().IsRegular() {
-			continue
-		}
-		if n := dent.Name(); !strings.Contains(n, logtype) {
-			continue
-		}
-		if finfo, err := dent.Info(); err == nil {
-			tot += finfo.Size()
-			finfos = append(finfos, finfo)
-		}
-	}
-	return finfos, tot
-}
-
-func _rmLogs(tot, maxtotal int64, logdir, logtype string, finfos []iofs.FileInfo) {
-	less := func(i, j int) bool {
-		return finfos[i].ModTime().Before(finfos[j].ModTime())
-	}
-	l := len(finfos)
-	verbose := cmn.Rom.V(4, cos.ModStats)
-	if verbose {
-		nlog.Infoln(gcLogs, logtype, "total:", tot, "max:", maxtotal, "num:", l)
-	}
-	sort.Slice(finfos, less)
-	finfos = finfos[:l-1] // except the last, i.e. current
-
-	for _, finfo := range finfos {
-		fqn := filepath.Join(logdir, finfo.Name())
-		if err := cos.RemoveFile(fqn); err == nil {
-			tot -= finfo.Size()
-			if verbose {
-				nlog.Infoln(gcLogs, "removed", fqn)
-			}
-			if tot < maxtotal {
-				break
-			}
-		} else {
-			nlog.Errorln(gcLogs, "failed to remove", fqn, "err:", err)
-		}
-	}
-	nlog.Infoln(gcLogs, "done, new total:", tot)
-
-	clear(finfos)
-	finfos = finfos[:0]
 }
 
 //

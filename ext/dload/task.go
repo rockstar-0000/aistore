@@ -1,6 +1,7 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
@@ -131,7 +132,8 @@ func (task *singleTask) _dlocal(lom *core.LOM, timeout time.Duration) (bool /*er
 
 	resp, err := clientForURL(task.obj.link).Do(req) //nolint:bodyclose // cos.Close
 	if err != nil {
-		return false, err
+		fatal := errors.Is(err, errBlockedEgress)
+		return fatal, err
 	}
 
 	fatal, err := task._dput(lom, req, resp)
@@ -142,7 +144,8 @@ func (task *singleTask) _dlocal(lom *core.LOM, timeout time.Duration) (bool /*er
 func (task *singleTask) _dput(lom *core.LOM, req *http.Request, resp *http.Response) (bool /*err is fatal*/, error) {
 	if resp.StatusCode >= http.StatusBadRequest {
 		if resp.StatusCode == http.StatusNotFound {
-			return false, cmn.NewErrHTTP(req, fmt.Errorf("%q does not exist", task.obj.link), http.StatusNotFound)
+			e := cos.NewErrNotFound(nil, task.obj.link)
+			return false, cmn.NewErrHTTP(req, e, http.StatusNotFound)
 		}
 		return false, cmn.NewErrHTTP(req,
 			fmt.Errorf("failed to download %q: status %d", task.obj.link, resp.StatusCode),

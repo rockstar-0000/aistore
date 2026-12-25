@@ -1,6 +1,7 @@
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
@@ -10,19 +11,19 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sync"
-	"time"
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/stats"
 )
 
@@ -37,6 +38,11 @@ import (
 const ua = "aisnode/backend"
 
 const remAisDefunct = "defunct" // uuid configured offline
+
+// props to request when doing a HEAD — covers all cmn.ObjAttrs fields
+// TODO -- FIXME: remove
+const remAisHeadProps = apc.GetPropsSize + apc.LsPropsSepa + apc.GetPropsChecksum + apc.LsPropsSepa +
+	apc.GetPropsAtime + apc.LsPropsSepa + apc.GetPropsVersion + apc.LsPropsSepa + apc.GetPropsCustom
 
 type (
 	remAis struct {
@@ -91,7 +97,7 @@ func (r *remAis) String() string {
 
 func unsetUUID(bck *cmn.Bck) { bck.Ns.UUID = "" }
 
-func extractErrCode(e error, uuid string) (int, error) {
+func (m *AISbp) extractErrCode(e error, uuid string) (int, error) {
 	if e == nil {
 		return http.StatusOK, nil
 	}
@@ -103,19 +109,44 @@ func extractErrCode(e error, uuid string) (int, error) {
 		return http.StatusInternalServerError, e
 	}
 	if herr.Status == http.StatusRequestedRangeNotSatisfiable {
-		return http.StatusRequestedRangeNotSatisfiable, cmn.NewErrRangeNotSatisfiable(herr, nil, 0)
+		return http.StatusRequestedRangeNotSatisfiable, cos.NewErrRangeNotSatisfiable(herr, nil, 0)
 	}
-	if uuid != "" {
-		msg := herr.Message
-		loc := preg.FindStringIndex(msg)
-		if loc == nil {
-			loc = treg.FindStringIndex(msg)
-		}
-		if len(loc) > 1 && loc[1] > loc[0]+2 {
-			herr.Message = msg[loc[0]:loc[1]-2] + "@" + uuid + ": " + msg[loc[1]:]
+	e = herr
+	if herr.Status == http.StatusTooManyRequests || herr.Status == http.StatusServiceUnavailable {
+		e = cmn.NewErrTooManyRequests(herr, herr.Status)
+	}
+
+	if uuid == "" {
+		return herr.Status, e
+	}
+
+	msg := herr.Message
+	loc := preg.FindStringIndex(msg)
+	if loc == nil {
+		loc = treg.FindStringIndex(msg)
+	}
+	if len(loc) > 1 && loc[1] > loc[0]+2 {
+		herr.Message = msg[loc[0]:loc[1]-2] + "@" + uuid + ": " + msg[loc[1]:]
+	}
+
+	// best-effort:
+	// prepend remote-cluster context for disambiguation
+	var alias string
+	m.mu.RLock()
+	for a, u := range m.alias {
+		if u == uuid {
+			alias = a
+			break
 		}
 	}
-	return herr.Status, herr
+	m.mu.RUnlock()
+	prefix := "remote-cluster[" + uuid
+	if alias != "" {
+		prefix += "/@" + alias
+	}
+	herr.Message = prefix + "]: " + herr.Message
+
+	return herr.Status, e
 }
 
 // apply new or updated (attach, detach) cmn.BackendConfAIS configuration
@@ -202,7 +233,7 @@ func (m *AISbp) GetInfoInternal() (res meta.RemAisVec) {
 func (m *AISbp) GetInfo(clusterConf cmn.BackendConfAIS) (res meta.RemAisVec) {
 	var (
 		cfg              = cmn.GCO.Get()
-		cliPlain, cliTLS = remaisClients(&cfg.Client)
+		cliPlain, cliTLS = remaisClients(cfg.Client)
 	)
 
 	m.mu.RLock()
@@ -252,7 +283,9 @@ func (m *AISbp) GetInfo(clusterConf cmn.BackendConfAIS) (res meta.RemAisVec) {
 }
 
 func remaisClients(clientConf *cmn.ClientConf) (client, clientTLS *http.Client) {
-	return cmn.NewDefaultClients(clientConf.Timeout.D())
+	// TODO: add a dedicated remAIS CA config or environment variable.
+	sargs := cmn.TLSArgs{SkipVerify: cos.IsParseBool(os.Getenv(env.AisSkipVerifyCrt))}
+	return cmn.NewClientPair(clientConf.Timeout.D(), sargs)
 }
 
 // A list of remote AIS URLs can contains both HTTP and HTTPS links at the
@@ -264,7 +297,7 @@ func (r *remAis) init(alias string, confURLs []string, cfg *cmn.ClusterConfig) (
 		url          string
 		remSmap      *meta.Smap
 		clientL      http.Client
-		cliH, cliTLS = remaisClients(&cfg.Client)
+		cliH, cliTLS = remaisClients(cfg.Client)
 	)
 
 	for _, u := range confURLs {
@@ -421,7 +454,7 @@ func (m *AISbp) HeadBucket(_ context.Context, remoteBck *meta.Bck) (bckProps cos
 	bck := remoteBck.Clone()
 	unsetUUID(&bck)
 	if p, err = api.HeadBucket(remAis.bp, bck, false /*dontAddRemote*/); err != nil {
-		ecode, err = extractErrCode(err, remAis.uuid)
+		ecode, err = m.extractErrCode(err, remAis.uuid)
 		return
 	}
 
@@ -439,16 +472,15 @@ func (m *AISbp) HeadBucket(_ context.Context, remoteBck *meta.Bck) (bckProps cos
 	return
 }
 
-func (m *AISbp) ListObjects(remoteBck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode int, err error) {
-	var remAis *remAis
-	if remAis, err = m.getRemAis(remoteBck.Ns.UUID); err != nil {
-		return
+func (m *AISbp) ListObjects(ctx context.Context, remoteBck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
+	remAis, errN := m.getRemAis(remoteBck.Ns.UUID)
+	if errN != nil {
+		return 0, errN
 	}
 	remoteMsg := msg.Clone()
 	remoteMsg.PageSize = calcPageSize(remoteMsg.PageSize, remoteBck.MaxPageSize())
 	remoteMsg.ClearFlag(apc.LsDiff | apc.LsCached)
 
-	// TODO:
 	// Currently, not encoding xaction (aka request) `UUID` from the remote cluster
 	// in the `ContinuationToken` (note below).
 	remoteMsg.UUID = ""
@@ -459,23 +491,27 @@ func (m *AISbp) ListObjects(remoteBck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRe
 	bck := remoteBck.Clone()
 	unsetUUID(&bck)
 
-	var lstRes *cmn.LsoRes
-	if lstRes, err = api.ListObjectsPage(remAis.bpL, bck, remoteMsg, api.ListArgs{}); err != nil {
-		ecode, err = extractErrCode(err, remAis.uuid)
-		return
+	lstRes, err := api.ListObjectsPage(remAis.bpL, bck, remoteMsg, api.ListArgs{Context: ctx})
+	if err != nil {
+		return m.extractErrCode(err, remAis.uuid)
 	}
-	*lst = *lstRes // NOTE: not clearing remote `apc.EntryIsCached` - done later by x-lso
+
+	// [convention] reuse caller-provided entries slice
+	origEntries := lst.Entries[:0]
+	*lst = *lstRes
+	lst.Entries = origEntries
+	lst.Entries = append(lst.Entries, lstRes.Entries...) // not clearing remote `apc.EntryIsCached` - done later by x-list
 
 	// Restore the original request UUID (UUID of the remote cluster is already inside `ContinuationToken`).
 	lst.UUID = msg.UUID
-	return
+	return 0, nil
 }
 
 func (m *AISbp) ListBuckets(qbck cmn.QueryBcks) (bcks cmn.Bcks, ecode int, err error) {
 	if !qbck.Ns.IsAnyRemote() {
 		// caller provided uuid (or alias)
 		bcks, err = m.blist(qbck.Ns.UUID, qbck)
-		ecode, err = extractErrCode(err, qbck.Ns.UUID)
+		ecode, err = m.extractErrCode(err, qbck.Ns.UUID)
 		return bcks, ecode, err
 	}
 
@@ -497,9 +533,9 @@ func (m *AISbp) ListBuckets(qbck cmn.QueryBcks) (bcks cmn.Bcks, ecode int, err e
 		}
 	}
 	if len(uuids) == 1 {
-		ecode, err = extractErrCode(err, uuids[0])
+		ecode, err = m.extractErrCode(err, uuids[0])
 	} else {
-		ecode, err = extractErrCode(err, "")
+		ecode, err = m.extractErrCode(err, "")
 	}
 	return bcks, ecode, err
 }
@@ -519,7 +555,7 @@ func (m *AISbp) blist(uuid string, qbck cmn.QueryBcks) (bcks cmn.Bcks, err error
 	}
 	bcks, err = api.ListBuckets(remAis.bp, remoteQuery, apc.FltExists)
 	if err != nil {
-		_, err = extractErrCode(err, uuid)
+		_, err = m.extractErrCode(err, uuid)
 		return nil, err
 	}
 	for i, bck := range bcks {
@@ -531,21 +567,21 @@ func (m *AISbp) blist(uuid string, qbck cmn.QueryBcks) (bcks cmn.Bcks, err error
 
 // TODO: remote AIS clusters provide native frontend API with additional capabilities
 // in part including apc.Flt* location specifier.
-// Here, and elsewhere down below, we hardcode (the default) `apc.FltPresent` to, eesentially,
+// Here, and elsewhere down below, we hardcode (the default) `apc.FltPresent` to, essentially,
 // keep HeadObj() consistent across backends.
 func (m *AISbp) HeadObj(_ context.Context, lom *core.LOM, _ *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
 	var (
 		remAis    *remAis
-		op        *cmn.ObjectProps
+		op        *cmn.ObjectPropsV2
 		remoteBck = lom.Bck().Clone()
 	)
 	if remAis, err = m.getRemAis(remoteBck.Ns.UUID); err != nil {
 		return
 	}
 	unsetUUID(&remoteBck)
-	if op, err = api.HeadObject(remAis.bp, remoteBck, lom.ObjName,
-		api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}); err != nil {
-		ecode, err = extractErrCode(err, remAis.uuid)
+	if op, err = api.HeadObjectV2(remAis.bp, remoteBck, lom.ObjName,
+		remAisHeadProps, api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}); err != nil {
+		ecode, err = m.extractErrCode(err, remAis.uuid)
 		return
 	}
 	oa = &cmn.ObjAttrs{}
@@ -554,42 +590,24 @@ func (m *AISbp) HeadObj(_ context.Context, lom *core.LOM, _ *http.Request) (oa *
 	return
 }
 
-// TODO: retry
-func (m *AISbp) GetObj(_ context.Context, lom *core.LOM, owt cmn.OWT, _ *http.Request) (ecode int, err error) {
-	var (
-		remAis    *remAis
-		r         io.ReadCloser
-		size      int64
-		remoteBck = lom.Bck().Clone()
-	)
-	if remAis, err = m.getRemAis(remoteBck.Ns.UUID); err != nil {
-		return
+// TODO: retry upon 'unreachable' or timeout
+func (m *AISbp) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, _ *http.Request) (int, error) {
+	res := m.GetObjReader(ctx, lom, 0, 0)
+	if res.Err != nil {
+		return res.ErrCode, res.Err
 	}
-	unsetUUID(&remoteBck)
-	if r, size, err = api.GetObjectReader(remAis.bpL, remoteBck, lom.ObjName, nil /*api.GetArgs*/); err != nil {
-		return extractErrCode(err, remAis.uuid)
-	}
-	params := core.AllocPutParams()
-	{
-		params.WorkTag = fs.WorkfileColdget
-		params.Reader = r
-		params.OWT = owt
-		params.Size = size
-		params.Atime = time.Now()
-	}
-	err = m.t.PutObject(lom, params)
+	params := allocPutParams(&res, owt)
+	err := m.t.PutObject(lom, params)
 	core.FreePutParams(params)
-
-	// TODO: retry upon 'unreachable' or timeout
-
-	return extractErrCode(err, remAis.uuid)
+	return 0, err // local write: no remote error mapping (cf. other backends)
 }
 
-func (m *AISbp) GetObjReader(_ context.Context, lom *core.LOM, offset, length int64) (res core.GetReaderResult) {
+func (m *AISbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64, pin ...*core.ObjPin) (res core.GetReaderResult) {
 	var (
 		remAis    *remAis
-		op        *cmn.ObjectProps
 		args      *api.GetArgs
+		p         *core.ObjPin
+		oah       api.ObjAttrs
 		remoteBck = lom.Bck().Clone()
 	)
 	if remAis, res.Err = m.getRemAis(remoteBck.Ns.UUID); res.Err != nil {
@@ -598,29 +616,54 @@ func (m *AISbp) GetObjReader(_ context.Context, lom *core.LOM, offset, length in
 	unsetUUID(&remoteBck)
 
 	// reader
+	args = &api.GetArgs{Context: ctx}
 	if length > 0 {
-		rng := cmn.MakeRangeHdr(offset, length)
-		args = &api.GetArgs{
-			Header: http.Header{cos.HdrRange: []string{rng}},
-			Query:  url.Values{apc.QparamSilent: []string{"true"}},
-		}
-	} else {
-		hargs := api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}
-		if op, res.Err = api.HeadObject(remAis.bp, remoteBck, lom.ObjName, hargs); res.Err != nil {
-			res.ErrCode, res.Err = extractErrCode(res.Err, remAis.uuid)
-			return res
-		}
-		oa := lom.ObjAttrs()
-		*oa = op.ObjAttrs
-		res.Size = oa.Size
-		oa.SetCustomKey(cmn.SourceObjMD, apc.AIS)
-		res.ExpCksum = oa.Cksum
-		lom.SetCksum(nil)
+		p = core.RangePin(pin)
+		args.Header = http.Header{cos.HdrRange: []string{cmn.MakeRangeHdr(offset, length)}}
+		args.Query = url.Values{apc.QparamSilent: []string{"true"}}
 	}
 
-	res.R, res.Size, res.Err = api.GetObjectReader(remAis.bpL, remoteBck, lom.ObjName, args)
-	res.ErrCode, res.Err = extractErrCode(res.Err, remAis.uuid)
+	res.R, oah, res.Err = api.GetObjectReaderWithAttrs(remAis.bpL, remoteBck, lom.ObjName, args)
+	res.Size = oah.Size()
+	res.ErrCode, res.Err = m.extractErrCode(res.Err, remAis.uuid)
+	if res.Err == nil && length == 0 {
+		// take metadata from this GET, without a separate HEAD
+		oa := lom.ObjAttrs()
+		*oa = cmn.ObjAttrs{}
+		res.ExpCksum, res.Err = oa.FromHeader(oah.RespHeader())
+		if res.Err != nil {
+			cmn.CloseRemote(res.R, lom, 4, cos.ModBackend)
+			res.R, res.Size, res.ErrCode = nil, 0, http.StatusBadGateway
+			return res
+		}
+		oa.SetCustomKey(cmn.SourceObjMD, apc.AIS)
+		if oa.Version() != "" { // unversioned AIS has no authoritative revision to seed a fill
+			res.Pin.Init(apc.AIS, oa)
+		}
+	}
+	if res.Err == nil && p != nil {
+		if res.ErrCode, res.Err = m.checkPin(p, oah.RespHeader()); res.Err != nil {
+			cmn.CloseRemote(res.R, lom, 4, cos.ModBackend) // do not consume a different revision's body
+			res.R, res.Size = nil, 0
+		}
+	}
 	return res
+}
+
+// check the GET itself before exposing its reader
+func (*AISbp) checkPin(p *core.ObjPin, hdr http.Header) (int, error) {
+	var oa cmn.ObjAttrs
+	if _, err := oa.FromHeader(hdr); err != nil {
+		return http.StatusBadGateway, err
+	}
+	cur := core.NewObjPin(apc.AIS, &oa)
+	switch {
+	case cur == nil:
+		return http.StatusPreconditionFailed, cos.NewErrPreconditionFailed(fmt.Errorf("pinned %s, have none", p))
+	case *cur != *p:
+		return http.StatusPreconditionFailed, cos.NewErrPreconditionFailed(fmt.Errorf("pinned %s, have %s", p, cur))
+	}
+	return 0, nil
 }
 
 // TODO: retry upon 'unreachable' or timeout
@@ -644,7 +687,7 @@ func (m *AISbp) PutObj(_ context.Context, r io.ReadCloser, lom *core.LOM, _ *htt
 	}
 	oah, errV := api.PutObject(&args)
 	if errV != nil {
-		return extractErrCode(errV, remAis.uuid)
+		return m.extractErrCode(errV, remAis.uuid)
 	}
 
 	// compare w/ lom.CopyAttrs
@@ -668,5 +711,5 @@ func (m *AISbp) DeleteObj(_ context.Context, lom *core.LOM) (ecode int, err erro
 	}
 	unsetUUID(&remoteBck)
 	err = api.DeleteObject(remAis.bp, remoteBck, lom.ObjName)
-	return extractErrCode(err, remAis.uuid)
+	return m.extractErrCode(err, remAis.uuid)
 }

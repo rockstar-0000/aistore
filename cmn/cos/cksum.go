@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -10,12 +11,13 @@ import (
 	"crypto/sha512"
 	"encoding"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
 	"io"
 	"sort"
-	"strings"
 
 	onexxh "github.com/OneOfOne/xxhash"
 	cesxxh "github.com/cespare/xxhash/v2"
@@ -70,6 +72,11 @@ type (
 	}
 )
 
+type cksumJSON struct {
+	Type  string `json:"type"`
+	Value string `json:"value"`
+}
+
 var checksums = StrSet{
 	ChecksumNone:   {},
 	ChecksumOneXxh: {},
@@ -114,14 +121,26 @@ func NewCksumHash(ty string) (ck *CksumHash) {
 	return
 }
 
+// interface guard
+var (
+	_ json.Marshaler   = (*Cksum)(nil)
+	_ json.Unmarshaler = (*Cksum)(nil)
+)
+
 func (ck *Cksum) MarshalJSON() ([]byte, error) {
 	if ck == nil {
 		return nil, nil
 	}
-	return jsoniter.Marshal(struct {
-		Type  string `json:"type"`
-		Value string `json:"value"`
-	}{Type: ck.ty, Value: ck.value})
+	return jsoniter.Marshal(cksumJSON{Type: ck.ty, Value: ck.value})
+}
+
+func (ck *Cksum) UnmarshalJSON(b []byte) error {
+	var tv cksumJSON
+	if err := jsoniter.Unmarshal(b, &tv); err != nil {
+		return err
+	}
+	ck.ty, ck.value = tv.Type, tv.Value
+	return nil
 }
 
 func (ck *CksumHash) Init(ty string) {
@@ -153,8 +172,14 @@ func (ck *CksumHash) Equal(to *Cksum) bool { return ck.Cksum.Equal(to) }
 func (ck *CksumHash) Sum() []byte { return ck.sum }
 
 func (ck *CksumHash) Finalize() {
-	ck.sum = ck.H.Sum(nil)
+	ck.SumTo()
 	ck.value = hex.EncodeToString(ck.sum)
+}
+
+// reuse ck.sum buffer as scratch to avoid allocations
+func (ck *CksumHash) SumTo() []byte {
+	ck.sum = ck.H.Sum(ck.sum[:0])
+	return ck.sum
 }
 
 ///////////////////
@@ -278,6 +303,73 @@ func NewCRC32C() hash.Hash {
 	return crc32.New(crc32.MakeTable(crc32.Castagnoli))
 }
 
+//
+// CRC32 combine algorithm from zlib (https://github.com/madler/zlib)
+// see zlib's crc32_combine for reference
+//
+
+func gf2MatrixTimes(mat *[32]uint32, vec uint32) (sum uint32) {
+	i := 0
+	for vec != 0 {
+		if vec&1 != 0 {
+			sum ^= mat[i]
+		}
+		vec >>= 1
+		i++
+	}
+	return
+}
+
+func gf2MatrixSquare(square, mat *[32]uint32) {
+	for n := range 32 {
+		square[n] = gf2MatrixTimes(mat, mat[n])
+	}
+}
+
+// CRC32CCombine combines two CRC32C checksums.
+// Given CRC32C(A) and CRC32C(B) with len(B), returns CRC32C(A || B).
+// Runtime: O(log(len2))
+func CRC32CCombine(crc1, crc2 uint32, len2 int64) uint32 {
+	if len2 <= 0 {
+		return crc1
+	}
+
+	var even, odd [32]uint32
+
+	// Initialize odd with CRC32C polynomial (Castagnoli)
+	odd[0] = crc32.Castagnoli
+	var row uint32 = 1
+	for n := 1; n < 32; n++ {
+		odd[n] = row
+		row <<= 1
+	}
+
+	gf2MatrixSquare(&even, &odd)
+	gf2MatrixSquare(&odd, &even)
+
+	crc1n := crc1
+	for {
+		gf2MatrixSquare(&even, &odd)
+		if len2&1 != 0 {
+			crc1n = gf2MatrixTimes(&even, crc1n)
+		}
+		len2 >>= 1
+		if len2 == 0 {
+			break
+		}
+		gf2MatrixSquare(&odd, &even)
+		if len2&1 != 0 {
+			crc1n = gf2MatrixTimes(&odd, crc1n)
+		}
+		len2 >>= 1
+		if len2 == 0 {
+			break
+		}
+	}
+
+	return crc1n ^ crc2
+}
+
 func SupportedChecksums() (types []string) {
 	types = make([]string, 0, len(checksums))
 	for ty := range checksums {
@@ -368,8 +460,6 @@ func (e *ErrBadCksum) Error() string {
 }
 
 func IsErrBadCksum(err error) bool {
-	if _, ok := err.(*ErrBadCksum); ok {
-		return true
-	}
-	return err != nil && (strings.Contains(err.Error(), badDataCksumPrefix) || strings.Contains(err.Error(), badMetaCksumPrefix))
+	_, ok := errors.AsType[*ErrBadCksum](err)
+	return ok
 }

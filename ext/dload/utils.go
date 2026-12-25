@@ -1,6 +1,7 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
@@ -43,13 +44,15 @@ func countObjects(pt cos.ParsedTemplate, dir string, bck *meta.Bck) (cnt int, er
 		si   *meta.Snode
 	)
 	pt.InitIter()
+
+	// TODO: micro-opt: reuse bucket uname prefix for repeated HRW calls (see e.g. xs/nextpage)
 	for link, ok := pt.Next(); ok; link, ok = pt.Next() {
 		name := path.Join(dir, path.Base(link))
 		name, err = NormalizeObjName(name)
 		if err != nil {
 			return
 		}
-		si, err = smap.HrwName2T(bck.MakeUname(name))
+		si, err = smap.HrwObjName2T(bck, name)
 		if err != nil {
 			return
 		}
@@ -87,7 +90,7 @@ func makeDlObj(smap *meta.Smap, sid string, bck *meta.Bck, objName, link string)
 		return dlObj{}, err
 	}
 
-	si, err := smap.HrwName2T(bck.MakeUname(objName))
+	si, err := smap.HrwObjName2T(bck, objName)
 	if err != nil {
 		return dlObj{}, err
 	}
@@ -108,16 +111,20 @@ func makeDlObj(smap *meta.Smap, sid string, bck *meta.Bck, objName, link string)
 func NormalizeObjName(objName string) (string, error) {
 	u, err := url.Parse(objName)
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 
-	if u.Path == "" {
-		return objName, nil
+	name := objName
+	if u.Path != "" {
+		name, err = url.PathUnescape(u.Path)
+		if err != nil {
+			return "", err
+		}
 	}
-
-	return url.PathUnescape(u.Path)
+	return name, cos.ValidateOname(name)
 }
 
+//nolint:revive // unexported-return: callers pass the job back to dload; private methods keep implementations internal.
 func ParseStartRequest(bck *meta.Bck, id string, dlb Body, xdl *Xact) (jobif, error) {
 	switch dlb.Type {
 	case TypeBackend:
@@ -222,10 +229,15 @@ func parseGoogleCksumHeader(hdr []string) cos.StrKVs {
 		cksums = make(cos.StrKVs, 2)
 	)
 	for _, v := range hdr {
-		entry := strings.SplitN(v, "=", 2)
-		debug.Assert(len(entry) == 2)
-		if v, ok := h.EncodeCksum(entry[1]); ok {
-			cksums[entry[0]] = v
+		name, value, found := strings.Cut(v, "=")
+		if !found {
+			if cmn.Rom.V(4, cos.ModDload) {
+				nlog.Warningln("malformed", cos.GsCksumHeader, "entry:", v)
+			}
+			continue
+		}
+		if v, ok := h.EncodeCksum(value); ok {
+			cksums[name] = v
 		}
 	}
 	return cksums
@@ -239,6 +251,12 @@ func headLink(link string) (resp *http.Response, err error) {
 	req, err = http.NewRequestWithContext(ctx, http.MethodHead, link, http.NoBody)
 	if err == nil {
 		resp, err = clientForURL(link).Do(req)
+	}
+	if err == nil {
+		if err = cmn.CheckResp(resp, req.Method, req.URL.Path); err != nil {
+			cos.Close(resp.Body)
+			resp = nil
+		}
 	}
 	cancel()
 	return

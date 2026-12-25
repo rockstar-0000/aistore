@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 # This script tests AIStore's ObjectFileReader and its ability to resume object reading with interruptions
@@ -34,7 +35,7 @@ AIS_ENDPOINT = os.getenv("AIS_ENDPOINT", "http://localhost:51080")
 BUCKET_NAME = "stress-test"
 OBJECT_NAME = "stress-test-file"
 OBJECT_SIZE = 1 * GB
-MAX_RESUME = 100  # Set to a high value to allow resumes for stress-test
+MAX_RESUME = 10  # Consecutive resumes without progress; total is unbounded
 INTERRUPT = True
 POD_KILL_NAMESPACE = "ais"
 POD_KILL_INTERVAL = 1e-3
@@ -74,9 +75,9 @@ def test_with_interruptions(
         stop_pod_killer(pod_killer_process)
 
     # Validate the downloaded data by comparing it to the generated data
-    assert (
-        downloaded_data == generated_data
-    ), "Validation Failed: Downloaded data does not match generated data"
+    assert downloaded_data == generated_data, (
+        "Validation Failed: Downloaded data does not match generated data"
+    )
     logging.info("Validation Passed: Downloaded data matches the generated data")
 
 

@@ -1,14 +1,33 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
+import io
 import unittest
-from unittest.mock import patch, Mock, call
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch, Mock, MagicMock, call, ANY
 
-from requests import Response, Session
+from requests import Request, Response, Session
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ConnectionError as RequestsConnectionError,
+    UnrewindableBodyError,
+)
+from tenacity import stop_after_attempt, wait_none
 
 from aistore.sdk import RetryConfig
+from aistore.sdk.client_state import ClientState
 from aistore.sdk.const import (
     JSON_CONTENT_TYPE,
     HEADER_USER_AGENT,
     USER_AGENT_BASE,
     HEADER_CONTENT_TYPE,
+)
+from aistore.sdk.errors import (
+    AISError,
+    ErrGETConflict,
+    ErrObjNotFound,
 )
 
 from aistore.sdk.request_client import RequestClient
@@ -20,7 +39,9 @@ from tests.utils import cases
 TEST_ENDPOINT = "https://aistore-endpoint"
 
 
-class TestRequestClient(unittest.TestCase):  # pylint: disable=unused-variable
+class TestRequestClient(unittest.TestCase):  # pylint: disable=unused-variable,too-many-public-methods
+    """Test request execution, cloning, and client lifecycle state."""
+
     def setUp(self) -> None:
         self.mock_response = Mock(name="Mock response", spec=Response, status_code=200)
         self.mock_session = Mock(name="Mock session", spec=Session)
@@ -160,6 +181,45 @@ class TestRequestClient(unittest.TestCase):  # pylint: disable=unused-variable
                 keyword=expected_kw,
             )
 
+    def test_request_content_failed_read(self):
+        """The body is read in one call; a failed read closes the response and is retried."""
+
+        def response(raw):
+            resp = Response()
+            resp.status_code, resp.raw = 200, raw
+            return resp
+
+        body = b"object content"
+        broken = Mock(spec=io.BytesIO)
+        broken.read.side_effect = ChunkedEncodingError("connection lost mid-body")
+        good = Mock(spec=io.BytesIO, wraps=io.BytesIO(body))
+        self.mock_session.request.side_effect = [response(broken), response(good)]
+        retry_config = RetryConfig.default()
+        retry_config.network_retry = retry_config.network_retry.copy(
+            wait=wait_none(), stop=stop_after_attempt(2), before_sleep=None
+        )
+        client = RequestClient(
+            "http://proxy", self.mock_session_manager, retry_config=retry_config
+        )
+
+        self.assertEqual(client.request_content("get", "objects/bck/obj"), body)
+        self.assertIs(self.mock_session.request.call_args.kwargs["stream"], True)
+        broken.close.assert_called_once()
+        good.read.assert_called_with(None)
+
+    def test_request_content_error_response(self):
+        """An error response raises before any body read."""
+        raw = Mock(spec=io.BytesIO, wraps=io.BytesIO())
+        response = Response()
+        response.status_code, response.raw = 404, raw
+        self.mock_session.request.return_value = response
+        self.mock_response_handler.handle_response.side_effect = ErrObjNotFound(
+            404, "not found", "url", Mock()
+        )
+        with self.assertRaises(ErrObjNotFound):
+            self.default_request_client.request_content("get", "objects/bck/obj")
+        raw.read.assert_not_called()
+
     def test_request_https_data(self):
         method = "request_method"
         path = "request_path"
@@ -208,6 +268,205 @@ class TestRequestClient(unittest.TestCase):  # pylint: disable=unused-variable
         )
         self.mock_response_handler.handle_response.assert_called_once()
 
+    def _upload_retry_client(self, scheme, uploads, fail_first=True):
+        # Model SDK retries, not Requests' automatic HTTP redirect handling.
+        retry_config = RetryConfig.default()
+        retry_config.network_retry = retry_config.network_retry.copy(
+            wait=wait_none(), stop=stop_after_attempt(2), before_sleep=None
+        )
+
+        def send(_method, _url, **kwargs):
+            if kwargs.get("allow_redirects") is False:
+                return Mock(
+                    spec=Response,
+                    status_code=307,
+                    headers={"Location": f"{scheme}://target/upload"},
+                )
+            body = kwargs["data"]
+            uploads.append(body.read() if hasattr(body, "read") else b"".join(body))
+            if fail_first and len(uploads) == 1:
+                raise RequestsConnectionError("connection lost after upload")
+            return self.mock_response
+
+        self.mock_session.request.side_effect = send
+        return RequestClient(
+            f"{scheme}://proxy",
+            self.mock_session_manager,
+            retry_config=retry_config,
+            response_handler=self.mock_response_handler,
+        )
+
+    @cases("http", "https")
+    def test_upload_network_retry_rewinds_stream(self, scheme):
+        for offset in (0, 3):
+            with self.subTest(offset=offset):
+                uploads = []
+                body = io.BytesIO(b"abcdefgh")
+                body.seek(offset)
+                client = self._upload_retry_client(scheme, uploads)
+                client.request("put", "objects/bucket/object", data=body)
+                self.assertEqual(uploads, [b"abcdefgh"[offset:]] * 2)
+
+    def test_upload_http_redirect_and_network_retry(self):
+        """Exercise Requests redirect rewinding and the SDK retry with real HTTP."""
+        uploads = []
+
+        class UploadHandler(BaseHTTPRequestHandler):
+            def do_PUT(self):  # pylint: disable=invalid-name
+                if self.headers.get("Transfer-Encoding") == "chunked":
+                    chunks = []
+                    while True:
+                        size = int(self.rfile.readline(), 16)
+                        if not size:
+                            self.rfile.readline()
+                            break
+                        chunks.append(self.rfile.read(size))
+                        self.rfile.read(2)
+                    body = b"".join(chunks)
+                else:
+                    body = self.rfile.read(int(self.headers["Content-Length"]))
+                uploads.append((self.path, body))
+                if self.path != "/target":
+                    self.send_response(307)
+                    self.send_header("Location", "/target")
+                elif len(uploads) == 2:
+                    # Drop the first target response after consuming the body.
+                    return
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        config = RetryConfig.default()
+        config.network_retry = config.network_retry.copy(
+            wait=wait_none(), stop=stop_after_attempt(2), before_sleep=None
+        )
+        manager = SessionManager(retry=config.http_retry)
+        manager.session.trust_env = False
+        with HTTPServer(("127.0.0.1", 0), UploadHandler) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                client = RequestClient(
+                    f"http://127.0.0.1:{server.server_port}",
+                    manager,
+                    retry_config=config,
+                    timeout=2,
+                )
+                body = io.BytesIO(b"abcdefgh")
+                body.seek(3)
+                response = client.request("put", "objects/bucket/object", data=body)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(
+                    uploads,
+                    [("/v1/objects/bucket/object", b"defgh"), ("/target", b"defgh")]
+                    * 2,
+                )
+            finally:
+                manager.session.close()
+                server.shutdown()
+                worker.join()
+
+    @cases("http", "https")
+    def test_upload_nonseekable_network_retry(self, scheme):
+        for fail_first, stream_kind in (
+            (False, "file"),
+            (True, "file"),
+            (False, "iterator"),
+            (True, "iterator"),
+            (False, "iterable"),
+            (True, "iterable"),
+        ):
+            with self.subTest(fail_first=fail_first, stream_kind=stream_kind):
+                uploads = []
+                if stream_kind == "file":
+                    body = Mock(spec=["read"])
+                    body.read.side_effect = io.BytesIO(b"abcdefgh").read
+                elif stream_kind == "iterator":
+                    body = iter([b"abcdefgh"])
+                else:
+                    body = MagicMock(spec=["__iter__"])
+                    body.__iter__.return_value = iter([b"abcdefgh"])
+                client = self._upload_retry_client(scheme, uploads, fail_first)
+                if fail_first:
+                    with self.assertRaises(UnrewindableBodyError):
+                        client.request("put", "objects/bucket/object", data=body)
+                else:
+                    client.request("put", "objects/bucket/object", data=body)
+                self.assertEqual(uploads, [b"abcdefgh"])
+
+    def test_reusable_request_data_uses_existing_retry_path(self):
+        for data in (
+            None,
+            b"data",
+            "data",
+            bytearray(b"data"),
+            memoryview(b"data"),
+            {"key": "value"},
+            [("key", "value")],
+            (("key", "value"),),
+        ):
+            with self.subTest(data_type=type(data).__name__):
+                with patch.object(
+                    self.default_request_client, "_request_with_stream_retry"
+                ) as stream_retry:
+                    self.default_request_client.request(
+                        "put", "objects/bucket/object", data=data
+                    )
+                    stream_retry.assert_not_called()
+
+    def test_upload_failed_position_network_retry(self):
+        for operation in ("tell", "seek"):
+            with self.subTest(operation=operation):
+                uploads = []
+                body = Mock(
+                    wraps=io.BytesIO(b"abcdefgh"), spec=["read", "tell", "seek"]
+                )
+                getattr(body, operation).side_effect = OSError("stream is not seekable")
+                client = self._upload_retry_client("http", uploads)
+                with self.assertRaises(UnrewindableBodyError):
+                    client.request("put", "objects/bucket/object", data=body)
+                self.assertEqual(uploads, [b"abcdefgh"])
+
+    def test_request_retries_ais_retryable_status(self):
+        def ais_response(method, status):
+            resp = Response()
+            resp.status_code = status
+            resp.raw = io.BytesIO(b"ais://bck/obj does not exist")
+            resp.request = Request(method, "http://proxy/v1/objects/bck/obj").prepare()
+            return resp
+
+        retry_config = RetryConfig.default()
+        retry_config.network_retry = retry_config.network_retry.copy(
+            wait=wait_none(), stop=stop_after_attempt(3), before_sleep=None
+        )
+        for method, statuses, exp_calls, exp_err in (
+            ("GET", [409, 200], 2, None),
+            ("GET", [409] * 3, 3, ErrGETConflict),
+            ("GET", [404, 200], 2, None),
+            ("GET", [404] * 3, 3, ErrObjNotFound),
+            ("PUT", [409], 1, AISError),
+        ):
+            with self.subTest(method=method, statuses=statuses):
+                self.mock_session.request.reset_mock()
+                self.mock_session.request.side_effect = [
+                    ais_response(method, status) for status in statuses
+                ]
+                client = RequestClient(
+                    "http://proxy", self.mock_session_manager, retry_config=retry_config
+                )
+                if exp_err:
+                    with self.assertRaises(exp_err) as ctx:
+                        client.request(method, "objects/bck/obj")
+                    self.assertIs(type(ctx.exception), exp_err)
+                else:
+                    resp = client.request(method, "objects/bck/obj")
+                    self.assertEqual(resp.status_code, statuses[-1])
+                self.assertEqual(self.mock_session.request.call_count, exp_calls)
+
     def test_get_full_url(self):
         path = "/testpath/to_obj"
         params = {"p1key": "p1val", "p2key": "p2val"}
@@ -228,19 +487,23 @@ class TestRequestClient(unittest.TestCase):  # pylint: disable=unused-variable
                 endpoint=self.default_request_client.base_url,
                 session_manager=self.mock_session_manager,
                 timeout=None,
-                token=None,
+                token="",
                 response_handler=self.mock_response_handler,
                 retry_config=retry_config,
+                client_state=ANY,
             )
             self.assertEqual(new_client, mock_constructor.return_value)
 
     def test_clone_with_args(self):
         new_base = "http://new-base-url"
+        new_response_handler = MagicMock()
+        new_response_handler.__bool__.return_value = False
         retry_config = RetryConfig.default()
         # Set some non-default values in the initial client and ensure they are passed through
         retry_config.cold_get_conf.max_cold_wait = 300
         timeout = (20, 30)
         token = "some-token-string"
+        client_state = ClientState()
         initial_client = RequestClient(
             TEST_ENDPOINT,
             self.mock_session_manager,
@@ -248,33 +511,33 @@ class TestRequestClient(unittest.TestCase):  # pylint: disable=unused-variable
             token,
             self.mock_response_handler,
             retry_config,
+            client_state=client_state,
         )
         with patch(
             "aistore.sdk.request_client.RequestClient", autospec=True
         ) as mock_constructor:
-            new_client = initial_client.clone(new_base)
+            new_client = initial_client.clone(new_base, new_response_handler)
 
             mock_constructor.assert_called_once_with(
                 endpoint=new_base + "/v1",
                 session_manager=self.mock_session_manager,
                 timeout=timeout,
                 token=token,
-                response_handler=self.mock_response_handler,
+                response_handler=new_response_handler,
                 retry_config=retry_config,
+                client_state=client_state,
             )
             self.assertEqual(new_client, mock_constructor.return_value)
 
-    @patch("aistore.sdk.request_client.RequestClient._make_session_request")
-    def test_successful_request(self, mock_request):
+    def test_successful_request(self):
         """Test successful request with no retries."""
         self.mock_response.text = "Success"
-        mock_request.return_value = self.mock_response
         response = self.default_request_client.request("GET", "http://test-url")
 
         # Validate expected attributes
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.text, "Success")
 
-        # Ensure only one request was made
-        mock_request.assert_called_once()
+        # Ensure only one request was made through the underlying session
+        self.mock_session.request.assert_called_once()
         self.mock_retry_manager_instance.with_retry.assert_called_once()

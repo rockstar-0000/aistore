@@ -1,7 +1,10 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Integration Test class for AIStore PyTorch Samplers
 
-Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
 """
 
 from unittest import TestCase
@@ -12,7 +15,6 @@ from aistore.pytorch import AISMapDataset, DynamicBatchSampler
 from torch.utils.data import DataLoader
 from sys import getsizeof
 from aistore.pytorch.utils import convert_bytes_to_mb
-
 
 MIN_OBJ_SIZE = 1000  # bytes = 1kb
 MAX_OBJ_SIZE = 1000000  # bytes = 1mb

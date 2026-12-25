@@ -1,7 +1,8 @@
 // Package stats provides methods and functionality to register, track, log,
 // and export metrics that, for the most part, include "counter" and "latency" kinds.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package stats
 
@@ -20,6 +21,7 @@ import (
 )
 
 type (
+	//nolint:modernize // keeping old-style atomics
 	statsValue struct {
 		iprom      iprom
 		kind       string // enum { KindCounter, ..., KindSpecial }
@@ -45,11 +47,14 @@ var (
 	staticLabs = prometheus.Labels{ConstlabNode: ""}
 )
 
+// 1) initialize Prometheus registry without default Go/process collectors
+// 2) register Go runtime collector - a no-op unless feat.EnableGoRuntimeMetrics
 func initProm(snode *meta.Snode) {
-	// devoid of _default_ metrics go_gc*, go_mem*, and such
 	promRegistry = prometheus.NewRegistry()
 
 	staticLabs[ConstlabNode] = strings.ReplaceAll(snode.ID(), ".", "_")
+
+	regGoRuntime(snode.Type())
 }
 
 // usage: log resulting `copyValue` numbers:
@@ -184,16 +189,16 @@ func (r *runner) reg(snode *meta.Snode, name, kind string, extra *Extra) {
 		// when not explicitly specified: generate prometheus metric name
 		switch kind {
 		case KindCounter:
-			debug.Assert(strings.HasSuffix(name, ".n"), name)
+			debug.AssertFunc(func() bool { return strings.HasSuffix(name, ".n") }, name)
 			metricName = strings.TrimSuffix(name, ".n") + "_count"
 		case KindSize:
-			debug.Assert(strings.HasSuffix(name, ".size"), name)
+			debug.AssertFunc(func() bool { return strings.HasSuffix(name, ".size") }, name)
 			metricName = strings.TrimSuffix(name, ".size") + "_bytes"
 		case KindLatency:
-			debug.Assert(strings.HasSuffix(name, ".ns"), name)
+			debug.AssertFunc(func() bool { return strings.HasSuffix(name, ".ns") }, name)
 			metricName = strings.TrimSuffix(name, ".ns") + "_ms"
 		case KindThroughput, KindComputedThroughput:
-			debug.Assert(strings.HasSuffix(name, ".bps"), name)
+			debug.AssertFunc(func() bool { return strings.HasSuffix(name, ".bps") }, name)
 			metricName = strings.TrimSuffix(name, ".bps") + "_bps"
 		default:
 			metricName = name
@@ -221,14 +226,29 @@ func (r *runner) reg(snode *meta.Snode, name, kind string, extra *Extra) {
 			v.iprom = counter{metric}
 			promRegistry.MustRegister(metric)
 		}
-
+	case KindHistogram:
+		buckets := extra.Buckets
+		if buckets == nil {
+			// Default buckets for latency in seconds
+			buckets = []float64{0.01, 0.1, 1, 10}
+		}
+		opts := prometheus.HistogramOpts{
+			Namespace:   "ais",
+			Subsystem:   snode.Type(),
+			Name:        metricName,
+			Help:        help,
+			ConstLabels: constLabs,
+			Buckets:     buckets,
+		}
+		hist := prometheus.NewHistogram(opts)
+		promRegistry.MustRegister(hist)
+		v.iprom = histogram{hist}
 	case KindLatency:
 		// computed over 'periodic.stats_time'; used for logs; hidden from prometheus (v3.26)
 		v.iprom = latency{}
 	case KindThroughput:
 		// ditto (v3.26)
 		v.iprom = throughput{}
-
 	default:
 		opts := prometheus.GaugeOpts{Namespace: "ais", Subsystem: snode.Type(), Name: metricName, Help: help, ConstLabels: constLabs}
 		if len(extra.VarLabs) > 0 {

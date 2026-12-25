@@ -1,6 +1,9 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Test class for AIStore PyTorch Plugin
-Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
 """
 
 import os
@@ -26,6 +29,35 @@ from aistore.pytorch import (
     AISShardReader,
 )
 from aistore.pytorch.batch_iter_dataset import AISBatchIterDataset
+from aistore.sdk.enums import Colocation
+from aistore.sdk.errors import ErrObjNotFound
+
+
+# Module-level subclasses for the multiprocessing dataloader tests. Local
+# (test-method-scoped) classes can't be pickled, which fails under Python
+# 3.14's `forkserver` default start method on POSIX.
+class _PidTrackingIterDataset(AISIterDataset):
+    """AISIterDataset that records each worker's PID into a shared proxy list."""
+
+    def __init__(self, *, pid_list, **kwargs):
+        super().__init__(**kwargs)
+        self._pid_list = pid_list
+
+    def __iter__(self):
+        self._pid_list.append(os.getpid())
+        return super().__iter__()
+
+
+class _PidTrackingMapDataset(AISMapDataset):
+    """AISMapDataset that records each worker's PID into a shared proxy list."""
+
+    def __init__(self, *, pid_list, **kwargs):
+        super().__init__(**kwargs)
+        self._pid_list = pid_list
+
+    def __getitem__(self, index):
+        self._pid_list.append(os.getpid())
+        return super().__getitem__(index)
 
 
 class TestPytorchPlugin(unittest.TestCase):
@@ -118,12 +150,7 @@ class TestPytorchPlugin(unittest.TestCase):
         content_dict = self.create_test_objects(10)
         pid_list = self.get_pid_list()
 
-        class TestableDataset(AISIterDataset):
-            def __iter__(self):
-                pid_list.append(os.getpid())
-                return super().__iter__()
-
-        dataset = TestableDataset(ais_source_list=self.bck)
+        dataset = _PidTrackingIterDataset(pid_list=pid_list, ais_source_list=self.bck)
         dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=4)
 
         received = {}
@@ -139,12 +166,7 @@ class TestPytorchPlugin(unittest.TestCase):
         content_dict = self.create_test_objects(10)
         pid_list = self.get_pid_list()
 
-        class TestableDataset(AISMapDataset):
-            def __getitem__(self, index):
-                pid_list.append(os.getpid())
-                return super().__getitem__(index)
-
-        dataset = TestableDataset(ais_source_list=self.bck)
+        dataset = _PidTrackingMapDataset(pid_list=pid_list, ais_source_list=self.bck)
         dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=4)
 
         received = {}
@@ -173,6 +195,9 @@ class TestPytorchPlugin(unittest.TestCase):
         create_archive(shard1_archive_path, shard1_content_dict)
         shard1_obj = self.bck.object(obj_name=shard1_archive_name)
         shard1_obj.get_writer().put_file(shard1_archive_path)
+        self.bck.object(obj_name=shard1_archive_name + "-1.tar").get_writer().put_file(
+            shard1_archive_path
+        )
 
         shard2_content_dict = {
             "file1.cls": b"1",
@@ -200,8 +225,7 @@ class TestPytorchPlugin(unittest.TestCase):
             zip(shard1_content_dict.values(), shard2_content_dict.values())
         )
 
-        for i, content in enumerate(dataset):
-            self.assertEqual(content, combined_content[i])
+        self.assertEqual(list(dataset), combined_content)
 
     def test_shard_reader(self):
         self.local_test_files.mkdir()
@@ -261,11 +285,13 @@ class TestPytorchPlugin(unittest.TestCase):
         shard_reader = AISShardReader(
             bucket_list=[self.bck], prefix_map={self.bck: "shard1.tar"}
         )
+        self.assertEqual(len(shard_reader), 2)
         for i, (basename, sample) in enumerate(shard_reader):
             self.assertEqual(basename, sample_names[i])
             self.assertEqual(sample, expected[i])
 
         shard_reader = AISShardReader(bucket_list=[self.bck])
+        self.assertEqual(len(shard_reader), 4)
         for i, (basename, sample) in enumerate(shard_reader):
             self.assertEqual(basename, sample_names[i])
             self.assertEqual(sample, expected[i])
@@ -277,12 +303,172 @@ class TestPytorchPlugin(unittest.TestCase):
             client=self.client,
         )
 
-        # Test iteration
         results = {}
         for name, content in dataset:
             results[name] = content
 
         self.verify_dataset_output(results, content_dict)
+
+    def test_ais_batch_iter_dataset_errors(self):
+        obj = self.bck.object("valid.txt")
+        obj.get_writer().put_content(b"valid data")
+        objects = [self.bck.object("missing.txt"), obj]
+        for output_format in (".tar", ".zip"):
+            with self.subTest(output_format=output_format):
+                dataset = AISBatchIterDataset(
+                    self.bck, self.client, output_format=output_format, streaming=False
+                )
+                # Missing objects can fail the request or arrive as entry errors.
+                with self.assertRaisesRegex(
+                    (ErrObjNotFound, RuntimeError), r"missing\.txt.*does not exist"
+                ):
+                    list(dataset._process_batch(objects))
+
+                dataset.streaming = True
+                dataset.cont_on_err = True
+                with self.assertLogs(
+                    "aistore.pytorch.batch_iter_dataset", level="WARNING"
+                ) as logs:
+                    self.assertEqual(
+                        list(dataset._process_batch(objects)),
+                        [(obj.name, b"valid data")],
+                    )
+                self.assertIn("Skipping missing.txt:", logs.output[0])
+
+    def test_ais_batch_iter_dataset_colocation(self):
+        """Implemented colocation levels return correct data; unimplemented raises."""
+        content_dict = self.create_test_objects(10)
+
+        for coloc in (Colocation.NONE, Colocation.TARGET_AWARE):
+            with self.subTest(colocation=coloc.name):
+                dataset = AISBatchIterDataset(
+                    ais_source_list=self.bck,
+                    client=self.client,
+                    colocation=coloc,
+                )
+                results = {name: data for name, data in dataset}
+                self.verify_dataset_output(results, content_dict)
+
+        with self.subTest(colocation="TARGET_AND_SHARD_AWARE"):
+            with self.assertRaises(NotImplementedError):
+                list(
+                    AISBatchIterDataset(
+                        ais_source_list=self.bck,
+                        client=self.client,
+                        colocation=Colocation.TARGET_AND_SHARD_AWARE,
+                    )
+                )
+
+    def _create_multi_source_objects(self, num_sources: int, objects_per_source: int):
+        """Create num_sources extra buckets with objects_per_source objects each.
+        Returns (buckets, content_dict). Caller is responsible for cleanup.
+        Cleans up any partially-created buckets if setup fails."""
+        buckets = []
+        content_dict = {}
+        try:
+            for i in range(num_sources):
+                bck = self.client.bucket(f"{self.bck.name}-src{i}")
+                bck.create()
+                buckets.append(bck)
+                for j in range(objects_per_source):
+                    obj_name = f"src{i}_obj{j}"
+                    _, content = create_and_put_object(
+                        self.client, bck=bck.as_model(), obj_name=obj_name
+                    )
+                    content_dict[obj_name] = content
+        except Exception:
+            for bck in buckets:
+                bck.delete(missing_ok=True)
+            raise
+        return buckets, content_dict
+
+    def test_ais_iter_dataset_preload_multi_source(self):
+        buckets = []
+        try:
+            buckets, content_dict = self._create_multi_source_objects(
+                num_sources=2, objects_per_source=5
+            )
+            dataset = AISIterDataset(
+                ais_source_list=buckets,
+                partition_sources_by_worker=True,
+            )
+            results = {name: data for name, data in dataset}
+            self.verify_dataset_output(results, content_dict)
+        finally:
+            for bck in buckets:
+                bck.delete(missing_ok=True)
+
+    def test_ais_batch_iter_dataset_preload_multi_source(self):
+        buckets = []
+        try:
+            buckets, content_dict = self._create_multi_source_objects(
+                num_sources=2, objects_per_source=5
+            )
+            dataset = AISBatchIterDataset(
+                ais_source_list=buckets,
+                client=self.client,
+                partition_sources_by_worker=True,
+            )
+            results = {name: data for name, data in dataset}
+            self.verify_dataset_output(results, content_dict)
+        finally:
+            for bck in buckets:
+                bck.delete(missing_ok=True)
+
+    def test_ais_iter_dataloader_preload_multi_source(self):
+        num_workers = 4
+        buckets = []
+        try:
+            buckets, content_dict = self._create_multi_source_objects(
+                num_sources=num_workers, objects_per_source=5
+            )
+            dataset = AISIterDataset(
+                ais_source_list=buckets,
+                partition_sources_by_worker=True,
+            )
+            loader = DataLoader(
+                dataset,
+                num_workers=num_workers,
+                batch_size=None,
+            )
+            samples = list(loader)
+            names = [name for name, _ in samples]
+            self.assertEqual(
+                len(samples), len(content_dict), "wrong total sample count"
+            )
+            self.assertEqual(len(set(names)), len(names), "duplicate samples emitted")
+            self.verify_dataset_output(dict(samples), content_dict)
+        finally:
+            for bck in buckets:
+                bck.delete(missing_ok=True)
+
+    def test_ais_batch_iter_dataloader_preload_multi_source(self):
+        num_workers = 4
+        buckets = []
+        try:
+            buckets, content_dict = self._create_multi_source_objects(
+                num_sources=num_workers, objects_per_source=5
+            )
+            dataset = AISBatchIterDataset(
+                ais_source_list=buckets,
+                client=self.client,
+                partition_sources_by_worker=True,
+            )
+            loader = DataLoader(
+                dataset,
+                num_workers=num_workers,
+                batch_size=None,
+            )
+            samples = list(loader)
+            names = [name for name, _ in samples]
+            self.assertEqual(
+                len(samples), len(content_dict), "wrong total sample count"
+            )
+            self.assertEqual(len(set(names)), len(names), "duplicate samples emitted")
+            self.verify_dataset_output(dict(samples), content_dict)
+        finally:
+            for bck in buckets:
+                bck.delete(missing_ok=True)
 
 
 if __name__ == "__main__":

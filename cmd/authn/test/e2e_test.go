@@ -1,6 +1,7 @@
 // Package test provides E2E tests of AIS CLI
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package test_test
 
@@ -22,7 +23,7 @@ func TestAuthE2E(t *testing.T) {
 		t.Skipf("skipping %s: 'ais' binary not found", t.Name())
 	}
 	cluConfig := tools.GetClusterConfig(t)
-	if !cluConfig.Auth.Enabled {
+	if !cluConfig.Auth.ClientAuthRequired {
 		t.Skipf("skipping %s: AuthN is not enabled", t.Name())
 	}
 

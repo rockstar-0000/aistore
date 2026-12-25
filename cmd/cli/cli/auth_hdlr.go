@@ -1,14 +1,18 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles commands that create entities in the cluster.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,7 +56,7 @@ var (
 		flagsAuthUserLogout:  {tokenFileFlag},
 		cmdAuthUser:          {passwordFlag},
 		flagsAuthRoleAddSet:  {descRoleFlag, clusterRoleFlag, bucketRoleFlag},
-		flagsAuthRevokeToken: {tokenFileFlag},
+		flagsAuthRevokeToken: {tokenFileFlag, yesFlag},
 		flagsAuthUserShow:    {nonverboseFlag, verboseFlag},
 		flagsAuthRoleShow:    {nonverboseFlag, verboseFlag, clusterFilterFlag},
 		flagsAuthConfShow:    {jsonFlag, noHeaderFlag},
@@ -101,6 +105,11 @@ var (
 				Name:   cmdAuthJWKS,
 				Usage:  "Show AuthN public JWKS",
 				Action: wrapAuthN(showAuthJWKSHandler),
+			},
+			{
+				Name:   cmdAuthPubKey,
+				Usage:  "Show AuthN public key (asymmetric signing, e.g. RSA)",
+				Action: wrapAuthN(showAuthPubKeyHandler),
 			},
 		},
 	}
@@ -167,8 +176,10 @@ var (
 						BashComplete: oneRoleCompletions,
 					},
 					{
-						Name:      cmdAuthToken,
-						Usage:     "Revoke AuthN token",
+						Name:  cmdAuthToken,
+						Usage: "Revoke AuthN token",
+						Description: "Revoke the given TOKEN. If no TOKEN is provided, revoke the token from --file, " +
+							"$AIS_AUTHN_TOKEN_FILE, or the default token file (~/.config/ais/cli/auth.token), in that order.",
 						Flags:     sortFlags(authFlags[flagsAuthRevokeToken]),
 						ArgsUsage: deleteAuthTokenArgument,
 						Action:    wrapAuthN(revokeTokenHandler),
@@ -225,6 +236,16 @@ var (
 				Flags:  sortFlags(authFlags[flagsAuthUserLogout]),
 				Action: wrapAuthN(logoutUserHandler),
 			},
+			{
+				Name:   cmdAuthWhoami,
+				Usage:  "Show current identity, role assignments, and token-derived access (warns if ACLs are stale)",
+				Action: wrapWhoami(whoamiHandler),
+			},
+			{
+				Name:   cmdAuthRotateKey,
+				Usage:  "Rotate AuthN signing key (asymmetric keys, e.g. RSA; requires admin permissions)",
+				Action: wrapAuthN(rotateKeyHandler),
+			},
 		},
 	}
 )
@@ -246,6 +267,71 @@ func wrapAuthN(f cli.ActionFunc) cli.ActionFunc {
 		}
 		return err
 	}
+}
+
+// wrapWhoami checks for a local token first so `ais auth whoami` reports
+// "not logged in" even when AuthN is not configured. Requests with a token
+// continue through the standard AuthN checks.
+func wrapWhoami(f cli.ActionFunc) cli.ActionFunc {
+	return func(c *cli.Context) error {
+		if loggedUserToken == "" {
+			return errWhoamiNotLoggedIn
+		}
+		return wrapAuthN(f)(c)
+	}
+}
+
+var errWhoamiNotLoggedIn = errors.New("not logged in (run `ais auth login` or set AIS_AUTHN_TOKEN / AIS_AUTHN_TOKEN_FILE)")
+
+// whoamiClaims holds JWT claims needed to display the current session (doesn't verify signature).
+type whoamiClaims struct {
+	Subject     string
+	Admin       bool
+	Issuer      string
+	Expires     time.Time
+	ClusterACLs []*authn.CluACL
+	BucketACLs  []*authn.BckACL
+}
+
+// parseWhoamiClaims decodes relevant whoami token fields without verifying the signature.
+func parseWhoamiClaims(token string) (*whoamiClaims, error) {
+	if token == "" {
+		return nil, authn.ErrNoToken
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, authn.ErrInvalidToken
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, authn.ErrInvalidToken
+	}
+	var raw struct {
+		Sub      string          `json:"sub"`
+		Iss      string          `json:"iss"`
+		Admin    bool            `json:"admin"`
+		Exp      float64         `json:"exp"`
+		Clusters []*authn.CluACL `json:"clusters"`
+		Buckets  []*authn.BckACL `json:"buckets"`
+	}
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return nil, authn.ErrInvalidToken
+	}
+	if raw.Sub == "" {
+		return nil, authn.ErrNoSubject
+	}
+	var expires time.Time
+	if raw.Exp > 0 {
+		expires = time.Unix(int64(raw.Exp), 0).UTC()
+	}
+	return &whoamiClaims{
+		Subject:     raw.Sub,
+		Admin:       raw.Admin,
+		Issuer:      raw.Iss,
+		Expires:     expires,
+		ClusterACLs: raw.Clusters,
+		BucketACLs:  raw.Buckets,
+	}, nil
 }
 
 func readMasked(c *cli.Context, prompt string) string {
@@ -372,15 +458,12 @@ func loginUserHandler(c *cli.Context) (err error) {
 		expireIn *time.Duration
 		name     = cliAuthnUserName(c)
 		password = cliAuthnUserPassword(c, false)
-		cluID    = parseStrFlag(c, clusterTokenFlag)
 	)
 	if flagIsSet(c, expireFlag) {
 		expireIn = apc.Ptr(parseDurationFlag(c, expireFlag))
 	}
-	if cluID != "" {
-		if _, err := authn.GetRegisteredClusters(authParams, authn.CluACL{ID: cluID}); err != nil {
-			return err
-		}
+	if flagIsSet(c, clusterTokenFlag) {
+		actionWarn(c, qflprn(clusterTokenFlag)+" is deprecated and ignored (the user's roles set the cluster access of the token), and will be removed in v5.4")
 	}
 	token, err := authn.LoginUser(authParams, name, password, expireIn)
 	if err != nil {
@@ -402,13 +485,236 @@ func logoutUserHandler(c *cli.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("cannot logout: %v", err)
 	}
-	if err := revokeTokenHandler(c); err != nil {
+	token, err := readTokenFile(tokenFilePath)
+	if err != nil {
+		return err
+	}
+	if err := authn.RevokeToken(authParams, token); err != nil {
 		return err
 	}
 	if err := cos.RemoveFile(tokenFilePath); err != nil {
 		return fmt.Errorf("failed to logout, could not remove token file %q: %v", tokenFilePath, err)
 	}
 	fmt.Fprintf(c.App.Writer, "Logged out (removed/revoked %q)\n", tokenFilePath)
+	return nil
+}
+
+func whoamiHandler(c *cli.Context) (err error) {
+	claims, err := parseWhoamiClaims(loggedUserToken)
+	if err != nil {
+		return err
+	}
+	if tokenExpired(time.Now(), claims.Expires) {
+		return fmt.Errorf("token expired at %s (run `ais auth login` to renew)", claims.Expires.Format(time.RFC3339))
+	}
+	uInfo, err := authn.GetUser(authParams, claims.Subject)
+	if err != nil {
+		actionWarnf(c, "cannot reach AuthN server to verify server-side roles (%v); showing token-derived identity and access only", err)
+		return printWhoami(c, claims, nil)
+	}
+	return printWhoami(c, claims, uInfo)
+}
+
+func tokenExpired(now, expires time.Time) bool {
+	return !expires.IsZero() && !now.Before(expires)
+}
+
+func printWhoami(c *cli.Context, claims *whoamiClaims, uInfo *authn.User) error {
+	w := c.App.Writer
+
+	adminVal := "no"
+	if claims.Admin {
+		adminVal = fgreen("yes")
+	}
+	expiresVal := "-"
+	if !claims.Expires.IsZero() {
+		expiresVal = claims.Expires.Format(time.RFC3339)
+		if d := time.Until(claims.Expires); d > 0 && d < 24*time.Hour {
+			expiresVal += fmt.Sprintf(" (%s)", d.Round(time.Minute))
+		}
+	}
+	issuerVal := claims.Issuer
+	if issuerVal == "" {
+		issuerVal = "-"
+	}
+
+	identity := nvpairList{
+		{Name: "User", Value: claims.Subject},
+		{Name: "Admin", Value: adminVal},
+		{Name: "Issuer", Value: issuerVal},
+		{Name: "Expires", Value: expiresVal},
+	}
+	fmt.Fprintln(w, fcyan("Identity"))
+	if err := teb.Print(identity, teb.WhoamiPairTmpl); err != nil {
+		return err
+	}
+
+	// Role names are not included in AuthN tokens, so show the current server-side assignments.
+	// Access below always comes from the token being used.
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, fcyan("Roles"))
+	if uInfo == nil {
+		fmt.Fprintln(w, "(unavailable)")
+	} else if len(uInfo.Roles) == 0 {
+		fmt.Fprintln(w, "(none)")
+	} else if err := teb.Print(uInfo.Roles, teb.WhoamiRoleTmpl); err != nil {
+		return err
+	}
+
+	// Access reflects what THIS token actually grants as the cluster/bucket ACLs are baked into
+	// the JWT at login time and are what the AIS gateway enforces (it does not re-query AuthN).
+	if claims.Admin {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, fcyan("Access"))
+		fmt.Fprintln(w, "Full admin access")
+	} else {
+		if err := printWhoamiAccess(w, claims.ClusterACLs, claims.BucketACLs); err != nil {
+			return err
+		}
+	}
+
+	if uInfo != nil && whoamiAccessStale(claims, uInfo) {
+		actionWarn(c, "your roles have been updated and are not reflected in your token's access list shown above.\nLog in again to refresh your token.")
+	}
+	return nil
+}
+
+func filterClusterACLs(acls []*authn.CluACL) []*authn.CluACL {
+	filtered := make([]*authn.CluACL, 0, len(acls))
+	for _, clu := range acls {
+		// Only nil entries are dropped, as an empty ID is the valid default ("all clusters") ACL.
+		if clu == nil {
+			continue
+		}
+		filtered = append(filtered, clu)
+	}
+	return filtered
+}
+
+func filterBucketACLs(acls []*authn.BckACL) []*authn.BckACL {
+	filtered := make([]*authn.BckACL, 0, len(acls))
+	for _, bck := range acls {
+		if bck == nil || bck.Bck.Name == "" {
+			continue
+		}
+		filtered = append(filtered, bck)
+	}
+	return filtered
+}
+
+// whoamiBckName returns a user-facing bucket URI (e.g. ais://project-1).
+// AuthN bucket ACLs carry the target cluster UUID in namespace; omit it for display.
+func whoamiBckName(bck cmn.Bck) string {
+	disp := cmn.Bck{Name: bck.Name, Provider: bck.Provider}
+	return disp.Cname("")
+}
+
+type whoamiBckKey struct {
+	provider string
+	name     string
+	ns       cmn.Ns
+}
+
+// whoamiAccessStale compares effective ACLs with the token's ACLs to determine if the token is stale. If the token
+// is stale, it means that the user's roles have been updated and are not reflected in the token's access list.
+func whoamiAccessStale(claims *whoamiClaims, uInfo *authn.User) bool {
+	if claims.Admin != uInfo.IsAdmin() {
+		return true
+	}
+	if claims.Admin {
+		return false
+	}
+
+	aliases := make(map[string]string, len(claims.ClusterACLs))
+	for _, acl := range claims.ClusterACLs {
+		if acl != nil && acl.Alias != "" && acl.ID != "" {
+			aliases[acl.Alias] = acl.ID
+		}
+	}
+	resolveClusterID := func(id string) string {
+		if resolved, ok := aliases[id]; ok {
+			return resolved
+		}
+		return id
+	}
+
+	tokenClu := make(map[string]apc.AccessAttrs, len(claims.ClusterACLs))
+	for _, acl := range claims.ClusterACLs {
+		if acl != nil {
+			tokenClu[resolveClusterID(acl.ID)] = acl.Access
+		}
+	}
+	tokenBck := make(map[whoamiBckKey]apc.AccessAttrs, len(claims.BucketACLs))
+	for _, acl := range claims.BucketACLs {
+		if acl != nil {
+			tokenBck[whoamiBucketKey(acl.Bck, resolveClusterID)] = acl.Access
+		}
+	}
+
+	// Replicate cmd/authn/mgr.go issueToken's construction of server-side ACLs with the
+	// authn.MergeClusterACLs/MergeBckACLs (union=true) functions. Nil roles and nil ACL
+	// entries are quietly dropped.
+	var mergedClu []*authn.CluACL
+	var mergedBck []*authn.BckACL
+	for _, role := range uInfo.Roles {
+		if role == nil {
+			continue
+		}
+		mergedClu = authn.MergeClusterACLs(mergedClu, role.ClusterACLs, "", true /*union*/)
+		mergedBck = authn.MergeBckACLs(mergedBck, role.BucketACLs, "", true /*union*/)
+	}
+
+	serverClu := make(map[string]apc.AccessAttrs, len(mergedClu))
+	for _, acl := range mergedClu {
+		serverClu[resolveClusterID(acl.ID)] = acl.Access
+	}
+	serverBck := make(map[whoamiBckKey]apc.AccessAttrs, len(mergedBck))
+	for _, acl := range mergedBck {
+		serverBck[whoamiBucketKey(acl.Bck, resolveClusterID)] = acl.Access
+	}
+	return !maps.Equal(tokenClu, serverClu) || !maps.Equal(tokenBck, serverBck)
+}
+
+func whoamiBucketKey(bck cmn.Bck, resolveClusterID func(string) string) whoamiBckKey {
+	bck.Ns.UUID = resolveClusterID(bck.Ns.UUID)
+	return whoamiBckKey{provider: bck.Provider, name: bck.Name, ns: bck.Ns}
+}
+
+func printWhoamiAccess(w io.Writer, cluACLs []*authn.CluACL, bckACLs []*authn.BckACL) error {
+	cluACLs = filterClusterACLs(cluACLs)
+	bckACLs = filterBucketACLs(bckACLs)
+
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, fcyan("Access"))
+	if len(cluACLs) == 0 && len(bckACLs) == 0 {
+		fmt.Fprintln(w, "(none)")
+		return nil
+	}
+	if len(cluACLs) > 0 {
+		nvs := make(nvpairList, 0, len(cluACLs))
+		for _, clu := range cluACLs {
+			name := cos.Left(clu.Alias, clu.ID)
+			if name == "" {
+				name = "all clusters"
+			}
+			nvs = append(nvs, nvpair{Name: name, Value: clu.Access.Describe(true)})
+		}
+		if err := teb.Print(nvs, teb.WhoamiClusterHdr+teb.WhoamiPairTmpl); err != nil {
+			return err
+		}
+	}
+	if len(bckACLs) > 0 {
+		if len(cluACLs) > 0 {
+			fmt.Fprintln(w)
+		}
+		nvs := make(nvpairList, 0, len(bckACLs))
+		for _, bck := range bckACLs {
+			nvs = append(nvs, nvpair{Name: whoamiBckName(bck.Bck), Value: bck.Access.Describe(true)})
+		}
+		if err := teb.Print(nvs, teb.WhoamiBucketHdr+teb.WhoamiPairTmpl); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -705,21 +1011,96 @@ func parseClusterSpecs(c *cli.Context) (cluSpec authn.CluACL, err error) {
 	return cluSpec, nil
 }
 
-func revokeTokenHandler(c *cli.Context) (err error) {
-	tokenFilePath, err := getTokenFilePath(c)
+func revokeTokenHandler(c *cli.Context) error {
+	token, source, err := tokenToRevoke(c)
 	if err != nil {
 		return err
 	}
+	// A token whose claims don't decode is corrupt or not an AuthN JWT.
+	claims, ok := decodeTokenClaims(token)
+	if !ok {
+		return fmt.Errorf("invalid token (%s): cannot decode claims", source)
+	}
+	if !flagIsSet(c, yesFlag) {
+		printTokenInfo(c, claims, source)
+		if !confirm(c, "Revoke this token?") {
+			return nil
+		}
+	}
+	return authn.RevokeToken(authParams, token)
+}
+
+// tokenClaims is the subset of JWT claims shown before revoking a token.
+type tokenClaims struct {
+	Subject string `json:"sub"`
+	Admin   bool   `json:"admin"`
+	Issuer  string `json:"iss"`
+	Expires int64  `json:"exp"`
+}
+
+// decodeTokenClaims decodes a JWT payload for display only. Best-effort: the
+// signature is not verified (the CLI does not hold the AuthN signing key).
+func decodeTokenClaims(token string) (claims tokenClaims, ok bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return claims, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return claims, false
+	}
+	return claims, jsoniter.Unmarshal(payload, &claims) == nil
+}
+
+// printTokenInfo prints the claims and source of the token to be revoked.
+func printTokenInfo(c *cli.Context, claims tokenClaims, source string) {
+	w := c.App.Writer
+	field := func(label, value string) {
+		if value != "" {
+			fmt.Fprintf(w, "    %-9s %s\n", label+":", value)
+		}
+	}
+	fmt.Fprintln(w, "Token to revoke:")
+	fmt.Fprintln(w)
+	field("User", claims.Subject)
+	field("Admin", teb.FmtBool(claims.Admin))
+	if claims.Expires != 0 {
+		field("Expires", time.Unix(claims.Expires, 0).UTC().Format(time.DateTime)+" UTC")
+	}
+	field("Issuer", claims.Issuer)
+	field("Source", source)
+	fmt.Fprintln(w)
+}
+
+// tokenToRevoke returns the token to revoke and its source: the positional TOKEN
+// argument, or a token file (--file, $AIS_AUTHN_TOKEN_FILE, or the default).
+func tokenToRevoke(c *cli.Context) (string, string, error) {
+	if tkn := c.Args().Get(0); tkn != "" {
+		return tkn, "command-line argument", nil
+	}
+	tokenFilePath, err := getTokenFilePath(c)
+	if err != nil {
+		return "", "", err
+	}
+	token, err := readTokenFile(tokenFilePath)
+	if err != nil {
+		return "", "", err
+	}
+	return token, tokenFilePath, nil
+}
+
+func readTokenFile(tokenFilePath string) (string, error) {
 	b, err := os.ReadFile(tokenFilePath)
 	if err != nil {
-		return fmt.Errorf("failed to read token %q: %v", tokenFilePath, err)
+		return "", fmt.Errorf("failed to read token %q: %v", tokenFilePath, err)
 	}
 	msg := &authn.TokenMsg{}
 	if err := jsoniter.Unmarshal(b, msg); err != nil {
-		return fmt.Errorf("invalid token %q format: %v", tokenFilePath, err)
+		return "", fmt.Errorf("invalid token %q format: %v", tokenFilePath, err)
 	}
-	return authn.RevokeToken(authParams, msg.Token)
+	return msg.Token, nil
 }
+
 func showAuthConfigHandler(c *cli.Context) (err error) {
 	conf, err := authn.GetConfig(authParams)
 	if err != nil {
@@ -770,6 +1151,23 @@ func showAuthJWKSHandler(_ *cli.Context) (err error) {
 		return err
 	}
 	return teb.Print(jwks, teb.PropValTmpl, teb.Jopts(true))
+}
+
+func showAuthPubKeyHandler(c *cli.Context) error {
+	key, err := authn.GetPublicKey(authParams)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.App.Writer, key)
+	return nil
+}
+
+func rotateKeyHandler(c *cli.Context) error {
+	if err := authn.RotateKey(authParams); err != nil {
+		return err
+	}
+	fmt.Fprintln(c.App.Writer, "Key rotated successfully")
+	return nil
 }
 
 func authNConfigFromArgs(c *cli.Context) (conf *authn.ConfigToUpdate, err error) {

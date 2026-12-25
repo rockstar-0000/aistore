@@ -1,10 +1,13 @@
 #
-# Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 # Units
 GB = 10**9
+GBIT = int(GB / 8)
 KIB = 2**10
+MIB = 2**20
 
 # Archive extensions
 EXT_TAR = ".tar"
@@ -18,12 +21,16 @@ HEADER_ACCEPT = "Accept"
 HEADER_USER_AGENT = "User-Agent"
 HEADER_CONTENT_TYPE = "Content-Type"
 HEADER_CONTENT_LENGTH = "Content-Length"
+HEADER_TRANSFER_ENCODING = "Transfer-Encoding"
+HEADER_CONTENT_ENCODING = "Content-Encoding"
 HEADER_LOCATION = "Location"
 HEADER_CONNECTION = "Connection"
 # Standard Header Values
 USER_AGENT_BASE = "ais/python"
 JSON_CONTENT_TYPE = "application/json"
 MSGPACK_CONTENT_TYPE = "application/msgpack"
+# Object listing custom metadata (cmn.VersionObjMD)
+CUSTOM_MD_VERSION = "version"
 # AIS Headers
 AIS_CHECKSUM_TYPE = "ais-checksum-type"
 AIS_CHECKSUM_VALUE = "ais-checksum-value"
@@ -36,20 +43,41 @@ AIS_OBJ_NAME = "ais-name"
 AIS_LOCATION = "ais-location"
 AIS_MIRROR_PATHS = "ais-mirror-paths"
 AIS_MIRROR_COPIES = "ais-mirror-copies"
+AIS_EC_GENERATION = "ais-ec-generation"
+AIS_EC_DATA = "ais-ec-data"
+AIS_EC_PARITY = "ais-ec-parity"
+AIS_EC_REPLICATED = "ais-ec-replicated"
 AIS_PRESENT = "ais-present"
+# Selective HEAD headers
+AIS_CHUNKS_COUNT = "ais-chunks-count"
+AIS_CHUNKS_MAX_CHUNK_SIZE = "ais-chunks-max-chunk-size"
+HEADER_LAST_MODIFIED = "Last-Modified"
+HEADER_ETAG = "ETag"
+# Selective HEAD property names
+PROPS_SIZE = "size"
+PROPS_CHUNKED = "chunked"
 # Bucket Props Header keys
-HEADER_PREFIX = "ais-"
-HEADER_BUCKET_PROPS = HEADER_PREFIX + "bucket-props"
-HEADER_BUCKET_SUMM = HEADER_PREFIX + "bucket-summ"
-HEADER_XACTION_ID = HEADER_PREFIX + "xaction-id"
-HEADER_NODE_ID = HEADER_PREFIX + "node-id"
-HEADER_NODE_URL = HEADER_PREFIX + "node-url"
+HEADER_PREFIX = "Ais-"
+HEADER_BUCKET_PROPS = HEADER_PREFIX + "Bucket-Props"
+HEADER_BUCKET_SUMM = HEADER_PREFIX + "Bucket-Summ"
+HEADER_XACTION_ID = HEADER_PREFIX + "Xaction-Id"
+HEADER_NODE_ID = HEADER_PREFIX + "Node-Id"
+HEADER_NODE_URL = HEADER_PREFIX + "Node-Url"
+HEADER_INV_NAME = HEADER_PREFIX + "Inv-Name"
 # Object Props Header Keys
-HEADER_OBJECT_BLOB_DOWNLOAD = HEADER_PREFIX + "blob-download"
-HEADER_OBJECT_BLOB_CHUNK_SIZE = HEADER_PREFIX + "blob-chunk"
-HEADER_OBJECT_BLOB_WORKERS = HEADER_PREFIX + "blob-workers"
-HEADER_OBJECT_APPEND_HANDLE = HEADER_PREFIX + "append-handle"
-HEADER_DIRECT_PUT_LENGTH = HEADER_PREFIX + "direct-put-length"
+# Blob-download headers: keep in sync with api/apc/headers.go.
+HEADER_OBJECT_BLOB_DOWNLOAD = HEADER_PREFIX + "Blob-Download"
+HEADER_OBJECT_BLOB_CHUNK_SIZE = HEADER_PREFIX + "Blob-Chunk"
+HEADER_OBJECT_BLOB_WORKERS = HEADER_PREFIX + "Blob-Workers"
+HEADER_OBJECT_BLOB_READ_TIMEOUT = HEADER_PREFIX + "Blob-Read-Timeout"
+HEADER_OBJECT_BLOB_THRESHOLD = HEADER_PREFIX + "Blob-Threshold"
+HEADER_OBJECT_APPEND_HANDLE = HEADER_PREFIX + "Append-Handle"
+HEADER_DIRECT_PUT_LENGTH = HEADER_PREFIX + "Direct-Put-Length"
+# ETL → AIS retry contract: emitted by the ETL webserver alongside a 503
+# response to signal that AIS should retry the whole PUT (the ETL bailed on
+# a transient direct-put failure and the request body was one-shot).
+HEADER_ETL_RETRY_REASON = HEADER_PREFIX + "Etl-Retry-Reason"
+ETL_RETRY_REASON_DIRECT_PUT_TRANSIENT = "direct-put-transient"
 # Ref: https://www.rfc-editor.org/rfc/rfc7233#section-2.1
 HEADER_RANGE = "Range"
 # AuthN Headers
@@ -72,7 +100,7 @@ QPARAM_NAMESPACE = "namespace"
 QPARAM_OBJ_APPEND = "append_type"
 QPARAM_OBJ_APPEND_HANDLE = "append_handle"
 QPARAM_OBJ_TO = "object_to"
-DSORT_UUID = "uuid"
+DSORT_UUID = "uuid"  # Deprecated: dSort was removed in AIStore 5.3.
 QPARAM_UUID = "uuid"
 QPARAM_LATEST = "latest-ver"
 QPARAM_SYNC = "synchronize"
@@ -80,6 +108,8 @@ QPARAM_NEW_CUSTOM = "set-new-custom"
 # multipart upload
 QPARAM_MPT_UPLOAD_ID = "uploadId"
 QPARAM_MPT_PART_NO = "partNumber"
+# Query params for selective object HEAD
+QPARAM_PROPS = "props"
 # etl
 QPARAM_ETL_NAME = "etl_name"
 QPARAM_ETL_ARGS = "etl_args"
@@ -93,11 +123,23 @@ ETL_WS_PATH = "path"
 # URL Param values
 # See api/apc/query.go
 WHAT_SMAP = "smap"
+WHAT_SOFTWARE_VERSION = "software_version"
 WHAT_ONE_XACT_STATUS = "status"
 WHAT_ALL_XACT_STATUS = "status_all"
 WHAT_ALL_RUNNING_STATUS = "running_all"
 WHAT_QUERY_XACT_STATS = "qryxstats"
 WHAT_NODE_STATS_AND_STATUS = "node_status"
+WHAT_LOG = "log"
+WHAT_CLUSTER_CONFIG = "cluster_config"
+
+# Log query params (see api/apc/query.go)
+QPARAM_LOG_SEV = "severity"
+QPARAM_ALL_LOGS = "all"
+
+# Separates the provider from the bucket in a bucket or object URL (see api/apc/provider.go)
+BCK_PROVIDER_SEPARATOR = "://"
+# Namespace prefixes in a bucket URL: "@uuid#name" (see NsUUIDPrefix, NsNamePrefix in api/apc/provider.go)
+NS_URL_PREFIXES = ("@", "#")
 
 # URL paths
 URL_PATH_CLUSTER = "cluster"
@@ -106,9 +148,10 @@ URL_PATH_OBJECTS = "objects"
 URL_PATH_HEALTH = "health"
 URL_PATH_DAEMON = "daemon"
 URL_PATH_ETL = "etl"
-URL_PATH_DSORT = "sort"
+URL_PATH_ETL_LOGS = "logs"
+URL_PATH_DSORT = "sort"  # Deprecated: dSort was removed in AIStore 5.3.
 URL_PATH_REVERSE = "reverse"
-DSORT_ABORT = "abort"
+DSORT_ABORT = "abort"  # Deprecated: dSort was removed in AIStore 5.3.
 # AuthN
 URL_PATH_AUTHN_USERS = "users"
 URL_PATH_AUTHN_CLUSTERS = "clusters"
@@ -137,6 +180,11 @@ ACT_MOVE_BCK = "move-bck"
 ACT_PROMOTE = "promote"
 ACT_SUMMARY_BCK = "summary-bck"
 ACT_BLOB_DOWNLOAD = "blob-download"
+ACT_CHECK_LOCK = "check-lock"
+# Native Bucket Inventory (NBI) actions
+ACT_CREATE_NBI = "create-inventory"
+ACT_DESTROY_NBI = "destroy-inventory"
+ACT_SHOW_NBI = "show-inventory"
 # Multi-object actions
 ACT_DELETE_OBJECTS = "delete-listrange"
 ACT_EVICT_OBJECTS = "evict-listrange"
@@ -146,6 +194,7 @@ ACT_TRANSFORM_OBJECTS = "etl-listrange"
 ACT_ARCHIVE_OBJECTS = "archive"
 # Job actions
 ACT_START = "start"
+ACT_XACT_STOP = "stop"  # a.k.a. abort (see api/apc/actmsg.go: ActXactStop)
 # Multipart upload actions
 ACT_MPT_UPLOAD = "mpt-upload"
 ACT_MPT_COMPLETE = "mpt-complete"
@@ -153,11 +202,14 @@ ACT_MPT_ABORT = "mpt-abort"
 
 # Defaults
 DEFAULT_CHUNK_SIZE = 32 * KIB
+DEFAULT_PARALLEL_CHUNK_SIZE = 8 * MIB
 DEFAULT_JOB_WAIT_TIMEOUT = 300
-DEFAULT_DSORT_WAIT_TIMEOUT = 300
+DEFAULT_DSORT_WAIT_TIMEOUT = 300  # Deprecated: dSort was removed in AIStore 5.3.
 DEFAULT_DATASET_MAX_COUNT = 100000
 DEFAULT_JOB_POLL_TIME = 0.2
 DEFAULT_MAX_BUFFER_SIZE = 64 * KIB
+DEFAULT_COLD_GET_EST_BPS = 10 * GBIT
+DEFAULT_COLD_GET_MAX_WAIT = 180
 
 # ENCODING
 UTF_ENCODING = "utf-8"
@@ -169,9 +221,12 @@ STATUS_OK = 200
 STATUS_BAD_REQUEST = 400
 STATUS_UNAUTHORIZED = 401
 STATUS_FORBIDDEN = 403
+STATUS_LOCKED = 423
 STATUS_PARTIAL_CONTENT = 206
 STATUS_REDIRECT_TMP = 307
 STATUS_REDIRECT_PERM = 301
+STATUS_BAD_GATEWAY = 502
+STATUS_SERVICE_UNAVAILABLE = 503
 STATUS_INTERNAL_SERVER_ERROR = 500
 
 # Protocol
@@ -186,6 +241,10 @@ AIS_CLIENT_KEY = "AIS_CRT_KEY"
 AIS_READ_TIMEOUT = "AIS_READ_TIMEOUT"
 AIS_CONNECT_TIMEOUT = "AIS_CONNECT_TIMEOUT"
 AIS_MAX_CONN_POOL = "AIS_MAX_CONN_POOL"
+AIS_SKIP_VERIFY = "AIS_SKIP_VERIFY"
+AIS_SKIP_VERIFY_CRT = "AIS_SKIP_VERIFY_CRT"
+AIS_DIRECT_PUT_CHUNK_SIZE = "AIS_DIRECT_PUT_CHUNK_SIZE"
+AIS_DIRECT_PUT_RETRIES = "AIS_DIRECT_PUT_RETRIES"
 
 # Content Constants
 LOREM = (
@@ -205,6 +264,7 @@ DUIS = (
 AWS_DEFAULT_REGION = "us-east-1"
 
 # Time constants
+GO_ZERO_TIME = "0001-01-01T00:00:00Z"
 NANOSECONDS_IN_SECOND = 1_000_000_000
 
 DEFAULT_LOG_FORMAT = "%(asctime)s %(levelname)s: %(message)s"
@@ -260,6 +320,14 @@ GB_OUTPUT_FMT = "mime"
 GB_CONTINUE_ERR = "coer"
 GB_ONLY_OBJ_NAME = "onob"
 GB_STRM_GET = "strm"
+GB_COLOC = "coloc"
+
+# Colocation Query Param
+QPARAM_COLOC = "coloc"
+
+# Prefetch: targets to run on, one value per target: tid=t1&tid=t2
+# (apc.QparamTID, api/apc/query.go)
+QPARAM_TID = "tid"
 
 # MossResp structs
 GB_OUT = "out"

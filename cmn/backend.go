@@ -1,18 +1,24 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/nlog"
 )
 
 const (
@@ -26,12 +32,20 @@ const (
 	// - ais/s3/const.go
 	// - https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html#UserMetadata
 	AwsHeaderMetaPrefix = "X-Amz-Meta-"
+	gcpHeaderMetaPrefix = "X-Goog-Meta-"
 
 	// OCI Object Storage user metadata
 	// from: https://docs.oracle.com/en-us/iaas/Content/Object/Tasks/managingobjects.htm
 	// User metadata uses the "opc-meta-" prefix (canonicalized to "Opc-Meta-").
 	OCIHeaderMetaPrefix = "Opc-Meta-"
+
+	// type code: conditional write lost to a concurrent update (409)
+	// (same as S3 error code, see https://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html)
+	TcodeCondWriteConflict = "ConditionalRequestConflict"
 )
+
+// default attempt limit per backend SDK request, including the first
+const BackendMaxAttempts = 2
 
 type backendFuncs struct {
 	EncodeVersion  func(v any) (version string, isSet bool)
@@ -54,7 +68,7 @@ func QuoteETag(v string) string {
 	if v == "" || v[0] == '"' {
 		return v
 	}
-	debug.Assert(!strings.HasPrefix(v, "W/"), v) // weak is not expected
+	debug.AssertFunc(func() bool { return !strings.HasPrefix(v, "W/") }, v) // weak is not expected
 	return `"` + v + `"`
 }
 
@@ -73,7 +87,6 @@ var BackendHelpers = struct {
 	Azure  backendFuncs
 	Google backendFuncs
 	OCI    backendFuncs
-	HTTP   backendFuncs
 }{
 	Amazon: backendFuncs{
 		EncodeVersion:  awsEncodeVersion,
@@ -87,9 +100,11 @@ var BackendHelpers = struct {
 		EncodeCksum: azureEncodeCksum,
 	},
 	Google: backendFuncs{
-		EncodeVersion: googleEncodeVersion,
-		EncodeETag:    _encStrUnquote,
-		EncodeCksum:   googleEncodeCksum,
+		EncodeVersion:  googleEncodeVersion,
+		EncodeETag:     _encStrUnquote,
+		EncodeCksum:    googleEncodeCksum,
+		EncodeMetadata: googleEncodeMetadata,
+		DecodeMetadata: googleDecodeMetadata,
 	},
 	OCI: backendFuncs{
 		EncodeVersion:  ociEncodeVersion,
@@ -98,13 +113,10 @@ var BackendHelpers = struct {
 		EncodeMetadata: ociEncodeMetadata,
 		DecodeMetadata: ociDecodeMetadata,
 	},
-	HTTP: backendFuncs{
-		EncodeETag: httpEncodeETag,
-	},
 }
 
-func isS3MultipartEtag(etag string) bool {
-	return strings.Contains(etag, AwsMultipartDelim)
+func IsS3MultipartEtag(etag string) bool {
+	return strings.Contains(UnquoteCEV(etag), AwsMultipartDelim)
 }
 
 //
@@ -161,12 +173,24 @@ func _encStr(v any) (string, bool) {
 	}
 }
 
+// AIS-internal keys that AIS itself writes to remote user metadata (e.g., object checksum):
+func isAisMeta(k string) bool {
+	if l := len(AwsHeaderMetaPrefix); len(k) > l && strings.EqualFold(k[:l], AwsHeaderMetaPrefix) {
+		k = k[l:]
+	}
+	l := len(apc.HdrPrefixAIS)
+	return len(k) >= l && strings.EqualFold(k[:l], apc.HdrPrefixAIS)
+}
+
 func _encMeta(metadata map[string]string, prefix string) map[string]string {
 	if len(metadata) == 0 {
 		return nil
 	}
 	header := make(map[string]string, len(metadata))
 	for k, v := range metadata {
+		if isAisMeta(k) {
+			continue
+		}
 		key := http.CanonicalHeaderKey(prefix + k)
 		header[key] = v
 	}
@@ -206,7 +230,7 @@ func awsEncodeETag(v any) (string, bool) {
 
 func awsEncodeCksum(v any) (string, bool) {
 	value, isSet := _encValidate(v, func(s string) bool {
-		return !isS3MultipartEtag(s) // reject multipart etags
+		return !IsS3MultipartEtag(s) // reject multipart etags
 	})
 	if !isSet {
 		return "", false
@@ -276,6 +300,39 @@ func googleEncodeCksum(v any) (string, bool) {
 	}
 }
 
+// The GCP Go client represents custom metadata as bare key-value pairs.
+// AIStore's S3-compatible API exposes the same values via X-Amz-Meta-*.
+func googleEncodeMetadata(metadata map[string]string) map[string]string {
+	if len(metadata) == 0 {
+		return nil
+	}
+	userMD := make(map[string]string, len(metadata))
+	for k, v := range metadata {
+		if !googleIsAisMeta(k) {
+			userMD[k] = v
+		}
+	}
+	return _encMeta(userMD, AwsHeaderMetaPrefix)
+}
+
+func googleDecodeMetadata(header http.Header) map[string]string {
+	metadata := _decMeta(header, AwsHeaderMetaPrefix)
+	for k := range metadata {
+		if googleIsAisMeta(k) {
+			delete(metadata, k)
+		}
+	}
+	return metadata
+}
+
+func googleIsAisMeta(k string) bool {
+	// AIS checksum keys retain their historical X-Goog-Meta-* names.
+	if l := len(gcpHeaderMetaPrefix); len(k) > l && strings.EqualFold(k[:l], gcpHeaderMetaPrefix) {
+		k = k[l:]
+	}
+	return isAisMeta(k)
+}
+
 // OCI
 
 func ociEncodeVersion(_ any) (string, bool) {
@@ -302,8 +359,48 @@ func ociDecodeMetadata(header http.Header) map[string]string {
 	return _decMeta(header, OCIHeaderMetaPrefix)
 }
 
-// HTTP
+//
+// misc. helpers
+//
 
-func httpEncodeETag(v any) (string, bool) {
-	return _encStrUnquote(v)
+// store only non-default values
+func IsDefaultContentType(v string) bool {
+	return v == "" || v == cos.ContentBinary || v == cos.ContentBinaryS3
+}
+
+// close remote (backend) reader; never assert, except double-close
+// - tag: string or fmt.Stringer (e.g., *core.LOM)
+func CloseRemote(r io.ReadCloser, tag any, verbosity, mod int) {
+	err := r.Close()
+	if err == nil {
+		return
+	}
+	debug.Assert(!IsReaderClosed(err), tag, err)
+	if Rom.V(verbosity, mod) {
+		nlog.Warningln(tag, "close remote:", err)
+	}
+}
+
+//
+// no-retry: the caller retries on its own and requires a single attempt
+// from the backend (SDK client)
+//
+
+type ctxNoRetry struct{}
+
+func WithNoRetry(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	} else if IsNoRetry(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxNoRetry{}, true)
+}
+
+func IsNoRetry(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(ctxNoRetry{}).(bool)
+	return v
 }

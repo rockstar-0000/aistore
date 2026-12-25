@@ -1,6 +1,7 @@
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 
@@ -20,6 +21,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/fname"
+	"github.com/NVIDIA/aistore/cmn/k8s"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -46,24 +48,42 @@ func WaitForCondition(condition func() bool, opts WaitRetryOpts) error {
 	}
 }
 
-// Generates an object name that hashes to a different target than `baseName`.
-func GenerateNotConflictingObjectName(baseName, newNamePrefix string, bck cmn.Bck, smap *meta.Smap) string {
-	// Init digests - HrwTarget() requires it
-	smap.InitDigests()
+// GenerateObjectNameForTarget returns a name that HRW maps to either the same or
+// a different target than baseName, as requested by wantSameTarget.
+func GenerateObjectNameForTarget(baseName, newNamePrefix string, bck cmn.Bck, smap *meta.Smap, wantSameTarget bool) string {
+	return GenerateObjectNameForTargetExt(baseName, newNamePrefix, "", bck, smap, wantSameTarget)
+}
 
-	newName := newNamePrefix
-
+func GenerateObjectNameForTargetExt(baseName, newNamePrefix, ext string, bck cmn.Bck, smap *meta.Smap, wantSameTarget bool) string {
+	smap.InitDigests() // HRW requires it
 	cbck := meta.CloneBck(&bck)
-	baseNameHrw, e1 := smap.HrwName2T(cbck.MakeUname(baseName))
-	newNameHrw, e2 := smap.HrwName2T(cbck.MakeUname(newName))
-	cos.Assert(e1 == nil && e2 == nil)
+	base, err := smap.HrwObjName2T(cbck, baseName)
+	cos.AssertNoErr(err)
+	return genObjName(newNamePrefix, ext, cbck, smap, func(owner *meta.Snode) bool { return (owner.ID() == base.ID()) == wantSameTarget })
+}
 
-	for i := 0; baseNameHrw == newNameHrw; i++ {
-		newName = newNamePrefix + strconv.Itoa(i)
-		newNameHrw, e1 = smap.HrwName2T(cbck.MakeUname(newName))
-		cos.AssertNoErr(e1)
+// GenerateObjectNameOnTarget returns a name that HRW maps to tsi.
+// The target must be active: HRW skips targets in maintenance.
+func GenerateObjectNameOnTarget(newNamePrefix string, bck cmn.Bck, smap *meta.Smap, tsi *meta.Snode) string {
+	if si := smap.GetTarget(tsi.ID()); si == nil || si.InMaintOrDecomm() {
+		cos.AssertMsg(false, tsi.StringEx()+" is not an active target in "+smap.StringEx())
 	}
-	return newName
+	smap.InitDigests() // HRW requires it
+	return genObjName(newNamePrefix, "", meta.CloneBck(&bck), smap, func(owner *meta.Snode) bool { return owner.ID() == tsi.ID() })
+}
+
+// try newNamePrefix+suffix, newNamePrefix0+suffix, newNamePrefix1+suffix, and so on
+// until HRW maps the name to a matching target
+func genObjName(newNamePrefix, suffix string, cbck *meta.Bck, smap *meta.Smap, match func(*meta.Snode) bool) string {
+	newName := newNamePrefix + suffix
+	for i := 0; ; i++ {
+		si, err := smap.HrwObjName2T(cbck, newName)
+		cos.AssertNoErr(err)
+		if match(si) {
+			return newName
+		}
+		newName = newNamePrefix + strconv.Itoa(i) + suffix
+	}
 }
 
 func GenerateNonexistentBucketName(prefix string, bp api.BaseParams) (string, error) {
@@ -181,8 +201,7 @@ func isClusterK8s() (isK8s bool, err error) {
 	// NOTE: The test suite doesn't have to be deployed on K8s, the cluster has to be.
 	_, err = api.ETLList(BaseAPIParams(GetPrimaryURL()))
 	isK8s = err == nil
-	// HACK: Check based on error message. Unfortunately, there is no relevant HTTP code.
-	if err != nil && strings.Contains(err.Error(), "requires Kubernetes") {
+	if herr := cmn.AsErrHTTP(err); herr != nil && herr.TypeCode == k8s.TcodeRequiresK8s {
 		err = nil
 	}
 	return

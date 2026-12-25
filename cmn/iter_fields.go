@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -19,13 +20,33 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 )
 
+// Two reflection walks over config (brief-summary and comparison)
+// - `IterFields` (below) is the public, tag-driven utility shared with CLI and tools, and used extensively to traverse config, bucket props, and more;
+// - `rangeDefaultOmittable` (cmn/gco) is an internal tiny utility driving clonePtrs(), allocOmittables(), HydrateOmittables() and PruneOmittables().
+//
+//	                  | IterFields                       | omittables walk
+//	------------------+----------------------------------+------------------------------------
+//	traversal         | recursive; leaves by default,    | non-recursive by construction -
+//	                  | non-leaves via VisitAll          | never descends past the section
+//	dispatch          | json/list/allow tags (strings,   | defaultOmittable marker interface
+//	                  | resolved at runtime)             | (compile-time; yields Validate())
+//	names             | hierarchical, dot-joined, public | none - section identity is the unit
+//	pointer-to-struct | dereferences it and operates     | retains the parent slot: the
+//	                  | on the pointed struct            | pointer _is_ what gets assigned
+//	nil sections      | read mode allocates a temp       | must assign back to the parent
+//	role              | inspection and update            | persist/metasync lifecycle
+
 const IterFieldNameSepa = "."
 
 const (
 	tagOmitempty = "omitempty" // the field must be omitted when empty (only for read-only walk)
 	tagOmit      = "omit"      // the field must be omitted
 	tagReadonly  = "readonly"  // the field can be only read
-	tagInline    = "inline"    // the fields of a struct are embedded into parent field keys
+
+	// Explicit opt-in promotion => parent keys.
+	// Unlike encoding/json, IterFields does _not_ implicitly promote bare anonymous
+	// structs into the parent tag namespace.
+	tagInline = "inline"
 )
 
 type (
@@ -47,11 +68,17 @@ type (
 	IterOpts struct {
 		// Skip fields based on allowed tag
 		Allowed string
-		// Visits all the fields, not only the leaves.
-		VisitAll bool
+
 		// Read-only walk is true by default (compare with `UpdateFieldValue`)
 		// Note that `tagOmitempty` is limited to read-only - has no effect when `OnlyRead == false`.
 		OnlyRead bool
+
+		// Visit all fields, not only leaves
+		// (note: will still skip `list:"omitempty"` zero-value unless IncludeOmitEmpty)
+		VisitAll bool
+
+		// When VisitAll: include fields even if tagged list:"omitempty" and zero-value
+		IncludeOmitEmpty bool
 	}
 
 	updateFunc func(uniqueTag string, field IterField) (error, bool)
@@ -110,7 +137,7 @@ func UpdateFieldValue(s any, name string, value any) error {
 
 func iterFields(prefix string, v any, updf updateFunc, opts IterOpts) (dirty, stop bool, err error) {
 	srcVal := reflect.ValueOf(v)
-	if srcVal.Kind() == reflect.Ptr {
+	if srcVal.Kind() == reflect.Pointer {
 		srcVal = srcVal.Elem()
 	}
 	for i := range srcVal.NumField() {
@@ -127,14 +154,13 @@ func iterFields(prefix string, v any, updf updateFunc, opts IterOpts) (dirty, st
 		}
 
 		jsonTag, jsonTagPresent := srcTyField.Tag.Lookup("json")
-		tags := strings.Split(jsonTag, ",")
-		fieldName := tags[0]
+		fieldName, options, _ := strings.Cut(jsonTag, ",")
 		if fieldName == "-" {
 			continue
 		}
-		if len(tags) > 1 {
-			isInline = tags[1] == tagInline
-		}
+		// opt-in (instead of json default: srcTyField.Anonymous && fieldName == "")
+		firstOption, _, _ := strings.Cut(options, ",")
+		isInline = firstOption == tagInline
 
 		// Determines if the pointer to struct was allocated.
 		// In case it was  but no field in the struct was
@@ -142,18 +168,23 @@ func iterFields(prefix string, v any, updf updateFunc, opts IterOpts) (dirty, st
 		var allocatedStruct bool
 
 		// If the field is a pointer to a struct we must dereference it.
-		if srcValField.Kind() == reflect.Ptr && srcValField.Type().Elem().Kind() == reflect.Struct {
+		if srcValField.Kind() == reflect.Pointer && srcValField.Type().Elem().Kind() == reflect.Struct {
 			if srcValField.IsNil() {
 				if opts.OnlyRead {
 					// read-only:
 					// - allocate a temporary struct just for iteration
 					// - do not assign it back to the parent (`allocatedStruct` remains false)
+					// TODO:
+					// revisit the case when `nil` parent is also `omitempty` - which at the very
+					// least means that we don't want to show its (zero-valued) fields in the viewing mode
 					tmp := reflect.New(srcValField.Type().Elem())
 					srcValField = tmp.Elem()
 				} else {
 					// write mode: the field must be settable
-					debug.Assertf(srcValField.CanSet(), "write-mode: %q (type=%s) is not settable",
-						prefix+fieldName, srcValField.Type())
+					debug.Func(func() {
+						debug.Assertf(srcValField.CanSet(), "write-mode: %q (type=%s) is not settable",
+							prefix+fieldName, srcValField.Type())
+					})
 					allocatedStruct = true
 					srcValField.Set(reflect.New(srcValField.Type().Elem()))
 					srcValField = srcValField.Elem()
@@ -163,8 +194,9 @@ func iterFields(prefix string, v any, updf updateFunc, opts IterOpts) (dirty, st
 			}
 		}
 
-		// Read-only walk skips empty (zero) fields.
-		if opts.OnlyRead && listTag == tagOmitempty && srcValField.IsZero() {
+		// Read-only walk skips "omitempty" zero-value fields
+		// unless IncludeOmitEmpty is set.
+		if opts.OnlyRead && listTag == tagOmitempty && srcValField.IsZero() && !opts.IncludeOmitEmpty {
 			continue
 		}
 
@@ -192,7 +224,7 @@ func iterFields(prefix string, v any, updf updateFunc, opts IterOpts) (dirty, st
 			dirtyField = field.dirty
 		case srcValField.Kind() != reflect.Struct:
 			// We require that not-omitted fields have JSON tag.
-			debug.Assert(jsonTagPresent, prefix+"["+fieldName+"]")
+			debug.Func(func() { debug.Assert(jsonTagPresent, prefix+"["+fieldName+"]") })
 
 			// Set value for the field
 			name := prefix + fieldName
@@ -251,21 +283,13 @@ func CopyProps(src, dst any, asType string, copts ...CopyPropsOpts) error {
 	if len(copts) > 0 {
 		opts = copts[0]
 	}
-	debug.Assertf(slices.Contains([]string{apc.Daemon, apc.Cluster}, asType), "unexpected config level: %s", asType)
-	if srcVal.Kind() == reflect.Ptr {
+	debug.Func(func() {
+		debug.Assertf(slices.Contains([]string{apc.Daemon, apc.Cluster}, asType), "unexpected config level: %s", asType)
+	})
+	if srcVal.Kind() == reflect.Pointer {
 		srcVal = srcVal.Elem()
 	}
 	return _copyProps(srcVal, dstVal, asType, opts)
-}
-
-// copyProps helper: whether v.Kind() supports IsNil()
-func nilable(k reflect.Kind) bool {
-	switch k {
-	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.UnsafePointer:
-		return true
-	default:
-		return false
-	}
 }
 
 // copyProps helper: unwrap up to one pointer and one interface in any order
@@ -278,7 +302,7 @@ func peel2(v reflect.Value) reflect.Value {
 				return v
 			}
 			v = v.Elem()
-		case reflect.Ptr:
+		case reflect.Pointer:
 			if v.IsNil() {
 				return v
 			}
@@ -292,10 +316,10 @@ func peel2(v reflect.Value) reflect.Value {
 
 func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts) error {
 	// normalize pointers on entry
-	for srcVal.Kind() == reflect.Ptr && !srcVal.IsNil() {
+	for srcVal.Kind() == reflect.Pointer && !srcVal.IsNil() {
 		srcVal = srcVal.Elem()
 	}
-	for dstVal.Kind() == reflect.Ptr {
+	for dstVal.Kind() == reflect.Pointer {
 		if dstVal.IsNil() && dstVal.CanSet() && dstVal.Type().Elem().Kind() == reflect.Struct {
 			dstVal.Set(reflect.New(dstVal.Type().Elem()))
 		}
@@ -308,7 +332,7 @@ func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts)
 		srcVal = peel2(srcVal)
 
 		// make dst addressable inner value
-		if dstVal.Kind() == reflect.Ptr {
+		if dstVal.Kind() == reflect.Pointer {
 			if dstVal.IsNil() && dstVal.CanSet() {
 				dstVal.Set(reflect.New(dstVal.Type().Elem()))
 			}
@@ -316,7 +340,9 @@ func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts)
 		}
 
 		// expect to be able to set the leaf
-		debug.Assertf(!dstVal.IsValid() || dstVal.CanSet(), "copyProps: destination leaf not settable: %v", dstVal)
+		debug.Func(func() {
+			debug.Assertf(!dstVal.IsValid() || dstVal.CanSet(), "copyProps: destination leaf not settable: %v", dstVal)
+		})
 
 		if !dstVal.IsValid() || !dstVal.CanSet() {
 			return nil
@@ -359,11 +385,11 @@ func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts)
 		// embedded (anonymous) src struct not present by name on dst: recurse into parent
 		if !dstField.IsValid() && sf.Anonymous {
 			kind := sf.Type.Kind()
-			if kind == reflect.Ptr {
+			if kind == reflect.Pointer {
 				kind = sf.Type.Elem().Kind()
 			}
 			if kind == reflect.Struct {
-				if nilable(srcField.Kind()) && srcField.IsNil() {
+				if cos.Nilable(srcField.Kind()) && srcField.IsNil() {
 					continue
 				}
 				if err := _copyProps(srcField, dstVal, asType, opts); err != nil {
@@ -378,7 +404,7 @@ func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts)
 			continue
 		}
 		// skip nil leaves for nilable kinds (*ToSet style)
-		if nilable(srcField.Kind()) && srcField.IsNil() {
+		if cos.Nilable(srcField.Kind()) && srcField.IsNil() {
 			continue
 		}
 
@@ -408,16 +434,16 @@ func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts)
 		// struct recurse vs leaf assign ----------------------
 		//
 		s := peel2(srcField)
-		if nilable(s.Kind()) && s.IsNil() {
+		if cos.Nilable(s.Kind()) && s.IsNil() {
 			continue
 		}
 
 		d := dstField
-		if d.Kind() == reflect.Ptr {
+		if d.Kind() == reflect.Pointer {
 			if d.IsNil() && d.CanSet() && d.Type().Elem().Kind() == reflect.Struct {
 				d.Set(reflect.New(d.Type().Elem()))
 			}
-			if d.Kind() == reflect.Ptr && d.Elem().IsValid() {
+			if d.Kind() == reflect.Pointer && d.Elem().IsValid() {
 				d = d.Elem()
 			}
 		}
@@ -434,7 +460,7 @@ func _copyProps(srcVal, dstVal reflect.Value, asType string, opts CopyPropsOpts)
 		// not recursing - assigning
 		//
 		leafDst := dstField
-		if leafDst.Kind() == reflect.Ptr {
+		if leafDst.Kind() == reflect.Pointer {
 			// if nil, allocate only when we can set; skip otherwise
 			if leafDst.IsNil() {
 				if !leafDst.CanSet() {
@@ -479,6 +505,11 @@ func mergeProps(src, dst any) {
 			dstField = dstVal.FieldByName(srcVal.Type().Field(i).Name)
 		)
 
+		// embedded value structs (e.g. RateLimitBaseToSet) contain optional fields
+		if srcField.Kind() == reflect.Struct {
+			mergeProps(srcField.Interface(), dstField.Addr().Interface())
+			continue
+		}
 		if srcField.IsNil() {
 			continue
 		}
@@ -517,7 +548,7 @@ func mergeMaps(src, dst any) {
 
 func getElem(a any) reflect.Value {
 	val := reflect.ValueOf(a)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		return val.Elem()
 	}
 	return val
@@ -603,7 +634,7 @@ reflectDst:
 				return err
 			}
 			dst.SetFloat(n)
-		case reflect.Ptr:
+		case reflect.Pointer:
 			dst.Set(reflect.New(dst.Type().Elem())) // set pointer to default value
 			dst = dst.Elem()                        // dereference pointer
 			goto reflectDst
@@ -634,7 +665,7 @@ reflectDst:
 		case reflect.Map:
 			// do nothing (e.g. ObjAttrs.CustomMD)
 		default:
-			debug.Assertf(false, "field.name: %s, field.type: %s", f.listTag, dst.Kind())
+			debug.Func(func() { debug.Assertf(false, "field.name: %s, field.type: %s", f.listTag, dst.Kind()) })
 		}
 	default:
 		if !srcVal.IsValid() {
@@ -644,7 +675,7 @@ reflectDst:
 			}
 			srcVal = reflect.Zero(dst.Type())
 		}
-		if dst.Kind() == reflect.Ptr {
+		if dst.Kind() == reflect.Pointer {
 			if dst.IsNil() {
 				dst.Set(reflect.New(dst.Type().Elem()))
 			}

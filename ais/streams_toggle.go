@@ -1,46 +1,41 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
-	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 )
 
-// track cluster-wide “active” state refreshed by keep-alives and
-// auto-deactivates after a timeout;
-// negative timeout (see `tout` below) => never deactivate
-
-// non-primary action
-const (
-	nonpBit  = cos.MSB64
-	nonpMask = ^nonpBit
-)
+// Track cluster-wide "active" state refreshed by keep-alives.
+// `last` is the mono-time of the most recent positive refresh; 0 => inactive/closed.
+// A negative timeout (see `tout`) => never deactivate.
 
 type (
 	streamsToggle struct {
-		hdrActive string        // apc.HdrActiveEC, ...
-		actOn     string        // apc.ActOpenEC, ...
-		actOff    string        // apc.ActCloseEC, ...
-		last      atomic.Uint64 // mono-time of last positive refresh
+		hdrActive string       // apc.HdrActiveEC, ...
+		actOn     string       // apc.ActOpenEC, ...
+		actOff    string       // apc.ActCloseEC, ...
+		last      atomic.Int64 // mono-time of last positive refresh (0 == inactive)
+
+		mu         sync.Mutex  // serialize primary-side open/close
+		offPending atomic.Bool // single-flight close worker
 	}
 
 	ecToggle struct {
-		streamsToggle
-	}
-	dmToggle struct {
 		streamsToggle
 	}
 )
@@ -53,40 +48,9 @@ func (f *ecToggle) init() {
 
 func (*ecToggle) timeout() time.Duration { return cmn.Rom.EcStreams() }
 
-func (f *dmToggle) init() {
-	f.hdrActive = apc.HdrActiveDM
-	f.actOn = apc.ActOpenSDM
-	f.actOff = apc.ActCloseSDM
-}
-
-func (*dmToggle) timeout() time.Duration { return cmn.SharedStreamsDflt } // see also: sharedDM.getActive
-
 func (f *streamsToggle) isActive(h http.Header) bool { _, ok := h[f.hdrActive]; return ok }
 
-func (f *streamsToggle) setActive(now int64) {
-	f.last.Store(uint64(now))
-}
-
-// non-primary: executed user call requiring SDM
-func (f *streamsToggle) nonpSetActive(now int64) {
-	debug.Assert(now > 0, "invalid timestamp: ", now)
-	f.last.Store((uint64(now) & nonpMask) | nonpBit)
-}
-
-// non-primary: fast-keepalive => primary
-func (f *streamsToggle) nonpResetActive() (uint64, bool) {
-	last := f.last.Load()
-	if last&nonpBit == 0 {
-		return last, false
-	}
-	last = f.last.Swap(0)
-	return last, true
-}
-
-// non-primary: fast-keepalive => primary
-func (f *streamsToggle) nonpUndo(last uint64) {
-	_ = f.last.CAS(0, last)
-}
+func (f *streamsToggle) setActive(now int64) { f.last.Store(now) }
 
 // target => primary keep-alive
 func (f *streamsToggle) recvKalive(p *proxy, hdr http.Header, now int64, tout time.Duration) {
@@ -97,22 +61,23 @@ func (f *streamsToggle) recvKalive(p *proxy, hdr http.Header, now int64, tout ti
 	if tout < 0 {
 		return
 	}
-	last := int64(f.last.Load() & nonpMask)
+	last := f.last.Load()
 	if last == 0 || time.Duration(now-last) < tout {
 		return
 	}
-	f.off(p, last)
+
+	// not running cluster-wide broadcasts from the keep-alive receive path
+	f.offAsync(p, last, tout)
 }
 
 // primary => target keep-alive
 func (f *streamsToggle) respKalive(hdr http.Header, now int64, tout time.Duration) {
-	if tout > 0 {
-		v := f.last.Load()
-		last := int64(v & nonpMask)
-		debug.Assert(int64(v) >= 0, f.hdrActive, " invalid timestamp: ", v)
-		if last != 0 && time.Duration(now-last) < tout {
-			hdr.Set(f.hdrActive, "true")
-		}
+	if tout <= 0 {
+		return
+	}
+	last := f.last.Load()
+	if last != 0 && time.Duration(now-last) < tout {
+		hdr.Set(f.hdrActive, "true")
 	}
 }
 
@@ -124,39 +89,62 @@ func (f *streamsToggle) on(p *proxy, tout time.Duration) error {
 	if tout < 0 /* cmn.SharedStreamsEver */ {
 		return nil
 	}
-	var (
-		now  = mono.NanoTime()
-		last = int64(f.last.Load() & nonpMask)
-	)
-	if last != 0 && time.Duration(now-last) < cmn.SharedStreamsNack {
-		return nil
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := p._toggleStreams(f.actOn); err != nil {
+		return err
 	}
-	err := p._toggleStreams(f.actOn)
-	if err == nil {
-		f.setActive(mono.NanoTime())
-	}
-	return err
+
+	f.setActive(mono.NanoTime())
+	return nil
 }
 
-func (f *streamsToggle) off(p *proxy, last int64) {
+func (f *streamsToggle) offAsync(p *proxy, last int64, tout time.Duration) {
 	debug.Assert(last > 0, f.hdrActive, " invalid timestamp: ", last)
-	if !f.last.CAS(uint64(last), 0) {
+	if !f.offPending.CAS(false, true) {
+		return
+	}
+	go func() {
+		defer f.offPending.Store(false)
+		f.off(p, last, tout)
+	}()
+}
+
+func (f *streamsToggle) off(p *proxy, expectedLast int64, tout time.Duration) {
+	debug.Assert(expectedLast > 0, f.hdrActive, " invalid timestamp: ", expectedLast)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// recheck after leaving the keep-alive path and serializing vs. on()
+	now := mono.NanoTime()
+	last := f.last.Load()
+	if last == 0 || last != expectedLast || time.Duration(now-last) < tout {
 		return
 	}
 
-	err := p._toggleStreams(f.actOff)
-	if err == nil {
+	// claim this exact idle boundary
+	if !f.last.CAS(expectedLast, 0) {
 		return
 	}
 
-	nlog.WarningDepth(1, err) // benign (see errCloseStreams)
+	if err := p._toggleStreams(f.actOff); err != nil {
+		nlog.WarningDepth(1, err) // benign (see errCloseStreams)
+		// undo partial close
+		if errN := p._toggleStreams(f.actOn); errN != nil {
+			nlog.WarningDepth(1, "nested failure:", f.actOff, "--> undo:", err, errN)
+		} else {
+			f.setActive(mono.NanoTime())
+		}
+		return
+	}
 
-	// undo
-	errN := p._toggleStreams(f.actOn)
-	if errN != nil {
-		nlog.WarningDepth(1, "nested failure:", f.actOff, "--> undo:", err, errN)
-	} else {
-		f.setActive(mono.NanoTime())
+	// a positive keep-alive may have arrived during the close: reopen
+	if f.last.Load() != 0 {
+		if errN := p._toggleStreams(f.actOn); errN != nil {
+			nlog.WarningDepth(1, "failed to reopen after concurrent activity:", errN)
+		}
 	}
 }
 
@@ -178,6 +166,7 @@ func (p *proxy) _toggleStreams(action string) error {
 		if res.err != nil {
 			freeBcArgs(args)
 			err := fmt.Errorf("%s: %s failed to %s: %w", p, res.si.StringEx(), action, res.err)
+			freeBcastRes(results)
 			return err
 		}
 	}
@@ -191,7 +180,6 @@ func (p *proxy) _toggleStreams(action string) error {
 	results = p.bcastNodes(args)
 	for _, res := range results {
 		if res.err != nil {
-			// NOTE: warn, ignore
 			nlog.Warningln("action:", action, "proxy:", res.si.StringEx(), "failed to get notified:", res.err)
 		}
 	}

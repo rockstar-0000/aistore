@@ -1,11 +1,12 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import os
 import asyncio
-from urllib.parse import unquote, quote
-from typing import Optional, List, Tuple
+from urllib.parse import quote
+from typing import BinaryIO, Iterator, Optional, List, Tuple
 
 from fastapi import (
     FastAPI,
@@ -14,33 +15,75 @@ from fastapi import (
     Response,
     WebSocket,
 )
+from starlette.concurrency import iterate_in_threadpool
 import httpx
+import requests
 import aiofiles
 import uvicorn
 
-from aistore.sdk.etl.webserver.base_etl_server import ETLServer
+from aistore.sdk.etl.webserver.base_etl_server import (
+    ETLServer,
+    CountingIterator,
+    RETRY_BACKOFF_BASE,
+    RETRY_BACKOFF_MAX,
+    _compute_replayable_retries,
+)
+from aistore.sdk.session_manager import resolve_ssl_config
+from aistore.sdk.etl.webserver.fastapi_streaming import (
+    _RequestStreamReader,
+    _DeferredStartStreamingResponse,
+)
 from aistore.sdk.etl.webserver.utils import (
     compose_etl_direct_put_url,
     parse_etl_pipeline,
+    _ResponseRawReader,
 )
-from aistore.sdk.errors import InvalidPipelineError
+from aistore.sdk.errors import InvalidPipelineError, ETLDirectPutTransientError
 from aistore.sdk.const import (
+    MIB,
+    AIS_DIRECT_PUT_CHUNK_SIZE,
+    AIS_DIRECT_PUT_RETRIES,
     HEADER_NODE_URL,
     HEADER_CONTENT_LENGTH,
     STATUS_OK,
+    STATUS_BAD_GATEWAY,
+    STATUS_SERVICE_UNAVAILABLE,
     ETL_WS_FQN,
     ETL_WS_PATH,
     ETL_WS_PIPELINE,
     HEADER_DIRECT_PUT_LENGTH,
+    HEADER_ETL_RETRY_REASON,
+    ETL_RETRY_REASON_DIRECT_PUT_TRANSIENT,
     QPARAM_ETL_ARGS,
     QPARAM_ETL_FQN,
     STATUS_INTERNAL_SERVER_ERROR,
+    HEADER_AUTHORIZATION,
 )
 
 HTTP_LIMITS = httpx.Limits(
     max_connections=int(os.getenv("MAX_CONN", "256")),
     max_keepalive_connections=int(os.getenv("MAX_KEEPALIVE_CONN", "128")),
     keepalive_expiry=int(os.getenv("KEEPALIVE_EXPIRY", "30")),
+)
+
+# Transient httpx errors raised while forwarding the transformed body to the
+# next pipeline stage (`_direct_put_stream`). All represent transport-level
+# failures with no committed response — safe to retry against a replayable
+# source, or to bail-with-503 so AIS retries the whole PUT (one-shot body).
+_DIRECT_PUT_TRANSIENT_ERRORS = (
+    # Next-stage drops while we are reading its response (post-upload).
+    httpx.ReadError,
+    # Next-stage drops while we are still uploading the body — the
+    # most common failure during streaming direct-put under load.
+    httpx.WriteError,
+    # Could not establish a TCP/TLS connection to next-stage at all.
+    httpx.ConnectError,
+    # Peer violated HTTP framing mid-exchange (e.g., truncated, bad chunked).
+    httpx.RemoteProtocolError,
+    # Any timeout flavor: ConnectTimeout, ReadTimeout, WriteTimeout,
+    # PoolTimeout. Next-stage is wedged or saturated; retrying after
+    # backoff often succeeds.
+    httpx.TimeoutException,
 )
 
 
@@ -56,13 +99,14 @@ class FastAPIServer(ETLServer):
         self.app = FastAPI()
         self.client: Optional[httpx.AsyncClient] = None
         self.active_connections: List[WebSocket] = []
+        self.chunk_size: int = int(os.getenv(AIS_DIRECT_PUT_CHUNK_SIZE, str(MIB)))
         self._setup_app()
 
     def _setup_app(self):
         """Configure FastAPI routes and event handlers."""
         self.app.state.etl_server = self
-        self.app.add_event_handler("startup", self.startup_event)
-        self.app.add_event_handler("shutdown", self.shutdown_event)
+        self.app.router.on_startup.append(self.startup_event)
+        self.app.router.on_shutdown.append(self.shutdown_event)
 
         @self.app.get("/health")
         async def health_check():
@@ -102,7 +146,18 @@ class FastAPIServer(ETLServer):
 
     async def startup_event(self):
         """Initialize resources on server startup."""
-        self.client = httpx.AsyncClient(timeout=None, limits=HTTP_LIMITS)
+        verify, cert = resolve_ssl_config()
+        headers = {HEADER_AUTHORIZATION: f"Bearer {self.token}"} if self.token else {}
+
+        transport = httpx.AsyncHTTPTransport(
+            retries=int(os.getenv(AIS_DIRECT_PUT_RETRIES, "3")),
+            verify=verify,
+            cert=cert,
+            limits=HTTP_LIMITS,
+        )
+        self.client = httpx.AsyncClient(
+            timeout=None, transport=transport, headers=headers
+        )
         self.logger.info("Server starting up")
 
     async def shutdown_event(self):
@@ -110,60 +165,16 @@ class FastAPIServer(ETLServer):
         await self.client.aclose()
         self.logger.info("Server shutting down")
 
-    # pylint: disable=too-many-locals
     async def _handle_request(self, path: str, request: Request, is_get: bool):
         """Unified request handler for GET/PUT operations."""
         self.logger.debug(
             "Processing %s request for path: %s", "GET" if is_get else "PUT", path
         )
-        etl_args = request.query_params.get(QPARAM_ETL_ARGS, "").strip()
-        fqn = request.query_params.get(QPARAM_ETL_FQN, "").strip()
-        self.logger.debug("etl_args = %r, fqn = %r", etl_args, fqn)
 
         try:
-            if fqn:
-                content = await self._get_fqn_content(fqn)
-            elif is_get:
-                content = await self._get_network_content(path)
-            else:
-                content = await request.body()
-
-            # Transform the content
-            transformed = self.transform(content, path, etl_args)
-
-            # Handle pipeline if present
-            pipeline_header = request.headers.get(HEADER_NODE_URL)
-            self.logger.debug("pipeline_header: %r", pipeline_header)
-            if pipeline_header:
-                first_url, remaining_pipeline = parse_etl_pipeline(pipeline_header)
-                if first_url:
-                    status_code, transformed, direct_put_length = (
-                        await self._direct_put(
-                            first_url, transformed, remaining_pipeline, path
-                        )
-                    )
-                    self.logger.debug("status_code: %r", status_code)
-
-                    return Response(
-                        content=transformed,
-                        status_code=status_code,
-                        headers=(
-                            {HEADER_DIRECT_PUT_LENGTH: str(direct_put_length)}
-                            if direct_put_length != 0
-                            else {}
-                        ),
-                    )
-
-            self.logger.debug(
-                "no pipeline, returning transformed content directly, length: %r",
-                len(transformed),
-            )
-            # No pipeline, return transformed content directly
-            return Response(
-                content=transformed,
-                status_code=STATUS_OK,
-                media_type=self.get_mime_type(),
-            )
+            if self.use_streaming:
+                return await self._handle_request_streaming(path, request, is_get)
+            return await self._handle_request_buffered(path, request, is_get)
 
         except InvalidPipelineError as e:
             self.logger.error("Invalid pipeline header: %s", str(e))
@@ -183,6 +194,30 @@ class FastAPIServer(ETLServer):
                     f"Error processing object {path!r}: file not found at {fs_path!r}."
                 ),
             ) from exc
+        except ETLDirectPutTransientError as e:
+            # Contract with AIS: 503 + `Ais-Etl-Retry-Reason: direct-put-transient`
+            # fires only when the ETL bailed without trying locally (one-shot
+            # body — currently the streaming no-FQN PUT path). Exhausted-retry
+            # cases keep emitting 502: the ETL already tried and AIS retrying
+            # on top is just amplification.
+            if e.bail_without_local_retry:
+                self.logger.error(
+                    "Direct put bailed (one-shot body); AIS will retry: %s", e
+                )
+                raise HTTPException(
+                    status_code=STATUS_SERVICE_UNAVAILABLE,
+                    detail=f"Direct put bailed (one-shot body): {str(e)}",
+                    headers={
+                        HEADER_ETL_RETRY_REASON: ETL_RETRY_REASON_DIRECT_PUT_TRANSIENT
+                    },
+                ) from e
+            self.logger.error(
+                "Direct put failed after %d retries: %s", self.direct_put_retries, e
+            )
+            raise HTTPException(
+                status_code=STATUS_BAD_GATEWAY,
+                detail=f"Direct put failed after retries: {str(e)}",
+            ) from e
         except httpx.HTTPStatusError as e:
             self.logger.warning(
                 "Target responded with error: %s", e.response.status_code
@@ -192,15 +227,282 @@ class FastAPIServer(ETLServer):
             ) from e
         except httpx.RequestError as e:
             self.logger.error("Network error: %s", str(e))
-            raise HTTPException(502, detail=f"Network error: {str(e)}") from e
+            raise HTTPException(
+                STATUS_BAD_GATEWAY, detail=f"Network error: {str(e)}"
+            ) from e
+        except requests.HTTPError as e:
+            status = (
+                e.response.status_code if e.response is not None else STATUS_BAD_GATEWAY
+            )
+            self.logger.debug("Upstream GET returned %s", status)
+            raise HTTPException(status, detail="Target request failed") from e
+        except requests.RequestException as e:
+            self.logger.error("Network error on upstream GET: %s", str(e))
+            raise HTTPException(
+                STATUS_BAD_GATEWAY, detail=f"Network error: {str(e)}"
+            ) from e
         except Exception as e:
             self.logger.exception("Critical error during processing")
             raise HTTPException(500, detail=f"Processing error: {str(e)}") from e
 
+    async def _handle_request_buffered(self, path: str, request: Request, is_get: bool):
+        """Buffered request handler — loads entire object, transforms, returns."""
+        etl_args = request.query_params.get(QPARAM_ETL_ARGS, "").strip()
+        fqn = request.query_params.get(QPARAM_ETL_FQN, "").strip()
+        self.logger.debug("etl_args = %r, fqn = %r", etl_args, fqn)
+
+        if fqn and self.direct_fqn:
+            source = self.sanitize_fqn(fqn)
+        elif fqn:
+            source = await self._get_fqn_content(fqn)
+        elif is_get:
+            source = await self._get_network_content(path)
+        else:
+            source = await request.body()
+
+        transformed = self.transform(source, path, etl_args)
+
+        # TODO: extract common pipeline handling into a shared helper
+        # (currently duplicated between buffered and streaming paths;
+        # deferred because each framework constructs responses differently)
+        pipeline_header = request.headers.get(HEADER_NODE_URL)
+        self.logger.debug("pipeline_header: %r", pipeline_header)
+        if pipeline_header:
+            first_url, remaining_pipeline = parse_etl_pipeline(pipeline_header)
+            if first_url:
+                (
+                    status_code,
+                    transformed,
+                    direct_put_length,
+                ) = await self._direct_put_with_retry(
+                    first_url, transformed, remaining_pipeline, path, etl_args
+                )
+                self.logger.debug("status_code: %r", status_code)
+
+                return Response(
+                    content=transformed,
+                    status_code=status_code,
+                    headers=(
+                        {HEADER_DIRECT_PUT_LENGTH: str(direct_put_length)}
+                        if direct_put_length != 0
+                        else {}
+                    ),
+                )
+
+        self.logger.debug(
+            "no pipeline, returning transformed content directly, length: %r",
+            len(transformed),
+        )
+        return Response(
+            content=transformed,
+            status_code=STATUS_OK,
+            media_type=self.get_mime_type(),
+        )
+
+    async def _handle_request_streaming(
+        self, path: str, request: Request, is_get: bool
+    ):
+        """Streaming request handler — yields output chunks without buffering."""
+        etl_args = request.query_params.get(QPARAM_ETL_ARGS, "").strip()
+        fqn = request.query_params.get(QPARAM_ETL_FQN, "").strip()
+        self.logger.debug("streaming: etl_args = %r, fqn = %r", etl_args, fqn)
+
+        pipeline_header = request.headers.get(HEADER_NODE_URL)
+        self.logger.debug("pipeline_header: %r", pipeline_header)
+        if pipeline_header:
+            first_url, remaining = parse_etl_pipeline(pipeline_header)
+            if first_url:
+                result = await self._direct_put_stream_with_retry(
+                    fqn, path, request, is_get, etl_args, first_url, remaining
+                )
+                return Response(
+                    content=result[1],
+                    status_code=result[0],
+                    headers=self.make_direct_put_headers(result[2]),
+                )
+
+        reader = await self._get_stream_reader(fqn, path, request, is_get)
+        try:
+            output_iter = self.transform_stream(reader, path, etl_args)
+            # _DeferredStartStreamingResponse (not StreamingResponse) — see its
+            # docstring: defers http.response.start until the first body chunk
+            # is pulled, so request.stream() iteration in transform_stream's
+            # reader still sees body chunks via receive().
+            return _DeferredStartStreamingResponse(
+                self.iter_and_close(output_iter, reader),
+                status_code=STATUS_OK,
+                media_type=self.get_mime_type(),
+            )
+        except Exception:
+            self.close_reader(reader)
+            raise
+
+    async def _get_stream_reader(self, fqn, path, request, is_get) -> BinaryIO:
+        """Get a BinaryIO reader for the request source data."""
+        if fqn:
+            # Both direct_fqn and non-direct_fqn open the file — transform_stream
+            # always receives a BinaryIO reader, never a path string.
+            return open(self.sanitize_fqn(fqn), "rb")
+        if is_get:
+            obj_path = quote(path, safe="@")
+            target_url = f"{self.host_target}/{obj_path}"
+            self.logger.debug("Forwarding GET (stream) to: %s", target_url)
+            return await asyncio.to_thread(self._open_sync_get_stream, target_url)
+        # Streaming no-FQN PUT: bridge Starlette's async request.stream() into
+        # a sync BinaryIO so transform_stream() can consume it from a worker
+        # thread. request.stream() is one-shot; _direct_put_stream_with_retry
+        # forces effective_retries=0 here (AIS retries the whole PUT instead).
+        return _RequestStreamReader(request)
+
+    def _open_sync_get_stream(self, target_url: str) -> BinaryIO:
+        """Open a streaming GET against the AIS target using the shared sync session.
+
+        Blocking — must be called via asyncio.to_thread from an async context.
+        Returns a _ResponseRawReader wrapping the response so close() releases
+        the connection back to the urllib3 keep-alive pool.
+        """
+        resp = self.session.get(target_url, stream=True, timeout=None)
+        try:
+            resp.raise_for_status()
+        except requests.HTTPError:
+            resp.close()
+            raise
+        return _ResponseRawReader(resp)
+
+    async def _direct_put_stream_with_retry(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        fqn: str,
+        path: str,
+        request: Request,
+        is_get: bool,
+        etl_args: str,
+        first_url: str,
+        remaining: str,
+    ) -> Tuple[int, bytes, int]:
+        """
+        Stream-put with exponential-backoff retry on transient network errors.
+
+        Each retry reopens the source and rebuilds the transform generator
+        from scratch. Sources that can be reopened: FQN-backed (re-open the
+        file) or GET (re-issue the upstream stream). Streaming no-FQN PUT is
+        not replayable — `request.stream()` is one-shot — so retries are
+        skipped for that case and AIS retries the whole PUT instead.
+
+        Args:
+            fqn (str): Local FQN of the source object on the target's
+                filesystem. Empty string when the body comes from
+                `request.stream()`.
+            path (str): Object path (e.g. `"bucket/object-name"`) forwarded
+                to the next pipeline stage and passed to `transform_stream`.
+            request (Request): Incoming `Request`; its body is the source
+                when `fqn` is empty and `is_get` is `False`.
+            is_get (bool): `True` for hpull GET, `False` for hpush PUT.
+            etl_args (str): Per-request transformation arguments (may be
+                empty).
+            first_url (str): First URL in the direct-put pipeline (next
+                stage).
+            remaining (str): Comma-separated remaining pipeline stages,
+                forwarded to the next stage via the `AIS-Node-Url` header.
+
+        Returns:
+            Tuple[int, bytes, int]: `(status_code, body, length)` — see
+                `_direct_put_stream` for semantics.
+
+        Raises:
+            ETLDirectPutTransientError: if all retry attempts are exhausted.
+        """
+        replayable, effective_retries = _compute_replayable_retries(
+            fqn, is_get, self.direct_put_retries
+        )
+        if not replayable and self.direct_put_retries:
+            self.logger.debug(
+                "no-FQN PUT: source not replayable; "
+                "local retries skipped; transient direct-put error "
+                "will surface as transform failure"
+            )
+
+        reader = await self._get_stream_reader(fqn, path, request, is_get)
+        try:
+            for attempt in range(effective_retries + 1):
+                try:
+                    return await self._direct_put_stream(
+                        first_url,
+                        self.transform_stream(reader, path, etl_args),
+                        remaining,
+                        path,
+                        etl_args,
+                    )
+                except ETLDirectPutTransientError as exc:
+                    if attempt >= effective_retries:
+                        # Tag the bail-without-local-retry case so the outer
+                        # handler can ask AIS to retry (see contract on
+                        # ETLDirectPutTransientError).
+                        if not replayable:
+                            exc.bail_without_local_retry = True
+                        raise
+                    delay = min(RETRY_BACKOFF_BASE**attempt, RETRY_BACKOFF_MAX)
+                    self.logger.warning(
+                        "direct_put attempt %d/%d failed, retrying in %.1fs: %s",
+                        attempt + 1,
+                        effective_retries + 1,
+                        delay,
+                        exc,
+                        exc_info=True,
+                    )
+                    self.close_reader(reader)
+                    reader = None
+                    await asyncio.sleep(delay)
+                    reader = await self._get_stream_reader(fqn, path, request, is_get)
+        finally:
+            self.close_reader(reader)
+
+    async def _direct_put_stream(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        direct_put_url: str,
+        data_iter: Iterator[bytes],
+        remaining_pipeline: str = "",
+        path: str = "",
+        etl_args: str = "",
+    ) -> Tuple[int, bytes, int]:
+        """
+        Stream transformed output directly to the next pipeline stage.
+
+        Returns:
+            (status_code, body, length) where:
+              - status_code: HTTP status of the PUT (200/204 on success, 500 on error).
+              - body: response bytes forwarded back to the AIS target (empty on success).
+              - length: bytes sent to the destination, from CountingIterator.
+        """
+        try:
+            url = compose_etl_direct_put_url(
+                direct_put_url, self.host_target, path, etl_args
+            )
+            headers = {}
+            if remaining_pipeline:
+                headers[HEADER_NODE_URL] = remaining_pipeline
+
+            counted = CountingIterator(data_iter)
+            resp = await self.client.put(
+                url, content=iterate_in_threadpool(counted), headers=headers
+            )
+            return self.handle_direct_put_response(
+                resp, b"", data_length=counted.bytes_sent
+            )
+
+        except _DIRECT_PUT_TRANSIENT_ERRORS as exc:
+            raise ETLDirectPutTransientError(direct_put_url, exc) from exc
+        except Exception as exc:
+            self.logger.error(
+                "streaming direct_put to %s failed: %s",
+                direct_put_url,
+                exc,
+                exc_info=True,
+            )
+            return STATUS_INTERNAL_SERVER_ERROR, repr(exc).encode(), 0
+
     async def _get_fqn_content(self, path: str) -> bytes:
         """Safely read local file content with path normalization."""
-        decoded_path = unquote(path)
-        safe_path = os.path.normpath(os.path.join("/", decoded_path.lstrip("/")))
+        safe_path = self.sanitize_fqn(path)
         self.logger.debug("Reading local file: %s", safe_path)
 
         async with aiofiles.open(safe_path, "rb") as f:
@@ -216,12 +518,58 @@ class FastAPIServer(ETLServer):
         response.raise_for_status()
         return response.content
 
-    async def _direct_put(
+    @staticmethod
+    async def _iter_chunks(data: bytes, chunk_size: int = MIB):
+        """
+        Yield `data` in `chunk_size` pieces as an async bytes generator.
+
+        Recommended approach for large PUT bodies with `httpx.AsyncClient`.
+        See https://www.python-httpx.org/async/#streaming-requests.
+        """
+        for i in range(0, len(data), chunk_size):
+            yield data[i : i + chunk_size]
+
+    async def _direct_put_with_retry(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         direct_put_url: str,
         data: bytes,
         remaining_pipeline: str = "",
         path: str = "",
+        etl_args: str = "",
+    ) -> Tuple[int, bytes, int]:
+        """
+        Buffered direct-put with exponential-backoff retry on transient network errors.
+
+        Returns:
+            (status_code, body, length) — see _direct_put for semantics.
+        Raises:
+            ETLDirectPutTransientError: if all retry attempts are exhausted.
+        """
+        for attempt in range(self.direct_put_retries + 1):
+            try:
+                return await self._direct_put(
+                    direct_put_url, data, remaining_pipeline, path, etl_args
+                )
+            except ETLDirectPutTransientError as exc:
+                if attempt >= self.direct_put_retries:
+                    raise
+                delay = min(RETRY_BACKOFF_BASE**attempt, RETRY_BACKOFF_MAX)
+                self.logger.warning(
+                    "direct_put attempt %d/%d failed, retrying in %.1fs",
+                    attempt + 1,
+                    self.direct_put_retries + 1,
+                    delay,
+                    exc_info=exc,
+                )
+                await asyncio.sleep(delay)
+
+    async def _direct_put(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        direct_put_url: str,
+        data: bytes,
+        remaining_pipeline: str = "",
+        path: str = "",
+        etl_args: str = "",
     ) -> Tuple[int, bytes, int]:
         """
         Sends the transformed object directly to the specified AIS node (`direct_put_url`),
@@ -233,23 +581,37 @@ class FastAPIServer(ETLServer):
             data: The transformed data to send
             remaining_pipeline: Comma-separated remaining pipeline stages to pass as header
             path: The path of the object.
+            etl_args: Per-request transform arguments to forward to the next stage.
         Returns:
             status code, transformed data, length of the transformed data (if any)
+        Raises:
+            ETLDirectPutTransientError: on ReadError/ConnectError/RemoteProtocolError
+                so the caller can retry without re-fetching data.
         """
         try:
-            url = compose_etl_direct_put_url(direct_put_url, self.host_target, path)
-            headers = {}
+            url = compose_etl_direct_put_url(
+                direct_put_url, self.host_target, path, etl_args
+            )
+            headers = {HEADER_CONTENT_LENGTH: str(len(data))}
             if remaining_pipeline:
                 headers[HEADER_NODE_URL] = remaining_pipeline
-            # TODO: add etl_args to qparams if present
 
-            resp = await self.client.put(url, content=data, headers=headers)
+            resp = await self.client.put(
+                url, content=self._iter_chunks(data, self.chunk_size), headers=headers
+            )
             return self.handle_direct_put_response(resp, data)
 
+        except _DIRECT_PUT_TRANSIENT_ERRORS as exc:
+            raise ETLDirectPutTransientError(direct_put_url, exc) from exc
         except Exception as exc:
-            error = str(exc).encode()
-            self.logger.error("Direct put exception to %s: %s", direct_put_url, exc)
-            return STATUS_INTERNAL_SERVER_ERROR, error, 0
+            self.logger.error(
+                "direct_put to %s failed (data_len=%d): %s",
+                url,
+                len(data),
+                exc,
+                exc_info=True,
+            )
+            return STATUS_INTERNAL_SERVER_ERROR, repr(exc).encode(), 0
 
     def _build_response(self, content: bytes, mime_type: str) -> Response:
         """Construct standardized response with appropriate headers."""
@@ -260,20 +622,30 @@ class FastAPIServer(ETLServer):
         )
 
     async def _handle_ws_message(self, websocket: WebSocket):
-        """Handle a single WebSocket message."""
+        """Handle a single WebSocket message. Always uses buffered transform()."""
+        if self.use_streaming:
+            raise NotImplementedError(
+                "WebSocket transport requires transform(), not transform_stream(). "
+                "Override transform() to use WebSocket, or use HTTP transport for streaming."
+            )
+
         ctrl_msg = await websocket.receive_json(mode="binary")
         self.logger.debug("Received control message: %s", ctrl_msg)
 
         fqn = ctrl_msg.get(ETL_WS_FQN)
         path = ctrl_msg.get(ETL_WS_PATH)
-        content = (
-            await self._get_fqn_content(fqn) if fqn else await websocket.receive_bytes()
-        )
-        etl_args = ctrl_msg.get(QPARAM_ETL_ARGS)
+        etl_args = ctrl_msg.get(QPARAM_ETL_ARGS, "").strip()
+
+        if fqn and self.direct_fqn:
+            source = self.sanitize_fqn(fqn)
+        elif fqn:
+            source = await self._get_fqn_content(fqn)
+        else:
+            source = await websocket.receive_bytes()
 
         try:
             transformed = await asyncio.to_thread(
-                self.transform, content, path, etl_args
+                self.transform, source, path, etl_args
             )
 
             pipeline_header = ctrl_msg.get(ETL_WS_PIPELINE)
@@ -281,10 +653,12 @@ class FastAPIServer(ETLServer):
                 self.logger.debug("pipeline_header: %r", pipeline_header)
                 first_url, remaining_pipeline = parse_etl_pipeline(pipeline_header)
                 if first_url:
-                    status_code, transformed, direct_put_length = (
-                        await self._direct_put(
-                            first_url, transformed, remaining_pipeline, path
-                        )
+                    (
+                        status_code,
+                        transformed,
+                        direct_put_length,
+                    ) = await self._direct_put_with_retry(
+                        first_url, transformed, remaining_pipeline, path, etl_args
                     )
                     if status_code == STATUS_OK:
                         await websocket.send_bytes(transformed)
@@ -298,6 +672,9 @@ class FastAPIServer(ETLServer):
         except InvalidPipelineError as e:
             self.logger.error("Invalid pipeline header: %s", str(e))
             await websocket.send_text(f"Invalid pipeline header: {str(e)}")
+        except ETLDirectPutTransientError as e:
+            self.logger.error("Direct put failed after retries: %s", str(e))
+            await websocket.send_text("0")
         except Exception as e:
             self.logger.error("Transform error: %s", str(e))
             await websocket.send_text(f"Transform error: {str(e)}")

@@ -1,6 +1,7 @@
 // Package xreg provides registry and (renew, find) functions for AIS eXtended Actions (xactions).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xreg
 
@@ -12,7 +13,7 @@ import (
 )
 
 func RegNonBckXact(entry Renewable) {
-	debug.Assert(!xact.IsSameScope(entry.Kind(), xact.ScopeB))
+	debug.AssertFunc(func() bool { return !xact.IsSameScope(entry.Kind(), xact.ScopeB) })
 	dreg.nonbckXacts[entry.Kind()] = entry // no locking: all reg-s are done at init time
 }
 
@@ -51,8 +52,9 @@ func RenewETL(msg any, xid string) RenewRes {
 	return dreg.renew(e, nil)
 }
 
-func RenewBckSummary(bck *meta.Bck, msg *apc.BsummCtrlMsg) RenewRes {
-	e := dreg.nonbckXacts[apc.ActSummaryBck].New(Args{UUID: msg.UUID, Custom: msg}, bck)
+func RenewBckSummary(bck *meta.Bck, msg *apc.BsummCtrlMsg, system bool) RenewRes {
+	args := &BsummArgs{Msg: msg, System: system}
+	e := dreg.nonbckXacts[apc.ActSummaryBck].New(Args{UUID: msg.UUID, Custom: args}, bck)
 	return dreg.renew(e, bck)
 }
 
@@ -62,4 +64,9 @@ func RenewGetBatch(bck *meta.Bck, uuid string, designated bool) RenewRes {
 		return dreg.renew(e, bck)
 	}
 	return dreg.renewByID(e, bck)
+}
+
+func RenewDemandShardIndex() RenewRes {
+	e := dreg.nonbckXacts[apc.ActDemandShardIndex].New(Args{}, nil)
+	return dreg.renew(e, nil)
 }

@@ -1,6 +1,7 @@
 // Package aisloader
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package aisloader
 
@@ -20,7 +21,6 @@ import (
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
-	"github.com/NVIDIA/aistore/cmn/archive"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -41,7 +41,7 @@ type (
 	}
 
 	// Workload timing and intensity
-	// NOTE: defines name-getter type via (putPct, numEpochs, permShuffleMax) and number of objects in the bucket
+	// NOTE: defines name-getter type via (putPct, permShuffleMax) and number of objects in the bucket
 	workloadParams struct {
 		duration             DurationExt // benchmark duration
 		putSizeUpperBoundStr string      // total PUT size limit (unparsed)
@@ -53,8 +53,11 @@ type (
 		numWorkers           int         // number of concurrent workers
 		putPct               int         // percentage of PUT operations (rest are GETs)
 		updateExistingPct    int         // percentage of GETs followed by PUT updates
-		numEpochs            uint        // number of full passes through bucket (enables permutation name-getter)
+		numEpochs            uint        // number of full read-only passes through bucket
 		permShuffleMax       uint        // threshold for switching to affine name-getter (memory vs compute tradeoff)
+
+		// resolved
+		epochReadLimit int64 // object reads across all epochs for this loader
 	}
 
 	// Object size constraints and integrity
@@ -90,16 +93,27 @@ type (
 		minSz int64
 		maxSz int64
 
-		pct int // broadly: percentage of archive workload (affects both reading and writing when positive)
+		pct  int  // PUT: percentage of PUTs that create shards (0-100)
+		list bool // GET: list/read the bucket as archive-aware (enables archpath selection)
 	}
 
 	// Object naming strategy and distribution
 	namingParams struct {
 		subDir        string // virtual directory prefix for objects
 		fileList      string // file containing object names to use
+		fileListObj   string // object on the configured cluster containing object names to use
 		numVirtDirs   uint64 // spread generated objects across that many virtual subdirectories (< 100k or "%05x")
 		randomObjName bool   // generate random 32-char object names
+		listOut       string // object URI to write the listed object names to, then exit
 		skipList      bool   // skip listing bucket before 100% PUT workload
+
+		// resolved file-list object
+		fileListBck     cmn.Bck
+		fileListObjName string
+
+		// resolved if listOut is set
+		listOutBck     cmn.Bck
+		listOutObjName string
 	}
 
 	// Read operation configuration
@@ -108,11 +122,13 @@ type (
 		readOffStr     string // read range offset (unparsed)
 		readLen        int64  // read range length (bytes, 0 = full object)
 		readOff        int64  // read range offset (bytes)
-		evictBatchSize int    // batch size for list and evict operations
+		readOffRandom  bool   // random read range offset per GET (-readoff=random)
+		evictBatchSize int    // batch size for deleting objects PUT by the run on cleanup
 		getBatchSize   int    // use GetBatch API instead of GetObject (ML workloads)
 		latest         bool   // check metadata and GET latest version from remote bucket
 		cached         bool   // list only cached objects from remote bucket
 		listDirs       bool   // list virtual subdirectories (remote buckets only)
+		useNBI         bool   // list via native bucket inventory snapshot (remote buckets only)
 		continueOnErr  bool   // [GetBatch] ignore missing files and/or objects - include them under "__404__/" prefix and keep going
 	}
 
@@ -122,9 +138,16 @@ type (
 		multipartPct    int // percentage of PUTs using multipart (0-100)
 	}
 
+	// Multipart download stream settings
+	mpdStreamParams struct {
+		mpdStreamChunkSize int64 // chunk size for multipart download stream
+		mpdStreamWorkers   int   // number of concurrent workers for MPD stream (0 = use API default: 16)
+		mpdStreamPct       int   // percentage of GETs using MPD stream (0-100)
+	}
+
 	// ETL (Extract, Transform, Load) configuration
 	etlParams struct {
-		etlName     string // predefined ETL to apply (e.g., 'tar2tf', 'md5', 'echo')
+		etlName     string // predefined ETL to apply (e.g., 'tar2tf', 'transformer-md5', 'transformer-echo')
 		etlSpecPath string // custom ETL spec file path
 	}
 
@@ -137,28 +160,38 @@ type (
 
 	// Loader instance identification for fleet coordination
 	loaderParams struct {
-		loaderID        string // unique identifier for this loader instance
-		loaderCnt       uint64 // total number of concurrent loader instances
-		loaderIDHashLen uint   // bit length of generated loader ID (0-63)
-		getLoaderID     bool   // print loader ID and exit
+		loaderID        StringExt // unique identifier for this loader instance
+		loaderCnt       uint64    // total number of concurrent loader instances
+		loaderIDHashLen uint      // bit length of generated loader ID (0-63)
+		getLoaderID     bool      // print loader ID and exit
+		splitReads      bool      // read only this loader's share of object names (requires loaderCnt)
+
+		// resolved if loaderCnt > 0
+		loaderIdx uint64 // numeric loaderID in [0, loaderCnt)
 	}
 
 	// Statistics and monitoring configuration
 	statsParams struct {
+		statsOutputObj    string // object URI for statistics
 		statsOutput       string // output file for statistics (empty = stdout)
 		statsdIP          string // StatsD server IP or hostname (deprecated)
 		statsShowInterval int    // stats print interval in seconds (0 = disabled)
 		statsdPort        int    // StatsD UDP port (deprecated)
 		statsdProbe       bool   // probe StatsD server before starting (deprecated)
 		jsonFormat        bool   // output stats in JSON format
+
+		// resolved if statsOutputObj is set
+		statsBck           cmn.Bck // bucket for statistics
+		statsOutputObjName string  // object name for statistics
 	}
 
 	// Miscellaneous (cleanup, dry-run, et al.)
 	miscParams struct {
-		cleanUp   BoolExt // destroy/empty bucket on termination
-		stoppable bool    // allow termination via Ctrl-C
-		dryRun    bool    // print config and exit without running
-		traceHTTP bool    // trace HTTP request latencies
+		cleanUp    BoolExt // remove run-created objects/bucket on termination
+		stoppable  bool    // allow termination via Ctrl-C
+		dryRun     bool    // print config and exit without running
+		traceHTTP  bool    // trace HTTP request latencies
+		configPath string  // path to the configuration file
 	}
 
 	// Main configuration: all parameter sections
@@ -171,6 +204,7 @@ type (
 		namingParams    // object naming strategy
 		readParams      // read operations
 		multipartParams // multipart upload
+		mpdStreamParams // multipart download stream
 		etlParams       // ETL config
 		loaderParams    // fleet coordination
 		statsParams     // monitoring
@@ -183,7 +217,9 @@ func addCmdLine(f *flag.FlagSet, p *params) {
 	f.BoolVar(&flagUsage, "usage", false, "show command-line options, usage, and examples")
 	f.BoolVar(&flagVersion, "version", false, "show aisloader version")
 	f.BoolVar(&flagQuiet, "quiet", false, "when starting to run, do not print command line arguments, default settings, and usage examples")
-	f.DurationVar(&cargs.Timeout, "timeout", 10*time.Minute, "client HTTP timeout - used in LIST/GET/PUT/DELETE")
+	f.DurationVar(&cargs.ClientTimeout, "timeout", 10*time.Minute, "client HTTP timeout - used in LIST/GET/PUT/DELETE")
+	f.IntVar(&cargs.IdleConnsPerHost, "idle-conns-per-host", 0,
+		"maximum number of idle (keep-alive) connections per host (0 - size the pool to the concurrent workload, minimum 32)")
 
 	// ============ Cluster ============
 	f.StringVar(&ip, "ip", defaultClusterIP, "AIS proxy/gateway IP address or hostname")
@@ -205,7 +241,7 @@ func addCmdLine(f *flag.FlagSet, p *params) {
 
 	// ============ Workload ============
 	DurationExtVar(f, &p.duration, "duration", time.Minute,
-		"Benchmark duration (0 - run forever or until Ctrl-C). \n"+
+		"Benchmark duration (0 - no time limit; requires totalputsize, epochs, or stoppable). \n"+
 			"If not specified and totalputsize > 0, aisloader runs until totalputsize reached. Otherwise aisloader runs until first of duration and "+
 			"totalputsize reached")
 	f.IntVar(&p.numWorkers, "numworkers", 10, "number of goroutine workers operating on AIS in parallel")
@@ -236,7 +272,8 @@ func addCmdLine(f *flag.FlagSet, p *params) {
 	f.IntVar(&p.archParams.numFiles, "arch.num-files", 0, "number of archived files per shard (PUT only; default gets computed from sizes)")
 	f.StringVar(&p.archParams.minSzStr, "arch.minsize", "", "minimum file size (with or without multiplicative suffix K, MB, GiB, etc.)")
 	f.StringVar(&p.archParams.maxSzStr, "arch.maxsize", "", "maximum file size (with or without multiplicative suffix K, MB, GiB, etc.)")
-	f.IntVar(&p.archParams.pct, "arch.pct", 0, "percentage of PUTs that create shards (0-100); does _not_ affect GET operations")
+	f.IntVar(&p.archParams.pct, "arch.pct", 0, "percentage of PUTs that create shards (0-100). For pure-read archpath workloads use -arch.list instead")
+	f.BoolVar(&p.archParams.list, "arch.list", false, "treat the bucket as archive-aware on listing/GET: enumerate inner files and drive archpath-selective GetBatch reads. Required for read-only archpath benchmarks (-pctput=0)")
 
 	// ============ Naming ============
 	f.StringVar(&p.subDir, "subdir", "", "For GET requests, '-subdir' is a prefix that may or may not be an actual _virtual directory_;\n"+
@@ -248,52 +285,64 @@ func addCmdLine(f *flag.FlagSet, p *params) {
 	f.BoolVar(&p.randomObjName, "randomname", true,
 		"when true, generate object names of 32 random characters. This option is ignored when loadernum is defined")
 	f.StringVar(&p.fileList, "filelist", "", "local or locally-accessible text file containing object names (for subsequent reading)")
+	f.StringVar(&p.fileListObj, "filelist-obj", "", "object URI of a list of object names to read, one per line (fetched through AIS)")
+	f.StringVar(&p.listOut, "list-out", "", "object URI to write listed object names to, one per line, and exit")
 	f.BoolVar(&p.skipList, "skiplist", false, "when true, skip listing objects in a bucket before running 100% PUT workload")
 
 	// ============ Read operations ============
-	f.StringVar(&p.readOffStr, "readoff", "", "read range offset (can contain multiplicative suffix K, MB, GiB, etc.)")
+	f.StringVar(&p.readOffStr, "readoff", "",
+		"read range offset (can contain multiplicative suffix K, MB, GiB, etc.), or 'random' to select a random offset for each GET (requires -readlen)")
 	f.StringVar(&p.readLenStr, "readlen", "", "read range length (can contain multiplicative suffix; 0 - GET full object)")
 	f.IntVar(&p.getBatchSize, "get-batchsize", 0, "GetBatch (ML endpoint)")
 	f.BoolVar(&p.latest, "latest", false, "when true, check in-cluster metadata and possibly GET the latest object version from the associated remote bucket")
 	f.BoolVar(&p.cached, "cached", false, "list in-cluster objects - only those objects from a remote bucket that are present (\"cached\")")
 	f.BoolVar(&p.listDirs, "list-dirs", false, "list virtual subdirectories (remote buckets only)")
-	f.IntVar(&p.evictBatchSize, "evict-batchsize", 1000, "batch size to list and evict the _next_ batch of remote objects")
+	f.BoolVar(&p.useNBI, "nbi", false, "list via native bucket inventory (NBI) snapshot (remote buckets only); the inventory must already exist - aisloader does not create it (see docs/nbi.md)")
+	f.IntVar(&p.evictBatchSize, "evict-batchsize", 1000, "batch size for deleting objects PUT by this run on cleanup ('-cleanup=true')")
 	f.BoolVar(&p.continueOnErr, "cont-on-err", false, "GetBatch: ignore missing files and/or objects - include them under \"__404__/\" prefix and keep going")
 
 	// ============ Multipart ============
 	f.IntVar(&p.multipartChunks, "multipart-chunks", 0, "number of chunks for multipart upload (0 - disabled, >0 - use multipart upload with specified number of chunks)")
 	f.IntVar(&p.multipartPct, "pctmultipart", 0, "percentage of PUT operations that use multipart upload (0-100, only applies when multipart-chunks > 0)")
 
+	// ============ Multipart Download Stream ============
+	f.Int64Var(&p.mpdStreamChunkSize, "mpdstream-chunk-size", 0, "chunk size for multipart download stream. default is 8 MiB")
+	f.IntVar(&p.mpdStreamWorkers, "mpdstream-workers", 0, "number of concurrent workers for multipart download stream (0 - use API default: 16, >0 - use specified number)")
+	f.IntVar(&p.mpdStreamPct, "pctmpdstream", 0, "percentage of GET operations that use multipart download stream (0-100)")
+
 	// ============ ETL ============
-	f.StringVar(&p.etlName, "etl", "", "name of an ETL applied to each object on GET request. One of '', 'tar2tf', 'md5', 'echo'")
+	f.StringVar(&p.etlName, "etl", "", "name of an ETL applied to each object on GET request. One of '', 'transformer-echo', 'tar2tf', 'transformer-md5', 'parquet-parser'")
 	f.StringVar(&p.etlSpecPath, "etl-spec", "", "path to an ETL spec to be applied to each object on GET request.")
 
 	// ============ Loader instance ============
-	f.StringVar(&p.loaderID, "loaderid", "0", "ID to identify a loader among multiple concurrent instances")
+	StringExtVar(f, &p.loaderID, "loaderid", "0", "ID to identify a loader among multiple concurrent instances")
 	f.Uint64Var(&p.loaderCnt, "loadernum", 0,
 		"total number of aisloaders running concurrently and generating combined load. If defined, must be greater than the loaderid and cannot be used together with loaderidhashlen")
 	f.UintVar(&p.loaderIDHashLen, "loaderidhashlen", 0,
 		"Size (in bits) of the generated aisloader identifier. Cannot be used together with loadernum")
+	f.BoolVar(&p.splitReads, "split-reads", false,
+		"when true, each loader only GETs a share of the object names; requires '-loaderid' and '-loadernum'")
 	f.BoolVar(&p.getLoaderID, "getloaderid", false,
 		"when true, print stored/computed unique loaderID aka aisloader identifier and exit")
 
 	// ============ Stats ============
 	f.IntVar(&p.statsShowInterval, "statsinterval", 10, "interval in seconds to print performance counters; 0 - disabled")
 	f.StringVar(&p.statsOutput, "stats-output", "", "filename to log statistics (empty string translates as standard output (default))")
+	f.StringVar(&p.statsOutputObj, "stats-output-obj", "", "object URI in a local AIS bucket to save statistics after the run")
 	f.StringVar(&p.statsdIP, "statsdip", "localhost", "StatsD IP address or hostname (NOTE: deprecated)")
 	f.IntVar(&p.statsdPort, "statsdport", 8125, "StatsD UDP port (NOTE: deprecated)")
 	f.BoolVar(&p.statsdProbe, "test-probe StatsD server prior to benchmarks", false, "when enabled probes StatsD server prior to running (NOTE: deprecated)")
-	f.BoolVar(&p.jsonFormat, "json", false, "when true, print output in JSON format")
+	f.BoolVar(&p.jsonFormat, "json", false, "print statistics in JSON format")
 
 	// ============ Miscellaneous ============
-	BoolExtVar(f, &p.cleanUp, "cleanup", "when true, remove bucket upon benchmark termination (must be specified for AIStore buckets)")
+	BoolExtVar(f, &p.cleanUp, "cleanup", "when true, delete objects PUT by this run and destroy the bucket only if this run created it; required with '-bucket'")
+	f.StringVar(&p.configPath, "config", "", "load runtime settings from a YAML file; explicit CLI flags take precedence")
 	f.BoolVar(&p.stoppable, "stoppable", false, "when true, stop upon CTRL-C")
 	f.BoolVar(&p.dryRun, "dry-run", false, "when true, show the configuration and parameters that aisloader will use for benchmark")
 	f.BoolVar(&p.traceHTTP, "trace-http", false, "when true, trace HTTP latencies")
+}
 
-	//
-	// Parse and validate
-	//
+func parseCmdLine(f *flag.FlagSet) {
 	orig := f.Usage
 	f.Usage = func() {
 		fmt.Println("Run `aisloader` (for inline help), `aisloader version` (for version), or see 'docs/aisloader.md' for details and usage examples.")
@@ -327,21 +376,28 @@ func initParams(p *params) (err error) {
 			s3Endpoint = ep
 		}
 	}
+	if p.listOut != "" {
+		// '-list-out' only lists and exits: benchmark run options do not apply
+		err = p.validateListOut()
+	} else {
+		err = p.initRunParams()
+	}
+	if err != nil {
+		return err
+	}
+	return p.initClient()
+}
+
+// parse/validate benchmark run options
+func (p *params) initRunParams() (err error) {
 	if p.bck.Name != "" {
 		if p.cleanUp.Val && isDirectS3() {
 			return errors.New("direct S3 access via '-s3endpoint': option '-cleanup' is not supported yet")
 		}
 		if !p.cleanUp.IsSet && !isDirectS3() {
-			fmt.Println("\nNote: `-cleanup` is a required option. Beware! When -cleanup=true the bucket will be destroyed upon completion of the benchmark.")
-			fmt.Println("      The option must be specified in the command line, e.g.: `--cleanup=false`")
-			os.Exit(1)
+			return errors.New("`-cleanup` is required; `-cleanup=true` deletes the bucket or objects created by this run")
 		}
 	}
-
-	if p.seed == 0 {
-		p.seed = mono.NanoTime()
-	}
-	rnd = rand.New(cos.NewRandSource(uint64(p.seed)))
 
 	//
 	// parse sizes
@@ -363,7 +419,9 @@ func initParams(p *params) (err error) {
 		p.maxSize = max(p.minSize, p.maxSize)
 	}
 
-	if p.readOff, err = _parseSize(p.readOffStr, "readoff", 0); err != nil {
+	if p.readOffStr == randomReadOff {
+		p.readOffRandom = true
+	} else if p.readOff, err = _parseSize(p.readOffStr, "readoff", 0); err != nil {
 		return err
 	}
 	if p.readLen, err = _parseSize(p.readLenStr, "readlen", 0); err != nil {
@@ -381,7 +439,7 @@ func initParams(p *params) (err error) {
 			// user specified putSizeUpperBound or numEpochs, but not duration, override default 1 minute
 			// and run aisloader until other threshold is reached
 			p.duration.Val = time.Duration(math.MaxInt64)
-		} else {
+		} else if !p.dryRun {
 			fmt.Printf("\nDuration not specified - running for %v\n\n", p.duration.Val)
 		}
 	}
@@ -390,6 +448,14 @@ func initParams(p *params) (err error) {
 	if err := p.validate(); err != nil {
 		return err
 	}
+
+	if p.seed == 0 {
+		p.seed = mono.NanoTime()
+	}
+	rnd = rand.New(cos.NewRandSource(uint64(p.seed)))
+	// separate stream with a different seed: '-readoff=random' must not alter the (seeded) sequence
+	// of selected objects, nor repeat its draws (that would tie each object to a narrow range of offsets)
+	readOffRnd = rand.New(cos.NewRandSource(uint64(p.seed) + 1))
 
 	if p.bPropsStr != "" {
 		var bprops cmn.Bprops
@@ -439,7 +505,28 @@ func initParams(p *params) (err error) {
 			}
 		}
 	}
+	return nil
+}
 
+func bpropsToSet(props *cmn.Bprops) *cmn.BpropsToSet {
+	mirror, ec := &props.Mirror, &props.EC
+	return &cmn.BpropsToSet{
+		Mirror: &cmn.MirrorConfToSet{
+			Enabled: &mirror.Enabled,
+			Copies:  &mirror.Copies,
+			Burst:   &mirror.Burst,
+		},
+		EC: &cmn.ECConfToSet{
+			Enabled:      &ec.Enabled,
+			ObjSizeLimit: &ec.ObjSizeLimit,
+			DataSlices:   &ec.DataSlices,
+			ParitySlices: &ec.ParitySlices,
+		},
+	}
+}
+
+// initialize the AIS endpoint and HTTP client
+func (p *params) initClient() error {
 	var useHTTPS bool
 	if !isDirectS3() {
 		// AIS endpoint: http://ip:port _or_ AIS_ENDPOINT env
@@ -470,6 +557,8 @@ func initParams(p *params) (err error) {
 		useHTTPS = scheme == "https"
 	}
 
+	p.initIdleConns()
+
 	p.bp = api.BaseParams{URL: p.proxyURL}
 	if useHTTPS {
 		// environment to override client config
@@ -483,6 +572,54 @@ func initParams(p *params) (err error) {
 	return nil
 }
 
+// initialize the idle (keep-alive) connection pool to the number of requests
+func (p *params) initIdleConns() {
+	inflight := p.inflight()
+	switch {
+	case cargs.IdleConnsPerHost == 0:
+		cargs.IdleConnsPerHost = max(cmn.DefaultMaxIdleConnsPerHost, inflight)
+	case cargs.IdleConnsPerHost < inflight:
+		fmt.Fprintf(os.Stderr,
+			"Warning: idle-conns-per-host=%d is below the number of concurrent requests (%d), expect connection churn\n",
+			cargs.IdleConnsPerHost, inflight)
+	}
+}
+
+// max number of concurrent requests
+func (p *params) inflight() int {
+	if p.putPct > 0 && p.multipartChunks > 0 && p.multipartPct > 0 {
+		return p.numWorkers * p.multipartChunks
+	}
+	return p.numWorkers
+}
+
+// no duration, PUT size limit, or epochs (and not stoppable): nothing to run
+func (p *params) noWorkload() bool {
+	return p.duration.Val == 0 && p.putSizeUpperBound == 0 && p.numEpochs == 0 && !p.stoppable
+}
+
+// flags that can make PUT object names repeat across runs
+func (p *params) repeatableNameFlags() (flags []string) {
+	if p.putPct == 0 {
+		return nil
+	}
+	// counter-based names
+	if !p.randomObjName {
+		flags = append(flags, "-randomname=false")
+	}
+	if p.loaderCnt > 0 {
+		flags = append(flags, "-loadernum")
+	}
+	if p.loaderIDHashLen > 0 {
+		flags = append(flags, "-loaderidhashlen")
+	}
+	// seeded random names repeat when re-run with the same seed
+	if p.seed != 0 {
+		flags = append(flags, "-seed")
+	}
+	return flags
+}
+
 func _parseSize(valueStr, name string, defaultVal int64) (int64, error) {
 	if valueStr == "" {
 		return defaultVal, nil
@@ -494,6 +631,17 @@ func _parseSize(valueStr, name string, defaultVal int64) (int64, error) {
 	return v, nil
 }
 
+func parseObjectURI(uri string) (cmn.Bck, string, error) {
+	bck, name, err := cmn.ParseBckObjectURI(uri, cmn.ParseURIOpts{})
+	if err != nil {
+		return bck, name, err
+	}
+	if err := bck.Validate(); err != nil {
+		return bck, name, err
+	}
+	return bck, name, cos.ValidateOname(name)
+}
+
 func (p *params) validate() error {
 	if p.maxSize < p.minSize {
 		return fmt.Errorf("invalid option: min and max size (%d, %d), respectively", p.minSize, p.maxSize)
@@ -503,7 +651,28 @@ func (p *params) validate() error {
 		return fmt.Errorf("invalid option: PUT percent %d", p.putPct)
 	}
 	if p.updateExistingPct < 0 || p.updateExistingPct > 100 {
-		return fmt.Errorf("invalid %d percentage of GET requests that are followed by a PUT \"update\"", p.putPct)
+		return fmt.Errorf("invalid %d percentage of GET requests that are followed by a PUT \"update\"", p.updateExistingPct)
+	}
+	if p.numEpochs > 0 {
+		if p.putPct > 0 {
+			return fmt.Errorf("cannot combine epochs flag with pctput %d (epochs require a read-only workload)", p.putPct)
+		}
+		if p.updateExistingPct > 0 {
+			return fmt.Errorf("cannot combine epochs flag with pctupdate %d (epochs require a read-only workload)", p.updateExistingPct)
+		}
+	}
+	if p.cleanUp.Val {
+		if p.evictBatchSize <= 0 {
+			return fmt.Errorf("invalid option: evict-batchsize %d (must be > 0 with '-cleanup=true')", p.evictBatchSize)
+		}
+	}
+
+	if p.numWorkers <= 0 {
+		return fmt.Errorf("invalid option: numworkers %d (must be > 0)", p.numWorkers)
+	}
+
+	if cargs.IdleConnsPerHost < 0 {
+		return fmt.Errorf("invalid option: idle-conns-per-host %d (must be >= 0)", cargs.IdleConnsPerHost)
 	}
 
 	if p.multipartChunks < 0 {
@@ -516,12 +685,44 @@ func (p *params) validate() error {
 		fmt.Fprintf(os.Stderr, "Warning: pctmultipart=%d is ignored when multipart-chunks=0\n", p.multipartPct)
 	}
 
-	if p.skipList && p.fileList != "" {
-		fmt.Fprintln(os.Stderr, "Warning: '-skiplist' option is ignored when '-filelist' is specified")
+	// Multipart download stream validation
+	if p.mpdStreamWorkers < 0 {
+		return fmt.Errorf("invalid option: mpdstream-workers %d (must be >= 0)", p.mpdStreamWorkers)
+	}
+	if p.mpdStreamPct < 0 || p.mpdStreamPct > 100 {
+		return fmt.Errorf("invalid option: pctmpdstream %d (must be 0-100)", p.mpdStreamPct)
+	}
+	if p.mpdStreamPct > 0 && p.putPct > 0 {
+		return fmt.Errorf("cannot combine pctmpdstream %d with pctput %d (GET-only vs PUT workload)", p.mpdStreamPct, p.putPct)
+	}
+	if p.mpdStreamPct > 0 && p.getBatchSize > 0 {
+		return fmt.Errorf("cannot combine pctmpdstream %d with batch-size %d (both are GET variants)", p.mpdStreamPct, p.getBatchSize)
+	}
+
+	if p.fileList != "" && p.fileListObj != "" {
+		return errors.New("command line options '-filelist' and '-filelist-obj' are mutually exclusive")
+	}
+	if p.fileListObj != "" {
+		if isDirectS3() {
+			return errors.New("'-filelist-obj' with direct S3 access is not supported yet")
+		}
+		var err error
+		if p.fileListBck, p.fileListObjName, err = parseObjectURI(p.fileListObj); err != nil {
+			return fmt.Errorf("invalid '-filelist-obj=%s': %w", p.fileListObj, err)
+		}
+	}
+	if p.skipList && (p.fileList != "" || p.fileListObj != "") {
+		option := cos.Ternary(p.fileListObj != "", "-filelist-obj", "-filelist")
+		fmt.Fprintf(os.Stderr, "Warning: '-skiplist' option is ignored when '%s' is specified\n", option)
 		p.skipList = false
 	}
 	if p.skipList && p.putPct < 100 {
 		return errors.New("invalid option: '-skiplist' is only valid for 100% PUT workloads")
+	}
+
+	// '-getloaderid' prints the loader ID and exits without running a workload
+	if p.noWorkload() && !p.getLoaderID {
+		return errors.New("invalid option: no workload specified (set a nonzero '-duration', '-totalputsize', '-epochs', or '-stoppable')")
 	}
 
 	// direct s3 access vs other command line
@@ -571,15 +772,38 @@ func (p *params) validate() error {
 		}
 	}
 
+	if p.readOffRandom {
+		const s = "'-readoff=random'"
+		if p.readLen <= 0 {
+			return fmt.Errorf("option %s requires '-readlen' > 0", s)
+		}
+		if p.fileList != "" || p.fileListObj != "" {
+			return fmt.Errorf("option %s with '-filelist' or '-filelist-obj' is not supported yet", s)
+		}
+		if p.archParams.pct > 0 || p.archParams.list {
+			return fmt.Errorf("option %s cannot be used with archive options", s)
+		}
+		if p.mpdStreamPct > 0 {
+			return fmt.Errorf("command line options %s and '-pctmpdstream' are mutually exclusive", s)
+		}
+		if p.updateExistingPct > 0 {
+			return fmt.Errorf("command line options %s and '-pctupdate' are mutually exclusive", s)
+		}
+		if p.putPct == 100 {
+			fmt.Fprintf(os.Stderr, "Warning: option %s is ignored with 100%% PUT workloads\n", s)
+			p.readOffRandom = false
+		}
+	}
+
 	if p.statsShowInterval < 0 {
 		return fmt.Errorf("invalid option: stats show interval %d", p.statsShowInterval)
 	}
 
-	if p.loaderID == "" {
+	if p.loaderID.Val == "" {
 		return errors.New("loaderID can't be empty")
 	}
 
-	loaderID, parseErr := strconv.ParseUint(p.loaderID, 10, 64)
+	loaderID, parseErr := strconv.ParseUint(p.loaderID.Val, 10, 64)
 	if p.loaderCnt == 0 && p.loaderIDHashLen == 0 {
 		if p.randomObjName {
 			useRandomObjName = true
@@ -605,26 +829,32 @@ func (p *params) validate() error {
 			}
 
 			suffixIDMaskLen = ceilAlign(p.loaderIDHashLen, 4)
-			suffixID = getIDFromString(p.loaderID, suffixIDMaskLen)
+			suffixID = getIDFromString(p.loaderID.Val, suffixIDMaskLen)
 		} else {
 			// p.loaderCnt > 0
 			if parseErr != nil {
 				return errors.New("loadername has to be a number when using loadernum")
 			}
-			if loaderID > p.loaderCnt {
+			if loaderID >= p.loaderCnt {
 				return errors.New("loaderid has to be smaller than loadernum")
 			}
 
+			p.loaderIdx = loaderID
 			suffixIDMaskLen = loaderMaskFromTotalLoaders(p.loaderCnt)
 			suffixID = loaderID
 		}
 	}
-
-	if p.subDir != "" {
-		p.subDir = filepath.Clean(p.subDir)
-		if p.subDir[0] == '/' {
-			return errors.New("object name prefix can't start with /")
+	if p.splitReads {
+		if !p.loaderID.IsSet || p.loaderCnt == 0 {
+			return errors.New("'-split-reads' requires both '-loaderid' and '-loadernum'")
 		}
+		if p.putPct == 100 {
+			return errors.New("'-split-reads' requires a workload that reads ('-pctput' below 100)")
+		}
+	}
+
+	if err := p.cleanSubdir(); err != nil {
+		return err
 	}
 
 	if p.numVirtDirs >= 100_000 {
@@ -682,18 +912,64 @@ func (p *params) validate() error {
 			return errors.New("multipart uploads and archive operations are mutually exclusive (not supported yet)")
 		}
 
-		mime := cos.NonZero(p.archParams.format, archive.ExtTar)
-		arch := &readers.Arch{
-			Mime:    mime,
-			Prefix:  p.archParams.prefix,
-			MinSize: p.archParams.minSz,
-			MaxSize: p.archParams.maxSz,
-			Num:     p.archParams.numFiles,
-		}
-		if err := arch.Init(p.maxSize); err != nil {
+		if _, err := p.resolvedArch(); err != nil {
 			return err
 		}
 	}
 
+	if p.statsOutputObj != "" {
+		if isDirectS3() {
+			return errors.New("'-stats-output-obj' with direct S3 access is not supported yet")
+		}
+		var err error
+		if p.statsBck, p.statsOutputObjName, err = parseObjectURI(p.statsOutputObj); err != nil {
+			return fmt.Errorf("invalid '-stats-output-obj=%s': %w", p.statsOutputObj, err)
+		}
+		// TODO: support remote stats destinations for cloud and AIS clusters
+		if !p.statsBck.IsAIS() {
+			return errors.New("'-stats-output-obj' supports only local AIS buckets; remote destinations are not supported yet")
+		}
+
+		benchmarkBck, err := parseBucket(p.bck)
+		if err != nil {
+			return fmt.Errorf("invalid '-bucket=%s': %w", p.bck.Name, err)
+		}
+		if p.statsBck.Equal(&benchmarkBck) {
+			if p.cleanUp.Val {
+				return errors.New("'-stats-output-obj' cannot target the benchmark bucket with '-cleanup=true'")
+			}
+			fmt.Fprintln(os.Stderr, "Warning: statistics saved to the benchmark bucket may be included as workload objects in later GET runs:", p.statsOutputObj)
+		}
+	}
+
+	return nil
+}
+
+// '-subdir': object name prefix for both listing and PUTs
+func (p *params) cleanSubdir() error {
+	if p.subDir == "" {
+		return nil
+	}
+	p.subDir = filepath.Clean(p.subDir)
+	if p.subDir[0] == '/' {
+		return errors.New("object name prefix can't start with /")
+	}
+	return nil
+}
+
+// listing options that apply to remote buckets only
+func (p *params) validateListFlags(bck cmn.Bck) error {
+	if bck.IsRemote() {
+		return nil
+	}
+	if p.cached {
+		return fmt.Errorf(cachedText+"applies to remote buckets only (have %s)", bck.Cname(""))
+	}
+	if p.listDirs {
+		return fmt.Errorf("--list-dirs option applies to remote buckets only (have %s)", bck.Cname(""))
+	}
+	if p.useNBI {
+		return fmt.Errorf("--nbi option applies to remote buckets only (have %s)", bck.Cname(""))
+	}
 	return nil
 }

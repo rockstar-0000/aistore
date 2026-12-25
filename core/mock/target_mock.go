@@ -1,6 +1,7 @@
 // Package mock provides a variety of mock implementations used for testing.
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mock
 
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
@@ -45,24 +47,41 @@ func (*TargetMock) Snode() *meta.Snode             { return &meta.Snode{DaeID: m
 func (*TargetMock) ClusterStarted() bool           { return true }
 func (*TargetMock) NodeStarted() bool              { return true }
 func (*TargetMock) DataClient() *http.Client       { return http.DefaultClient }
+func (*TargetMock) ControlClient() *http.Client    { return http.DefaultClient }
 func (*TargetMock) StatsUpdater() cos.StatsUpdater { return NewStatsTracker() }
 func (*TargetMock) PageMM() *memsys.MMSA           { return memsys.PageMM() }
 func (*TargetMock) ByteMM() *memsys.MMSA           { return memsys.ByteMM() }
 
 func (*TargetMock) MaxUtilLoad() (int64, float64) { return 0, 0 }
 
-func (*TargetMock) GetAllRunning(*core.AllRunningInOut, bool)                      {}
-func (*TargetMock) PutObject(*core.LOM, *core.PutParams) error                     { return nil }
-func (*TargetMock) FinalizeObj(*core.LOM, string, core.Xact, cmn.OWT) (int, error) { return 0, nil }
-func (*TargetMock) EvictObject(*core.LOM) (int, error)                             { return 0, nil }
-func (*TargetMock) DeleteObject(*core.LOM, bool) (int, error)                      { return 0, nil }
-func (*TargetMock) Promote(*core.PromoteParams) (int, error)                       { return 0, nil }
-func (t *TargetMock) Backend(bck *meta.Bck) core.Backend                           { return t.Backends[bck.Provider] }
-func (*TargetMock) HeadObjT2T(*core.LOM, *meta.Snode) bool                         { return false }
-func (*TargetMock) HeadCold(*core.LOM, *http.Request) (*cmn.ObjAttrs, int, error)  { return nil, 0, nil }
-func (*TargetMock) BMDVersionFixup(*http.Request, ...cmn.Bck)                      {}
-func (*TargetMock) GetFromNeighbor(*core.GfnParams) (*http.Response, error)        { return nil, nil }
-func (*TargetMock) OOS(*fs.CapStatus, *cmn.Config, *fs.Tcdf) fs.CapStatus          { return fs.CapStatus{} }
+func (*TargetMock) GetAllRunning(*core.AllRunningInOut, bool)  {}
+func (*TargetMock) PutObject(*core.LOM, *core.PutParams) error { return nil }
+func (*TargetMock) FinalizeObj(*core.LOM, string, core.Xact, cmn.OWT, bool) (int, error) {
+	return 0, nil
+}
+func (*TargetMock) EvictObject(*core.LOM) (int, error)                      { return 0, nil }
+func (*TargetMock) DeleteObject(*core.LOM, bool) (int, error)               { return 0, nil }
+func (*TargetMock) Promote(*core.PromoteParams) (int, error)                { return 0, nil }
+func (t *TargetMock) Backend(bck *meta.Bck) core.Backend                    { return t.Backends[bck.Provider] }
+func (*TargetMock) BMDVersionFixup(*http.Request, ...cmn.Bck)               {}
+func (*TargetMock) GetFromNeighbor(*core.GfnParams) (*http.Response, error) { return nil, nil }
+func (*TargetMock) OOS(*fs.CapStatus, *cmn.Config, *fs.Tcdf) fs.CapStatus   { return fs.CapStatus{} }
+
+func (*TargetMock) HeadCold(context.Context, *core.LOM, *http.Request) (*cmn.ObjAttrs, int, error) {
+	return nil, 0, nil
+}
+
+func (*TargetMock) HeadObjT2T(*core.LOM, *meta.Snode, ...string) (*cmn.ObjectPropsV2, error) {
+	return nil, nil
+}
+
+func (*TargetMock) HeadBatchT2T(req *cmn.HdbReq, _ *meta.Snode) (*apc.HdbResp, error) {
+	resp := apc.NewHdbResp(len(req.In))
+	for i := range resp.Status {
+		resp.Status[i] = apc.HdbSame
+	}
+	return resp, nil
+}
 
 func (*TargetMock) SoftFSHC()                         {}
 func (*TargetMock) FSHC(error, *fs.Mountpath, string) {}
@@ -79,3 +98,5 @@ func (*TargetMock) Health(*meta.Snode, time.Duration, url.Values) ([]byte, int, 
 func (*TargetMock) ECRestoreReq(*core.CT, *meta.Snode, string) error {
 	return nil
 }
+
+func (*TargetMock) IntraCtrlPost(*meta.Snode, string, []byte) ([]byte, error) { return nil, nil }

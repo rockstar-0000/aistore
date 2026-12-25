@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Comprehensive benchmarking tool for AIStore batch operations.
 
@@ -13,7 +17,7 @@ from aistore import Client
 
 
 @dataclass
-class BenchmarkResult:
+class BenchmarkResult:  # pylint: disable=too-many-instance-attributes
     """Structured benchmark result data"""
 
     bucket_name: str
@@ -71,7 +75,7 @@ class BenchmarkComparison:
             )
 
 
-def benchmark_sequential_get(
+def benchmark_sequential_get(  # pylint: disable=too-many-locals
     client: Client, bucket_name: str, num_objects: int
 ) -> BenchmarkResult:
     """Benchmark getting objects one by one sequentially."""
@@ -119,7 +123,7 @@ def benchmark_sequential_get(
     return result
 
 
-def benchmark_get_batch(
+def benchmark_get_batch(  # pylint: disable=too-many-locals
     client: Client,
     bucket_name: str,
     num_objects: int,
@@ -179,7 +183,7 @@ def benchmark_get_batch(
             # print(f"Batch completed: {batch_successful} successful, {batch_failed} failed")
 
         except Exception as e:
-            print(f"Batch {batch_start//batch_size + 1} failed: {e}")
+            print(f"Batch {batch_start // batch_size + 1} failed: {e}")
             failed_reads += current_batch_size
 
     end_time = time.time()
@@ -210,9 +214,9 @@ def run_comprehensive_benchmark(
     """Run comprehensive benchmark with all requested combinations"""
     results = []
 
-    print(f"\n{'='*100}")
+    print(f"\n{'=' * 100}")
     print("COMPREHENSIVE BATCH BENCHMARK")
-    print(f"{'='*100}")
+    print(f"{'=' * 100}")
     print(f"Bucket: {bucket_name}")
     print(f"Total objects per test: {total_objects:,}")
 
@@ -228,18 +232,18 @@ def run_comprehensive_benchmark(
     ]
 
     # First run sequential benchmark as baseline
-    print(f"\n{'*'*60}")
+    print(f"\n{'*' * 60}")
     print("RUNNING BASELINE: Sequential Read")
-    print(f"{'*'*60}")
+    print(f"{'*' * 60}")
     baseline_result = benchmark_sequential_get(client, bucket_name, total_objects)
     print(f"Baseline completed in {baseline_result.duration:.2f} seconds")
 
     # Run batch benchmarks
     for batch_size, num_batches, streaming in test_configs:
-        print(f"\n{'*'*60}")
+        print(f"\n{'*' * 60}")
         test_config = f"Batch {batch_size}x{num_batches} (streaming={streaming})"
         print(f"RUNNING: {test_config}")
-        print(f"{'*'*60}")
+        print(f"{'*' * 60}")
 
         try:
             batch_result = benchmark_get_batch(
@@ -269,9 +273,9 @@ def run_comprehensive_benchmark(
 def print_comprehensive_results(results: List[BenchmarkComparison]):
     """Print comprehensive results with baseline comparisons"""
 
-    print(f"\n{'='*120}")
+    print(f"\n{'=' * 120}")
     print("COMPREHENSIVE BENCHMARK RESULTS")
-    print(f"{'='*120}")
+    print(f"{'=' * 120}")
 
     # Print baseline info
     if results and results[0].baseline:
@@ -285,11 +289,12 @@ def print_comprehensive_results(results: List[BenchmarkComparison]):
         )
         print(f"  Data Throughput:  {baseline.throughput_mib_per_sec:.2f} MiB/s")
 
-    print(f"\n{'='*120}")
+    print(f"\n{'=' * 120}")
     print(
-        f"{'Test Configuration':<35} {'Duration':<10} {'vs Baseline':<20} {'Speedup':<10} {'Throughput':<15} {'vs Baseline':<12}"
+        f"{'Test Configuration':<35} {'Duration':<10} {'vs Baseline':<20}"
+        f" {'Speedup':<10} {'Throughput':<15} {'vs Baseline':<12}"
     )
-    print(f"{'='*120}")
+    print(f"{'=' * 120}")
 
     for comp in results:
         result = comp.result
@@ -303,7 +308,7 @@ def print_comprehensive_results(results: List[BenchmarkComparison]):
         if comp.speedup_factor > 1:
             speedup_str = f"{comp.speedup_factor:.2f}x"
         elif comp.speedup_factor > 0:
-            speedup_str = f"{1/comp.speedup_factor:.2f}x slower"
+            speedup_str = f"{1 / comp.speedup_factor:.2f}x slower"
         else:
             speedup_str = "N/A"
 
@@ -315,14 +320,15 @@ def print_comprehensive_results(results: List[BenchmarkComparison]):
             improvement_str = "N/A"
 
         print(
-            f"{comp.test_config:<35} {result.duration:<10.2f} {time_vs_baseline:<20} {speedup_str:<10} {throughput_str:<15} {improvement_str:<12}"
+            f"{comp.test_config:<35} {result.duration:<10.2f} {time_vs_baseline:<20}"
+            f" {speedup_str:<10} {throughput_str:<15} {improvement_str:<12}"
         )
 
-    print(f"{'='*120}")
+    print(f"{'=' * 120}")
 
     # Detailed results section
     print("\nDETAILED RESULTS:")
-    print(f"{'='*120}")
+    print(f"{'=' * 120}")
 
     for i, comp in enumerate(results, 1):
         result = comp.result
@@ -334,7 +340,9 @@ def print_comprehensive_results(results: List[BenchmarkComparison]):
         print(f"   Total Objects:    {result.total_objects:,}")
         print(f"   Duration:         {result.duration:.3f} seconds")
         print(
-            f"   Success Rate:     {result.successful_reads}/{result.total_objects} ({100*result.successful_reads/result.total_objects:.1f}%)"
+            f"   Success Rate:     "
+            f"{result.successful_reads}/{result.total_objects}"
+            f" ({100 * result.successful_reads / result.total_objects:.1f}%)"
         )
         print(f"   Throughput:       {result.throughput_objects_per_sec:.1f} objects/s")
         print(f"   Data Throughput:  {result.throughput_mib_per_sec:.2f} MiB/s")
@@ -386,32 +394,32 @@ def save_results_to_json(results: List[BenchmarkComparison], filename: str = Non
 def main():
     """Main comprehensive benchmarking function."""
     # Configuration
-    AISTORE_URL = "http://<ais-endpt>:51080"  # Replace <ais-endpt> with the actual AIStore endpoint
-    BUCKET_NAME = "benchmark-10KiB"  # Updated to match populate_bucket.py
-    TOTAL_OBJECTS = 10000  # 100,000 objects as requested
+    aistore_url = "http://<ais-endpt>:51080"  # Replace with actual endpoint
+    bucket_name = "benchmark-10KiB"
+    total_objects = 10000
 
     print("Starting comprehensive batch benchmark...")
-    print(f"AIStore URL: {AISTORE_URL}")
-    print(f"Bucket: {BUCKET_NAME}")
-    print(f"Total objects per test: {TOTAL_OBJECTS:,}")
+    print(f"AIStore URL: {aistore_url}")
+    print(f"Bucket: {bucket_name}")
+    print(f"Total objects per test: {total_objects:,}")
 
     # Create client with optimized pool size
-    client = Client(AISTORE_URL, max_pool_size=1000)
+    client = Client(aistore_url, max_pool_size=1000)
 
     # Verify bucket exists
     try:
-        bucket = client.bucket(BUCKET_NAME)
+        bucket = client.bucket(bucket_name)
         bucket.head()
-        print(f"Bucket '{BUCKET_NAME}' found - proceeding with benchmark")
+        print(f"Bucket '{bucket_name}' found - proceeding with benchmark")
     except Exception as e:
-        print(f"Error accessing bucket '{BUCKET_NAME}': {e}")
+        print(f"Error accessing bucket '{bucket_name}': {e}")
         print("Make sure to run populate_bucket.py first to create test objects")
         print("The bucket should contain at least 100,000 objects for this benchmark")
         return
 
     # Run comprehensive benchmark
     try:
-        results = run_comprehensive_benchmark(client, BUCKET_NAME, TOTAL_OBJECTS)
+        results = run_comprehensive_benchmark(client, bucket_name, total_objects)
 
         if not results:
             print("No benchmark results obtained. Check for errors above.")
@@ -423,12 +431,12 @@ def main():
         # Save results to JSON file
         json_file = save_results_to_json(results)
 
-        print(f"\n{'='*100}")
+        print(f"\n{'=' * 100}")
         print("BENCHMARK COMPLETE!")
-        print(f"{'='*100}")
+        print(f"{'=' * 100}")
         print(f"Total tests run: {len(results)}")
         print(f"Results saved to: {json_file}")
-        print(f"{'='*100}")
+        print(f"{'=' * 100}")
 
     except KeyboardInterrupt:
         print("\n\nBenchmark interrupted by user")

@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -8,7 +9,7 @@ import (
 	"fmt"
 )
 
-type NodeStateFlags BitFlags
+type NodeStateFlags uint64 // same as cos.BitFlags
 
 const NodeAlerts = "state.flags"
 
@@ -29,8 +30,8 @@ const (
 	LowCapacity                                      // node (used > high); warning: OOS possible soon..
 	LowMemory                                        // ditto OOM
 	DiskFault                                        // red
-	NumGoroutines                                    // yellow
-	HighNumGoroutines                                // red
+	NumGoroutines                                    // yellow: high scheduler latency (see cmn/load/sched.go)
+	HighNumGoroutines                                // red: critical scheduler latency
 	CertWillSoonExpire                               // warning X.509
 	CertificateExpired                               // red --/--
 	CertificateInvalid                               // red --/--
@@ -39,13 +40,14 @@ const (
 	LowCPU                                           // warning
 	DiskOOS                                          // disk out of space
 	DiskLowCapacity                                  // warning
+	FastRejoin                                       // self-join only: target requests, primary acknowledges
 )
 
 const (
-	isRed = OOS | OOM | OOCPU | DiskFault | HighNumGoroutines | CertificateExpired | DiskOOS
+	isRed = OOS | OOM | OOCPU | DiskFault | HighNumGoroutines | CertificateExpired | CertificateInvalid | DiskOOS
 
-	isWarn = Rebalancing | RebalanceInterrupted | Resilvering | ResilverInterrupted | NodeRestarted | MaintenanceMode |
-		LowCapacity | LowMemory | LowCPU | CertWillSoonExpire | DiskLowCapacity | NumGoroutines
+	isWarn = VoteInProgress | Rebalancing | RebalanceInterrupted | Resilvering | ResilverInterrupted | NodeRestarted | MaintenanceMode |
+		LowCapacity | LowMemory | LowCPU | KeepAliveErrors | CertWillSoonExpire | DiskLowCapacity | NumGoroutines
 )
 
 func (f NodeStateFlags) IsOK() bool   { return f == NodeStarted|ClusterStarted }
@@ -164,6 +166,10 @@ func (f NodeStateFlags) _str(sb []string) string {
 		sb = append(sb, "disk-low-capacity") // disk
 	}
 
+	if f.IsSet(FastRejoin) {
+		sb = append(sb, "fast-rejoin")
+	}
+
 	l := len(sb)
 	switch l {
 	case 1:
@@ -187,21 +193,21 @@ type (
 			}
 			UUID    string `json:"uuid"`
 			Version int64  `json:"version,string"`
-		} `json:"smap"`
+		} `json:"smap" msg:"s"`
 		BMD struct {
 			UUID    string `json:"uuid"`
 			Version int64  `json:"version,string"`
-		} `json:"bmd"`
+		} `json:"bmd" msg:"b"`
 		RMD struct {
 			Version int64 `json:"version,string"`
-		} `json:"rmd"`
+		} `json:"rmd" msg:"r"`
 		Config struct {
 			Version int64 `json:"version,string"`
-		} `json:"config"`
+		} `json:"config" msg:"c"`
 		EtlMD struct {
 			Version int64 `json:"version,string"`
-		} `json:"etlmd"`
-		Flags NodeStateFlags `json:"flags"`
+		} `json:"etlmd" msg:"e"`
+		Flags NodeStateFlags `json:"flags" msg:"f"`
 	}
 )
 

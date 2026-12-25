@@ -1,6 +1,7 @@
 // Package frandread is a file-reading benchmark that makes a special effort to visit the files randomly and equally.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package main
 
@@ -102,8 +103,8 @@ func main() {
 	if cliv.pctPut == 0 {
 		// 1. open and read prepared list of file names
 		if cliv.dirs != "" {
-			dirs := strings.Split(cliv.dirs, ",")
-			for _, dir := range dirs {
+			dirs := strings.SplitSeq(cliv.dirs, ",")
+			for dir := range dirs {
 				fileNames = fileNamesFromDir(dir, fileNames)
 			}
 		} else {

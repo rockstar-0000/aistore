@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles object operations.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -89,6 +90,9 @@ func runTCO(c *cli.Context, bckFrom, bckTo cmn.Bck, listObjs, tmplObjs, etlName 
 		msg.Prepend = parseStrFlag(c, copyPrependFlag)
 		if flagIsSet(c, numWorkersFlag) {
 			msg.NumWorkers = parseIntFlag(c, numWorkersFlag)
+		}
+		if err := parseExtFlag(c, &msg.Ext); err != nil {
+			return err
 		}
 	}
 	// 3. start copying/transforming
@@ -198,7 +202,7 @@ func _evictOne(c *cli.Context, shift int) error {
 		const msg = "evicting objects from AIS buckets (ie., buckets with no remote backends) is not allowed."
 		return errors.New(msg + "\n(Tip:  consider 'ais object rm' or 'ais rmb', see --help for details)")
 	}
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		if _, err := headBucket(bck, false /* don't add */); err != nil {
 			return err
 		}
@@ -344,7 +348,7 @@ func evictBuckets(c *cli.Context, buckets []cmn.Bck) error {
 	var evicted int
 	for _, bck := range buckets {
 		if err := evictBucket(c, bck); err != nil {
-			actionWarn(c, fmt.Sprintf("failed to evict %s: %v", bck.Cname(""), err))
+			actionWarnf(c, "failed to evict %s: %v", bck.Cname(""), err)
 			continue
 		}
 		evicted++
@@ -389,7 +393,7 @@ func _rmOne(c *cli.Context, shift int, warned *bool) error {
 		return err
 	}
 
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		bprops, err := headBucket(bck, false /* don't add */)
 		if err != nil {
 			return err
@@ -472,7 +476,7 @@ func _prefetchOne(c *cli.Context, shift int) error {
 	if err != nil {
 		return err
 	}
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		if bck.Props, err = headBucket(bck, true /* add */); err != nil {
 			return err
 		}
@@ -539,6 +543,7 @@ func (lr *lrCtx) do(c *cli.Context) error {
 	if errV != nil {
 		return V(errV)
 	}
+	debug.AssertFunc(func() bool { return xact.IsValidKind(kind) })
 
 	// 4. format
 	var (
@@ -597,7 +602,7 @@ func (lr *lrCtx) do(c *cli.Context) error {
 		timeout = parseDurationFlag(c, waitJobXactFinishedFlag)
 	}
 	fmt.Fprintln(c.App.Writer, text+" ...")
-	xargs := xact.ArgsMsg{ID: xid, Kind: xname, Timeout: timeout}
+	xargs := xact.ArgsMsg{ID: xid, Kind: kind, Timeout: timeout}
 	if err := waitXact(&xargs); err != nil {
 		return err
 	}
@@ -659,7 +664,10 @@ func (lr *lrCtx) _do(c *cli.Context, fileList []string) (xid, kind, action strin
 		if err := ensureRemoteProvider(lr.bck); err != nil {
 			return "", "", "", err
 		}
-		var msg apc.PrefetchMsg
+		var (
+			msg  apc.PrefetchMsg
+			tids []string
+		)
 		{
 			msg.ObjNames = fileList
 			msg.Template = lr.tmplObjs
@@ -671,11 +679,37 @@ func (lr *lrCtx) _do(c *cli.Context, fileList []string) (xid, kind, action strin
 					return "", "", "", err
 				}
 			}
+			if flagIsSet(c, blobChunkSizeFlag) {
+				msg.BlobChunkSize, err = parseSizeFlag(c, blobChunkSizeFlag)
+				if err != nil {
+					return "", "", "", err
+				}
+			}
+			if flagIsSet(c, blobNumWorkersFlag) {
+				msg.BlobNumWorkers = parseIntFlag(c, blobNumWorkersFlag)
+			}
 			if flagIsSet(c, numWorkersFlag) {
 				msg.NumWorkers = parseIntFlag(c, numWorkersFlag)
 			}
+			if flagIsSet(c, targetsFlag) {
+				tnames := splitCsv(parseStrFlag(c, targetsFlag))
+				tids = make([]string, 0, len(tnames))
+				for _, tname := range tnames {
+					if tname == "" {
+						return "", "", "", fmt.Errorf("%s: target name cannot be empty", qflprn(targetsFlag))
+					}
+					tsi, sname, err := getNode(c, tname)
+					if err != nil {
+						return "", "", "", err
+					}
+					if tsi.IsProxy() {
+						return "", "", "", fmt.Errorf("%s: %s is a proxy (expecting target)", qflprn(targetsFlag), sname)
+					}
+					tids = append(tids, tsi.ID())
+				}
+			}
 		}
-		xid, err = api.Prefetch(apiBP, lr.bck, &msg)
+		xid, err = api.Prefetch(apiBP, lr.bck, &msg, tids...)
 		kind = apc.ActPrefetchObjects
 		action = "prefetch"
 	case commandEvict:

@@ -1,7 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
-// This file handles commands that interact with the cluster.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +35,7 @@ import (
 // - speed-up `ls` via multiple workers
 
 const (
-	logFname           = ".ais-scrub-%s.%x.log"
+	logFname           = ".ais-scrub-%s.*.log"
 	logTitleDflt       = "Name,Size"
 	logTitleVerChanged = "Name,Size,Custom"
 	logTitleMisplaced  = "Name,Size,Atime,Location"
@@ -80,7 +79,6 @@ type (
 		logs       [teb.ScrNumStats]_log
 		progLine   cos.SB
 		numBcks    int
-		pid        int
 		haveRemote atomic.Bool
 	}
 )
@@ -168,8 +166,6 @@ func scrubHandler(c *cli.Context) (err error) {
 	if errN != nil {
 		return V(err)
 	}
-
-	ctx.pid = os.Getpid()
 
 	ctx.iniLogs()
 
@@ -290,8 +286,7 @@ func (ctx *scrCtx) gols(bck cmn.Bck, wg cos.WG, mu *sync.Mutex) {
 	defer wg.Done()
 	scr, err := ctx.ls(bck)
 	if err != nil {
-		warn := fmt.Sprintf("cannot validate %s: %v", bck.Cname(ctx.pref), err)
-		actionWarn(ctx.c, warn)
+		actionWarnf(ctx.c, "cannot validate %s: %v", bck.Cname(ctx.pref), err)
 		return
 	}
 	mu.Lock()
@@ -424,7 +419,7 @@ func (ctx *scrCtx) progress(scr *scrBp, listed int64, yes *bool) {
 			}
 			sb.WriteString(strings.ToLower(teb.ScrCols[i]))
 			sb.WriteUint8(':')
-			sb.WriteString(strconv.FormatInt(cnt, 10))
+			sb.WriteInt64(cnt)
 		}
 	}
 	if found {
@@ -496,13 +491,12 @@ func (scr *scrBp) upd(parent *scrCtx, en *cmn.LsoEnt) {
 }
 
 // NOTE: exit upon (unlikely) failure
-func (*scrBp) _create(log *_log, pid int) {
-	fn := fmt.Sprintf(logFname, log.tag, pid)
-	log.fn = filepath.Join(os.TempDir(), fn)
-	fh, err := cos.CreateFile(log.fn)
+func (*scrBp) _create(log *_log) {
+	fh, err := os.CreateTemp("", fmt.Sprintf(logFname, log.tag))
 	if err != nil {
 		exitln("failed to create scrub log:", err)
 	}
+	log.fn = fh.Name()
 	log.fh = fh
 }
 
@@ -513,7 +507,7 @@ func (scr *scrBp) log(parent *scrCtx, en *cmn.LsoEnt, i int) {
 	}
 	if log.fh == nil {
 		log.tag = strings.ToLower(teb.ScrCols[i])
-		scr._create(log, parent.pid)
+		scr._create(log)
 		fmt.Fprintln(log.fh, log.title)
 		fmt.Fprintln(log.fh, strings.Repeat("=", len(log.title)))
 	}
@@ -545,7 +539,7 @@ func (log *_log) dflt(scr *scrBp, en *cmn.LsoEnt) {
 	scr.cname(en.Name)
 
 	sb.WriteString(logDelim)
-	sb.WriteString(strconv.FormatInt(en.Size, 10))
+	sb.WriteInt64(en.Size)
 	sb.WriteUint8('"')
 	fmt.Fprintln(log.fh, sb.String())
 	log.cnt++
@@ -560,7 +554,7 @@ func (log *_log) vchanged(scr *scrBp, en *cmn.LsoEnt) {
 	scr.cname(en.Name)
 
 	sb.WriteString(logDelim)
-	sb.WriteString(strconv.FormatInt(en.Size, 10))
+	sb.WriteInt64(en.Size)
 	sb.WriteString(logDelim)
 	sb.WriteString(en.Custom)
 	sb.WriteUint8('"')
@@ -577,7 +571,7 @@ func (log *_log) misplaced(scr *scrBp, en *cmn.LsoEnt) {
 	scr.cname(en.Name)
 
 	sb.WriteString(logDelim)
-	sb.WriteString(strconv.FormatInt(en.Size, 10))
+	sb.WriteInt64(en.Size)
 	sb.WriteString(logDelim)
 	sb.WriteString(en.Atime)
 	sb.WriteString(logDelim)
@@ -596,9 +590,9 @@ func (log *_log) copies(scr *scrBp, en *cmn.LsoEnt) {
 	scr.cname(en.Name)
 
 	sb.WriteString(logDelim)
-	sb.WriteString(strconv.FormatInt(en.Size, 10))
+	sb.WriteInt64(en.Size)
 	sb.WriteString(logDelim)
-	sb.WriteString(strconv.Itoa(int(en.Copies)))
+	sb.WriteInt(int(en.Copies))
 	sb.WriteUint8('"')
 	fmt.Fprintln(log.fh, sb.String())
 	log.cnt++

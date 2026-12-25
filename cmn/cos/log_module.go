@@ -1,13 +1,13 @@
 // Package cos provides common low-level types and utilities for all aistore projects.
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/NVIDIA/aistore/cmn/debug"
 )
@@ -30,11 +30,12 @@ const (
 	ModBackend
 	ModSpace
 	ModMirror
-	ModDsort
+	ModDsort // Deprecated: dsort is removed (keep the slot: module values are positional)
 	ModDload
 	ModETL
 	ModS3
 	ModKalive
+	ModKTLS // reserved for internal use; may be redefined or removed at any time
 
 	// NOTE: the last
 	_smoduleLast
@@ -48,6 +49,7 @@ var Mods = [...]string{
 	"ios", "xs", "backend", "space", "mirror", "dsort", "downloader", "etl",
 	"s3",
 	"kalive",
+	"ktls",
 }
 
 type LogLevel string
@@ -89,17 +91,17 @@ func (l LogLevel) String() (s string) {
 		return
 	}
 
-	var sb strings.Builder
-	sb.Grow(len(Mods) * 16)
+	var sb SB
+	sb.Init(len(Mods) * 16)
 	for i, sm := range Mods {
 		if modules&(1<<i) != 0 {
-			sb.WriteByte(',')
+			sb.WriteUint8(',')
 			sb.WriteString(sm)
 			n++
 		}
 	}
 
-	debug.Assert(n > 0, fmt.Sprintf(ferl, string(l), level, modules))
+	debug.Func(func() { debug.Assert(n > 0, fmt.Sprintf(ferl, string(l), level, modules)) })
 	s += " (module" + Plural(n) + ": " + sb.String()[1:] + ")"
 	return
 }

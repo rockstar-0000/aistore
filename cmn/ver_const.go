@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -26,10 +27,23 @@ const GitHubHome = "https://github.com/NVIDIA/aistore"
 //   `jsp` formats its *signature* and other implementation details.
 
 const (
-	VersionAIStore = "4.1"
-	VersionCLI     = "1.22"
-	VersionLoader  = "2.1"
-	VersionAuthN   = "1.4"
+	VersionAIStore = "5.3.rc1"
+	VersionCLI     = "1.34"
+	VersionLoader  = "2.27"
+	VersionAuthN   = "2.4"
+)
+
+// node admission policy (see ais/soft_ver)
+const MinVerNodeJoin = "5.0" // mandatory bridge release and HdrNodeVersion
+
+// one threshold per release, shared by nodes and CLI
+// - compare major.minor via cos.VersionAtLeast (ignores RC/build suffixes)
+// - use VersionAIStore for exact matches
+// - list releases with mixed-version checks in TestMinVerNodeJoin
+const (
+	Ver5_1 = "5.1" // node verifying keys and intra-cluster authentication
+	Ver5_2 = "5.2" // typed keepalive rejection, placement, per-target bucket summary
+	Ver5_3 = "5.3" // backend on-demand, proxy page cache, first Smap software level
 )
 
 // NOTE: for (local) LOM meta-versions, see core/lom*

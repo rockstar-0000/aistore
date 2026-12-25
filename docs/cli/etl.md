@@ -2,14 +2,14 @@
 
 This section documents ETL management operations with `ais etl`.
 
-> As with [global rebalance](/docs/rebalance.md), [dSort](/docs/dsort.md), and [download](/docs/download.md), all ETL management commands can also be executed via `ais job` and `ais show`—the commands that, by definition, support all AIS *xactions*, including AIS-ETL.
+> As with [global rebalance](/docs/rebalance.md) and [download](/docs/downloader.md), all ETL management commands can also be executed via `ais job` and `ais show`—the commands that, by definition, support all AIS *xactions*, including AIS-ETL.
 
 In the `ais etl` namespace, the commands include:
 
 ```console
 $ ais etl <TAB-TAB>
 
-init     show      view-logs   start     stop      rm      object    bucket
+init     show      view-logs   start     stop      rm      object    bucket    inspect
 ```
 
 For background on AIS-ETL, getting started, working examples, and tutorials, please refer to:
@@ -21,11 +21,7 @@ For background on AIS-ETL, getting started, working examples, and tutorials, ple
 ### Getting Started
 
 * [Commands](#commands)
-
-### Initializing an ETL
-
-* [Using a Runtime ETL Specification (Recommended)](#1-using-a-runtime-etl-specification-recommended)
-* [Using a Full Kubernetes Pod Spec (Advanced)](#2-using-a-full-kubernetes-pod-spec-advanced)
+* [Initializing an ETL](#initializing-an-etl)
 
 ### ETL Management
 
@@ -44,6 +40,7 @@ For background on AIS-ETL, getting started, working examples, and tutorials, ple
 
 * [Inline Transformation](#inline-transformation)
 * [Offline Transformation](#offline-transformation)
+* [Object Inspection](#object-inspection)
 
 ---
 
@@ -60,13 +57,13 @@ USAGE:
    ais etl command [arguments...]  [command options]
 
 COMMANDS:
-   init  Initialize ETL using a runtime spec or full Kubernetes Pod spec YAML file (local or remote).
+   init Initialize ETL using a runtime spec YAML file (local or remote).
    Examples:
      - 'ais etl init -f my-etl.yaml'                      deploy ETL from a local YAML file;
      - 'ais etl init -f https://example.com/etl.yaml'     deploy ETL from a remote YAML file;
      - 'ais etl init -f multi-etl.yaml'                   deploy multiple ETLs from a single file (separated by '---');
      - 'ais etl init -f spec.yaml --name my-custom-etl'   override ETL name from command line;
-     - 'ais etl init -f spec.yaml --comm-type hpull'      override communication type;
+     - 'ais etl init -f spec.yaml --comm-type hpull://'   override communication type;
      - 'ais etl init -f spec.yaml --object-timeout 30s'   set custom object transformation timeout.
      - 'ais etl init --spec <file|URL>'                   deploy ETL jobs from a local spec file, remote URL, or multi-ETL YAML.
 
@@ -131,6 +128,11 @@ Additional Info:
      - 'ais etl bucket my-etl ais://src ais://dst --dry-run'                             preview transformation without executing;
      - 'ais etl bucket my-etl ais://src ais://dst --num-workers 8'                       use 8 concurrent workers for transformation;
      - 'ais etl bucket my-etl ais://src ais://dst --prepend processed/'                  add prefix to transformed object names.
+   inspect  Inspect each object with the specified ETL transformation for validation or other custom checks.
+   Examples:
+     - 'ais etl inspect my-etl ais://src'                    inspect all objects in a bucket;
+     - 'ais etl inspect my-etl ais://src --prefix images/'   inspect objects with prefix 'images/';
+     - 'ais etl inspect my-etl ais://src --list obj-1,obj-2' inspect listed objects.
 
 OPTIONS:
    --help, -h  Show help
@@ -140,44 +142,23 @@ Additionally, use `--help` to display any specific command.
 
 ## Initializing an ETL
 
-AIStore provides two ways to initialize an ETL using the CLI:
+The CLI provides one initialization command: `ais etl init`. It accepts one or
+more [ETL runtime specifications](/docs/etl.md#runtime-specification)
+from a local YAML file or an HTTP(S) URL.
 
----
-
-### 1. **Using a Runtime ETL Specification (Recommended)**
-
-This method uses a YAML file that defines how your ETL should be initialized and run.
-
-#### Key Fields in the Spec
-
-| Field                | Description                                                                                                                                           | Default      |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| `name`               | Unique name for the ETL. [See naming rules](https://github.com/NVIDIA/aistore/blob/main/docs/etl.md#etl-name-specifications)                          | **Required** |
-| `runtime.image`      | Docker image for the ETL container                                                                                                                    | **Required** |
-| `runtime.command`    | (Optional) Override the container's default `ENTRYPOINT` with custom command and arguments                                                            | `None`       |
-| `communication`      | (Optional) [Communication method](https://github.com/NVIDIA/aistore/blob/main/docs/etl.md#communication-mechanisms) between AIS and the ETL container | `hpush://`   |
-| `argument`           | (Optional) Argument passing method: `""` (default) or `"fqn"` (mounts host filesystem)                                                                | `""`         |
-| `init_timeout`       | (Optional) Max time to wait for ETL to become ready                                                                                                   | `5m`         |
-| `obj_timeout`        | (Optional) Max time to process a single object                                                                                                        | `45s`        |
-| `support_direct_put` | (Optional) Enable [direct put optimization](https://github.com/NVIDIA/aistore/blob/main/docs/etl.md#direct-put-optimization) for offline transforms   | `false`      |
-
-#### Sample ETL Spec
+### Example
 
 ```yaml
 name: hello-world-etl
 runtime:
   image: aistorage/transformer_hello_world:latest
-  # Optional: Override the container entrypoint
-  # command: ["uvicorn", "fastapi_server:fastapi_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
-
 communication: hpush://
-argument: fqn
 init_timeout: 5m
 obj_timeout: 45s
 support_direct_put: true
 ```
 
-#### CLI Usage
+### Usage
 
 ```bash
 # From a local file
@@ -186,74 +167,29 @@ $ ais etl init -f spec.yaml
 # From a remote URL
 $ ais etl init -f <URL>
 
-# Override values from the spec
-$ ais etl init -f <URL> \
-  --name=ETL_NAME \
-  --comm-type=COMMUNICATION_TYPE \
-  --init-timeout=TIMEOUT \
-  --obj-timeout=TIMEOUT
+# Override selected values from the file
+$ ais etl init -f spec.yaml --name=my-etl --comm-type=hpull://
 ```
 
-> **Note:** CLI parameters take precedence over the spec file.
+The `--name`, `--comm-type`, `--init-timeout`, and `--object-timeout` flags override
+the corresponding values in a single-document specification.
 
----
+### Multiple ETLs in One File
 
-### 2. **Using a Full Kubernetes Pod Spec (Advanced)**
-
-Use this option if you need full control over the ETL container’s deployment—such as advanced init containers, health checks, or if you're not using the AIS ETL framework.
-
-#### Example Pod Spec
+Separate runtime specifications with the YAML document separator `---`:
 
 ```yaml
-# pod_spec.yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: etl-echo
-  annotations:
-    communication_type: "hpush://"
-    wait_timeout: "5m"
-spec:
-  containers:
-    - name: server
-      image: aistorage/transformer_md5:latest
-      ports: [{ name: default, containerPort: 8000 }]
-      command: ["uvicorn", "fastapi_server:fastapi_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4", "--log-level", "info", "--ws-max-size", "17179869184", "--ws-ping-interval", "0", "--ws-ping-timeout", "86400"]
-      readinessProbe:
-        httpGet: { path: /health, port: default }
+name: hello-world-etl
+runtime:
+  image: aistorage/transformer_hello_world:latest
+---
+name: md5-etl
+runtime:
+  image: aistorage/transformer_md5:latest
 ```
 
-#### CLI Usage
-
-```bash
-# Initialize ETL from a Pod spec
-$ ais etl init -f pod_spec.yaml --name transformer-md5
-```
-
-### Additional Notes
-
-* You can define **multiple ETLs in a single YAML file** by separating them with the standard YAML document separator `---`.
-
-  **Example:**
-
-  ```yaml
-  name: hello-world-etl
-  runtime:
-    image: aistorage/transformer_hello_world:latest
-  ---
-  name: md5-etl
-  runtime:
-    image: aistorage/transformer_md5:latest
-  ```
-
-* You may override fields in the spec using CLI flags such as `--name`, `--comm-type`, etc.
-
-  **However**, if your YAML file contains multiple ETL definitions, override flags **cannot** be used and will result in an error.
-
-  In such cases, you should either:
-
-  * Remove the override flags and apply the full multi-ETL spec as-is, or
-  * Split the YAML file into individual files and initialize each ETL separately:
+Override flags cannot be used with a multi-document file. Put the desired
+values in each document or initialize the ETLs from separate files.
 
 ---
 
@@ -291,7 +227,6 @@ This command displays detailed attributes of each ETL, including:
   * Container image
   * Command
   * Environment variables
-* **ETL Source** (Full Pod specification, if applicable)
 
 > **Note:** You can also use the alias `ais show etl <ETL_NAME> [<ETL_NAME> ...]` for the same functionality.
 
@@ -537,8 +472,8 @@ USAGE:
    ais etl bucket ETL_NAME SRC_BUCKET[/OBJECT_NAME_or_TEMPLATE] DST_BUCKET [command options]
 
 OPTIONS:
-   all          Transform all objects from a remote bucket including those that are not present (not cached) in cluster
-   cont-on-err  Keep running archiving xaction (job) in presence of errors in any given multi-object transaction
+   all          Include all objects from a remote bucket including those that are not present (not cached) in cluster
+   cont-on-err  Continue processing after individual object failures
    dry-run      Show total size of new objects without really creating them
    ext          Mapping from old to new extensions of transformed objects' names
    force,f      Force execution of the command (caution: advanced usage only)
@@ -621,3 +556,19 @@ ais etl bucket transformer-md5 ais://src_bucket ais://dst_bucket --dry-run --wai
 ```
 
 > Learn more: [Offline ETL Transformation](https://github.com/NVIDIA/aistore/blob/main/docs/etl.md#offline-etl-transformation)
+
+---
+
+## Object Inspection
+
+Use `ais etl inspect` to inspect each object with the specified ETL transformation. Common uses include validation, policy checks, and other custom checks. The command does not create transformed output objects.
+
+```bash
+ais etl inspect <ETL_NAME> <SRC_BUCKET> [--prefix PREFIX | --list OBJECTS | --template TEMPLATE]
+```
+
+For remote buckets, `--all` also includes objects that are not present in the cluster. To view failed objects after the job starts, run:
+
+```bash
+ais etl show errors <ETL_NAME> <JOB_ID>
+```

@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -56,15 +57,14 @@ type (
 		iters            int
 		refreshRate      time.Duration
 		offset           int64
-		mapBegin, mapEnd teb.StstMap
+		mapBegin, mapEnd teb.NodeStatusMap
 		outFile          *os.File
 	}
 )
 
 var (
-	gcfg        *config.Config
-	buildTime   string
-	k8sDetected bool
+	gcfg      *config.Config
+	buildTime string
 )
 
 // color
@@ -80,7 +80,9 @@ func Run(version, buildtime string, args []string) error {
 	buildTime = buildtime
 
 	// empty command line or 'ais help'
-	debug.Assert(filepath.Base(args[0]) == cliName, "expecting basename(arg0) '"+cliName+"'")
+	debug.Func(func() {
+		debug.Assert(filepath.Base(args[0]) == cliName, "expecting basename(arg0) '"+cliName+"'")
+	})
 
 	emptyCmdline := len(args) == 1 ||
 		strings.Contains(args[1], "help") ||
@@ -152,15 +154,18 @@ func printLongRunFooter(w io.Writer, repeat int) {
 }
 
 func (a *acli) runN(args []string) error {
-	delim := fcyan(strings.Repeat("-", 16))
-	fmt.Fprintln(a.outWriter, delim)
+	var delimLen int
+	if a.longRun.lfooter > 0 {
+		delimLen = 16
+	}
+	printLongRunFooter(a.outWriter, delimLen)
 	for ; a.longRun.iters < a.longRun.count; a.longRun.iters++ {
 		time.Sleep(a.longRun.refreshRate)
 		if err := a.runOnce(args); err != nil {
 			return err
 		}
 		if a.longRun.iters < a.longRun.count-1 {
-			fmt.Fprintln(a.outWriter, delim)
+			printLongRunFooter(a.outWriter, delimLen)
 		}
 	}
 	return nil
@@ -243,11 +248,8 @@ func (a *acli) setupCommands(emptyCmdline bool) {
 		showCmdPerformance,
 		remClusterCmd,
 		mlCmd,
+		nbiCmd,
 		a.getAliasCmd(),
-	}
-
-	if k8sDetected {
-		app.Commands = append(app.Commands, k8sCmd)
 	}
 
 	// not adding aliases - showing them as part of `ais [--help]`
@@ -344,9 +346,8 @@ func (p *longRun) init(c *cli.Context, runOnce bool) {
 		p.count = parseIntFlag(c, countFlag)
 		if p.count <= 0 {
 			n := flprn(countFlag)
-			warn := fmt.Sprintf("option '%s=%d' is invalid (must be >= 1). Proceeding with '%s=%d' (default).",
+			actionWarnf(c, "option '%s=%d' is invalid (must be >= 1). Proceeding with '%s=%d' (default).",
 				n, p.count, n, countDefault)
-			actionWarn(c, warn)
 			briefPause(2)
 			p.count = countDefault
 		}

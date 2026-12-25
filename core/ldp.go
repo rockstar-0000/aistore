@@ -1,6 +1,7 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package core
 
@@ -88,7 +89,7 @@ func (lom *LOM) GetROC(latestVer, sync bool) (resp ReadResp) {
 	// loaded: check ver
 	if loadErr == nil {
 		if latestVer || sync {
-			debug.Assert(bck.IsRemote(), bck.String()) // caller's responsibility
+			debug.Func(func() { debug.Assert(bck.IsRemote(), bck.String()) }) // caller's responsibility
 			crmd := lom.CheckRemoteMD(true /* rlocked*/, sync, nil /*origReq*/)
 			if crmd.Err != nil {
 				lom.Unlock(false)
@@ -111,7 +112,7 @@ func (lom *LOM) GetROC(latestVer, sync bool) (resp ReadResp) {
 	}
 
 	lom.Unlock(false)
-	if !cos.IsNotExist(loadErr, 0) {
+	if !cos.IsNotExist(loadErr) {
 		resp.Err = cmn.NewErrFailedTo(T, "ldp-load", lom.Cname(), loadErr)
 		return resp
 	}
@@ -121,8 +122,15 @@ func (lom *LOM) GetROC(latestVer, sync bool) (resp ReadResp) {
 	}
 
 remote:
-	// GetObjReader and return remote (object) reader and oah for object metadata
+	// this remote path returns remote reader lock-free
+	// it is the caller's responsibility to (w-lock) it, if need be
+	//
+	// uncache and drop custom MD map (as GetObjReader assigns into it)
+	lom.UncacheDel()
+
+	// GetObjReader and return remote (object) reader and the respective cmn.ObjAttrs
 	// (compare w/ T.GetCold)
+	// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 	res := T.Backend(bck).GetObjReader(context.Background(), lom, 0, 0)
 
 	if res.Err != nil {
@@ -165,7 +173,7 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 		return CRMD{Eq: true}
 	}
 
-	oa, ecode, err := T.HeadCold(lom, origReq)
+	oa, ecode, err := T.HeadCold(context.Background(), lom, origReq)
 	if err == nil {
 		e := lom.CheckEq(oa)
 		if !lom.IsFeatureSet(feat.DisableColdGET) || e == nil {
@@ -205,7 +213,7 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 
 // NOTE: Sync is false (ie., not deleting)
 func (lom *LOM) LoadLatest(latest bool) (oa *cmn.ObjAttrs, deleted bool, err error) {
-	debug.Assert(lom.IsLocked() > apc.LockNone, "must be locked: ", lom.Cname())
+	debug.Func(func() { debug.Assert(lom.IsLocked() > apc.LockNone, "must be locked: ", lom.Cname()) })
 
 	err = lom.Load(true /*cache it*/, true /*locked*/)
 	if err != nil {
@@ -217,7 +225,7 @@ func (lom *LOM) LoadLatest(latest bool) (oa *cmn.ObjAttrs, deleted bool, err err
 		res := lom.CheckRemoteMD(true /*locked*/, false /*synchronize*/, nil /*origReq*/)
 		if res.Eq {
 			debug.AssertNoErr(res.Err)
-			return nil, false, nil
+			return nil, false, err // no versioning metadata => return load err as is
 		}
 		if err == nil { // undo lom.Load
 			lom.UncacheDel()

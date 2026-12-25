@@ -1,7 +1,8 @@
 // Package stats provides methods and functionality to register, track, log,
 // and export metrics that, for the most part, include "counter" and "latency" kinds.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package stats
 
@@ -16,6 +17,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -54,6 +56,11 @@ const (
 	// out-of-band
 	VerChangeCount = "ver.change.n"
 	VerChangeSize  = "ver.change.size"
+
+	// two error counters for stalled GET transfers in both directions
+	// see docs/configuration.md, section "Minimum transfer rate"
+	GetTimeoutCount       = "get.timeout.n"                 // per-backend remote GET timeout suffix; see cmn.ErrRemoteGetTimeout
+	ErrGetSlowClientCount = errPrefix + "get.slow.client.n" // see cmn.ErrSlowReadingClient
 
 	// errors (note common prefix convention)
 	ErrPutCksumCount = errPrefix + "put.cksum.n"
@@ -103,14 +110,6 @@ const (
 	CleanupStoreCount = "cleanup.store.n"
 	CleanupStoreSize  = "cleanup.store.size"
 
-	// distributed sort (ext/dsort)
-	DsortCreationReqCount    = "dsort.creation.req.n"
-	DsortCreationRespCount   = "dsort.creation.resp.n"
-	DsortCreationRespLatency = "dsort.creation.resp.ns"
-	DsortExtractShardDskCnt  = "dsort.extract.shard.dsk.n"
-	DsortExtractShardMemCnt  = "dsort.extract.shard.mem.n"
-	DsortExtractShardSize    = "dsort.extract.shard.size" // uncompressed
-
 	// ETL (ext/etl)
 	ETLInlineCount         = "etl.inline.n"
 	ETLInlineLatencyTotal  = "etl.inline.ns.total"
@@ -132,11 +131,26 @@ const (
 	GetBatchObjSize   = "getbatch.obj.size"
 	GetBatchFileSize  = "getbatch.file.size"
 
+	// get-batch GFN (get-from-neighbor) recovery stats
+	GetBatchCountGFN = "getbatch.gfn.n" // total GFN requests
+
 	GetBatchRxWaitTotal   = "getbatch.rxwait.ns"
 	GetBatchThrottleTotal = "getbatch.throttle.ns"
 
 	ErrGetBatchCount     = errPrefix + "getbatch.n"
 	GetBatchSoftErrCount = errPrefix + "soft.getbatch.n"
+	GetBatchErrCountGFN  = errPrefix + "gfn.getbatch.n"
+
+	// prefetch
+	PrefetchColdCount        = "prefetch.cold.n"
+	PrefetchColdSize         = "prefetch.cold.size"
+	PrefetchColdLatencyTotal = "prefetch.cold.ns.total"
+
+	PrefetchBlobCount = "prefetch.blob.n"
+	PrefetchBlobSize  = "prefetch.blob.size"
+
+	PrefetchBlobRejCount = "prefetch.blob.rejected.n"
+	ErrPrefetchCount     = errPrefix + "prefetch.n"
 )
 
 // 4, streams (peer-to-peer long-lived connections)
@@ -145,6 +159,7 @@ const (
 	_ = cos.StreamsOutObjSize
 	_ = cos.StreamsInObjCount
 	_ = cos.StreamsInObjSize
+	_ = cos.ErrStreamsInSlowPeerCount
 )
 
 // variable label used for prometheus disk metrics
@@ -173,6 +188,9 @@ type (
 		}
 		ioErrs  int64 // sum values of (ioErrNames) counters
 		standby bool
+
+		// above cleanup watermark: remove deleted buckets and objects (set by target)
+		RmDeleted func() `json:"-"`
 	}
 )
 
@@ -248,15 +266,15 @@ func (r *Trunner) InitCDF(config *cmn.Config) error {
 
 func (r *Trunner) _dmetric(disk, metric string) string {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = len(diskMetricLabel) + 1 + len(disk) + 1 + len(metric)
 	)
-	sb.Grow(l)
+	sb.Init(l)
 
 	sb.WriteString(diskMetricLabel)
-	sb.WriteByte('.')
+	sb.WriteUint8('.')
 	sb.WriteString(disk)
-	sb.WriteByte('.')
+	sb.WriteUint8('.')
 	sb.WriteString(metric)
 	fullname := sb.String()
 
@@ -413,6 +431,12 @@ func (r *Trunner) RegMetrics(snode *meta.Snode) {
 	)
 
 	// errors
+	r.reg(snode, ErrGetSlowClientCount, KindCounter,
+		&Extra{
+			Help:    "GET: number of responses aborted upon write deadline (client reading below minimum transfer rate; see timeout.send_file_time)",
+			VarLabs: BckVlabs,
+		},
+	)
 	r.reg(snode, ErrPutCksumCount, KindCounter,
 		&Extra{
 			Help:    "PUT: number of checksum errors",
@@ -477,6 +501,11 @@ func (r *Trunner) RegMetrics(snode *meta.Snode) {
 			Help: "intra-cluster streaming communications: total cumulative size (bytes) of all received objects",
 		},
 	)
+	r.reg(snode, cos.ErrStreamsInSlowPeerCount, KindCounter,
+		&Extra{
+			Help: "intra-cluster streaming communications: number of receive requests aborted upon read deadline (peer sending below minimum transfer rate; see transport.rx_timeout)",
+		},
+	)
 
 	// downloader (ext/dload)
 	r.reg(snode, DloadSize, KindSize,
@@ -515,38 +544,6 @@ func (r *Trunner) RegMetrics(snode *meta.Snode) {
 		&Extra{
 			Help:    "PUT: total retrying time (nanoseconds) caused by remote backends returning 409 and 503 status codes",
 			VarLabs: BckXlabs,
-		},
-	)
-
-	// dsort
-	r.reg(snode, DsortCreationReqCount, KindCounter,
-		&Extra{
-			Help: "dsort: see https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md#metrics",
-		},
-	)
-	r.reg(snode, DsortCreationRespCount, KindCounter,
-		&Extra{
-			Help: "dsort: see https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md#metrics",
-		},
-	)
-	r.reg(snode, DsortCreationRespLatency, KindLatency,
-		&Extra{
-			Help: "dsort: see https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md#metrics",
-		},
-	)
-	r.reg(snode, DsortExtractShardDskCnt, KindCounter,
-		&Extra{
-			Help: "dsort: see https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md#metrics",
-		},
-	)
-	r.reg(snode, DsortExtractShardMemCnt, KindCounter,
-		&Extra{
-			Help: "dsort: see https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md#metrics",
-		},
-	)
-	r.reg(snode, DsortExtractShardSize, KindSize,
-		&Extra{
-			Help: "dsort: see https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md#metrics",
 		},
 	)
 
@@ -633,6 +630,13 @@ func (r *Trunner) RegMetrics(snode *meta.Snode) {
 			Help: "get-batch: total cumulative size (bytes) of archived files extracted from shards",
 		},
 	)
+
+	r.reg(snode, GetBatchCountGFN, KindCounter,
+		&Extra{
+			Help: "get-batch: total number of GFN (get-from-neighbor) recovery attempts",
+		},
+	)
+
 	r.reg(snode, GetBatchRxWaitTotal, KindTotal,
 		&Extra{
 			Help: "get-batch: total cumulative time (nanoseconds) spent waiting to receive entries from peer targets",
@@ -643,14 +647,66 @@ func (r *Trunner) RegMetrics(snode *meta.Snode) {
 			Help: "get-batch: total cumulative time (nanoseconds) slept due to resource pressure",
 		},
 	)
+	// get-batch error counts
 	r.reg(snode, GetBatchSoftErrCount, KindCounter,
 		&Extra{
-			Help: "get-batch: number of transient errors (retryable failures under configured limit)",
+			Help: "get-batch: number of soft errors (missing entries, stream breaks, GFN recoveries)",
+		},
+	)
+	r.reg(snode, GetBatchErrCountGFN, KindCounter,
+		&Extra{
+			Help: "get-batch: number of failed GFN recovery attempts",
 		},
 	)
 	r.reg(snode, ErrGetBatchCount, KindCounter,
 		&Extra{
 			Help: "get-batch: number of hard errors including request failures and 429 rejections",
+		},
+	)
+
+	// prefetch
+	r.reg(snode, PrefetchColdCount, KindCounter,
+		&Extra{
+			Help:    "prefetch: total number of objects completed via cold GET",
+			VarLabs: BckXlabs,
+		},
+	)
+	r.reg(snode, PrefetchColdSize, KindSize,
+		&Extra{
+			Help:    "prefetch: total cumulative size (bytes) completed via cold GET",
+			VarLabs: BckXlabs,
+		},
+	)
+	r.reg(snode, PrefetchColdLatencyTotal, KindTotal,
+		&Extra{
+			Help:    "prefetch: total cumulative latency (nanoseconds) of cold-GET prefetch completions",
+			VarLabs: BckXlabs,
+		},
+	)
+
+	r.reg(snode, PrefetchBlobCount, KindCounter,
+		&Extra{
+			Help:    "prefetch: total number of objects completed via blob-downloader",
+			VarLabs: BckXlabs,
+		},
+	)
+	r.reg(snode, PrefetchBlobSize, KindSize,
+		&Extra{
+			Help:    "prefetch: total cumulative size (bytes) completed via blob-downloader",
+			VarLabs: BckXlabs,
+		},
+	)
+	r.reg(snode, PrefetchBlobRejCount, KindCounter,
+		&Extra{
+			Help:    "prefetch: total number of blob-downloader admission rejects with cold-GET fallback attempted",
+			VarLabs: BckXlabs,
+		},
+	)
+
+	r.reg(snode, ErrPrefetchCount, KindCounter,
+		&Extra{
+			Help:    "prefetch: total number of object-level prefetch errors",
+			VarLabs: BckXlabs,
 		},
 	)
 }
@@ -756,7 +812,7 @@ func (r *Trunner) log(now int64, uptime time.Duration, config *cmn.Config) {
 		r.write(s.sgl, true /*target*/, idle)
 		if l := s.sgl.Len(); l > 3 { // skip '{}'
 			line := string(s.sgl.Bytes())
-			debug.Assert(l < s.sgl.Slab().Size(), l, " vs slab ", s.sgl.Slab().Size())
+			debug.Func(func() { debug.Assert(l < s.sgl.Slab().Size(), l, " vs slab ", s.sgl.Slab().Size()) })
 			if line != r.prev {
 				r.lines = append(r.lines, line)
 				r.prev = line
@@ -788,9 +844,12 @@ func (r *Trunner) log(now int64, uptime time.Duration, config *cmn.Config) {
 		nlog.Infoln(ln)
 	}
 
-	// clear 'node-restarted'
-	if uptime > 10*time.Hour {
-		clr |= cos.NodeRestarted
+	// clear 'node-restarted': remove the marker that also enables GFN and slow keepalive
+	// (RemoveMarker clears the alert; compare w/ rebalance completion and fast rejoin)
+	if uptime > 10*time.Hour && r.nodeStateFlags().IsSet(cos.NodeRestarted) {
+		if !fs.RemoveMarker(fname.NodeRestartedPrev, r, false /*stopping*/) {
+			clr |= cos.NodeRestarted // failed to remove: clear the alert anyway (no retries)
+		}
 	}
 
 	// 7. separately, memory and CPU alerts
@@ -825,11 +884,10 @@ func (r *Trunner) _cap(config *cmn.Config, now int64, verbose bool) (set, clr co
 	if errCap != nil {
 		r.t.OOS(pcs, config, &r.Tcdf)
 		flags = r.nodeStateFlags()
-	} else if cs.PctMax > int32(config.Space.CleanupWM) { // remove deleted, other cleanup
-		debug.Assert(!cs.IsOOS(), cs.String())
-		errCap = cmn.NewErrCapExceeded(cs.TotalUsed, cs.TotalAvail+cs.TotalUsed, 0, config.Space.CleanupWM, cs.PctMax, false)
-		r.t.OOS(pcs, config, &r.Tcdf)
-		flags = r.nodeStateFlags()
+	} else if cs.PctMax > int32(config.Space.CleanupWM) && r.RmDeleted != nil {
+		// fast remove deleted buckets and objects
+		debug.Func(func() { debug.Assert(!cs.IsOOS(), cs.String()) })
+		r.RmDeleted()
 	}
 
 	// log (periodically | on error | verbose) mountpath cap and state
@@ -880,11 +938,11 @@ func (r *Trunner) logCapacity(now int64) {
 		}
 		if unique { // to avoid log duplication
 			var (
-				sb    strings.Builder
+				sb    cos.SB
 				label = cdf.Label.ToLog()
 				l     = 48 + len(mpath) + len(label)
 			)
-			sb.Grow(l)
+			sb.Init(l)
 
 			sb.WriteString(mpath)
 			sb.WriteString(label)
@@ -893,8 +951,8 @@ func (r *Trunner) logCapacity(now int64) {
 				sb.WriteString(alert)
 			} else {
 				sb.WriteString(": used ")
-				sb.WriteString(strconv.Itoa(int(cdf.Capacity.PctUsed)))
-				sb.WriteByte('%')
+				sb.WriteInt(int(cdf.Capacity.PctUsed))
+				sb.WriteUint8('%')
 				sb.WriteString(", avail ")
 				sb.WriteString(cos.IEC(int64(cdf.Capacity.Avail), 2))
 			}
@@ -950,7 +1008,7 @@ func (r *Trunner) _jobs(verbose bool) string {
 		r.xallRun.Idle = orig
 	}
 
-	var sb strings.Builder
+	var sb cos.SB
 	_more(&sb, r.xallRun.Running, "running")
 	_more(&sb, r.xallRun.Idle, "idle")
 
@@ -962,7 +1020,7 @@ func (r *Trunner) _jobs(verbose bool) string {
 	return ln
 }
 
-func _more(sb *strings.Builder, xnames []string, prefix string) {
+func _more(sb *cos.SB, xnames []string, prefix string) {
 	l := len(xnames)
 	if l == 0 {
 		return
@@ -979,12 +1037,12 @@ func _more(sb *strings.Builder, xnames []string, prefix string) {
 	_apps(sb, prefix, show, l)
 	if more > 0 {
 		sb.WriteString("... (and ")
-		sb.WriteString(strconv.Itoa(more))
+		sb.WriteInt(more)
 		sb.WriteString(" more)")
 	}
 }
 
-func _apps(sb *strings.Builder, prefix string, items []string, total int) {
+func _apps(sb *cos.SB, prefix string, items []string, total int) {
 	l := len(prefix)
 	l += 12             // count
 	l += len(items) - 1 // times sepa
@@ -994,12 +1052,12 @@ func _apps(sb *strings.Builder, prefix string, items []string, total int) {
 	sb.Grow(l)
 
 	sb.WriteString(prefix)
-	sb.WriteByte('(')
-	sb.WriteString(strconv.Itoa(total))
+	sb.WriteUint8('(')
+	sb.WriteInt(total)
 	sb.WriteString("): ")
 	sb.WriteString(items[0])
 	for _, s := range items[1:] {
-		sb.WriteByte(' ')
+		sb.WriteUint8(' ')
 		sb.WriteString(s)
 	}
 }

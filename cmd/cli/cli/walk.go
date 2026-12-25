@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -228,8 +229,7 @@ func (w *walkCtx) do(fqn string, dent iofs.DirEntry, err error) error {
 		parent := filepath.Dir(fqn)
 		if errors.Is(err, iofs.ErrPermission) {
 			if cliConfVerbose() {
-				warn := fmt.Sprintf("%s(%s) access denied: %v", tag, parent, err)
-				actionWarn(w.c, warn)
+				actionWarnf(w.c, "%s(%s) access denied: %v", tag, parent, err)
 			}
 			return iofs.SkipDir // NOTE: always skip nested os.ReadDir permissions
 		}

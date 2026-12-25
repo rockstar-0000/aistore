@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Populate bucket with objects using multi-threading
 
@@ -55,9 +59,8 @@ class BucketPopulator:
                 if attempt < retries - 1:
                     time.sleep(0.1 * (2**attempt))  # Exponential backoff
                     continue
-                else:
-                    with self.lock:
-                        self.stats["failed"] += 1
+                with self.lock:
+                    self.stats["failed"] += 1
                     self.logger.error(
                         "Failed to upload %s after %d attempts: %s",
                         obj_name,

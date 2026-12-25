@@ -2,10 +2,10 @@
 
 - [Storage Services](#storage-services)
   - [Notation](#notation)
+  - [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects)
 - [Checksumming](#checksumming)
 - [LRU and Space](#lru-and-space)
   - [Space watermarks](#space-watermarks)
-  - [LRU configuration](#lru-configuration)
   - [Example setting space properties](#example-setting-space-properties)
   - [Example enabling LRU eviction for a given bucket](#example-enabling-lru-eviction-for-a-given-bucket)
 - [Erasure coding](#erasure-coding)
@@ -17,14 +17,40 @@
 - [Data redundancy: summary of the available options (and considerations)](#data-redundancy-summary-of-the-available-options-and-considerations)
 - [Erasure-coding: with and without recovery](#erasure-coding-with-and-without-recovery)
   - [Example recovering lost or damaged slices and/or objects](#example-recovering-lost-or-damaged-slices-and-objects)
+- [Chunking](#chunking)
+  - [Storage layout](#storage-layout)
+  - [Parallel cold GET](#parallel-cold-get)
+  - [Rechunk](#rechunk)
+  - [Prefetch mechanism](#prefetch-mechanism)
+  - [Chunked writes and cleanup on failure](#chunked-writes-and-cleanup-on-failure)
 
 ## Storage Services
 
-By default, buckets inherit [global configuration](/deploy/dev/local/aisnode_config.sh). However, several distinct sections of this global configuration can be overridden at startup or at runtime on a per bucket basis. The list includes checksumming, LRU, erasure coding, and local mirroring - please see the following sections for details.
+By default, buckets inherit [global configuration](/deploy/dev/local/aisnode_config.sh). However, several distinct sections of this global configuration can be overridden at startup or at runtime on a per bucket basis. The list includes checksumming, LRU, erasure coding, local mirroring, and chunking - please see the following sections for details.
 
 ### Notation
 
 In this document, `G` - denotes a (hostname:port) pair of any gateway in the AIS cluster.
+
+### Changing bucket properties: existing objects
+
+A bucket properties change always applies to subsequent writes. Whether it also changes objects already stored in the bucket depends on the service:
+
+| Change | Existing objects |
+|---|---|
+| `checksum.type` (and other `checksum.*`) | unchanged: stored checksums are not recomputed, and validation uses the stored type |
+| `mirror.enabled=true`, or a different `mirror.copies` while enabled | make-n-copies over the entire bucket: adds or removes copies |
+| `mirror.enabled=false` (or `mirror.copies=1`) | unchanged: existing copies remain; to remove them, run `ais start mirror --copies 1` |
+| `ec.enabled=true` | ec-encode over the entire bucket |
+| `ec.enabled=false` | unchanged: existing slices and metafiles remain until `ais space-cleanup` |
+| `ec.data_slices`, `ec.parity_slices` while EC is enabled | rejected |
+| `ec.objsize_limit` while EC is enabled | requires `--force`; subsequent writes only |
+| lower the [effective chunking threshold](#storage-layout) | rechunk: chunks the monolithic objects at or above the new threshold |
+| other `chunks.*` changes | unchanged: run `ais bucket rechunk` to convert explicitly |
+
+In other words, a change starts a bucket-wide job only when it adds data protection or a storage requirement that existing objects do not meet. Reducing `mirror.copies` (while mirroring stays enabled) is the one change that also removes existing content.
+
+A job started by a properties change runs on in-cluster objects only.
 
 ## Checksumming
 
@@ -40,70 +66,67 @@ $ ais bucket props <bucket-name> checksum.validate_cold_get=true checksum.valida
 
 For more examples, please to refer to [supported checksums and brief theory of operations](checksum.md).
 
+Changing `checksum.type` applies to subsequent writes. Existing objects keep their stored checksums - those are not recomputed, and validation (e.g., `checksum.validate_warm_get`) uses the stored checksum type. See also [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects).
+
 ## LRU and Space
 
-LRU (Least Recently Used) configuration contains the following 3 (three) knobs:
+LRU (Least Recently Used) eviction is configured in the `lru` section of the cluster configuration (`ais config cluster lru`):
 
-```console
-$ ais config cluster lru
+| Field | Default | Description |
+| ----- | ------- | ----------- |
+| `lru.enabled` | `false` | default for remote buckets added to the cluster (see below) |
+| `lru.dont_evict_time` | `2h` | eviction-free period `[atime, atime + dont_evict_time]`; minimum `1h` |
+| `lru.capacity_upd_time` | `10m` | maximum interval between capacity updates; the interval shrinks toward `periodic.stats_time` as used capacity grows |
+| `lru.batch_size` | `32768` | number of objects per eviction batch |
 
-PROPERTY                 VALUE
-lru.dont_evict_time      2h0m
-lru.capacity_upd_time    10m
-lru.enabled              true
-```
+`lru.enabled` is also a per-bucket property, and that is what determines eviction:
 
-Most importantly, cluster-wide default in the example above is `true`.
-What it means is that every newly added remote bucket will be "evictable` upon reaching certain space-utilization threshold.
+* a remote bucket inherits the cluster's `lru.enabled` once, when it is added to the cluster; later changes of the cluster setting do not affect existing buckets
+* an `ais://` bucket always starts with LRU disabled - with or without a remote backend
+* to make a bucket evictable, enable LRU explicitly (e.g., `ais bucket lru BUCKET --enable`; see also the [example](#example-enabling-lru-eviction-for-a-given-bucket) below)
 
-Speaking of which, here's the Space section of the configuration (and again, the actual values below are the defaults that we currently have for [local playground](https://github.com/NVIDIA/aistore/blob/main/docs/getting_started.md#local-playground):
-
-```console
-$ ais config cluster space --json
-
-    "space": {
-        "cleanupwm": 65,
-        "lowwm": 75,
-        "highwm": 90,
-        "out_of_space": 95
-    }
-```
-
-Note that "space" watermarks (`space.cleanupwm`, `space.lowwm`, `space.highwm`, and `space.out_of_space`) apply to the entire cluster, not to individual buckets.
-
-On the other hand, LRU can be configured on a per-bucket basis:
-
-* [example enabling LRU eviction for a given bucket](#example-enabling-lru-eviction-for-a-given-bucket)
+A bucket is eligible for automatic eviction when its `lru.enabled` is true and its access permissions allow deleting objects. Eviction age comes from the bucket's `lru.dont_evict_time`; batch size comes from the cluster configuration.
 
 ### Space watermarks
 
-* `space.cleanupwm`: integer in the range `[0, 100]`, used capacity (%) that triggers cleanup (deleted objects and buckets, extra copies, etc.) (storage cleanup watermark %)
-* `space.lowwm`: integer in the range `[0, 100]`, if filesystem usage exceeds `highwm` (high watermark %) LRU tries to evict objects so the filesystem usage drops to `lowwm` (low watermark %)
-* `space.highwm`: integer in the range `[0, 100]`, LRU starts immediately if a filesystem usage exceeds the value representing `highwm` (high watermark %)
-* `space.out_of_space`: integer in the range `[0, 100]`, `out_of_space` (%) if exceeded, the target starts failing new PUTs and keeps failing them until its local used-cap gets back below `highwm`
+Space watermarks are cluster-wide (`ais config cluster space`). Each target compares them with the used capacity of its fullest [mountpath](/docs/terminology.md#mountpath); mountpaths that share a filesystem are counted once.
+
+| Watermark | Default | Description |
+| --------- | ------- | ----------- |
+| `space.cleanupwm` | 65 | above this level, the target removes deleted buckets and objects (full storage cleanup runs above `highwm`, or on demand via `ais storage cleanup`) |
+| `space.lowwm` | 75 | LRU evicts until used capacity drops to this level |
+| `space.highwm` | 90 | above this level, the target runs storage cleanup and then, if still above, LRU; data-producing jobs (prefetch, copy, transform, etc.) and bucket-property updates are rejected (except those that free up space, e.g., enabling LRU) |
+| `space.out_of_space` | 95 | above this level, PUTs and cold GETs fail with 507 (insufficient storage) |
+
+Capacity reads refresh the shared capacity cache on demand, once it expires.
+
+The expiration interval shrinks as used capacity grows:
+* from `lru.capacity_upd_time` (low utilization)
+* to `periodic.stats_time` (approaching `highwm`);
+
+Above `highwm`, it is `disk.iostat_time_short` times the remaining percentage points to `out_of_space` (at least one), within [100ms, `periodic.stats_time`].
+
+Concurrent internal readers reuse the (capacity) cache while a refresh is running. Updating `space.*` (or any of the intervals above) expires the cache, so new watermarks apply to the next PUT.
+
+Storage cleanup and LRU are triggered by periodic capacity checks (and upon capacity errors in data-producing jobs).
+
+Notes:
+
+* LRU evicts only from eligible buckets (see above).
+* At `out_of_space`, a warm GET still succeeds, unless it turns into a cold GET (e.g., `--latest` or `versioning.validate_warm_get` with a newer remote version).
+* A GET with `--blob-download` checks capacity first and fails above `highwm`, even for an object already in the cluster.
+* Out-of-space errors stop as soon as used capacity drops to `out_of_space` or below.
 
 See also:
 
 * [example setting space properties](#example-setting-space-properties)
 
-### LRU configuration
-
-* `lru.dont_evict_time`: string that indicates eviction-free period `[atime, atime + dont]`
-* `lru.capacity_upd_time`: string indicating the minimum time to update capacity
-* `lru.enabled`: bool that determines whether LRU is run or not; only runs when true
-
-Note the one, maybe subtle, difference between `ais://` buckets and remote buckets (the latter including, of course, Cloud buckets):
-
-> LRU enabled/disabled default in the cluster config only affects remote buckets - buckets that, effectively, have a backup. For in-cluster `ais://` buckets LRU is always by default disabled (and "lru.enabled" knob from the cluster configuration is ignored).
-
-You can still enable LRU for the `ais://` buckets but that must be done explicitly:
-
-* [example enabling LRU eviction for a given bucket](#example-enabling-lru-eviction-for-a-given-bucket)
-
 ### Example setting space properties
 
+Lower the cleanup, low, and high watermarks (`out_of_space` stays at 95), and enable LRU by default for remote buckets added from now on (existing buckets are not affected):
+
 ```console
-$ ais config cluster space.cleanupwm=40 lru.enabled=true space.lowwm=45 space.highwm=47.15 lru.dont_evict_time=1s
+$ ais config cluster space.cleanupwm=40 space.lowwm=45 space.highwm=50 lru.enabled=true lru.dont_evict_time=1h
 ```
 
 ### Example enabling LRU eviction for a given bucket
@@ -182,7 +205,7 @@ $ ais bucket props ais://<bucket-name> lru.lowwm=1 lru.highwm=90 ec.enabled=true
 To change only one EC property(e.g, enable or disable EC for a bucket) without touching other bucket properties, use the single set property API. Example of disabling EC:
 
 ```console
-$ ais bucket props ais://<bucket-name> ec.enabled=true
+$ ais bucket props ais://<bucket-name> ec.enabled=false
 ```
 
 or using AIS CLI utility:
@@ -204,11 +227,11 @@ ec		 3:3 (256KiB)
 
 ### Limitations
 
-Once a bucket is configured for EC, it'll stay erasure coded for its entire lifetime - there is currently no supported way to change this once-applied configuration to a different (N, K) schema, disable EC, and/or remove redundant EC-generated content.
+Once EC is enabled, the (D, P) schema - `ec.data_slices` and `ec.parity_slices` - cannot change.
 
-Only option `ec.objsize_limit` can be changed if EC is enabled. Modifying this property requires `force` flag to be set.
+Only option `ec.objsize_limit` can be changed if EC is enabled. Modifying this property requires `force` flag to be set, and the new limit applies to subsequent writes only: existing objects are re-encoded only when rewritten (rename, put new version, etc.).
 
-Note that after changing any EC option the cluster does not re-encode existing objects. The existing objects are rebuilt only after the objects are changed(rename, put new version etc).
+Enabling EC starts ec-encode over the entire bucket. Disabling EC stops encoding (and aborts ec-encode, if running); existing slices and metafiles remain until `ais space-cleanup`. See also [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects).
 
 ## N-way mirror
 
@@ -235,6 +258,8 @@ $ ais start mirror --copies 3 ais://c
 The operations (above) are in fact [extended actions](https://github.com/NVIDIA/aistore/blob/main/xact/README.md) that run asynchronously. Both Cloud and ais buckets are supported. You can monitor completion of those operations via generic [xaction API](/api/xaction.go).
 
 Subsequently, all PUTs into an n-way configured bucket also generate **n** copies for all newly created objects. Which also goes to say that the ("make-n-copies") operation, in addition to creating or destroying replicas of existing objects will also automatically re-enable(if n > 1) or disable (if n == 1) mirroring as far as subsequent PUTs are concerned.
+
+Setting `mirror.*` bucket properties is not fully equivalent: enabling mirroring, or changing `mirror.copies` while it stays enabled, starts make-n-copies over the entire bucket; disabling it (`mirror.enabled=false` or `mirror.copies=1`) leaves existing copies in place. See also [Changing bucket properties: existing objects](#changing-bucket-properties-existing-objects).
 
 Note again that number of local replicas is defined on a per-bucket basis.
 
@@ -332,3 +357,106 @@ $ ais start ec-encode ais://abc --recover
 ##
 $ ais start ec-encode ais://abc --data-slices 8 --parity-slices 2
 ```
+
+## Chunking
+
+AIS fully supports chunking - storing an object as a sequence of chunks described by a manifest, rather than a single contiguous file (monolithic). Like [n-way mirroring](#n-way-mirror) and [erasure coding](#erasure-coding), it is governed by bucket configuration. A bucket's `chunks` properties are the authoritative record of its intended storage layout. Administrative jobs that operate on many objects converge the data to that configuration, just as re-mirroring and re-encoding follow the bucket's `mirror` and `ec` properties.
+
+The relevant properties are:
+
+| Property | Meaning |
+|---|---|
+| `chunks.objsize_limit` | Auto-chunking threshold; `0` disables auto-chunking (soft limit) |
+| `chunks.max_monolithic_size` | Maximum size of a monolithic object; cannot be disabled (hard limit) |
+| `chunks.chunk_size` | Chunk size used whenever the bucket's configuration requires chunking |
+
+Explicit per-object overrides remain supported: client-side multipart PUT, S3 multipart upload (stored using the client's part sizes), and a single-object blob download (started explicitly or selected via `api.GetArgs.BlobThreshold`). Each is a deliberate, advanced choice scoped to one object and uses the operation's chunk size, or its default when omitted.
+
+### Storage layout
+
+For a given object size:
+
+1. Above `chunks.max_monolithic_size`: chunked, with `chunks.chunk_size`.
+2. Otherwise, when auto-chunking is enabled and the size is at or above `chunks.objsize_limit`: chunked, with `chunks.chunk_size`.
+3. Otherwise: monolithic - except for the explicit per-object overrides above and the prefetch exception [below](#prefetch-mechanism).
+
+The **effective chunking threshold** is the smallest object size, in bytes, that the bucket policy requires to be stored in chunks. It equals `chunks.objsize_limit` when that value is positive, and `chunks.max_monolithic_size + 1` otherwise.
+
+A layout rule is independent of how the object arrives. It applies equally to PUT, cold GET, copy, append flush, promote, and rechunk.
+
+> **Status (v5.1):** rule 1 is enforced by PUT, cold GET, and copy; rechunk enforces it only for the objects it rewrites - an existing monolithic object above `chunks.max_monolithic_size` (e.g., after lowering it) is left as is. Rule 2 is enforced by rechunk only; PUT, cold GET, and copy do not auto-chunk at `chunks.objsize_limit`.
+>
+> **Status (v5.2):** PUT, cold GET, copy, and rechunk enforce both rules.
+>
+> **Status (v5.3):** Append flush and promote also enforce both rules.
+
+### Parallel cold GET
+
+A user GET (native or S3) of a cold object in an auto-chunked bucket can fetch remote ranges in parallel when the object is at or above `chunks.objsize_limit` and the minimum size for parallel cold GET, and spans at least two chunks. Parallel reads also require an available remote version pin and sufficient target resources.
+
+Readers fetch chunks concurrently, up to [`chunks.cold_readers`](/docs/howto_large_cold_objects.md#number-of-readers) per GET (4 by default), all pinned to the same remote version. When the remote supplies a whole-object checksum, parallel cold GET stores it as is, the same as a sequential cold GET. Otherwise, it combines per-chunk CRC32C checksums in object order, even when chunks arrive out of order, without rereading the data. Buckets with checksumming disabled remain without a payload checksum.
+
+Jobs keep their own logic: prefetch chooses between the blob downloader and a sequential cold GET (see [Prefetch mechanism](#prefetch-mechanism)), and copy, transform, and other jobs read sequentially.
+
+Parallel cold GET is disabled for `checksum.validate_cold_get`, EC-enabled buckets, and the OCI backend.
+
+If a range read fails with HTTP 412 (the remote object changed), AIS discards the partial result and refetches the object once with a fresh sequential GET, before sending data to the client.
+
+The same sequential refetch applies when a range read returns HTTP 429 or 503 in a bucket without backend rate limiting. Throttling on the initial full GET, or on a blob download range read, also starts target-wide backoff. During backoff, cold GETs for buckets without backend rate limiting stay sequential for twice `timeout.cold_get_conflict` (10s by default), with a 5s minimum and `timeout.max_host_busy` as the maximum. See [Reading large objects from remote buckets](/docs/howto_large_cold_objects.md#cold-get-into-a-chunked-bucket) for how this interacts with the rate limiter.
+
+For large objects, use a `chunks.chunk_size` of 128–256 MiB. The object must span multiple chunks for parallelism; the number of readers is at most the number of chunks.
+
+### Rechunk
+
+A bucket properties change starts rechunk only when it lowers the [effective chunking threshold](#storage-layout). The job converts cached monolithic objects at or above the new threshold.
+
+> The effective **chunking threshold** is the smallest object size, in bytes, that the bucket policy requires to be stored in chunks. It equals `chunks.objsize_limit` when that value is positive, and `chunks.max_monolithic_size + 1` otherwise.
+
+```console
+$ ais bucket props set ais://abc chunks.chunk_size=16MiB chunks.objsize_limit=50MiB
+```
+
+Changes that raise the threshold or leave it at the same value apply to subsequent writes. Both chunked and monolithic objects remain readable. To restore chunked objects to monolithic, or to rewrite them with the new chunk size, run `ais bucket rechunk` explicitly.
+
+A running rechunk and subsequent properties changes:
+- lowering the threshold replaces the running rechunk with a new one
+- raising the threshold aborts the running rechunk (compare with disabling EC or mirroring)
+- changing `chunks.chunk_size` alone does not affect the running rechunk: it continues with the chunk size it started with; to rewrite with the new chunk size, run `ais bucket rechunk` again (it replaces the running one)
+
+`ais bucket rechunk` can also be run explicitly. The `--prefix` option restricts the job to a subset of objects, for incremental conversion - not to apply a different policy to part of the bucket.
+
+Rechunk started by a properties change continues past per-object failures; an explicit `ais bucket rechunk` stops at the first failure unless run with `--cont-on-err`. Out of space aborts the job in either case. The job's control message (`ais show job rechunk`) reports `skipped` (monolithic objects that stay monolithic, mirror copies, and - in rechunk started by a properties change - chunked objects), `matched` (chunked objects already at the configured chunk size), `processed` (objects rewritten), and `failed`.
+
+Per-job `--chunk-size` and `--objsize-limit` overrides, deprecated in v5.1, are removed in v5.2, along with `apc.RechunkMsg.ChunkSize` and `ObjSizeLimit`. Set the bucket's `chunks` properties to specify the layout for explicit rechunk jobs. See [Removed and Deprecated APIs](/docs/relnotes/5.2.md#deprecated-apis).
+
+### Prefetch mechanism
+
+Prefetch selects, per object, how to fetch it from the remote backend - a regular cold GET, or the blob downloader, which retrieves byte ranges in parallel. The prefetch `blob-threshold` expresses that intent; it does not prescribe storage layout.
+
+As of v5.2:
+
+- `blob-threshold` == 0: regular cold GET.
+- With `blob-threshold` > 0 and bucket auto-chunking enabled: blob download only at or above max(`blob-threshold`, `chunks.objsize_limit`), using `chunks.chunk_size`.
+- With auto-chunking disabled: blob download at or above `blob-threshold > 0`, producing a chunked object; the job warns once.
+- A regular cold GET can still store the result chunked when the [storage layout](#storage-layout) rules require it.
+
+The third case is a deliberate exception to rule 3. A `chunks.objsize_limit` of zero does express a layout preference - automatic writes remain monolithic - but reassembling parallel-fetched ranges into a monolithic file degrades performance. Prefetch therefore keeps the chunked result, uses the prefetch `blob-chunk-size` (or the blob-downloader default), and suggests `ais bucket rechunk`, which restores such objects to monolithic form per the bucket's configuration.
+
+> **Status (v5.1):** prefetch uses the blob downloader at or above `blob-threshold` regardless of bucket configuration, with `blob-chunk-size` or the blob-downloader default.
+
+The prefetch request accepts an optional `tid` query parameter, repeated once per target ID (`?tid=t1&tid=t2`), to run on the specified active targets and fetch only objects assigned to them.
+Omitting the parameter preserves prefetch on all active targets.
+Duplicate IDs, empty IDs, unknown nodes, proxies, targets in maintenance or decommission, and a malformed query string are rejected before the job starts.
+A misspelled parameter name is ignored, and the job runs on all targets.
+
+**Rolling upgrades:** during an upgrade from 5.2 to 5.3, proxies can run different versions.
+A 5.2 proxy ignores `tid` and runs prefetch on all targets.
+See [Versions and Rolling Upgrades](/docs/lifecycle_node.md#versions-and-rolling-upgrades).
+
+### Chunked writes and cleanup on failure
+
+AIS can write chunks during a regular PUT, a cold GET that caches a remote object, an object copy, append flush, or promote. The bucket's chunking configuration determines when these operations must store an object as chunks; see [storage layout](#storage-layout) for the current rules. Local copies of already-chunked objects preserve their existing layout. Rechunk (xaction) changes the layout according to the bucket's configuration.
+
+For these internally managed writes, AIS owns the multipart upload. If initiation, a part write, or completion fails, AIS aborts the upload and attempts local cleanup even if backend abort fails. The operation returns its original error; cleanup failures are logged. Writes that only populate the local cache do not attempt to abort a backend upload. Filesystem cleanup remains best effort.
+
+For client-initiated multipart uploads through the native or S3 API, the client owns the upload ID and can retry a failed abort request. If backend abort fails, AIS returns that failure and retains the local upload state, unless the backend reports that the upload no longer exists (404), in which case local cleanup proceeds.

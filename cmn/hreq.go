@@ -1,12 +1,14 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -78,7 +80,7 @@ func (u *HreqArgs) Req() (*http.Request, error) {
 
 	req, err := newRequest(u.Method, u.URL())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf(FmtErrNewHTTPReq, u.Method, u.URL(), err)
 	}
 
 	req.Body = rc
@@ -94,9 +96,6 @@ func (u *HreqArgs) ReqWith(timeout time.Duration) (*http.Request, context.Contex
 	req, err := u.Req()
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	if u.Method == http.MethodPost || u.Method == http.MethodPut {
-		req.Header.Set(cos.HdrContentType, cos.ContentJSON)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	req = req.WithContext(ctx)

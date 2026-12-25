@@ -1,17 +1,22 @@
 // Package meta: cluster-level metadata
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package meta
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -31,7 +36,12 @@ const (
 	SnodeMaintPostReb
 )
 
-const SnodeMaintDecomm = SnodeMaint | SnodeDecomm
+// convenience shortcuts
+// usage: new stream bundles, rebalance decisions during graceful membership changes
+const (
+	SnodeMaintDecomm = SnodeMaint | SnodeDecomm
+	rebalanceGrace   = SnodeMaint | SnodeDecomm | SnodeMaintPostReb
+)
 
 // desirable gateway count in the Information Center (IC)
 const DfltCountIC = 3
@@ -54,34 +64,10 @@ type (
 )
 
 type (
-	// Snode's networking info
-	// swagger:model
-	NetInfo struct {
-		Hostname    string `json:"node_ip_addr"`
-		Port        string `json:"daemon_port"`
-		URL         string `json:"direct_url"`
-		tcpEndpoint string
-	}
 	errNetInfoChanged struct {
 		sname    string
 		tag      string
 		oep, nep string
-	}
-
-	// Snode - a node (gateway or target) in a cluster
-	// swagger:model
-	Snode struct {
-		nmr        NetNamer
-		LocalNet   *net.IPNet `json:"-"`
-		PubNet     NetInfo    `json:"public_net"`        // cmn.NetPublic
-		DataNet    NetInfo    `json:"intra_data_net"`    // cmn.NetIntraData
-		ControlNet NetInfo    `json:"intra_control_net"` // cmn.NetIntraControl
-		DaeType    string     `json:"daemon_type"`       // apc.Proxy | apc.Target
-		DaeID      string     `json:"daemon_id"`
-		name       string
-		PubExtra   []NetInfo    `json:"pub_extra,omitempty"`
-		Flags      cos.BitFlags `json:"flags"` // enum { SnodeNonElectable, SnodeIC, ... }
-		IDDigest   uint64       `json:"id_digest"`
 	}
 
 	Nodes   []*Snode          // slice of Snodes
@@ -92,9 +78,10 @@ type (
 		Ext          any     `json:"ext,omitempty"`
 		Pmap         NodeMap `json:"pmap"` // [pid => Snode]
 		Primary      *Snode  `json:"proxy_si"`
-		Tmap         NodeMap `json:"tmap"`          // [tid => Snode]
-		UUID         string  `json:"uuid"`          // is assigned once at creation time, never changes
-		CreationTime string  `json:"creation_time"` // creation timestamp
+		Tmap         NodeMap `json:"tmap"`                   // [tid => Snode]
+		UUID         string  `json:"uuid"`                   // is assigned once at creation time, never changes
+		SoftVersion  string  `json:"soft_version,omitempty"` // computed software version of the cluster (major.minor)
+		CreationTime string  `json:"creation_time"`          // UTC creation timestamp, cos.DateTimeSec
 		Version      int64   `json:"version,string"`
 	}
 )
@@ -104,10 +91,16 @@ type (
 ///////////
 
 // init self
-func (d *Snode) Init(id, daeType string) {
+func (d *Snode) Init(id, daeType string, verifyingKey []byte) {
 	debug.Assert(d.DaeID == "" && d.DaeType == "")
 	debug.Assert(id != "" && daeType != "")
+
 	d.DaeID, d.DaeType = id, daeType
+	if len(verifyingKey) > 0 {
+		debug.Assert(len(verifyingKey) == cos.NodeSigningPublicKeySize)
+		d.VerifyingKey = verifyingKey // NOTE: not cloning (is immutable)
+	}
+
 	d.SetName()
 	d.setDigest()
 }
@@ -173,24 +166,26 @@ func (d *Snode) URL(network string) (u string) {
 	case cmn.NetIntraData:
 		u = d.DataNet.URL
 	default: // (exclusively via HrwMultiHome)
-		debug.Assert(strings.Contains(network, "://"), network, " node: ", d.String()) // "is URI" per rfc2396.txt
+		debug.Func(func() { debug.Assert(strings.Contains(network, "://"), network, " node: ", d.String()) }) // "is URI" per rfc2396.txt
 		u = network
 	}
 	return u
 }
 
-func (d *Snode) Eq(o *Snode) (eq bool) {
+func (d *Snode) EqNetID(o *Snode) bool {
 	if d == nil || o == nil {
-		return
+		return false
 	}
-	eq = d.ID() == o.ID()
-	if eq {
-		if err := d.NetEq(o); err != nil {
-			nlog.Warningln(err)
-			eq = false
-		}
-	}
-	return eq
+	// same as Snode.NetEq (except formatting micro-overhead)
+	return d.ID() == o.ID() && d.PubNet.eq(&o.PubNet) && d.ControlNet.eq(&o.ControlNet) && d.DataNet.eq(&o.DataNet)
+}
+
+// Node signing keypairs are ephemeral (regenerated on every restart, in memory only -
+// see ais/htrun newKeyPair), which makes a changed verifying key the definitive
+// restart signal. This includes an empty => non-empty transition when a pre-5.1 peer
+// restarts into 5.1 during a rolling upgrade (compare w/ clupost.rereg).
+func (d *Snode) SameIncarnation(o *Snode) bool {
+	return cos.CryptoEqual(d.VerifyingKey, o.VerifyingKey)
 }
 
 func (d *Snode) NetEq(o *Snode) error {
@@ -216,7 +211,15 @@ func (d *Snode) Validate() error {
 		return errors.New("invalid Snode: missing node " + d.StrURLs())
 	}
 	if d.DaeType != apc.Proxy && d.DaeType != apc.Target {
-		cos.Assertf(false, "invalid Snode type %q", d.DaeType)
+		return fmt.Errorf("invalid Snode type %q", d.DaeType)
+	}
+	if d.Placement != nil {
+		if d.IsProxy() {
+			return fmt.Errorf("%s: placement weight applies to targets only", d)
+		}
+		if d.Placement.Weight < 0 {
+			return fmt.Errorf("%s: negative placement weight %d", d, d.Placement.Weight)
+		}
 	}
 	return nil
 }
@@ -264,53 +267,82 @@ func (d *Snode) HasURL(rawURL string) bool {
 		nlog.Errorf("failed to parse raw URL %q: %v", rawURL, err)
 		return false
 	}
+
 	var (
-		host, port = u.Hostname(), u.Port()
-		isIP       = net.ParseIP(host) != nil
-		nis        = []NetInfo{d.PubNet, d.ControlNet, d.DataNet}
-		numIPs     int
-		sameHost   bool
-		samePort   bool
+		host, port         = u.Hostname(), u.Port()
+		nis                = []NetInfo{d.PubNet, d.ControlNet, d.DataNet}
+		sameHost, samePort bool
 	)
 	for _, ni := range nis {
-		if ni.Hostname == host {
-			if ni.Port == port {
-				return true
-			}
-			sameHost = true
-		} else if ni.Port == port {
-			samePort = true
+		if ni.Hostname == host && ni.Port == port {
+			return true
 		}
-		if net.ParseIP(ni.Hostname) != nil {
-			numIPs++
+		if ni.Hostname == host {
+			sameHost = true
+		}
+		if ni.Port == port {
+			samePort = true
 		}
 	}
 	if sameHost && samePort {
 		nlog.Warningln("assuming that", d.StrURLs(), "\"contains\"", rawURL)
 		return true
 	}
-	if (numIPs > 0 && isIP) || (numIPs == 0 && !isIP) {
-		return false
-	}
 
-	// slow path: locally resolve (hostname => IPv4) and compare
-	rip, err := cmn.ParseHost2IP(host, true /*local*/)
+	rips, err := _resolveAll(host)
 	if err != nil {
 		nlog.Warningln(host, err)
 		return false
 	}
+
 	for _, ni := range nis {
-		nip, err := cmn.ParseHost2IP(ni.Hostname, true /*local*/)
+		if ni.Port != port {
+			continue
+		}
+		nips, err := _resolveAll(ni.Hostname)
 		if err != nil {
 			nlog.Warningln(ni.Hostname, err)
-			return false
+			continue // try other ni's; don't fail the entire check
 		}
-		if rip.Equal(nip) && ni.Port == port {
-			return true
+		for _, rip := range rips {
+			if slices.ContainsFunc(nips, rip.Equal) {
+				return true
+			}
 		}
 	}
 
 	return false
+}
+
+// Slow path: canonicalize by resolving to IP sets (order-independent).
+// - rawURL may contain a hostname (e.g. "localhost", runner hostname, DNS name)
+// - Snode URLs may contain IP literals
+// - resolver ordering differs across environments (e.g., localhost => ::1, 127.0.0.1)
+func _resolveAll(h string) ([]net.IP, error) {
+	if ip := net.ParseIP(h); ip != nil {
+		// Keep as-is: could be v4 or v6 (including bracket-stripped already by url.Parse)
+		return []net.IP{ip}, nil
+	}
+
+	timeout := max(time.Second, cmn.Rom.CplaneOperation())
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ip := a.IP
+		if cmn.IsDialableHostIP(ip) {
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no dialable IPs for %q (have %v)", h, addrs)
+	}
+	return ips, nil
 }
 
 func (d *Snode) IsProxy() bool  { return d.DaeType == apc.Proxy }
@@ -318,7 +350,7 @@ func (d *Snode) IsTarget() bool { return d.DaeType == apc.Target }
 
 // node flags
 func (d *Snode) InMaintOrDecomm() bool { return d.Flags.IsAnySet(SnodeMaintDecomm) }
-func (d *Snode) InMaint() bool         { return d.Flags.IsAnySet(SnodeMaint) }
+func (d *Snode) InMaint() bool         { return d.Flags.IsSet(SnodeMaint) }
 func (d *Snode) InMaintPostReb() bool {
 	return d.Flags.IsSet(SnodeMaint) && d.Flags.IsSet(SnodeMaintPostReb)
 }
@@ -330,18 +362,25 @@ func (d *Snode) Fl2S() string {
 		return "none"
 	}
 	var a = make([]string, 0, 2)
-	switch {
-	case d.Flags&SnodeNonElectable != 0:
+
+	if d.Flags&SnodeNonElectable != 0 {
 		a = append(a, "non-elect")
-	case d.Flags&SnodeIC != 0:
+	}
+	if d.Flags&SnodeIC != 0 {
 		a = append(a, "ic")
-	case d.Flags&SnodeMaint != 0:
+	}
+
+	// lifecycle-additive
+	if d.Flags&SnodeMaint != 0 {
 		a = append(a, "maintenance-mode")
-	case d.Flags&SnodeDecomm != 0:
+	}
+	if d.Flags&SnodeDecomm != 0 {
 		a = append(a, "decommission")
-	case d.Flags&SnodeMaintPostReb != 0:
+	}
+	if d.Flags&SnodeMaintPostReb != 0 {
 		a = append(a, "post-rebalance")
 	}
+
 	return strings.Join(a, ",")
 }
 
@@ -353,19 +392,18 @@ func (e *errNetInfoChanged) Error() string {
 	return fmt.Sprintf("%s: %s %s vs %s", e.sname, e.tag, e.nep, e.oep)
 }
 
-func _ep(hostname, port string) string { return hostname + ":" + port }
-
 func (ni *NetInfo) Init(proto, hostname, port string) {
-	ep := _ep(hostname, port)
+	ep := cmn.HostPort(hostname, port)
 	ni.Hostname = hostname
 	ni.Port = port
-	ni.URL = proto + "://" + ep // rfc2396.txt "Uniform Resource Identifiers (URI): Generic Syntax"
+
+	ni.URL = cmn.ProtoEndpoint(proto, ep)
 	ni.tcpEndpoint = ep
 }
 
 func (ni *NetInfo) TCPEndpoint() string {
 	if ni.tcpEndpoint == "" {
-		ni.tcpEndpoint = _ep(ni.Hostname, ni.Port)
+		ni.tcpEndpoint = cmn.HostPort(ni.Hostname, ni.Port)
 	}
 	return ni.tcpEndpoint
 }
@@ -411,13 +449,13 @@ func (m *Smap) StringEx() string {
 	}
 
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = 80
 	)
-	sb.Grow(l)
+	sb.Init(l)
 	sb.WriteString("Smap v")
-	sb.WriteString(strconv.FormatInt(m.Version, 10))
-	sb.WriteByte('[')
+	sb.WriteInt64(m.Version)
+	sb.WriteUint8('[')
 	sb.WriteString(m.UUID)
 	if m.Primary == nil {
 		sb.WriteString(", nil]")
@@ -429,20 +467,23 @@ func (m *Smap) StringEx() string {
 	_counts(&sb, m.CountTargets(), m.CountActiveTs())
 	sb.WriteString(", p=")
 	_counts(&sb, m.CountProxies(), m.CountActivePs())
-	sb.WriteByte(']')
+	if m.IsWeighted() {
+		sb.WriteString(", weighted")
+	}
+	sb.WriteUint8(']')
 
 	return sb.String()
 }
 
-func _counts(sb *strings.Builder, all, active int) {
+func _counts(sb *cos.SB, all, active int) {
 	if all == active {
-		sb.WriteString(strconv.Itoa(all))
+		sb.WriteInt(all)
 	} else {
-		sb.WriteByte('(')
-		sb.WriteString(strconv.Itoa(active))
-		sb.WriteByte('/')
-		sb.WriteString(strconv.Itoa(all))
-		sb.WriteByte(')')
+		sb.WriteUint8('(')
+		sb.WriteInt(active)
+		sb.WriteUint8('/')
+		sb.WriteInt(all)
+		sb.WriteUint8(')')
 	}
 }
 
@@ -470,24 +511,49 @@ func (m *Smap) HasActiveTs(except string) bool {
 	return false
 }
 
-func (m *Smap) SameTargets(other *Smap) bool {
+// intentionally do not detect a same-ID target restart:
+// - when present, a changed ephemeral Snode.VerifyingKey is the definitive restart signal;
+// - callers that also depend on peer incarnation or network endpoints should use CompareTargets instead
+func (m *Smap) CheckSameTargets(curr *Smap, tag string) error {
+	if m == nil || m.Version == 0 || curr == nil || curr.Version == 0 || m.Primary == nil || curr.Primary == nil {
+		err := errors.New("check-same-targets: expecting valid Smap(s)")
+		debug.AssertNoErr(err)
+		return err
+	}
+	if m._sameTargets(curr, false /*incarnation, endpoints*/) {
+		return nil
+	}
+	debug.Assertf(curr.Version > m.Version, "make sure the \"curr\" Smap is current (v%d vs v%d)", curr.Version, m.Version)
+	return cmn.NewErrMembershipChange(tag, m.StringEx(), curr.StringEx())
+}
+
+// check whether the two cluster maps are identical, targets-wise:
+// - compare the full Tmap, including self and inactive targets, across all 3 networks;
+// - treat proportional weights as equal
+// - mismatch does not prescribe xaction termination
+// - but MAY indicate the need to re-establish peer-to-peer stream
+func (m *Smap) CompareTargets(other *Smap) bool { return m._sameTargets(other, true) }
+
+func (m *Smap) _sameTargets(other *Smap, strict bool) bool {
+	if m.Version == other.Version {
+		return true
+	}
+	if len(m.Tmap) != len(other.Tmap) {
+		return false
+	}
 	for tid, t := range m.Tmap {
-		if t.InMaintOrDecomm() {
-			continue
+		o := other.Tmap[tid]
+		if o == nil {
+			return false
 		}
-		if !other.Tmap.Contains(tid) {
+		if (o.Flags & rebalanceGrace) != (t.Flags & rebalanceGrace) {
+			return false
+		}
+		if strict && (!t.SameIncarnation(o) || t.NetEq(o) != nil) {
 			return false
 		}
 	}
-	for tid, t := range other.Tmap {
-		if t.InMaintOrDecomm() {
-			continue
-		}
-		if !m.Tmap.Contains(tid) {
-			return false
-		}
-	}
-	return true
+	return m.SamePlacementWeights(other)
 }
 
 func (m *Smap) HasPeersToRebalance(except string) bool {
@@ -637,15 +703,11 @@ func (m *Smap) Compare(other *Smap) (uuid string, sameOrigin, sameVersion, eq bo
 	if m.Version != other.Version {
 		sameVersion = false
 	}
-	if m.Primary == nil || other.Primary == nil || !m.Primary.Eq(other.Primary) {
+	if m.Primary == nil || other.Primary == nil || !m.Primary.EqNetID(other.Primary) {
 		return // eq == false
 	}
 	eq = mapsEq(m.Tmap, other.Tmap) && mapsEq(m.Pmap, other.Pmap)
 	return
-}
-
-func (m *Smap) CompareTargets(other *Smap) (equal bool) {
-	return mapsEq(m.Tmap, other.Tmap)
 }
 
 func (m *Smap) NonElectable(psi *Snode) (ok bool) {
@@ -717,15 +779,20 @@ func (m *Smap) PubNet2Node(hostport string) *Snode {
 
 func (m NodeMap) Add(snode *Snode) { debug.Assert(m != nil); m[snode.DaeID] = snode }
 
-func (m NodeMap) ActiveMap() (clone NodeMap) {
-	clone = make(NodeMap, len(m))
-	for id, node := range m {
-		if node.InMaintOrDecomm() {
-			continue
-		}
-		clone[id] = node
+func (m NodeMap) IDs() []string {
+	ids := make([]string, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
 	}
-	return
+	return ids
+}
+
+// return a clone without nodes in maintenance or being decommissioned
+// - non-nil unless m is nil (callers add nodes to the result)
+func (m NodeMap) ActiveMap() NodeMap {
+	clone := maps.Clone(m)
+	maps.DeleteFunc(clone, func(_ string, node *Snode) bool { return node.InMaintOrDecomm() })
+	return clone
 }
 
 func (m NodeMap) ActiveNodes() []*Snode {
@@ -751,7 +818,7 @@ func mapsEq(a, b NodeMap) bool {
 	for id, anode := range a {
 		if bnode, ok := b[id]; !ok {
 			return false
-		} else if !anode.Eq(bnode) {
+		} else if !anode.EqNetID(bnode) || anode.PlacementWeight() != bnode.PlacementWeight() {
 			return false
 		}
 	}

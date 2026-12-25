@@ -1,6 +1,7 @@
 // Package transport provides long-lived http/tcp connections for intra-cluster communications
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package transport_test
 
@@ -13,6 +14,7 @@ package transport_test
 // go test -v -run=Multi -tags=debug
 
 import (
+	"bytes"
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"flag"
@@ -26,6 +28,7 @@ import (
 	"path"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,7 +39,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/mono"
-	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/mock"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/tools"
@@ -64,6 +66,7 @@ var _ cos.StatsUpdater = (*dummyStatsTracker)(nil)
 
 func (*dummyStatsTracker) Add(string, int64)                                         {}
 func (*dummyStatsTracker) Inc(string)                                                {}
+func (*dummyStatsTracker) Observe(string, float64)                                   {}
 func (*dummyStatsTracker) Get(string) int64                                          { return 0 }
 func (*dummyStatsTracker) AddWith(...cos.NamedVal64)                                 {}
 func (*dummyStatsTracker) IncWith(string, map[string]string)                         {}
@@ -88,17 +91,17 @@ func TestMain(t *testing.M) {
 	}
 
 	config := cmn.GCO.BeginUpdate()
+	config.Timeout.SendFile = cos.Duration(time.Minute)
 	config.Transport.MaxHeaderSize = memsys.PageSize
+	config.Transport.Burst = 256
 	config.Transport.IdleTeardown = cos.Duration(time.Second)
 	config.Transport.QuiesceTime = cos.Duration(10 * time.Second)
 	config.Log.Level = "3"
 	cmn.GCO.CommitUpdate(config)
-	sc := transport.Init(&dummyStatsTracker{})
+	cmn.Rom.Set(&config.ClusterConfig) // (CommitUpdate does not; see GCO.Put)
+	mock.NewTarget(nil).SO = &sowner{}
+	sc := transport.Init(&dummyStatsTracker{}, nil, nil, false /*useIPv6*/)
 	go sc.Run()
-
-	tMock := mock.NewTarget(nil)
-	tMock.SO = &sowner{}
-	core.T = tMock
 
 	objmux = mux.NewServeMux(false /*enableTracing*/)
 	path := transport.ObjURLPath("")
@@ -124,7 +127,10 @@ func Example_headers() {
 		for {
 			hlen = int(binary.BigEndian.Uint64(body[off:]))
 			off += 16 // hlen and hlen-checksum
-			hdr = transport.ExtObjHeader(body[off:], hlen)
+			hdr, err = transport.ExtObjHeader(body[off:], hlen)
+			if err != nil {
+				panic(err)
+			}
 
 			if transport.ReservedOpcode(hdr.Opcode) {
 				break
@@ -140,7 +146,7 @@ func Example_headers() {
 	defer ts.Close()
 
 	httpclient := transport.NewIntraDataClient()
-	stream := transport.NewObjStream(httpclient, ts.URL, cos.GenTie(), nil)
+	stream := transport.NewObjStream(httpclient, ts.URL, cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get()})
 
 	sendText(stream, lorem, duis)
 	stream.Fin()
@@ -221,7 +227,7 @@ func Example_obj() {
 		return
 	}
 	httpclient := transport.NewIntraDataClient()
-	stream := transport.NewObjStream(httpclient, ts.URL+transport.ObjURLPath(trname), cos.GenTie(), nil)
+	stream := transport.NewObjStream(httpclient, ts.URL+transport.ObjURLPath(trname), cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get()})
 	sendText(stream, lorem, duis)
 	sendText(stream, et, temporibus)
 	stream.Fin()
@@ -272,7 +278,7 @@ func TestMultipleNetworks(t *testing.T) {
 
 		httpclient := transport.NewIntraDataClient()
 		url := ts.URL + transport.ObjURLPath(trname)
-		streams = append(streams, transport.NewObjStream(httpclient, url, cos.GenTie(), nil))
+		streams = append(streams, transport.NewObjStream(httpclient, url, cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get()}))
 	}
 
 	totalSend := int64(0)
@@ -288,8 +294,8 @@ func TestMultipleNetworks(t *testing.T) {
 	}
 	time.Sleep(3 * time.Second) // FIN has been sent but not necessarily received
 
-	if *totalRecv != totalSend {
-		t.Fatalf("total received bytes %d is different from expected: %d", *totalRecv, totalSend)
+	if recv := totalRecv.Load(); recv != totalSend {
+		t.Fatalf("total received bytes %d is different from expected: %d", recv, totalSend)
 	}
 }
 
@@ -309,7 +315,7 @@ func TestSendCallback(t *testing.T) {
 	defer transport.Unhandle(trname)
 	httpclient := transport.NewIntraDataClient()
 	url := ts.URL + transport.ObjURLPath(trname)
-	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), nil)
+	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get()})
 
 	var (
 		totalSend int64
@@ -333,12 +339,161 @@ func TestSendCallback(t *testing.T) {
 			t.Errorf("sent-callback %d never fired", idx)
 		}
 	}
-	if *totalRecv != totalSend {
-		t.Fatalf("total received bytes %d is different from expected: %d", *totalRecv, totalSend)
+	if recv := totalRecv.Load(); recv != totalSend {
+		t.Fatalf("total received bytes %d is different from expected: %d", recv, totalSend)
 	}
 }
 
-func _ptrstr(s string) *string { return &s }
+// a stream must not open an extra request after Fin (stray post upon the very first Send);
+// w/ compression, the extra request carries a bare lz4 frame header, and the receiver fails it
+func TestFinNoExtraRequest(t *testing.T) {
+	ts := httptest.NewServer(objmux)
+	defer ts.Close()
+
+	trname := "fin-extra"
+	err := transport.Handle(trname, func(_ *transport.ObjHdr, objReader io.Reader, err error) error {
+		if err == nil {
+			_, err = io.Copy(io.Discard, objReader)
+		}
+		return err
+	})
+	tassert.CheckFatal(t, err)
+	defer transport.Unhandle(trname)
+
+	const numStreams = 32
+	var (
+		wg     sync.WaitGroup
+		failed atomic.Int32
+	)
+	for range numStreams {
+		wg.Go(func() {
+			var (
+				url    = ts.URL + transport.ObjURLPath(trname)
+				extra  = &transport.Extra{Config: cmn.GCO.Get(), Compression: apc.CompressAlways}
+				stream = transport.NewObjStream(transport.NewIntraDataClient(), url, cos.GenTie(), extra)
+				hdr    = transport.ObjHdr{Bck: cmn.Bck{Name: trname, Provider: apc.AIS}, ObjName: cos.GenTie()}
+			)
+			hdr.ObjAttrs.Size = cos.KiB
+			if err := stream.Send(&transport.Obj{Hdr: hdr, Reader: io.NopCloser(bytes.NewReader(make([]byte, cos.KiB)))}); err != nil {
+				t.Error(err)
+			}
+			if err := stream.Fin(); err != nil {
+				failed.Inc()
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	tassert.Fatalf(t, failed.Load() == 0, "%d/%d streams failed to finish", failed.Load(), numStreams)
+}
+
+// reader has more (overrun) or fewer (short) bytes than the header-declared size:
+// - fail the object on both sides: send completion and receive error, nothing received
+// - terminate the stream and fail queued objects
+func TestSendSizeMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		delta   int
+		cmpr    string
+		sizePDU int32
+	}{
+		{"overrun", 3302, "", 0},
+		{"short", -3302, "", 0},
+		{"overrun-lz4", 3302, apc.CompressAlways, 0},
+		{"short-lz4", -3302, apc.CompressAlways, 0},
+		{"overrun-pdu", 3302, "", 16 * cos.KiB},
+		{"short-pdu", -3302, "", 16 * cos.KiB},
+		{"overrun-pdu-lz4", 3302, apc.CompressAlways, 16 * cos.KiB},
+		{"short-pdu-lz4", -3302, apc.CompressAlways, 16 * cos.KiB},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testSendSizeMismatch(t, tc.name, tc.delta, tc.cmpr, tc.sizePDU) })
+	}
+}
+
+func testSendSizeMismatch(t *testing.T, trname string, delta int, cmpr string, sizePDU int32) {
+	ts := httptest.NewServer(objmux)
+	defer ts.Close()
+
+	const size = 64*cos.KiB + 123
+	var (
+		mu     sync.Mutex
+		recv   = make(map[string][]byte, 3)
+		rxErrs = make(map[string]error, 1)
+		rxErr  = make(chan struct{}, 4)
+	)
+	recvFunc := func(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
+		if err == nil {
+			var b []byte
+			if b, err = io.ReadAll(objReader); err == nil {
+				mu.Lock()
+				recv[hdr.ObjName] = b
+				mu.Unlock()
+				return nil
+			}
+		}
+		mu.Lock()
+		rxErrs[hdr.ObjName] = err // (empty name: request-level error)
+		mu.Unlock()
+		rxErr <- struct{}{}
+		return err
+	}
+	err := transport.Handle(trname, recvFunc)
+	tassert.CheckFatal(t, err)
+	defer transport.Unhandle(trname)
+
+	var (
+		httpclient = transport.NewIntraDataClient()
+		url        = ts.URL + transport.ObjURLPath(trname)
+		extra      = &transport.Extra{Config: cmn.GCO.Get(), Compression: cmpr, SizePDU: sizePDU}
+		stream     = transport.NewObjStream(httpclient, url, cos.GenTie(), extra)
+		names      = []string{"mismatch", "after"}
+		sentErrs   = make(map[string]error, len(names))
+		wg         sync.WaitGroup
+	)
+	for _, name := range names {
+		b := make([]byte, size+max(delta, 0))
+		_, err := cryptorand.Read(b)
+		tassert.CheckFatal(t, err)
+
+		hdr := transport.ObjHdr{Bck: cmn.Bck{Name: trname, Provider: apc.AIS}, ObjName: name}
+		hdr.ObjAttrs.Size = size
+		reader := bytes.NewReader(b[:size])
+		if name == "mismatch" {
+			reader = bytes.NewReader(b[:size+delta])
+		}
+		wg.Add(1)
+		cb := func(hdr *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
+			mu.Lock()
+			sentErrs[hdr.ObjName] = err
+			mu.Unlock()
+			wg.Done()
+		}
+		err = stream.Send(&transport.Obj{Hdr: hdr, Reader: io.NopCloser(reader), SentCB: cb})
+		if name == "mismatch" {
+			tassert.CheckFatal(t, err)
+		}
+	}
+	tassert.Errorf(t, stream.Fin() != nil, "expected stream failure")
+	wg.Wait()
+
+	// receiver fails the aborted request asynchronously (e.g., net/http client returns right away)
+	select {
+	case <-rxErr:
+	case <-time.After(10 * time.Second):
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, name := range names {
+		got, ok := recv[name]
+		tassert.Errorf(t, !ok, "%q: must not be received (%d bytes)", name, len(got))
+		tassert.Errorf(t, sentErrs[name] != nil, "%q: expected send error", name)
+		if name == "mismatch" {
+			// (w/ compression, the object header may not reach the receiver - request-level error)
+			tassert.Errorf(t, rxErrs[name] != nil || rxErrs[""] != nil, "%q: expected receive error", name)
+		}
+	}
+}
 
 func TestObjAttrs(t *testing.T) {
 	testAttrs := []cmn.ObjAttrs{
@@ -346,18 +501,18 @@ func TestObjAttrs(t *testing.T) {
 			Size:  1024,
 			Atime: 1024,
 			Cksum: cos.NewCksum("", ""),
-			Ver:   _ptrstr("102.44"),
+			Ver:   new("102.44"),
 		},
 		{
 			Size:  1024,
 			Atime: math.MaxInt64,
 			Cksum: cos.NewCksum(cos.ChecksumCesXxh, "120421"),
-			Ver:   _ptrstr("102.44"),
+			Ver:   new("102.44"),
 		},
 		{
 			Size:  0,
 			Atime: 0,
-			Cksum: cos.NewCksum(cos.ChecksumNone, "120421"),
+			Cksum: cos.NewCksum(cos.ChecksumNone, ""),
 			Ver:   nil, // NOTE: "" becomes nil via ObjAttrs.SetVersion()
 		},
 	}
@@ -386,7 +541,7 @@ func TestObjAttrs(t *testing.T) {
 	defer transport.Unhandle(trname)
 	httpclient := transport.NewIntraDataClient()
 	url := ts.URL + transport.ObjURLPath(trname)
-	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), nil)
+	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get()})
 
 	random := newRand(mono.NanoTime())
 	for idx, attrs := range testAttrs {
@@ -444,8 +599,7 @@ func TestCompressedOne(t *testing.T) {
 
 	httpclient := transport.NewIntraDataClient()
 	url := ts.URL + transport.ObjURLPath(trname)
-	t.Setenv("AIS_STREAM_BURST_NUM", "2")
-	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), &transport.Extra{Compression: apc.CompressAlways})
+	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get(), Burst: 2, Compression: apc.CompressAlways})
 
 	slab, _ := memsys.PageMM().GetSlab(memsys.MaxPageSlabSize)
 	random := newRand(mono.NanoTime())
@@ -486,51 +640,6 @@ func TestCompressedOne(t *testing.T) {
 	tlog.Logf("Compressed stream test: sent %d objects (%d header-only) totaling %d GiB\n", num, numhdr, size/cos.GiB)
 }
 
-// TODO: Skip unmaintained dry-run test to reduce test runtime (revisit)
-func TestDryRun(t *testing.T) {
-	t.Skipf("skipping %s", t.Name())
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
-
-	t.Setenv("AIS_STREAM_DRY_RUN", "true")
-
-	stream := transport.NewObjStream(nil, "dummy/null", cos.GenTie(), nil)
-
-	random := newRand(mono.NanoTime())
-	sgl := memsys.PageMM().NewSGL(cos.MiB)
-	defer sgl.Free()
-	buf, slab := memsys.PageMM().AllocSize(cos.KiB * 128)
-	defer slab.Free(buf)
-	for sgl.Len() < cos.MiB {
-		cryptorand.Read(buf)
-		sgl.Write(buf)
-	}
-
-	size, num, prevsize := int64(0), 0, int64(0)
-	hdr := genStaticHeader(random)
-	total := int64(cos.TiB)
-	if testing.Short() {
-		total = cos.TiB / 4
-	}
-
-	for size < total {
-		hdr.ObjAttrs.Size = cos.KiB * 128
-		for i := range cos.MiB / hdr.ObjAttrs.Size {
-			reader := memsys.NewReader(sgl)
-			reader.Seek(i*hdr.ObjAttrs.Size, io.SeekStart)
-
-			stream.Send(&transport.Obj{Hdr: hdr, Reader: reader})
-			num++
-			size += hdr.ObjAttrs.Size
-			if size-prevsize >= cos.GiB*100 {
-				prevsize = size
-				fmt.Printf("[dry]: %d GiB\n", size/cos.GiB)
-			}
-		}
-	}
-	stream.Fin()
-	tlog.Logf("[dry]: sent %d objects totaling %d GiB\n", num, size/cos.GiB)
-}
-
 func TestCompletionCount(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
 	var (
@@ -558,8 +667,7 @@ func TestCompletionCount(t *testing.T) {
 	defer transport.Unhandle(trname)
 	httpclient := transport.NewIntraDataClient()
 	url := ts.URL + transport.ObjURLPath(trname)
-	t.Setenv("AIS_STREAM_BURST_NUM", "256")
-	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), nil) // provide for sizeable queue at any point
+	stream := transport.NewObjStream(httpclient, url, cos.GenTie(), &transport.Extra{Config: cmn.GCO.Get(), Burst: 256}) // provide for sizeable queue at any point
 	random := newRand(mono.NanoTime())
 	rem := int64(0)
 	for idx := range 10000 {
@@ -575,23 +683,28 @@ func TestCompletionCount(t *testing.T) {
 		}
 		numSent++
 		if numSent > 5000 && rem == 3 {
-			stream.Stop()
 			break
 		}
 	}
-	// collect all pending completions until timeout
-	started := time.Now()
-	for numCompleted.Load() < numSent {
-		time.Sleep(time.Millisecond * 10)
-		if time.Since(started) > time.Second*10 {
-			break
+	stream.Stop()
+
+	// wait for both object completions and stream termination
+	deadline := time.Now().Add(10 * time.Second)
+	for numCompleted.Load() < numSent || !stream.IsTerminated() {
+		if time.Now().After(deadline) {
+			t.Fatalf("sent %d, completed %d, terminated %t", numSent, numCompleted.Load(), stream.IsTerminated())
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if numSent == numCompleted.Load() {
 		tlog.Logf("sent %d = %d completed, %d received\n", numSent, numCompleted.Load(), numReceived.Load())
 	} else {
 		t.Fatalf("sent %d != %d completed\n", numSent, numCompleted.Load())
 	}
+
+	// Verify termination error is "stopped" (not "end-of-stream")
+	termErr := stream.TermInfo()
+	tassert.Errorf(t, strings.Contains(termErr.Error(), transport.TermStopped), "expected '%s' after Stop(), got %v", transport.TermStopped, termErr)
 }
 
 //
@@ -619,9 +732,8 @@ func streamWriteUntil(t *testing.T, ii int, wg *sync.WaitGroup, ts *httptest.Ser
 
 	httpclient := transport.NewIntraDataClient()
 	url := ts.URL + transport.ObjURLPath(trname)
-	var extra *transport.Extra
+	var extra = &transport.Extra{Config: cmn.GCO.Get()}
 	if compress || usePDU {
-		extra = &transport.Extra{}
 		if compress {
 			extra.Compression = apc.CompressAlways
 		}
@@ -644,13 +756,13 @@ func streamWriteUntil(t *testing.T, ii int, wg *sync.WaitGroup, ts *httptest.Ser
 		obj := transport.AllocSend()
 		obj.Hdr, randReader = makeRandReader(random, usePDU)
 		obj.Reader = randReader
-		stream.Send(obj)
-		num++
 		if obj.IsUnsized() {
 			size += randReader.offEOF
 		} else {
 			size += obj.Hdr.ObjAttrs.Size
 		}
+		stream.Send(obj)
+		num++
 		if size-prevsize >= cos.GiB*4 {
 			tlog.Logf("%s: %d GiB\n", stream, size/cos.GiB)
 			prevsize = size
@@ -660,29 +772,29 @@ func streamWriteUntil(t *testing.T, ii int, wg *sync.WaitGroup, ts *httptest.Ser
 		}
 	}
 	stream.Fin()
-	reason, termErr := stream.TermInfo()
-	tassert.Errorf(t, reason != "", "expecting reason for termination")
-	tlog.Logf("stream[%s/%d]: sent %d objects (%d GiB), terminated(%q, %v)\n",
-		trname, sessID, num, size/cos.GiB, reason, termErr)
+	termErr := stream.TermInfo()
+	tassert.Errorf(t, strings.Contains(termErr.Error(), transport.TermEndOfStream), "expected '%s', got %v", transport.TermEndOfStream, termErr)
+	tlog.Logf("stream[%s/%d]: sent %d objects (%d GiB), terminated(%v)\n",
+		trname, sessID, num, size/cos.GiB, termErr)
 
-	if *totalRecv != size {
-		t.Errorf("total received bytes %d is different from expected: %d", *totalRecv, size)
-		return
+	if recv := totalRecv.Load(); recv != size {
+		t.Errorf("total received bytes %d is different from expected: %d", recv, size)
 	}
 }
 
-func makeRecvFunc(t *testing.T) (*int64, transport.RecvObj) {
-	totalReceived := new(int64)
+// runs on the receiving (server) goroutine - no FailNow
+func makeRecvFunc(t *testing.T) (*atomic.Int64, transport.RecvObj) {
+	totalReceived := &atomic.Int64{}
 	return totalReceived, func(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 		cos.Assert(err == nil || cos.IsAnyEOF(err))
 		written, err := io.Copy(io.Discard, objReader)
 		if err != nil && !cos.IsOkEOF(err) {
-			tassert.CheckFatal(t, err)
+			t.Error(err)
 		}
 		if written != hdr.ObjAttrs.Size && !hdr.IsUnsized() {
-			t.Fatalf("size %d != %d", written, hdr.ObjAttrs.Size)
+			t.Errorf("size %d != %d", written, hdr.ObjAttrs.Size)
 		}
-		*totalReceived += written
+		totalReceived.Add(written)
 		return nil
 	}
 }
@@ -839,10 +951,6 @@ type randReaderCtx struct {
 func (rrc *randReaderCtx) sentCallback(hdr *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
 	if err != nil {
 		rrc.t.Errorf("sent-callback %d(%s) returned an error: %v", rrc.idx, hdr.Cname(), err)
-	}
-	rr := rrc.rr
-	if rr != nil {
-		rr.slab.Free(rr.buf)
 	}
 	rrc.mu.Lock()
 	rrc.posted[rrc.idx] = nil

@@ -1,17 +1,18 @@
 // Package fs provides mountpath and FQN abstractions and methods to resolve/map stored content
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	ratomic "sync/atomic"
@@ -24,7 +25,9 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/fname"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ios"
 
 	onexxh "github.com/OneOfOne/xxhash"
@@ -32,16 +35,26 @@ import (
 
 const bidUnknownTTL = 2 * time.Minute // comment below; TODO: unify and move to config along w/ lom cache
 
-const nodeXattrID = "user.ais.daemon_id"
-
 // enum Mountpath.Flags
 const (
 	FlagBeingDisabled uint64 = 1 << iota
 	FlagBeingDetached
-	FlagDisabledByFSHC // TODO -- FIXME: niy
+	FlagDisabledByFSHC
+	// media type
+	flagRotational
+	flagNVMe
+	flagSlow // (unknown|fuse|overlay)
 )
 
 const FlagWaitingDD = FlagBeingDisabled | FlagBeingDetached
+
+const (
+	_unknown = ", unknown"
+	_ssd     = ", ssd"
+	_hdd     = ", hdd"
+	_nvme    = ", nvme"
+	_raid    = "/raid"
+)
 
 // Terminology:
 // - a mountpath is equivalent to (configurable) fspath - both terms are used interchangeably;
@@ -50,15 +63,18 @@ const FlagWaitingDD = FlagBeingDisabled | FlagBeingDetached
 //   (different mountpaths map onto different filesystems, and vise versa);
 // - mountpaths of the form <filesystem-mountpoint>/a/b/c are supported.
 
-// filesystem Health Check
-type HC interface {
-	FSHC(err error, mi *Mountpath, fqn string)
-	SoftFSHC()
-}
+type (
+	// filesystem Health Check
+	HC interface {
+		FSHC(err error, mi *Mountpath, fqn string)
+		SoftFSHC()
+	}
+)
 
 type (
 	Mountpath struct {
 		LomCaches  cos.MultiHashMap // LOM caches
+		SidxCaches cos.MultiHashMap // shard-index caches (core.sidxEntry)
 		info       string
 		Path       string             // clean path
 		Label      cos.MountpathLabel // (disk sharing; storage class; user-defined grouping)
@@ -75,9 +91,7 @@ type (
 
 		hc HC
 
-		// fsIDs is set in which we store fsids of mountpaths. This allows for
-		// determining if there are any duplications of file system - we allow
-		// only one mountpath per file system.
+		// filesystem IDs of available mountpaths, used to detect filesystem sharing
 		fsIDs map[cos.FsID]string
 
 		// mountpaths
@@ -85,11 +99,19 @@ type (
 		disabled  ratomic.Pointer[MPI]
 
 		// capacity
-		cs        CapStatus
-		csExpires atomic.Int64
-		totalSize atomic.Uint64
+		cs           ratomic.Pointer[capCache]
+		totalSize    atomic.Uint64
+		csRefreshing atomic.Bool
+
+		flags uint64
 
 		mu sync.Mutex
+	}
+	// immutable capacity sample and its expiration
+	capCache struct {
+		CapStatus
+		expires  int64
+		periodic bool // produced (and evaluated) by CapPeriodic
 	}
 	CapStatus struct {
 		// config
@@ -111,20 +133,34 @@ var mfs *MFS // singleton (target only)
 ///////////////
 
 func NewMountpath(mpath string, label cos.MountpathLabel) (*Mountpath, error) {
+	mi, err := NewMountpathFromFS(mpath, label, cos.FS{})
+	if err != nil {
+		return nil, err
+	}
+	if err = cos.Stat(mi.Path); err != nil {
+		return nil, cos.NewErrNotFound(nil, "mountpath "+mpath)
+	}
+	err = mi.resolveFS()
+	return mi, err
+}
+
+// restore a mountpath from its recorded filesystem without accessing the directory
+func NewMountpathFromFS(mpath string, label cos.MountpathLabel, saved cos.FS) (*Mountpath, error) {
 	cleanMpath, err := cmn.ValidateMpath(mpath)
 	if err != nil {
 		return nil, err
 	}
-	if err = cos.Stat(cleanMpath); err != nil {
-		return nil, cos.NewErrNotFound(nil, "mountpath "+mpath)
-	}
-	mi := &Mountpath{
+	return &Mountpath{
 		Path:       cleanMpath,
 		Label:      label,
+		FS:         saved,
 		PathDigest: onexxh.Checksum64S(cos.UnsafeB(cleanMpath), cos.MLCG32),
-	}
-	err = mi.resolveFS()
-	return mi, err
+	}, nil
+}
+
+// tolerate a change to either the device name or the filesystem ID
+func (mi *Mountpath) LostFS(saved cos.FS) bool {
+	return mi.FsType != saved.FsType || (mi.Fs != saved.Fs && mi.FsID != saved.FsID)
 }
 
 func (mi *Mountpath) CheckFS() (err error) {
@@ -141,25 +177,35 @@ func (mi *Mountpath) CheckFS() (err error) {
 }
 
 // flags
-func (mi *Mountpath) SetFlags(flags uint64) (ok bool) {
-	return cos.SetfAtomic(&mi.flags, flags)
-}
+func (mi *Mountpath) SetFlags(flags uint64) { cos.SetFlag(&mi.flags, flags) }
 
-func (mi *Mountpath) IsAnySet(flags uint64) bool {
-	return cos.IsAnySetfAtomic(&mi.flags, flags)
-}
+func (mi *Mountpath) IsAnySet(flags uint64) bool { return cos.IsAnySetFlag(&mi.flags, flags) }
+func (mi *Mountpath) IsRotational() bool         { return cos.IsAnySetFlag(&mi.flags, flagRotational) }
+func (mi *Mountpath) IsNVMe() bool               { return cos.IsAnySetFlag(&mi.flags, flagNVMe) }
 
 func (mi *Mountpath) String() string {
-	s := mi.Label.ToLog()
+	lab := mi.Label.ToLog()
 	if mi.info == "" {
+		mediaTy := _unknown
+		switch {
+		case mi.IsRotational():
+			mediaTy = _hdd
+		case mi.IsNVMe():
+			mediaTy = _nvme
+		case len(mi.Disks) > 0:
+			mediaTy = _ssd
+		}
 		switch len(mi.Disks) {
 		case 0:
-			// where `fs=` is a block device (or its partition) formatted with a given filesystem (e.g., xfs)
-			mi.info = fmt.Sprintf("mp[%s, fs=%s%s]", mi.Path, mi.Fs, s)
+			if mi.FsType != "" && mi.FsType != mi.Fs {
+				mi.info = fmt.Sprintf("mp[%s, fs=%s/%s%s%s]", mi.Path, mi.Fs, mi.FsType, lab, mediaTy)
+			} else {
+				mi.info = fmt.Sprintf("mp[%s, fs=%s%s%s]", mi.Path, mi.Fs, lab, mediaTy)
+			}
 		case 1:
-			mi.info = fmt.Sprintf("mp[%s, %s%s]", mi.Path, mi.Disks[0], s)
+			mi.info = fmt.Sprintf("mp[%s, %s%s%s]", mi.Path, mi.Disks[0], lab, mediaTy)
 		default:
-			mi.info = fmt.Sprintf("mp[%s, %v%s]", mi.Path, mi.Disks, s)
+			mi.info = fmt.Sprintf("mp[%s, %v%s%s%s]", mi.Path, mi.Disks, lab, mediaTy, _raid)
 		}
 	}
 	if !mi.IsAnySet(FlagWaitingDD) {
@@ -211,22 +257,33 @@ func (mi *Mountpath) backupAtmost(from, backup string, bcnt, atMost int) (newBcn
 }
 
 func (mi *Mountpath) SetDaemonIDXattr(tid string) error {
-	cos.Assert(tid != "")
-	// Validate if mountpath already has daemon ID set.
-	mpathDaeID, err := _loadXattrID(mi.Path)
-	if err != nil {
+	stamped, err := mi.checkDaemonIDXattr(tid)
+	if err != nil || stamped {
 		return err
 	}
-	if mpathDaeID == tid {
-		return nil
+	return SetXattr(mi.Path, xattrNodeID, []byte(tid))
+}
+
+func (mi *Mountpath) checkDaemonIDXattr(tid string) (stamped bool, err error) {
+	cos.Assert(tid != "")
+	mpathDaeID, err := _loadXattrID(mi.Path)
+	if err != nil {
+		return false, err
 	}
 	if mpathDaeID != "" && mpathDaeID != tid {
-		return &ErrStorageIntegrity{
+		return false, &ErrStorageIntegrity{
 			Code: SieMpathIDMismatch,
 			Msg:  fmt.Sprintf("target ID mismatch: %q vs %q(%q)", tid, mpathDaeID, mi),
 		}
 	}
-	return SetXattr(mi.Path, nodeXattrID, []byte(tid))
+	return mpathDaeID == tid, nil
+}
+
+// has-path method
+// correctness is additionally enforced via cmn.IsNestedMpath() (to disallow nested mountpaths)
+func (mi *Mountpath) HasPath(path string) bool {
+	l := len(mi.Path)
+	return len(path) > l && path[:l] == mi.Path && path[l] == filepath.Separator
 }
 
 // make-path methods
@@ -284,6 +341,15 @@ func (mi *Mountpath) MakePathCT(bck *cmn.Bck, contentType string) string {
 	return cos.UnsafeS(buf)
 }
 
+func (mi *Mountpath) makePathCTPrefix(bck *cmn.Bck, contentType, prefix string) string {
+	debug.Assert(contentType != "")
+	debug.Assert(prefix != "")
+	buf := mi.makePathBuf(bck, contentType, 1+len(prefix))
+	buf = append(buf, filepath.Separator)
+	buf = append(buf, prefix...)
+	return cos.UnsafeS(buf)
+}
+
 func (mi *Mountpath) MakePathFQN(bck *cmn.Bck, contentType, objName string) string {
 	debug.Assert(contentType != "")
 	debug.Assert(objName != "")
@@ -333,7 +399,41 @@ func (mi *Mountpath) createBckDirs(bck *cmn.Bck, nilbmd bool) (int, error) {
 }
 
 func (mi *Mountpath) _setDisks(fsdisks ios.FsDisks) {
+	mi.info = ""
+	if len(fsdisks) == 0 {
+		cos.ClrFlag(&mi.flags, flagRotational|flagNVMe)
+		_ = mi.String()
+		return
+	}
+
+	// (in re: hybrid raid)
+	// mountpath is rotational if there's at least one hdd
+	// mountpath is nvme iff all its disks are nvme
+	var (
+		set = flagNVMe
+		clr = flagRotational
+	)
+	mi.info = ""
 	mi.Disks = fsdisks.ToSlice()
+	for _, info := range fsdisks {
+		if info.Flags&ios.FlagRotational != 0 {
+			set = flagRotational
+			clr = flagNVMe
+			break
+		}
+		if info.Flags&ios.FlagNVMe == 0 {
+			clr |= flagNVMe
+			set &^= flagNVMe
+		}
+	}
+	pf := &mi.flags
+	if set > 0 {
+		cos.SetFlag(pf, set)
+	}
+	if clr > 0 && cos.IsAnySetFlag(pf, clr) {
+		cos.ClrFlag(pf, clr)
+	}
+	_ = mi.String() // cache
 }
 
 // CapRefresh: available/used capacity
@@ -370,73 +470,81 @@ func (mi *Mountpath) getCapacity(config *cmn.Config, refresh bool) (c Capacity, 
 // mountpath add/enable helpers - always call under mfs lock
 //
 
-func (mi *Mountpath) AddEnabled(tid string, avail MPI, config *cmn.Config, blockDevs ios.BlockDevs) error {
-	if err := mi._validate(avail, config); err != nil {
+func (mi *Mountpath) AddEnabled(tid string, avail, disabled MPI, config *cmn.Config, blockDevs ios.BlockDevs) error {
+	if err := mi._validate(avail, disabled, config); err != nil {
 		return err
 	}
 	err := mi._addEnabled(tid, avail, config, blockDevs)
 	if err == nil {
 		mfs.fsIDs[mi.FsID] = mi.Path
 	}
-	cos.ClearfAtomic(&mi.flags, FlagWaitingDD|FlagDisabledByFSHC)
+	cos.ClrFlag(&mi.flags, FlagWaitingDD|FlagDisabledByFSHC)
 	return err
 }
 
 func (mi *Mountpath) AddDisabled(disabled MPI) {
-	cos.ClearfAtomic(&mi.flags, FlagWaitingDD)
+	cos.ClrFlag(&mi.flags, FlagWaitingDD)
 	disabled[mi.Path] = mi
-	mfs.fsIDs[mi.FsID] = mi.Path
 }
 
 // check:
 // - duplication
+// - nesting
 // - disk sharing
-// - no disks
-func (mi *Mountpath) _validate(avail MPI, config *cmn.Config) error {
+func (mi *Mountpath) _validate(avail, disabled MPI, config *cmn.Config) error {
 	existingMi, ok := avail[mi.Path]
 	if ok {
 		return fmt.Errorf("duplicated mountpath %s (%s)", mi, existingMi)
 	}
+
+	// nesting is illegal
+	l := len(mi.Path)
+	for _, mpis := range []MPI{avail, disabled} {
+		for mpath := range mpis {
+			if err := cmn.IsNestedMpath(mi.Path, l, mpath); err != nil {
+				return err
+			}
+		}
+	}
+
+	// shared FS
 	otherMpath, ok := mfs.fsIDs[mi.FsID]
-	if ok {
-		if config.TestingEnv() {
-			return nil
-		}
-		if !mi.Label.IsNil() {
-			nlog.Warningf("FsID %v shared between (labeled) %s and %q - proceeding anyway", mi.FsID, mi, otherMpath)
-			return nil
-		}
+	switch {
+	case !ok:
+		return nil
+	case config.TestingEnv():
+		return nil
+	case !mi.Label.IsNil():
+		nlog.Warningf("FsID %v shared between (labeled) %s and %q - proceeding anyway", mi.FsID, mi, otherMpath)
+		return nil
+	default:
 		return fmt.Errorf("FsID %v: filesystem sharing is not allowed: %s vs %q", mi.FsID, mi, otherMpath)
 	}
-	// check nesting
-	l := len(mi.Path)
-	for mpath := range avail {
-		if err := cmn.IsNestedMpath(mi.Path, l, mpath); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (mi *Mountpath) _addEnabled(tid string, avail MPI, config *cmn.Config, blockDevs ios.BlockDevs) error {
-	fsdisks, err := mfs.ios.AddMpath(mi.Path, mi.Fs, mi.Label, config, blockDevs)
+	var stamp func() error
+	if tid != "" { // empty in unit tests
+		stamped, err := mi.checkDaemonIDXattr(tid)
+		if err != nil {
+			return err
+		}
+		if !stamped {
+			stamp = func() error { return mi.SetDaemonIDXattr(tid) }
+		}
+	}
+	fsdisks, err := mfs.ios.AddMpath(mi.Path, mi.Fs, mi.Label, config, blockDevs, stamp)
 	if err != nil {
 		return err
 	}
-	if tid != "" && config.WritePolicy.MD != apc.WriteNever {
-		if err := mi.SetDaemonIDXattr(tid); err != nil {
-			return err
-		}
-	}
 	mi._setDisks(fsdisks)
-	_ = mi.String() // assign mi.info if not yet
 	avail[mi.Path] = mi
 	return nil
 }
 
 // under lock: clones and adds self to available
 func (mi *Mountpath) _cloneAddEnabled(tid string, config *cmn.Config) (err error) {
-	debug.Assert(!mi.IsAnySet(FlagWaitingDD)) // m.b. new
+	debug.AssertFunc(func() bool { return !mi.IsAnySet(FlagWaitingDD) }) // m.b. new
 	avail, disabled := Get()
 	if _, ok := disabled[mi.Path]; ok {
 		return fmt.Errorf("%s exists and is currently disabled (hint: did you want to enable it?)", mi)
@@ -452,11 +560,8 @@ func (mi *Mountpath) _cloneAddEnabled(tid string, config *cmn.Config) (err error
 	}
 
 	// add new mp
-	if err := mi._validate(avail, config); err != nil {
-		return err
-	}
 	availableCopy := _cloneOne(avail)
-	err = mi.AddEnabled(tid, availableCopy, config, nil /*blockDevs*/)
+	err = mi.AddEnabled(tid, availableCopy, disabled, config, nil /*blockDevs*/)
 	if err == nil {
 		putAvailMPI(availableCopy)
 	}
@@ -464,7 +569,7 @@ func (mi *Mountpath) _cloneAddEnabled(tid string, config *cmn.Config) (err error
 }
 
 func (mi *Mountpath) ClearDD() {
-	cos.ClearfAtomic(&mi.flags, FlagWaitingDD)
+	cos.ClrFlag(&mi.flags, FlagWaitingDD)
 }
 
 func (mi *Mountpath) diskSize() (size uint64) {
@@ -509,8 +614,8 @@ func (mi *Mountpath) _cdf(tcdf *Tcdf) *CDF {
 }
 
 //nolint:staticcheck // making an exception for Warning
-func (mi *Mountpath) RescanDisks() (warn, err error) {
-	res := mfs.ios.RescanDisks(mi.Path, mi.Fs, mi.Disks) // TODO -- FIXME: comments inside
+func (mi *Mountpath) RescanDisks() (warn, _ error) {
+	res := mfs.ios.RescanDisks(mi.Path, mi.Fs, mi.Disks) // TODO: comments inside
 	if res.Fatal != nil {
 		return nil, res.Fatal
 	}
@@ -535,7 +640,7 @@ func (mi *Mountpath) RescanDisks() (warn, err error) {
 
 	// TODO: restart target and check its volume
 	mi._setDisks(res.FsDisks)
-	return warn, err
+	return warn, nil
 }
 
 // return mountpath alert (suffix)
@@ -562,28 +667,16 @@ func (mi *Mountpath) _alert(config *cmn.Config, c Capacity) string {
 //
 
 func New(fshc HC, num int) (blockDevs ios.BlockDevs) {
-	mfs = &MFS{hc: fshc, fsIDs: make(map[cos.FsID]string, 10)}
+	mfs = &MFS{
+		hc:    fshc,
+		fsIDs: make(map[cos.FsID]string, 12),
+	}
 	mfs.ios, blockDevs = ios.New(num)
 
 	// init content spec mgr: reg content types and resolvers
 	_once.Do(initCSM)
 
 	return blockDevs
-}
-
-// used only in tests (NOTE: mfs.hc remains nil)
-func TestNew(iostater ios.IOS) {
-	const num = 10
-	mfs = &MFS{fsIDs: make(map[cos.FsID]string, num)}
-	if iostater == nil {
-		mfs.ios, _ = ios.New(num)
-	} else {
-		mfs.ios = iostater
-	}
-	PutMPI(make(MPI, num), make(MPI, num))
-
-	// ditto
-	_once.Do(initCSM)
 }
 
 //
@@ -653,19 +746,6 @@ func cloneMPI() (availableCopy, disabledCopy MPI) {
 	availableCopy = _cloneOne(avail)
 	disabledCopy = _cloneOne(disabled)
 	return availableCopy, disabledCopy
-}
-
-// used only in tests (compare with AddMpath below)
-func Add(mpath, tid string) (mi *Mountpath, err error) {
-	mi, err = NewMountpath(mpath, cos.TestMpathLabel)
-	if err != nil {
-		return nil, err
-	}
-	config := cmn.GCO.Get()
-	mfs.mu.Lock()
-	err = mi._cloneAddEnabled(tid, config)
-	mfs.mu.Unlock()
-	return mi, err
 }
 
 // (via attach-mpath)
@@ -744,7 +824,7 @@ func enable(mpath, cleanMpath, tid string, config *cmn.Config) (enabledMi *Mount
 			mi, ok = availableCopy[cleanMpath]
 			debug.Assert(ok)
 			nlog.Warningln(mi.String()+":", "re-enabling during dd-transition")
-			cos.ClearfAtomic(&mi.flags, FlagWaitingDD)
+			cos.ClrFlag(&mi.flags, FlagWaitingDD)
 			enabledMi = mi
 			putAvailMPI(availableCopy)
 		} else if cmn.Rom.V(4, cos.ModFS) {
@@ -760,14 +840,22 @@ func enable(mpath, cleanMpath, tid string, config *cmn.Config) (enabledMi *Mount
 	}
 
 	debug.Assert(cleanMpath == mi.Path)
-	availableCopy, disabledCopy := cloneMPI()
-	mi, ok = disabledCopy[cleanMpath]
-	debug.Assert(ok)
-	if err = mi.AddEnabled(tid, availableCopy, config, nil /*blockDevs*/); err != nil {
+	live, err := NewMountpath(cleanMpath, mi.Label)
+	if err != nil {
 		return nil, err
 	}
+	if live.LostFS(mi.FS) {
+		return nil, &ErrStorageIntegrity{
+			Code: SieFsDiffers,
+			Msg:  fmt.Sprintf("mountpath %q filesystem changed (%+v vs %+v)", cleanMpath, live.FS, mi.FS),
+		}
+	}
 
-	enabledMi = mi
+	availableCopy, disabledCopy := cloneMPI()
+	if err := live.AddEnabled(tid, availableCopy, disabledCopy, config, nil /*blockDevs*/); err != nil {
+		return nil, err
+	}
+	enabledMi = live
 	delete(disabledCopy, cleanMpath)
 	PutMPI(availableCopy, disabledCopy)
 	return enabledMi, nil
@@ -785,7 +873,7 @@ func Remove(mpath string, cb ...func()) (*Mountpath, error) {
 	defer mfs.mu.Unlock()
 
 	// Clear target ID if set
-	if err := removeXattr(cleanMpath, nodeXattrID); err != nil {
+	if err := removeXattr(cleanMpath, xattrNodeID); err != nil {
 		return nil, err
 	}
 	avail, disabled := Get()
@@ -797,7 +885,6 @@ func Remove(mpath string, cb ...func()) (*Mountpath, error) {
 		debug.Assert(cleanMpath == mi.Path)
 		disabledCopy := _cloneOne(disabled)
 		delete(disabledCopy, cleanMpath)
-		delete(mfs.fsIDs, mi.FsID) // optional, benign
 		putDisabMPI(disabledCopy)
 		return mi, nil
 	}
@@ -833,7 +920,7 @@ func Remove(mpath string, cb ...func()) (*Mountpath, error) {
 // begin (disable | detach) transaction: CoW-mark the corresponding mountpath
 func BeginDD(action string, flags uint64, mpath string) (mi *Mountpath, numAvail int, alreadyDD bool, err error) {
 	var cleanMpath string
-	debug.Assert(cos.BitFlags(flags).IsAnySet(cos.BitFlags(FlagWaitingDD)))
+	debug.AssertFunc(func() bool { return cos.BitFlags(flags).IsAnySet(cos.BitFlags(FlagWaitingDD)) })
 	if cleanMpath, err = cmn.ValidateMpath(mpath); err != nil {
 		return
 	}
@@ -866,8 +953,7 @@ func begdd(action string, flags uint64, mpath string) (mi *Mountpath, numAvail i
 	// dd active
 	clone := _cloneOne(avail)
 	mi = clone[mpath]
-	ok := mi.SetFlags(flags)
-	debug.Assert(ok, mi.String()) // under lock
+	mi.SetFlags(flags)
 	putAvailMPI(clone)
 	numAvail = len(clone) - 1
 	return
@@ -895,7 +981,7 @@ func Disable(mpath string, cb ...func()) (*Mountpath, error) {
 			return nil, err
 		}
 		availableCopy, disabledCopy := cloneMPI()
-		cos.ClearfAtomic(&mi.flags, FlagWaitingDD)
+		cos.ClrFlag(&mi.flags, FlagWaitingDD)
 		disabledCopy[cleanMpath] = mi
 
 		config := cmn.GCO.Get()
@@ -938,13 +1024,13 @@ func _moveMarkers(avail MPI, from *Mountpath) {
 
 	// `from` path must no longer be in _available_
 	_, ok := avail[from.Path]
-	debug.Assert(!ok, from.String())
+	debug.Func(func() { debug.Assert(!ok, from.String()) })
 
 	// copy + delete
 	for _, mi := range avail {
 		ok = true
 		for _, fi := range finfos {
-			debug.Assert(!fi.IsDir(), fname.MarkersDir+cos.PathSeparator+fi.Name()) // marker is a file
+			debug.Func(func() { debug.Assert(!fi.IsDir(), fname.MarkersDir+cos.PathSeparator+fi.Name()) }) // marker is a file
 			var (
 				fromPath = filepath.Join(from.Path, fname.MarkersDir, fi.Name())
 				toPath   = filepath.Join(mi.Path, fname.MarkersDir, fi.Name())
@@ -1058,6 +1144,81 @@ func DestroyBucket(op string, bck *cmn.Bck, bid uint64) error {
 	return nil
 }
 
+// remove all local native-bucket-inventory artifacts for a given source bucket:
+// - invName is optional (when present, its partial manifests stay until the next rm of all inventories)
+// - unlike DestroyBucket, there is no undelete semantics - we remove all matching subtrees
+// - failures are best-effort but reported to FSHC
+func DestroyNBI(op string, bck *cmn.Bck, invName string /*optional*/) error {
+	var (
+		bprefix = string(bck.MakeUname(""))
+		prefix  = bprefix
+	)
+	if invName != "" {
+		// (same validation as create-inventory)
+		if err := cos.CheckAlphaPlus(invName, "inventory name"); err != nil {
+			return err
+		}
+		prefix = filepath.Join(prefix, invName)
+	}
+	var (
+		n      int
+		avail  = GetAvail()
+		sysBck = meta.SysBckNBI().Bucket()
+	)
+	for _, mi := range avail {
+		nerr := 0
+		// subset of content types used for NBI
+		for _, contentType := range []string{ObjCT, WorkCT, ChunkCT, ChunkMetaCT} {
+			rmdir := mi.makePathCTPrefix(sysBck, contentType, prefix)
+			err := os.RemoveAll(rmdir)
+			if err == nil && invName != "" && contentType == ChunkCT {
+				rmdir = mi.makePathCTPrefix(sysBck, contentType, bprefix)
+				err = rmNBIChunks(rmdir, invName)
+			}
+			if err != nil {
+				if cmn.Rom.V(4, cos.ModFS) {
+					nlog.Warningf("%s %q: failed to rm NBI dir %q: %v", op, bck.String(), rmdir, err)
+				}
+				if nerr == 0 {
+					mfs.hc.FSHC(err, mi, "")
+				}
+				nerr++
+			}
+		}
+		if nerr == 0 {
+			n++
+		}
+	}
+	if count := len(avail); n < count {
+		return fmt.Errorf("%s %q: failed to destroy NBI dirs on %d out of %d mountpaths", op, bck.String(), count-n, count)
+	}
+	return nil
+}
+
+// remove the chunks of invName
+func rmNBIChunks(dir, invName string) error {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, ent := range ents {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasPrefix(name, invName+ssepa) {
+			continue
+		}
+		if ci := CSM.ParseUbase(name, ChunkCT); !ci.Ok || ci.Base != invName {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func RenameBucketDirs(bckFrom, bckTo *cmn.Bck) (err error) {
 	avail := GetAvail()
 	renamed := make([]*Mountpath, 0, len(avail))
@@ -1090,27 +1251,24 @@ func RenameBucketDirs(bckFrom, bckTo *cmn.Bck) (err error) {
 	return
 }
 
-//
-// load node ID - traverses all mountpaths to load and validate
-//
-
-func LoadNodeID(mpaths cos.StrKVs) (mDaeID string, err error) {
+// load and validate mountpath IDs, optionally ignoring missing paths
+func LoadNodeID(mpaths cos.StrKVs, ignoreMissing bool) (mDaeID string, err error) {
 	for mp := range mpaths {
 		daeID, err := _loadXattrID(mp)
 		if err != nil {
+			if ignoreMissing && cos.IsNotExist(err) {
+				continue
+			}
 			return "", err
 		}
 		if daeID == "" {
 			continue
 		}
-		if mDaeID != "" {
-			if mDaeID != daeID {
-				return "", &ErrStorageIntegrity{
-					Code: SieMpathIDMismatch,
-					Msg:  fmt.Sprintf("target ID mismatch: %q vs %q(%q)", mDaeID, daeID, mp),
-				}
+		if mDaeID != "" && mDaeID != daeID {
+			return "", &ErrStorageIntegrity{
+				Code: SieMpathIDMismatch,
+				Msg:  fmt.Sprintf("target ID mismatch: %q vs %q(%q)", mDaeID, daeID, mp),
 			}
-			continue
 		}
 		mDaeID = daeID
 	}
@@ -1118,7 +1276,7 @@ func LoadNodeID(mpaths cos.StrKVs) (mDaeID string, err error) {
 }
 
 func _loadXattrID(mpath string) (daeID string, err error) {
-	b, err := GetXattr(mpath, nodeXattrID)
+	b, err := GetXattr(mpath, xattrNodeID)
 	if err == nil {
 		daeID = string(b)
 		return
@@ -1135,28 +1293,115 @@ func _loadXattrID(mpath string) (daeID string, err error) {
 // capacity management/reporting
 //
 
-// total disk size
-func ComputeDiskSize() {
+const (
+	volSizeMin  = 10 * cos.MiB
+	volSizeZero = "zero-size volume"
+)
+
+// set media type and volume size - all mountpaths (all disks)
+// note: normally, mountpaths do not share underlying devices;
+// `seen` map to handle specific exceptions:
+// - local playground
+// - labeled mountpaths (or "mountpath labels")
+func SetVolSizeMedia() error {
 	var (
-		totalSize uint64
-		avail     = GetAvail()
+		totalSz uint64
+		seen    = make(map[cos.FsID]struct{}, len(mfs.fsIDs))
+		avail   = GetAvail()
+		cnt     int
+		// computed
+		numSlowFS  int
+		allNVMe    = true
+		rotational bool
 	)
 	for _, mi := range avail {
-		totalSize += mi.diskSize()
+		if mi.IsAnySet(FlagWaitingDD) {
+			continue
+		}
+		cnt++
+		if _, ok := seen[mi.FsID]; ok {
+			continue
+		}
+		seen[mi.FsID] = struct{}{}
+
+		// detect (slow) fuse and overlay
+		// TODO:
+		// - consider factoring-in len(mi.Disks) == 0
+		// - and vice versa, len(mi.Disks) > 1 may indicate "fast" for HDDs
+		if strings.Contains(mi.FsType, "fuse") || mi.FsType == "overlay" || mi.FsType == "aufs" {
+			numSlowFS++
+		}
+		rotational = rotational || mi.IsRotational()
+		allNVMe = allNVMe && mi.IsNVMe()
+		totalSz += mi.diskSize()
 	}
-	mfs.totalSize.Store(totalSize)
+	mfs.totalSize.Store(totalSz)
+
+	if cnt == 0 {
+		ratomic.StoreUint64(&mfs.flags, 0)
+		return cmn.ErrNoMountpaths
+	}
+	if totalSz == 0 {
+		return fmt.Errorf("%s (mountpaths: %d/%d)", volSizeZero, cnt, len(avail))
+	}
+
+	// flags
+	var (
+		flags   uint64
+		mediaTy = _ssd
+	)
+	switch {
+	case rotational:
+		flags, mediaTy = flagRotational, _hdd
+	case allNVMe:
+		flags, mediaTy = flagNVMe, _nvme
+	}
+	if numSlowFS > 0 {
+		flags |= flagSlow
+		// (unique filesystems - compare w/ cnt)
+		if numSlowFS == len(seen) {
+			mediaTy = ", slow filesystem"
+		} else {
+			mediaTy += "(slow filesystem present)"
+		}
+	}
+	ratomic.StoreUint64(&mfs.flags, flags)
+
+	// log
+	nlog.Infof("volume: [%s%s]", cos.ToSizeIEC(int64(totalSz), 2), mediaTy)
+	return nil
 }
 
-func GetDiskSize() uint64 { return mfs.totalSize.Load() }
+func GetVolSize() (volSize uint64, err error) {
+	if volSize = mfs.totalSize.Load(); volSize < volSizeMin {
+		if volSize == 0 {
+			err = errors.New(volSizeZero)
+		} else {
+			err = fmt.Errorf("volume size (%d bytes) below expected minimum (%s)", volSize, cos.IEC(volSizeMin, 0))
+			if cmn.Rom.TestingEnv() {
+				nlog.Warningln(err)
+				err = nil
+			}
+		}
+	}
+	return
+}
+
+func IsRotational() bool { return cos.IsAnySetFlag(&mfs.flags, flagRotational) }
+func IsNVMe() bool       { return cos.IsAnySetFlag(&mfs.flags, flagNVMe) }
+func IsSlow() bool       { return cos.IsAnySetFlag(&mfs.flags, flagSlow) }
 
 // bucket and bucket+prefix on-disk sizing
 func OnDiskSize(bck *cmn.Bck, prefix string) (size uint64) {
 	avail := GetAvail()
 	for _, mi := range avail {
+		if mi.IsAnySet(FlagWaitingDD) {
+			continue
+		}
 		sz, err := mi.onDiskSize(bck, prefix)
 		if err != nil {
 			if cmn.Rom.V(4, cos.ModFS) {
-				nlog.Warningln("failed to calculate size on disk:", err, "["+mi.String(), bck.String(), prefix+"]")
+				nlog.Warningln("failed to calculate size on disk:", err, "[", mi.String(), bck.String(), prefix, "]")
 			}
 			return 0
 		}
@@ -1212,24 +1457,51 @@ func DiskStats(allds cos.AllDiskStats, tcdf *Tcdf, config *cmn.Config, refreshCa
 // cap status: get, refresh, periodic
 //
 
+// return cached capacity; refresh upon expiration (see _next)
 func Cap() (cs CapStatus) {
-	// config
-	cs.OOS = ratomic.LoadInt64(&mfs.cs.OOS)
-	cs.HighWM = ratomic.LoadInt64(&mfs.cs.HighWM)
-	// metrics
-	cs.TotalUsed = ratomic.LoadUint64(&mfs.cs.TotalUsed)
-	cs.TotalAvail = ratomic.LoadUint64(&mfs.cs.TotalAvail)
-	cs.PctMin = ratomic.LoadInt32(&mfs.cs.PctMin)
-	cs.PctAvg = ratomic.LoadInt32(&mfs.cs.PctAvg)
-	cs.PctMax = ratomic.LoadInt32(&mfs.cs.PctMax)
-	return
+	cached := mfs.cs.Load()
+	if cached == nil {
+		return cs // not initialized
+	}
+	if mono.NanoTime() < cached.expires {
+		return cached.CapStatus
+	}
+	return capOnDemand()
+}
+
+// serialize demand refreshes; concurrent callers get the current sample
+func capOnDemand() CapStatus {
+	if !mfs.csRefreshing.CAS(false, true) {
+		return mfs.cs.Load().CapStatus
+	}
+	defer mfs.csRefreshing.Store(false)
+
+	// re-check (vs concurrent refresh)
+	cached := mfs.cs.Load()
+	if mono.NanoTime() < cached.expires {
+		return cached.CapStatus
+	}
+	config := cmn.GCO.Get()
+	cs, err, _ := capRefresh(config, nil /*tcdf*/, false /*periodic*/)
+	if err == nil {
+		return cs
+	}
+	// back off; have CapPeriodic retry and report
+	ncache := &capCache{CapStatus: cached.CapStatus, expires: mono.NanoTime() + int64(cached._next(config))}
+	mfs.cs.CompareAndSwap(cached, ncache)
+	return cached.CapStatus
 }
 
 func NoneShared(numMpaths int) bool { return len(mfs.fsIDs) >= numMpaths }
 
 // sum up && compute %% capacities while skipping already _counted_ filesystems
 func CapRefresh(config *cmn.Config, tcdf *Tcdf) (cs CapStatus, _, errCap error) {
+	return capRefresh(config, tcdf, false /*periodic*/)
+}
+
+func capRefresh(config *cmn.Config, tcdf *Tcdf, periodic bool) (cs CapStatus, _, errCap error) {
 	var (
+		cached = mfs.cs.Load()
 		fsIDs  []cos.FsID
 		avail  = GetAvail()
 		l      = len(avail)
@@ -1320,14 +1592,9 @@ func CapRefresh(config *cmn.Config, tcdf *Tcdf) (cs CapStatus, _, errCap error) 
 		}
 	}
 
-	// update cached state
-	ratomic.StoreInt64(&mfs.cs.HighWM, cs.HighWM)
-	ratomic.StoreInt64(&mfs.cs.OOS, cs.OOS)
-	ratomic.StoreUint64(&mfs.cs.TotalUsed, cs.TotalUsed)
-	ratomic.StoreUint64(&mfs.cs.TotalAvail, cs.TotalAvail)
-	ratomic.StoreInt32(&mfs.cs.PctMin, cs.PctMin)
-	ratomic.StoreInt32(&mfs.cs.PctAvg, cs.PctAvg)
-	ratomic.StoreInt32(&mfs.cs.PctMax, cs.PctMax)
+	// publish, unless expired (or replaced) in the meantime
+	ncache := &capCache{CapStatus: cs, expires: mono.NanoTime() + int64(cs._next(config)), periodic: periodic}
+	mfs.cs.CompareAndSwap(cached, ncache)
 
 	return cs, nil, errCap
 }
@@ -1340,20 +1607,28 @@ func _either(cdf1, cdf2 *CDF) {
 	}
 }
 
-func ExpireCapCache() { mfs.csExpires.Store(0) } // upon any change in config.space
+// upon cap-related config change: expire the current sample and have CapPeriodic re-evaluate
+// (replacing the pointer also fails in-flight refreshes - see capRefresh)
+func ExpireCapCache() {
+	if cached := mfs.cs.Load(); cached != nil {
+		mfs.cs.Store(&capCache{CapStatus: cached.CapStatus})
+	}
+}
 
 // called only and exclusively by `stats.Trunner` providing `config.Periodic.StatsTime` tick
 func CapPeriodic(now int64, config *cmn.Config, tcdf *Tcdf, flags cos.NodeStateFlags) (cs CapStatus, updated bool, err, errCap error) {
 	const (
 		mask = cos.DiskFault | cos.DiskOOS | cos.DiskLowCapacity | cos.OOS | cos.LowCapacity
 	)
-	if (flags&mask) == 0 && now < mfs.csExpires.Load() {
-		cs = Cap()
+	// skip only when this sample was produced (and evaluated) by the previous tick
+	cached := mfs.cs.Load()
+	if cached != nil && cached.periodic && (flags&mask) == 0 && now < cached.expires {
+		cs = cached.CapStatus
+		errCap = cs.Err()
 		return
 	}
-	cs, err, errCap = CapRefresh(config, tcdf)
+	cs, err, errCap = capRefresh(config, tcdf, true /*periodic*/)
 	updated = err == nil
-	mfs.csExpires.Store(now + int64(cs._next(config)))
 	return
 }
 
@@ -1370,12 +1645,50 @@ func CapStatusGetWhat() (fsInfo apc.CapacityInfo) {
 ///////////////
 
 // note: conditioning on max, not avg
-func (cs *CapStatus) Err() (err error) {
+func (cs *CapStatus) Err() error {
+	testing := cmn.Rom.TestingEnv()
+once:
 	oos := cs.IsOOS()
-	if oos || int64(cs.PctMax) > cs.HighWM {
-		err = cmn.NewErrCapExceeded(cs.TotalUsed, cs.TotalAvail+cs.TotalUsed, cs.HighWM, 0 /*cleanup wm*/, cs.PctMax, oos)
+	debug.Assertf(!oos || int64(cs.PctMax) > cs.HighWM, "oos %t vs (%d, %d)", oos, cs.PctMax, cs.HighWM)
+
+	switch {
+	case oos:
+		return cs.emit(oos)
+	case int64(cs.PctMax) <= cs.HighWM:
+		return nil
+	case !testing:
+		return cs.emit(oos)
 	}
-	return
+
+	//
+	// integration testing env-s may be severely constrained
+	//
+	avail := GetAvail()
+	for _, mi := range avail {
+		mi.RemoveDeleted("cap-err-testing-env")
+	}
+
+	// recompute capacity directly (cannot call CapRefresh())
+	config := cmn.GCO.Get()
+	var pctMax int32
+	for _, mi := range avail {
+		c, err := mi.getCapacity(config, true /*refresh*/)
+		if err != nil {
+			continue
+		}
+		pctMax = max(pctMax, c.PctUsed)
+	}
+	if int64(pctMax) <= config.Space.HighWM {
+		nlog.Infoln("cap: stale", cs.PctMax, "=> actual", pctMax)
+		return nil
+	}
+
+	testing = false
+	goto once
+}
+
+func (cs *CapStatus) emit(oos bool) error {
+	return cmn.NewErrCapExceeded(cs.TotalUsed, cs.TotalAvail+cs.TotalUsed, cs.HighWM, 0 /*cleanup wm*/, cs.PctMax, oos)
 }
 
 func (cs *CapStatus) IsOOS() bool { return int64(cs.PctMax) > cs.OOS }
@@ -1384,22 +1697,22 @@ func (cs *CapStatus) IsNil() bool { return cs.TotalUsed == 0 && cs.TotalAvail ==
 
 func (cs *CapStatus) String() string {
 	var (
-		sb         strings.Builder
+		sb         cos.SB
 		totalUsed  = cos.IEC(int64(cs.TotalUsed), 1)
 		totalAvail = cos.IEC(int64(cs.TotalAvail), 1)
 	)
-	sb.Grow(80)
+	sb.Init(80)
 	sb.WriteString("cap(used ")
 	sb.WriteString(totalUsed)
 	sb.WriteString(", avail ")
 	sb.WriteString(totalAvail)
 	sb.WriteString(" [min=")
-	sb.WriteString(strconv.Itoa(int(cs.PctMin)))
+	sb.WriteInt(int(cs.PctMin))
 	sb.WriteString("%, avg=")
-	sb.WriteString(strconv.Itoa(int(cs.PctAvg)))
+	sb.WriteInt(int(cs.PctAvg))
 	sb.WriteString("%, max=")
-	sb.WriteString(strconv.Itoa(int(cs.PctMax)))
-	sb.WriteByte(']')
+	sb.WriteInt(int(cs.PctMax))
+	sb.WriteUint8(']')
 
 	switch {
 	case cs.IsOOS():
@@ -1407,7 +1720,7 @@ func (cs *CapStatus) String() string {
 	case int64(cs.PctMax) > cs.HighWM:
 		sb.WriteString(", high-wm")
 	}
-	sb.WriteByte(')')
+	sb.WriteUint8(')')
 	return sb.String()
 }
 
@@ -1420,7 +1733,12 @@ func (cs *CapStatus) _next(config *cmn.Config) time.Duration {
 		tmax = config.LRU.CapacityUpdTime.D()
 		tmin = config.Periodic.StatsTime.D()
 	)
-	umin = min(umin, config.Space.CleanupWM)
+	if util > config.Space.HighWM {
+		// short disk-sampling interval per percentage point remaining to OOS
+		// wait at least PollSleepShort between refreshes since the caller runs them inline
+		headroom := max(config.Space.OOS-util, 1)
+		return cos.ClampDuration(time.Duration(headroom)*config.Disk.IostatTimeShort.D(), cos.PollSleepShort, tmin)
+	}
 	if util <= umin {
 		return tmax
 	}
@@ -1429,29 +1747,4 @@ func (cs *CapStatus) _next(config *cmn.Config) time.Duration {
 	}
 	ratio := (util - umin) * 100 / (umax - umin)
 	return time.Duration(100-ratio)*(tmax-tmin)/100 + tmin
-}
-
-/////////
-// MPI //
-/////////
-
-func (mpi MPI) String() string {
-	var (
-		sb   strings.Builder
-		i, l int
-	)
-	for key := range mpi {
-		l += len(key) + 1
-	}
-	sb.Grow(l + 2)
-	sb.WriteByte('[')
-	for key := range mpi {
-		sb.WriteString(key)
-		i++
-		if i < l-1 {
-			sb.WriteByte(' ')
-		}
-	}
-	sb.WriteByte(']')
-	return sb.String()
 }

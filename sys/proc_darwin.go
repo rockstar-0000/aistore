@@ -1,6 +1,7 @@
-// Package sys provides methods to read system information
+// Package sys provides helpers to read system info (CPU, memory, loadavg, processes)
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package sys
 

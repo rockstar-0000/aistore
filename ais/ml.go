@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -8,21 +9,21 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
-	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/transport/bundle"
+	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
+
+	jsoniter "github.com/json-iterator/go"
 )
 
 // -----------------------------------------------------------------------
@@ -32,13 +33,20 @@ import (
 // -----------------------------------------------------------------------
 
 // ---------------------- Control Flow -----------------------------------
-// phase 1 (POST): Client → Proxy → DT
-//   DT: PrepRx(receiving=true) → SDM.RegRecv() → Return XID
-// phase 2 (POST): Proxy → Senders
-//   Senders: PrepRx(receiving=false) → SDM.Open() → Send() to DT
-// phase 3 (GET): Client → DT (redirected)
-//   DT: Assemble() → Use pre-existing basewi state
+// phase 1 (POST): Client => Proxy => DT
+//   DT: PrepRx(receiving=true) => SDM.RegRecv() => Return XID
+// phase 2 (GET):  Client => DT (redirected)
+//   DT: Assemble() => Use pre-existing basewi state
+//
+// phase 3 (POST): Proxy => Senders   (async)
+//   Senders: PrepRx(receiving=false) => SDM.Open() => Send() to DT
+//
+// Changed in v4.5:
+// - phase 2 (redirect) now precedes phase 3 (sender broadcast).
+// - phase 3 is now async; sender-side phase-3 setup failures are no longer propagated to client
 // -----------------------------------------------------------------------
+
+// TODO: add support for apc.ColocTwo
 
 func (p *proxy) mlHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
@@ -69,7 +77,9 @@ func tmosspath(bucket, xid, wid string, nat int) string {
 
 // GET /v1/ml/moss/bucket-name
 // +gen:endpoint GET /v1/ml/moss/{bucket}[apc.QparamTID=string] model=[apc.MossReq]
-// +gen:payload apc.MossReq={"in":[{"objname":"<object-name>","bucket":"<bucket-name>","provider":"<provider>"},{"objname":"<object-name>","start":<start-offset>,"length":<length>}],"mime":"<mime-type>","coer":<continue-on-error>,"onob":<only-object-name>,"strm":<stream-output>}
+// +gen:payload apc.MossReq={"in":[{"objname":"<object-name>","bucket":"<bucket-name>","provider":"<provider>"},\
+// {"objname":"<object-name>","start":<start-offset>,"length":<length>}],"mime":"<mime-type>",\
+// "coer":<continue-on-error>,"onob":<only-object-name>,"strm":<stream-output>}
 // Machine Learning endpoint for batch processing of objects using MOSS (Multi-Object Streaming Service)
 func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 	// parse/validate
@@ -77,33 +87,90 @@ func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := p.checkAccess(w, r, nil, apc.AceGET); err != nil {
-		return
-	}
 	if len(items) > 2 || items[0] != apc.Moss {
 		p.writeErrURL(w, r)
 		return
 	}
 
+	// query params; bucket
 	var (
-		q      url.Values
 		bucket string
+		bck    *meta.Bck
+		coloc  apc.ColocLevel
+		dpq    = dpqAlloc()
 	)
+	defer dpqFree(dpq)
+	if err := dpq.parse(r.URL.RawQuery); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+
+	if dpq.coloc > 0 {
+		coloc = apc.ColocLevel(dpq.coloc)
+		if coloc > apc.ColocTwo {
+			p.writeErr(w, r, fmt.Errorf("invalid '%s=%d' (expecting 0, 1, or 2)", apc.QparamColoc, coloc))
+			return
+		}
+	}
 	if len(items) == 2 {
 		bucket = items[1]
-		q = r.URL.Query()
 		bckArgs := allocBctx()
 		{
 			bckArgs.p = p
 			bckArgs.w = w
 			bckArgs.r = r
-			bckArgs.query = q
+			bckArgs.dpq = dpq
 			bckArgs.perms = apc.AceGET
 			bckArgs.createAIS = false
 		}
-		if bckArgs.bck, err = newBckFromQ(bucket, q, nil); err != nil {
+
+		var err error
+		if bck, err = newBckFromQ(bucket, nil, dpq); err != nil {
 			p.writeErr(w, r, err)
 			return
+		}
+		bckArgs.bck = bck
+		_, err = bckArgs.initAndTry()
+		freeBctx(bckArgs)
+		if err != nil {
+			return
+		}
+	}
+
+	// body
+	body, errB := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize)
+	if errB != nil {
+		return
+	}
+
+	// streaming pass over the request: collect the distinct referenced buckets
+	// and, when colocation is on, select the DT
+	var (
+		smap = p.owner.smap.get()
+		nat  = smap.CountActiveTs()
+	)
+	iter := jsoniter.ConfigFastest.BorrowIterator(body)
+	bcks, tsi, err := mossScan(iter, bck, smap, nat, coloc)
+	jsoniter.ConfigFastest.ReturnIterator(iter)
+
+	if err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+	// initialize and authorize (apc.AceGET) every referenced bucket
+	for _, b := range bcks {
+		// skip the path bucket (already initialized and authorized above)
+		if b.Equal(bck, false /*sameID*/, false /*sameBackend*/) {
+			continue
+		}
+		bckArgs := allocBctx()
+		{
+			bckArgs.p = p
+			bckArgs.w = w
+			bckArgs.r = r
+			bckArgs.bck = b
+			bckArgs.perms = apc.AceGET
+			bckArgs.createAIS = false
 		}
 		_, err := bckArgs.initAndTry()
 		freeBctx(bckArgs)
@@ -111,39 +178,29 @@ func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	// DT
-	var (
-		smap      = p.owner.smap.get()
-		nat       = smap.CountActiveTs()
-		tsi, errT = smap.HrwTargetTask(cos.GenTie())
-	)
-	if errT != nil {
-		p.writeErr(w, r, errT)
-		return
+	// no colocation: pick the DT at random
+	if coloc < apc.ColocOne {
+		if tsi, err = smap.HrwTargetTask(cos.GenTie()); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
 	}
 
-	body, errB := cmn.ReadBytes(r) // read api.MossReq but not unmarshal it
-	if errB != nil {
-		p.writeErr(w, r, errB)
-		return
-	}
-
-	if q == nil {
-		q = url.Values{apc.QparamTID: []string{tsi.ID()}}
+	raw := r.URL.RawQuery
+	if raw == "" {
+		raw = apc.QparamTID + "=" + tsi.ID()
 	} else {
-		q.Set(apc.QparamTID, tsi.ID())
+		raw += "&" + apc.QparamTID + "=" + tsi.ID()
 	}
-
 	// phase 1: call DT
 	var (
 		wid  = cos.GenYAID(p.SID())
 		xid  = placeholderXID
 		hreq = cmn.HreqArgs{
-			Method: http.MethodPost,
-			Path:   tmosspath(bucket, xid, wid, nat),
-			Query:  q,
-			Body:   body,
+			Method:   http.MethodPost,
+			Path:     tmosspath(bucket, xid, wid, nat),
+			RawQuery: raw,
+			Body:     body,
 		}
 	)
 	cargs := allocCargs()
@@ -174,73 +231,115 @@ func (p *proxy) httpmlget(w http.ResponseWriter, r *http.Request) {
 		nlog.Infoln(p.String(), apc.Moss, "DT", tsi.String(), "xid", xid, "wid", wid, "[", hreq.Path, hreq.Method, "]")
 	}
 
-	// toggle SDM (fast-kalive => primary)
-	if !smap.isPrimary(p.si) {
-		p.dm.nonpSetActive(mono.NanoTime())
-	}
+	// phase 2: redirect user's GET => DT
+	r.URL.Path = path
+	redirectURL := p.redurl(r, tsi, smap.Version, cmn.NetIntraControl, "")
 
-	// phase 2: async broadcast -> all except DT
+	if cmn.Rom.V(5, cos.ModAIS) {
+		nlog.Infoln(r.Method, items, "=> redirect to", tsi.String(), "at", redirectURL)
+	}
+	http.Redirect(w, r, redirectURL, http.StatusTemporaryRedirect)
+
+	// phase 3: async broadcast -> all except DT
 	if nat > 1 {
 		args := allocBcArgs()
 		{
 			args.req = hreq
 			args.smap = smap
 			args.network = cmn.NetIntraControl
-			args.async = true
 		}
-		nodes := args.selected[:0]
-		for _, si := range smap.Tmap {
-			if si.ID() != tsi.ID() && !si.InMaintOrDecomm() {
-				nodes = append(nodes, si)
-			}
+		args.timeout = cmn.Rom.MaxKeepalive()
+
+		// see also ctx._startSend on the target side
+		go p._startSend(args, tsi)
+	}
+}
+
+// proxy: phase 3 bcast to senders - async and after the phase-2 redirect
+// x-moss renewal and SDM.Open failures are not propagated to client (logged at V(4))
+func (p *proxy) _startSend(args *bcastArgs, tsi *meta.Snode) {
+	results := p.bcastExcept(args, tsi)
+	freeBcArgs(args)
+	for _, res := range results {
+		if res.err != nil && cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Errorln(p.String(), "phase 3 (bcast senders) err:", res.err, "from", res.si.StringEx())
 		}
-		args.selected = nodes
-		args.nodeCount = len(nodes)
-
-		_ = p.bcastSelected(args) // async
-		freeBcArgs(args)
 	}
-
-	// phase 3: redirect user's GET => DT
-	r.URL.Path = path
-	started := time.Now()
-	redirectURL := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
-
-	if cmn.Rom.V(5, cos.ModAIS) {
-		nlog.Infoln(r.Method, items, "=> redirect to", tsi.String(), "at", redirectURL)
-	}
-	http.Redirect(w, r, redirectURL, http.StatusTemporaryRedirect)
+	freeBcastRes(results)
 }
 
 //
 // target ---------------------------------------------------------------------------------
 //
 
+// local context to set up x-moss (can be owned by a phase3 goroutine)
 type mossCtx struct {
-	t   *target
-	req *apc.MossReq
-	bck *meta.Bck
-	tid string
-	xid string
-	wid string
-	nat int
+	t    *target
+	req  *apc.MossReq
+	bck  *meta.Bck
+	smap *smapX
+	tid  string
+	xid  string
+	wid  string
+	nat  int
+}
+
+func (t *target) _mlVerify(w http.ResponseWriter, r *http.Request, dpq *dpq, smap *smapX) bool {
+	switch r.Method {
+	case http.MethodPost:
+		if !t.ensureIntraControl(w, r, smap, false) {
+			return false
+		}
+	case http.MethodGet:
+		// do nothing
+	default:
+		cmn.WriteErr405(w, r, http.MethodGet, http.MethodPost)
+		return false
+	}
+
+	if err := dpq.parse(r.URL.RawQuery); err != nil {
+		t.writeErr(w, r, err)
+		return false
+	}
+
+	if r.Method == http.MethodGet {
+		// phase 2 redirect over pub-net
+		if ecode, err := t.verifyRedirect(r, dpq); err != nil {
+			t.writeErr(w, r, err, ecode)
+			return false
+		}
+	}
+	return true
 }
 
 func (t *target) mlHandler(w http.ResponseWriter, r *http.Request) {
+	var (
+		ctx  mossCtx
+		dpq  = dpqAlloc()
+		smap *smapX
+	)
+	defer dpqFree(dpq)
+
+	if r.Method == http.MethodPost {
+		smap = t.owner.smap.get()
+	}
+	if !t._mlVerify(w, r, dpq, smap) {
+		return
+	}
+
 	switch r.Method {
 	// phase 1: DT to initialize Rx (see `designated`)
-	// phase 2: senders to open SDM and start sending
+	// phase 3: senders to open SDM and start sending
 	case http.MethodPost:
-		var ctx mossCtx
-		if err := t.mossparse(w, r, &ctx); err != nil {
+		if err := t.mossparse(w, r, &ctx, dpq); err != nil {
+			return
+		}
+		if err := t.mossread(w, r, &ctx); err != nil {
 			return
 		}
 		ctx.t = t
 
-		var (
-			smap = t.owner.smap.get()
-			nat  = smap.CountActiveTs()
-		)
+		nat := smap.CountActiveTs()
 		if ecode, err := t.ensureSameSmap(r.Header, smap); err != nil {
 			t.writeErr(w, r, err, ecode)
 			return
@@ -252,26 +351,30 @@ func (t *target) mlHandler(w http.ResponseWriter, r *http.Request) {
 
 		tsi := smap.GetTarget(ctx.tid)
 		if tsi == nil {
-			t.writeErr(w, r, &errNodeNotFound{t.si, smap, "x-moss", ctx.tid})
+			t.writeErr(w, r, &errNodeNotFound{si: t.si, smap: smap, msg: "x-moss", id: ctx.tid})
 			return
 		}
 
-		designated := ctx.tid == t.SID()
+		// phases 1 or 3
+		var (
+			config     = cmn.GCO.Get()
+			designated = ctx.tid == t.SID()
+		)
 		if designated {
-			ctx.phase1(w, r, smap, nat)
+			ctx.phase1(w, r, config, smap, nat)
 		} else {
-			ctx.phase2(w, r, smap, tsi, nat)
+			ctx.phase3(w, r, config, smap, tsi, nat)
 		}
 
-	// phase 3: redirect; start an assembly
+	// phase 2: redirect - ready to start assembly, waiting for the phase 3
 	case http.MethodGet:
-		var ctx mossCtx
-		if err := t.mossparse(w, r, &ctx); err != nil {
+		debug.Assert(smap == nil, "not used in this path")
+		if err := t.mossparse(w, r, &ctx, dpq); err != nil {
 			return
 		}
 		ctx.t = t
 
-		debug.Assert(cos.IsValidUUID(ctx.xid), ctx.xid)
+		debug.AssertFunc(func() bool { return cos.IsValidUUID(ctx.xid) }, ctx.xid)
 		xctn := xreg.GetActiveXact(ctx.xid)
 		if xctn == nil {
 			ecode := http.StatusConflict
@@ -282,24 +385,36 @@ func (t *target) mlHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		xmoss, ok := xctn.(*xs.XactMoss)
-		debug.Assert(ok, xctn.Name())
+		debug.Func(func() { debug.Assert(ok, xctn.Name()) })
 
-		if err := xmoss.Assemble(ctx.req, w, ctx.wid); err != nil {
+		// return xid via response header, which is consistent across codebase
+		w.Header().Set(apc.HdrXactionID, xmoss.ID())
+
+		// phase 1 installed the proxy-validated request; drain (do not decode) the client replay
+		if err := cmn.DrainCtrlBody(w, r, cmn.MaxLargeCtrlBodySize); err != nil {
+			t.writeErr(w, r, err)
+			return
+		}
+		if err := xmoss.Assemble(w, ctx.wid); err != nil {
 			// NOTE: not aborting x-moss on a single wid failure
-			if err == cmn.ErrGetTxBenign {
-				xmoss.AddErr(fmt.Errorf("assemble wid=%s: %v", ctx.wid, err), 4)
-			} else {
-				xmoss.AddErr(fmt.Errorf("assemble wid=%s: %v", ctx.wid, err), 4, cos.ModXs)
+			switch {
+			case err == cmn.ErrGetTxBenign:
+				xmoss.AddErr(fmt.Errorf("assemble wid=%q: %v", ctx.wid, err), 4)
+			case cmn.IsErrMembershipChange(err):
+				xmoss.Abort(err)
+				t.writeErr(w, r, err, 0)
+			default:
+				xmoss.AddErr(fmt.Errorf("assemble wid=%q: %v", ctx.wid, err), 4, cos.ModXs)
 				t.writeErr(w, r, err, 0, Silent)
 			}
 		}
-	default:
-		cmn.WriteErr405(w, r, http.MethodGet)
 	}
 }
 
-// Phase 1: DT renews x-moss and initializes Rx
-func (ctx *mossCtx) phase1(w http.ResponseWriter, r *http.Request, smap *smapX, nat int) {
+// Phase 1: DT renews x-moss and initializes Rx.
+// Senders are triggered later by phase 3 (proxy bcast), which fires
+// asynchronously after the phase-2 redirect.
+func (ctx *mossCtx) phase1(w http.ResponseWriter, r *http.Request, config *cmn.Config, smap *smapX, nat int) {
 	t := ctx.t
 
 	if ctx.xid != placeholderXID {
@@ -312,7 +427,7 @@ func (ctx *mossCtx) phase1(w http.ResponseWriter, r *http.Request, smap *smapX, 
 	//
 	// start new or keep using prev x-moss
 	//
-	xid := cos.GenUUID()
+	xid := xact.PrefixGbtID + cos.GenUUID()
 	rns := xreg.RenewGetBatch(ctx.bck, xid, true /*designated*/)
 	if rns.Err != nil {
 		t.writeErr(w, r, rns.Err)
@@ -340,18 +455,17 @@ func (ctx *mossCtx) phase1(w http.ResponseWriter, r *http.Request, smap *smapX, 
 		nlog.Infoln(t.String(), "designated = true, renewed:", xctn.Name(), "was running:", rns.IsRunning())
 	}
 	xmoss, ok := xctn.(*xs.XactMoss)
-	debug.Assert(ok, xctn.Name())
+	debug.Func(func() { debug.Assert(ok, xctn.Name()) })
 
-	receiving := nat > 1 // multi-target cluster: setup Rx
-	if receiving {
+	if nat > 1 { // multi-target cluster: setup Rx
 		// open SDM
-		if err := bundle.SDM.Open(); err != nil {
+		if err := bundle.SDM.Open(config, &config.GetBatch.XactConf); err != nil {
 			xmoss.Abort(err)
 			t.writeErr(w, r, err)
 			return
 		}
 	}
-	if err := xmoss.PrepRx(ctx.req, &smap.Smap, ctx.wid, receiving, usingPrev); err != nil {
+	if err := xmoss.PrepRx(ctx.req, config, &smap.Smap, ctx.wid, nat, usingPrev); err != nil {
 		var ecode int
 		if !cmn.IsErrTooManyRequests(err) {
 			xmoss.Abort(err)
@@ -362,22 +476,24 @@ func (ctx *mossCtx) phase1(w http.ResponseWriter, r *http.Request, smap *smapX, 
 		return
 	}
 
-	// to have a fresh full idle window for the eventual phase3 GET
-	xmoss.IncPending()
-	xmoss.DecPending()
+	// to have a fresh full idle window for the eventual phase2 GET
+	xmoss.DemandBase.IncPending()
+	xmoss.DemandBase.DecPending()
 
-	// return xid (proxy will send it to phase 2 senders)
+	// return xid (proxy will send it to phase 3 senders)
 	w.Header().Set(apc.HdrXactionID, xid)
 }
 
-// Phase 2: Senders open SDM and start sending
-func (ctx *mossCtx) phase2(w http.ResponseWriter, r *http.Request, smap *smapX, tsi *meta.Snode, nat int) {
+// Phase 3: Senders open SDM and start sending (flow: async via p._startSend)
+// - abort x-moss on failure to open SDM
+// - TODO: consider aborting on failure to renew (but see x-moss _neverStarted() timeout)
+func (ctx *mossCtx) phase3(w http.ResponseWriter, r *http.Request, config *cmn.Config, smap *smapX, tsi *meta.Snode, nat int) {
 	debug.Assert(nat > 1)
 	t := ctx.t
 
 	// expecting valid xid from phase 1
 	if !cos.IsValidUUID(ctx.xid) {
-		err := fmt.Errorf("x-moss: invalid xid %q at phase 2 (non-DT)", ctx.xid)
+		err := fmt.Errorf("x-moss: invalid xid %q at phase 3 (non-DT)", ctx.xid)
 		debug.AssertNoErr(err)
 		t.writeErr(w, r, err)
 		return
@@ -398,28 +514,41 @@ func (ctx *mossCtx) phase2(w http.ResponseWriter, r *http.Request, smap *smapX, 
 	}
 
 	xmoss, ok := xctn.(*xs.XactMoss)
-	debug.Assert(ok, xctn.Name())
+	debug.Func(func() { debug.Assert(ok, xctn.Name()) })
 
 	// open SDM and start sending
-	if err := bundle.SDM.Open(); err != nil {
+	if err := bundle.SDM.Open(config, &config.GetBatch.XactConf); err != nil {
+		xmoss.BcastCtrl(&smap.Smap, "" /*wid*/, xact.OpcodeAbortXact, err)
+		xmoss.Abort(err)
 		t.writeErr(w, r, err)
 		return
 	}
-	if err := xmoss.Send(ctx.req, &smap.Smap, tsi, ctx.wid, usingPrev); err != nil {
-		//
-		// not aborting x-moss on a single wid failure; silent log
-		//
-		xmoss.AddErr(fmt.Errorf("send wid=%s: %v", ctx.wid, err), 4, cos.ModXs)
-		t.writeErr(w, r, err, 0, Silent)
+
+	ctx.smap = smap
+	xmoss.DemandBase.IncPending()
+	go ctx._startSend(xmoss, tsi)
+}
+
+func (ctx *mossCtx) _startSend(xmoss *xs.XactMoss, tsi *meta.Snode) {
+	if err := xmoss.Send(ctx.req, &ctx.smap.Smap, tsi, ctx.wid); err != nil {
+		if !xact.IsErrRecvAbortWI(err) {
+			xmoss.AddErr(fmt.Errorf("send wid=%s: %v", ctx.wid, err), 4, cos.ModXs)
+		}
 	}
+	xmoss.DemandBase.DecPending()
+}
+
+func _checkMossEmpty(req *apc.MossReq) (err error) {
+	if len(req.In) == 0 {
+		err = errors.New(apc.Moss + ": empty input")
+	}
+	return
 }
 
 // parse tmosspath()
-func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx) (err error) {
-	var (
-		items []string
-	)
-	if items, err = t.parseURL(w, r, apc.URLPathML.L, 4, true); err != nil {
+func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx, dpq *dpq) error {
+	items, err := t.parseURL(w, r, apc.URLPathML.L, 4, true)
+	if err != nil {
 		return err
 	}
 	if cmn.Rom.V(5, cos.ModAIS) {
@@ -429,7 +558,7 @@ func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx)
 		t.writeErrURL(w, r)
 		return cmn.ErrSkip // merely a non-nil bail signal
 	}
-	debug.Assert(items[0] == apc.Moss, items[0])
+	debug.Func(func() { debug.Assert(items[0] == apc.Moss, items[0]) })
 
 	// tmosspathNumItems = 5 items with bucket via api.GetBatch(), 4 otherwise
 	var (
@@ -451,22 +580,34 @@ func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx)
 	}
 	debug.Assert(ctx.nat > 0 && ctx.nat < 10_000, ctx.nat)
 
-	q := r.URL.Query() // TODO: dpq
-	ctx.tid = q.Get(apc.QparamTID)
+	ctx.tid = dpq.get(apc.QparamTID)
+	if ctx.tid != "" {
+		if err := cos.ValidateDaemonID(ctx.tid); err != nil {
+			t.writeErr(w, r, err)
+			return err
+		}
+	}
 	if bucket != "" {
-		ctx.bck, err = newBckFromQ(bucket, q, nil)
+		ctx.bck, err = newBckFromQ(bucket, nil, dpq)
 		if err != nil {
 			t.writeErr(w, r, err)
 			return err
 		}
 	}
 
+	if cmn.Rom.V(5, cos.ModAIS) {
+		nlog.Infoln(t.String(), "mossparse", "ctx [", ctx.bck, ctx.tid, ctx.xid, ctx.wid, "]")
+	}
+	return nil
+}
+
+// decode the proxy's phase-1 or phase-3 request
+func (t *target) mossread(w http.ResponseWriter, r *http.Request, ctx *mossCtx) error {
 	ctx.req = &apc.MossReq{}
 	if err := cmn.ReadJSON(w, r, ctx.req); err != nil {
 		return err
 	}
-	if len(ctx.req.In) == 0 {
-		err := errors.New(apc.Moss + ": empty input") // TODO: unify errs
+	if err := _checkMossEmpty(ctx.req); err != nil {
 		t.writeErr(w, r, err)
 		return err
 	}
@@ -479,9 +620,6 @@ func (t *target) mossparse(w http.ResponseWriter, r *http.Request, ctx *mossCtx)
 			return err
 		}
 		ctx.req.OutputFormat = f
-	}
-	if cmn.Rom.V(5, cos.ModAIS) {
-		nlog.Infoln(t.String(), "mossparse", "ctx [", ctx.bck.String(), ctx.tid, ctx.xid, ctx.wid, "]")
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -25,8 +26,8 @@ const mlspec = `
 	    {"objname": "file2.wav", "bucket": "speech-data", "provider": "ais"},
 	    {"objname": "model.pth", "bucket": "models", "provider": "s3"}
 	  ],
-	  "output_format": "tar",
-	  "streaming_get": false
+	  "mime": ".tar",
+	  "strm": false
 	}'
 `
 const getBatchUsage = "Get multiple objects and/or archived files from different buckets and package into a consolidated archive.\n" +
@@ -119,7 +120,7 @@ func getBatchHandler(c *cli.Context) error {
 	}
 
 	if ctx.batchSize > 0 {
-		debug.Assert(flagIsSet(c, lhotseManifestFlag), "native (non-lhotse) batching not implemented yet")
+		debug.AssertFunc(func() bool { return flagIsSet(c, lhotseManifestFlag) }, "native (non-lhotse) batching not implemented yet")
 		return lhotseMultiBatch(c, ctx)
 	}
 	outFile, bck := ctx.outFile, ctx.bck
@@ -253,9 +254,8 @@ func (ctx *mossReqCtx) load(c *cli.Context) error {
 		// warn
 		if ctx.req.OutputFormat != "" && outputFormat != "" && ctx.req.OutputFormat != outputFormat {
 			if !flagIsSet(c, nonverboseFlag) {
-				warn := fmt.Sprintf("output format %s in the command line takes precedence (over %s specified %s)",
+				actionWarnf(c, "output format %s in the command line takes precedence (over %s specified %s)",
 					outputFormat, qflprn(specFlag), ctx.req.OutputFormat)
-				actionWarn(c, warn)
 			}
 		}
 	}
@@ -270,8 +270,7 @@ func (ctx *mossReqCtx) load(c *cli.Context) error {
 		if ctx.batchSize > 0 {
 			// note: early return to generate multiple apc.MossReq requests and batches
 			if ctx.outFile != "" {
-				warn := fmt.Sprintf("output file %s is ignored in multi-batch mode (batch size %d)", ctx.outFile, ctx.batchSize)
-				actionWarn(c, warn)
+				actionWarnf(c, "output file %s is ignored in multi-batch mode (batch size %d)", ctx.outFile, ctx.batchSize)
 			}
 			return nil
 		}
@@ -292,9 +291,8 @@ func (ctx *mossReqCtx) load(c *cli.Context) error {
 		if len(ctx.req.In) == 0 {
 			ctx.req.In = make([]apc.MossIn, 0, len(ctx.names))
 		} else {
-			warn := fmt.Sprintf("adding %d command-line defined name%s to the %d spec-defined",
+			actionWarnf(c, "adding %d command-line defined name%s to the %d spec-defined",
 				len(ctx.names), cos.Plural(len(ctx.names)), len(ctx.req.In))
-			actionWarn(c, warn)
 		}
 		for _, o := range ctx.names {
 			in := apc.MossIn{

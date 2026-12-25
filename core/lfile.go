@@ -1,6 +1,7 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package core
 
@@ -62,7 +63,7 @@ var (
 )
 
 func (lom *LOM) NewHandle(loaded bool) (*LomHandle, error) {
-	debug.Assert(lom.IsLocked() > apc.LockNone, lom.Cname(), " is not locked")
+	debug.Func(func() { debug.Assert(lom.IsLocked() > apc.LockNone, lom.Cname(), " is not locked") })
 	if !loaded {
 		if err := lom.Load(false /*cache it*/, true); err != nil {
 			return nil, err
@@ -87,7 +88,7 @@ var _ io.ReaderAt = (*os.File)(nil) // sanity (whereby UfestReader is guarded el
 // see also: lom.NewDeferROC()
 // see also: lom.GetROC()
 func (lom *LOM) Open() (lh cos.LomReader, err error) {
-	debug.Assert(lom.IsLocked() > apc.LockNone, lom.Cname(), " is not locked")
+	debug.Func(func() { debug.Assert(lom.IsLocked() > apc.LockNone, lom.Cname(), " is not locked") })
 	if lom.IsChunked() {
 		lh, err = lom.NewUfestReader()
 	} else {
@@ -111,12 +112,12 @@ func (lom *LOM) Open() (lh cos.LomReader, err error) {
 //
 
 func (lom *LOM) Create() (cos.LomWriter, error) {
-	debug.Assert(lom.IsLocked() == apc.LockWrite, "must be wlocked: ", lom.Cname())
+	debug.Func(func() { debug.Assert(lom.IsLocked() == apc.LockWrite, "must be wlocked: ", lom.Cname()) })
 	return lom._cf(lom.FQN)
 }
 
 func (lom *LOM) CreateWork(wfqn string) (cos.LomWriter, error) { return lom._cf(wfqn) } // -> lom
-func (lom *LOM) CreatePart(wfqn string) (*os.File, error)      { return lom._cf(wfqn) } // TODO -- FIXME: niy
+func (lom *LOM) CreatePart(wfqn string) (*os.File, error)      { return lom._cf(wfqn) } // centralized, w/ no special semantics yet
 func (lom *LOM) CreateSlice(wfqn string) (*os.File, error)     { return lom._cf(wfqn) } // --/--
 
 func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
@@ -127,25 +128,8 @@ func (lom *LOM) _cf(fqn string) (fh *os.File, err error) {
 
 	switch {
 	case cos.IsErrFntl(err):
-		// - when creating LOM: fixup fntl in place
-		// - otherwise, return fntl error (with an implied requirement that caller must handle it)
-		if fqn != lom.FQN {
-			return nil, err
-		}
-		var (
-			short = lom.ShortenFntl()
-			saved = lom.PushFntl(short)
-		)
-		fh, err = os.OpenFile(short[0], _openFlags, cos.PermRWR)
-		if err == nil {
-			lom.setlmfl(lmflFntl)
-			lom.SetCustomKey(cmn.OrigFntl, saved[0])
-		} else {
-			debug.Assert(!cos.IsErrFntl(err))
-			lom.PopFntl(saved)
-			lom.DelCustomKey(cmn.OrigFntl)
-		}
-		return fh, err
+		debug.Assert(fqn != lom.FQN, lom.Cname()) // the main FQN is shortened at init
+		return nil, err                           // work, chunk, or slice
 	case !cos.IsNotExist(err):
 		T.FSHC(err, lom.Mountpath(), fqn)
 		return nil, err
@@ -206,21 +190,43 @@ func (lom *LOM) RemoveObj(force ...bool) (err error) {
 		return len(force) > 0 && force[0] && locked == apc.LockRead
 	})
 	err = lom.RemoveMain()
-	for copyFQN := range lom.md.copies {
-		if erc := cos.RemoveFile(copyFQN); erc != nil && !cos.IsNotExist(erc) && err == nil {
-			err = erc
-		}
-	}
-	if lom.IsChunked() {
-		u, e := NewUfest("", lom, true /*must-exist*/)
-		debug.AssertNoErr(e)
-		errN := u.removeCompleted(false /*except first*/)
-		if err == nil {
-			err = errN
-		}
+	if err == nil {
+		err = lom._cleanup()
 	}
 	lom.md.lid = 0
 	return err
+}
+
+func (lom *LOM) _cleanup() error {
+	var errs []error
+
+	// 1. remove copies
+	for copyFQN := range lom.md.copies {
+		if err := cos.RemoveFile(copyFQN); err != nil && !cos.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("remove copy %q: %w", copyFQN, err))
+		}
+	}
+
+	// 2. remove chunks
+	if lom.IsChunked() {
+		u, e := NewUfest("", lom, true /*must-exist*/)
+		debug.AssertNoErr(e)
+		if err := u.removeCompleted(false /*except first*/); err != nil {
+			errs = append(errs, fmt.Errorf("remove chunks: %w", err))
+		}
+	}
+
+	// 3. remove shard index
+	if lom.HasShardIdx() {
+		if err := lom.rmSidx(); err != nil {
+			errs = append(errs, fmt.Errorf("remove shard index: %w", err))
+		}
+	}
+
+	if len(errs) == 0 {
+		return nil
+	}
+	return errors.Join(errs...)
 }
 
 //
@@ -237,7 +243,7 @@ func (lom *LOM) RenameToMain(wfqn string) error {
 		return nil
 	}
 	if errors.Is(err, syscall.ENOTDIR) && lom.Bck().IsRemote() {
-		debug.Assert(cos.IsErrMv(err), err) // cos.Rename() returned cos.ErrMv of the type 2
+		debug.AssertFunc(func() bool { return cos.IsErrMv(err) }, err) // cos.Rename() returned cos.ErrMv of the type 2
 		fdir := filepath.Dir(lom.FQN)
 		found, errV := lom._enotdir(fdir, err)
 		if errV == nil {
@@ -300,29 +306,19 @@ func (lom *LOM) RenameFinalize(wfqn string) error {
 		return e
 	}
 
-	// (handle proactively)
-	// note that generated work/chunk/etc. names are handled in fs.CSM.Gen();
-	// finalize is the last place that can still hit ENAMETOOLONG
-	var saved []string
-	if fs.IsFntl(lom.ObjName) {
-		short := lom.ShortenFntl()
-		saved = lom.PushFntl(short)
-	}
+	// (main FQN: shortened at init; work/chunk/etc. names: fs.CSM.Gen())
+	debug.Func(func() { debug.Assert((lom.origFQN != "") == fs.IsFntl(lom.ObjName), lom.Cname()) })
 
 	err := lom.RenameToMain(wfqn)
 	if err == nil {
-		if len(saved) > 0 {
-			if _, ok := lom.GetCustomKey(cmn.OrigFntl); !ok {
-				lom.SetCustomKey(cmn.OrigFntl, saved[0])
-			}
-			lom.setlmfl(lmflFntl)
+		lom.setFntlMD()
+		// new content: PUT, cold GET, append, chunked completion
+		if lom.HasShardIdx() {
+			lom.dropSidx()
 		}
 		return nil
 	}
-	debug.Assert(!cos.IsErrFntl(err))
-	if len(saved) > 0 {
-		lom.PopFntl(saved) // undo
-	}
+	debug.AssertFunc(func() bool { return !cos.IsErrFntl(err) })
 	if !cos.IsErrMv(err) {
 		T.FSHC(err, lom.Mountpath(), wfqn)
 		err = cmn.NewErrFailedTo(T, "finalize", lom.Cname(), err)
@@ -330,13 +326,10 @@ func (lom *LOM) RenameFinalize(wfqn string) error {
 	return err
 }
 
-//
-// archive // TODO -- FIXME: test with chunked objects
-//
-
 // extract a single file from a (.tar, .tgz or .tar.gz, .zip, .tar.lz4) shard
 // uses the provided `mime` or lom.ObjName to detect formatting (empty = auto-detect)
 func (lom *LOM) NewArchpathReader(lh cos.LomReader, archpath, mime string) (csl cos.ReadCloseSizer, err error) {
+	debug.Func(func() { debug.Assert(lom.IsLocked() > apc.LockNone, lom.Cname(), " is not locked") })
 	debug.Assert(archpath != "")
 	if err := cos.ValidateArchpath(archpath); err != nil {
 		return nil, err
@@ -345,7 +338,27 @@ func (lom *LOM) NewArchpathReader(lh cos.LomReader, archpath, mime string) (csl 
 	if err != nil {
 		return nil, err
 	}
+	debug.Func(func() { debug.Assert(mime != "", "unknown MIME for", lom.Cname(), "/", archpath) })
 
+	// fast path
+	// any miss (no index, stale, unreadable, or entry not indexed) falls through
+	if mime == archive.ExtTar {
+		entry, ok, err := lom.lookupShardIndex(archpath)
+		// verbose log
+		if err != nil && cmn.Rom.V(4, cos.ModCore) {
+			switch {
+			case errors.Is(err, archive.ErrShardIdxStale), errors.Is(err, archive.ErrShardIdxCorrupt):
+				nlog.Warningln(lom.Cname(), "shard index unusable, falling back to scan:", err)
+			default:
+				nlog.Warningln(lom.Cname(), "shard index read failed, falling back to scan:", err)
+			}
+		}
+		if err == nil && ok {
+			return cos.NewSectionHandle(lh, entry.DataOffset(), entry.Size, 0), nil
+		}
+	}
+
+	// slow path
 	var ar archive.Reader
 	ar, err = archive.NewReader(mime, lh, lom.Lsize())
 	if err != nil {
@@ -363,10 +376,107 @@ func (lom *LOM) NewArchpathReader(lh cos.LomReader, archpath, mime string) (csl 
 }
 
 //
-// other FQN access
+// xattr get/set
 //
 
-func (lom *LOM) GetXattr(buf []byte) ([]byte, error)      { return fs.GetXattrBuf(lom.FQN, xattrLOM, buf) }
-func (lom *LOM) GetXattrN(name string) ([]byte, error)    { return fs.GetXattr(lom.FQN, name) }
-func (lom *LOM) SetXattr(data []byte) error               { return fs.SetXattr(lom.FQN, xattrLOM, data) }
-func (lom *LOM) SetXattrN(name string, data []byte) error { return fs.SetXattr(lom.FQN, name, data) }
+func (lom *LOM) GetXattr(buf []byte) ([]byte, error) {
+	return fs.GetXattrBuf(lom.FQN, fs.XattrLOM, buf)
+}
+
+func (lom *LOM) SetXattr(data []byte) error { return fs.SetXattr(lom.FQN, fs.XattrLOM, data) }
+
+//
+// fileSection & ufestSection
+//
+
+type (
+	baseSection struct {
+		lom       *LOM
+		lh        cos.LomReader // original handle; closed when own
+		off, size int64
+		own       bool
+	}
+	// section over a monolithic object
+	fileSection struct {
+		*io.SectionReader
+		baseSection
+	}
+	// section over a chunked object (sequential, open-once-per-chunk)
+	ufestSection struct {
+		io.LimitedReader // R: *UfestReader, N: size
+		baseSection
+	}
+)
+
+// interface guard
+var (
+	_ cos.ReadOpenCloser = (*fileSection)(nil)
+	_ cos.ReadOpenCloser = (*ufestSection)(nil)
+)
+
+func (base *baseSection) Open() (cos.ReadOpenCloser, error) {
+	debug.Assert(base.own)
+	if !base.own {
+		return nil, errors.New("section.Open called on non-owning section reader")
+	}
+	lh, err := base.lom.Open()
+	if err != nil {
+		return nil, err
+	}
+	return base.lom.NewSectionHandle(lh, base.off, base.size)
+}
+
+func (base *baseSection) Close() error {
+	if !base.own || base.lh == nil {
+		return nil
+	}
+	err := base.lh.Close()
+	base.lh = nil
+	return err
+}
+
+func (base *baseSection) Size() int64 { return base.size }
+
+// disambiguate baseSection.Size() vs io.SectionReader.Size()
+func (fs *fileSection) Size() int64 { return fs.baseSection.size }
+
+// return a non-owning reader over [off, off+size) - caller is responsible for closing `lh`
+// lom must be loaded and locked
+// compare with cos.NewSectionHandle
+func (lom *LOM) NewSectionReader(lh cos.LomReader, off, size int64) (io.Reader, error) {
+	return lom.newSection(lh, off, size, false /*own*/)
+}
+
+// section read-open-closer over [off, off+size) of the object's payload
+// returned handle owns `lh` and closes it upon its own Close _and_ on error
+// lom must be loaded and locked
+// compare with cos.NewSectionHandle
+func (lom *LOM) NewSectionHandle(lh cos.LomReader, off, size int64) (cos.ReadOpenCloser, error) {
+	sh, err := lom.newSection(lh, off, size, true /*own*/)
+	if err != nil {
+		cos.Close(lh)
+		return nil, err
+	}
+	return sh, nil
+}
+
+func (lom *LOM) newSection(lh cos.LomReader, off, size int64, own bool) (cos.ReadOpenCloser, error) {
+	debug.Func(func() { debug.Assert(lom.IsLocked() > apc.LockNone, lom.Cname(), " is not locked") })
+
+	if off < 0 || size < 0 || off > lom.Lsize() || size > lom.Lsize()-off {
+		return nil, io.EOF
+	}
+
+	base := baseSection{lom: lom, lh: lh, off: off, size: size, own: own}
+	if lom.IsChunked() {
+		r := lh.(*UfestReader)
+		if err := r.seekTo(off); err != nil {
+			return nil, err
+		}
+		return &ufestSection{LimitedReader: io.LimitedReader{R: r, N: size}, baseSection: base}, nil
+	}
+
+	fh, ok := lh.(*os.File)
+	debug.Assert(ok)
+	return &fileSection{SectionReader: io.NewSectionReader(fh, off, size), baseSection: base}, nil
+}

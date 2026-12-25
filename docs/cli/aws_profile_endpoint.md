@@ -11,7 +11,7 @@ AIStore supports vendor-specific configuration on a per bucket basis. For instan
 For supported backends (that include, but are not limited, to AWS S3), see also:
 
 * [Cloud backends](/docs/overview.md#at-a-glance)
-* [Backend Provider](/docs/overview.md#backend-provider)
+* [Backend Provider](/docs/terminology.md#backend-provider)
 
 ## Table of Contents
 - [Viewing vendor-specific properties](#viewing-vendor-specific-properties)
@@ -20,6 +20,8 @@ For supported backends (that include, but are not limited, to AWS S3), see also:
 - [When bucket does not exist](#when-bucket-does-not-exist)
 - [Configuring custom AWS S3 endpoint](#configuring-custom-aws-s3-endpoint)
 - [Multipart size threshold](#multipart-size-threshold)
+- [Disabling MultiPart Uploads](#disabling-multipart-uploads)
+- [References](#references)
 
 ## Viewing vendor-specific properties
 
@@ -134,6 +136,8 @@ when they are starting up.
 
 But it can be also be done - and will take precedence over the global setting - on a per-bucket basis.
 
+Connections to a per-bucket `extra.aws.endpoint` are checked against the resolved address. AIS rejects loopback, link-local, multicast, CGNAT, and other blocked address ranges; private storage networks remain supported. A local S3-compatible service should instead use the administrator-provided `S3_ENDPOINT` environment variable, which is loaded at node startup and is not subject to this per-bucket restriction. Leave `extra.aws.endpoint` empty to use that global endpoint. See [S3 backend properties](/docs/bucket.md#aws--s3-compatible).
+
 Here are some examples:
 
 ```console
@@ -239,3 +243,9 @@ extra.aws.multipart_size  -1
 ```
 
 **NOTE:** Setting this to false will result in much slower "single-part" uploads
+
+## References
+
+- [GCP Per-Bucket Credentials](/docs/cli/gcp_creds.md)
+- [Bucket Properties](/docs/bucket.md#bucket-properties)
+- [Namespaced Buckets](/docs/bucket.md#namespaces)

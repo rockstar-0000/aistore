@@ -1,6 +1,7 @@
-// Package test provides tests for common low-level types and utilities for all aistore projects
+// Package cos_test: unit tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos_test
 
@@ -293,6 +294,30 @@ var _ = Describe("Template", func() {
 	})
 
 	Context("ParsedTemplate", func() {
+		DescribeTable("full iteration count",
+			func(template string, valid bool) {
+				pt, err := cos.NewParsedTemplate(template)
+				Expect(err).NotTo(HaveOccurred())
+				if valid {
+					Expect(pt.CheckCount()).NotTo(HaveOccurred())
+				} else {
+					Expect(pt.CheckCount()).To(HaveOccurred())
+				}
+			},
+			Entry("at limit", "{0..9999999}", true),
+			Entry("above limit", "{0..10000000}", false),
+			Entry("combined ranges at limit", "{0..9999}-{0..999}", true),
+			Entry("combined ranges above limit", "{0..10000}-{0..999}", false),
+			Entry("at-style limit", "@9999999", true),
+			Entry("at-style above limit", "@10000000", false),
+			Entry("unbounded fmt range", "%0800000d", false),
+		)
+
+		It("should reject an invalid decoded range", func() {
+			pt := cos.ParsedTemplate{Ranges: []cos.TemplateRange{{Start: 0, End: 1, Step: 0}}}
+			Expect(pt.CheckCount()).To(HaveOccurred())
+		})
+
 		DescribeTable("iter method",
 			func(template string, expectedStrs ...string) {
 				pt, err := cos.ParseBashTemplate(template)
@@ -319,6 +344,29 @@ var _ = Describe("Template", func() {
 				"large step", "prefix-{0010..0013..2}-gap-{1..2..3}-suffix",
 				"prefix-0010-gap-1-suffix", "prefix-0012-gap-1-suffix",
 			),
+		)
+
+		DescribeTable("Count returns the exact expansion count",
+			func(template string, expected int64) {
+				pt, err := cos.ParseBashTemplate(template)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(pt.Count()).To(Equal(expected))
+			},
+			Entry("single range", "{0..9}", int64(10)),
+			Entry("single range with step", "prefix-{0010..0013..2}-suffix", int64(2)),
+			Entry("multi-range product", "{0..9}{0..9}", int64(100)),
+			Entry("large single range (no overflow)", "{0..3000000000}", int64(3000000001)),
+			Entry("max int64 boundary (no overflow)", "{0..9223372036854775806}", int64(math.MaxInt64)),
+		)
+
+		DescribeTable("parsing rejects a template whose count overflows int64",
+			func(template string) {
+				_, err := cos.NewParsedTemplate(template)
+				Expect(err).To(HaveOccurred())
+			},
+			Entry("single range at int64 max", "{0..9223372036854775807}"),
+			Entry("multi-range product overflow", "{0..4000000000}{0..4000000000}{0..4000000000}"),
+			Entry("at-style product overflow", "@4000000000@4000000000@4000000000"),
 		)
 	})
 })

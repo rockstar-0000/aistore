@@ -1,6 +1,9 @@
+//go:build etl
+
 // Package etl provides utilities to initialize and use transformation pods.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package etl
 
@@ -44,7 +47,6 @@ type etlBootstrapper struct {
 	targetPodSpec   *corev1.PodSpec
 	targetPodName   string
 	originalPodName string
-	originalCommand []string
 }
 
 func (b *etlBootstrapper) createPodSpec() (err error) {
@@ -93,7 +95,6 @@ func (b *etlBootstrapper) _prepSpec() (err error) {
 		return err
 	}
 
-	b._updPodCommand()
 	b._updPodLabels()
 	b._updReady()
 
@@ -116,7 +117,9 @@ func (b *etlBootstrapper) _setVol() (err error) {
 		})
 	}
 
-	debug.Assertf(len(mounts) > 0, "target pod %q has no volume mounts for container %q", b.targetPodName, b.targetPodSpec.Containers[0].Name)
+	debug.Func(func() {
+		debug.Assertf(len(mounts) > 0, "target pod %q has no volume mounts for container %q", b.targetPodName, b.targetPodSpec.Containers[0].Name)
+	})
 	debug.Assertf(len(b.targetPodSpec.Volumes) > 0, "target pod %q has no volumes with PVCs", b.targetPodName)
 
 	for i := range b.pod.Spec.Containers {
@@ -234,15 +237,6 @@ func initComm(msg InitMsg, xid, secret string, boot *etlBootstrapper) (comm Comm
 	}
 
 	return comm, nil
-}
-
-func (b *etlBootstrapper) _updPodCommand() {
-	if b.msg.CommType() != HpushStdin {
-		return
-	}
-
-	b.originalCommand = b.pod.Spec.Containers[0].Command
-	b.pod.Spec.Containers[0].Command = []string{"sh", "-c", "/server"}
 }
 
 // Sets pods node affinity, so pod will be scheduled on the same node as a target creating it.

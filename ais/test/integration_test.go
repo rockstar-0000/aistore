@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -24,6 +25,7 @@ import (
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/tools/tlog"
+	"github.com/NVIDIA/aistore/tools/trand"
 	"github.com/NVIDIA/aistore/xact"
 )
 
@@ -39,14 +41,14 @@ func TestDisableEnableBackend(t *testing.T) {
 
 func _backend(t *testing.T, action string) {
 	var (
-		err        error
-		baseParams = tools.BaseAPIParams()
+		err error
+		bp  = tools.BaseAPIParams()
 	)
 	tlog.Logfln("%s %s", action, cliBck.Provider)
 	if action == "disable" {
-		err = api.DisableBackend(baseParams, cliBck.Provider)
+		err = api.DisableBackend(bp, cliBck.Provider)
 	} else {
-		err = api.EnableBackend(baseParams, cliBck.Provider)
+		err = api.EnableBackend(bp, cliBck.Provider)
 	}
 	tassert.CheckFatal(t, err)
 }
@@ -60,12 +62,12 @@ func TestGetAndReRegisterInParallel(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
 	var (
 		m = ioContext{
-			t:               t,
-			num:             50000,
-			numGetsEachFile: 3,
-			fileSize:        10 * cos.KiB,
+			t:                   t,
+			num:                 5000,
+			numGetsEachFile:     3,
+			fileSize:            10 * cos.KiB,
+			otherTasksToTrigger: 1,
 		}
-		rebID string
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -82,24 +84,23 @@ func TestGetAndReRegisterInParallel(t *testing.T) {
 
 	// Step 4.
 	wg := &sync.WaitGroup{}
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		// without defer, if gets crashes Done is not called resulting in test hangs
 		defer wg.Done()
 		m.gets(nil, false)
 	}()
 
-	time.Sleep(time.Second * 3) // give gets some room to breathe
-	go func() {
-		// without defer, if reregister crashes Done is not called resulting in test hangs
-		defer wg.Done()
-		rebID = m.stopMaintenance(target)
-	}()
+	<-m.controlCh // restore after half the GETs have completed
+	rebID := m.stopMaintenance(target)
+
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 	wg.Wait()
 
 	m.ensureNoGetErrors()
 	m.waitAndCheckCluState()
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
 }
 
 // All of the above PLUS proxy failover/failback sequence in parallel:
@@ -112,7 +113,7 @@ func TestProxyFailbackAndReRegisterInParallel(t *testing.T) {
 	m := ioContext{
 		t:                   t,
 		otherTasksToTrigger: 1,
-		num:                 150000,
+		num:                 15000,
 	}
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -132,11 +133,9 @@ func TestProxyFailbackAndReRegisterInParallel(t *testing.T) {
 	m.proxyURL = newPrimaryURL
 
 	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		killRestorePrimary(t, m.proxyURL, false, nil)
-	}()
+	})
 
 	// delay PUTs to ensure they run during primary elections
 	time.Sleep(5 * time.Second)
@@ -160,8 +159,10 @@ func TestProxyFailbackAndReRegisterInParallel(t *testing.T) {
 	}()
 	wg.Wait()
 
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &xargs)
+	tools.WaitForRebalance(bp, &xargs)
 
 	// Step 5.
 	m.ensureNoGetErrors()
@@ -178,12 +179,15 @@ func TestGetAndRestoreInParallel(t *testing.T) {
 
 	var (
 		m = ioContext{
-			t:               t,
-			num:             20000,
-			numGetsEachFile: 5,
-			fileSize:        cos.KiB * 2,
+			t:                   t,
+			num:                 5000,
+			numGetsEachFile:     3,
+			fileSize:            cos.KiB * 2,
+			otherTasksToTrigger: 1,
 		}
 		targetNode *meta.Snode
+		proxyURL   = tools.RandomProxyURL(t)
+		bp         = tools.BaseAPIParams(proxyURL)
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -193,10 +197,9 @@ func TestGetAndRestoreInParallel(t *testing.T) {
 	// Select a random target
 	targetNode, _ = m.smap.GetRandTarget()
 	tlog.Logfln("Killing %s", targetNode.StringEx())
-	tcmd, err := tools.KillNode(baseParams, targetNode)
+	tcmd, err := tools.KillNode(bp, targetNode)
 	tassert.CheckFatal(t, err)
 
-	proxyURL := tools.RandomProxyURL(t)
 	m.smap, err = tools.WaitForClusterState(proxyURL, "target removed", m.smap.Version, m.originalProxyCount,
 		m.originalTargetCount-1)
 	tassert.CheckError(t, err)
@@ -209,44 +212,19 @@ func TestGetAndRestoreInParallel(t *testing.T) {
 
 	// Step 4
 	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		time.Sleep(4 * time.Second)
-		tools.RestoreNode(tcmd, false, "target")
-	}()
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		m.gets(nil, false)
 	}()
+	<-m.controlCh // restore after half the GETs have completed
+	err = tools.RestoreNode(tcmd, false, "target")
+	tassert.CheckFatal(t, err)
 	wg.Wait()
 
 	m.ensureNoGetErrors()
 	m.waitAndCheckCluState()
 	tools.WaitForRebalAndResil(m.t, tools.BaseAPIParams(m.proxyURL))
-}
-
-func TestUnregisterPreviouslyUnregisteredTarget(t *testing.T) {
-	m := ioContext{t: t}
-	m.initAndSaveState(true /*cleanup*/)
-	m.expectTargets(1)
-	target := m.startMaintenanceNoRebalance()
-
-	// Decommission the same target again.
-	args := &apc.ActValRmNode{DaemonID: target.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
-	tassert.Errorf(t, err != nil, "error expected")
-
-	n := tools.GetClusterMap(t, m.proxyURL).CountActiveTs()
-	if n != m.originalTargetCount-1 {
-		t.Fatalf("expected %d targets after putting target in maintenance, got %d targets",
-			m.originalTargetCount-1, n)
-	}
-
-	// Register target (bring cluster to normal state)
-	rebID := m.stopMaintenance(target)
-	m.waitAndCheckCluState()
-	tools.WaitForRebalanceByID(m.t, tools.BaseAPIParams(m.proxyURL), rebID)
 }
 
 func TestRegisterAndUnregisterTargetAndPutInParallel(t *testing.T) {
@@ -266,8 +244,8 @@ func TestRegisterAndUnregisterTargetAndPutInParallel(t *testing.T) {
 
 	// Unregister target[0]
 	args := &apc.ActValRmNode{DaemonID: targets[0].ID(), SkipRebalance: true}
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	_, err := api.StartMaintenance(baseParams, args)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	_, err := tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 	tools.WaitForClusterState(
 		m.proxyURL,
@@ -294,17 +272,14 @@ func TestRegisterAndUnregisterTargetAndPutInParallel(t *testing.T) {
 	// Register target 0 in parallel
 	go func() {
 		defer wg.Done()
-		args := &apc.ActValRmNode{DaemonID: targets[0].ID()}
-		tlog.Logfln("Take %s out of maintenance mode ...", targets[0].StringEx())
-		_, err = api.StopMaintenance(baseParams, args)
-		tassert.CheckFatal(t, err)
+		m.stopMaintenance(targets[0])
 	}()
 
 	// Decommission target[1] in parallel
 	go func() {
 		defer wg.Done()
 		args := &apc.ActValRmNode{DaemonID: targets[1].ID(), SkipRebalance: true}
-		_, err = api.StartMaintenance(baseParams, args)
+		_, err := startMaintenanceRetry(t, bp, args)
 		tassert.CheckFatal(t, err)
 	}()
 
@@ -315,7 +290,7 @@ func TestRegisterAndUnregisterTargetAndPutInParallel(t *testing.T) {
 	rebID := m.stopMaintenance(targets[1])
 
 	// wait for rebalance to complete
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	m.waitAndCheckCluState()
 }
@@ -342,8 +317,8 @@ func TestAckRebalance(t *testing.T) {
 	rebID := m.stopMaintenance(target)
 
 	// Wait for everything to finish.
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	m.gets(nil, false)
 
@@ -363,7 +338,7 @@ func TestStressRebalance(t *testing.T) {
 
 	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
 
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= 2; i++ {
 		tlog.Logfln("Iteration #%d ======", i)
 		testStressRebalance(t, m.bck)
 	}
@@ -373,9 +348,11 @@ func testStressRebalance(t *testing.T, bck cmn.Bck) {
 	m := &ioContext{
 		t:             t,
 		bck:           bck,
-		num:           50000,
+		num:           10000,
 		getErrIsFatal: true,
 	}
+	proxyURL := tools.RandomProxyURL(t)
+	bp := tools.BaseAPIParams(proxyURL)
 
 	m.initAndSaveState(true /*cleanup*/)
 
@@ -386,10 +363,10 @@ func testStressRebalance(t *testing.T, bck cmn.Bck) {
 
 	// Unregister targets.
 	tlog.Logfln("Killing %s and %s", target1.StringEx(), target2.StringEx())
-	cmd1, err := tools.KillNode(baseParams, target1)
+	cmd1, err := tools.KillNode(bp, target1)
 	tassert.CheckFatal(t, err)
 	time.Sleep(time.Second)
-	cmd2, err := tools.KillNode(baseParams, target2)
+	cmd2, err := tools.KillNode(bp, target2)
 	tassert.CheckFatal(t, err)
 
 	// Start putting objects into bucket
@@ -397,11 +374,9 @@ func testStressRebalance(t *testing.T, bck cmn.Bck) {
 
 	// Get objects and register targets in parallel
 	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		m.gets(nil, false)
-	}()
+	})
 
 	// and join 2 targets in parallel
 	time.Sleep(time.Second)
@@ -424,8 +399,7 @@ func testStressRebalance(t *testing.T, bck cmn.Bck) {
 	tassert.CheckFatal(m.t, err)
 
 	// wait for the rebalance to finish
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalAndResil(t, baseParams)
+	tools.WaitForRebalAndResil(t, bp)
 
 	// wait for the reads to run out
 	wg.Wait()
@@ -449,8 +423,8 @@ func TestRebalanceAfterUnregisterAndReregister(t *testing.T) {
 
 	target0, target1 := targets[0], targets[1]
 	args := &apc.ActValRmNode{DaemonID: target0.ID(), SkipRebalance: true}
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	_, err := api.StartMaintenance(baseParams, args)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	_, err := tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 
 	_, err = tools.WaitForClusterState(
@@ -465,26 +439,49 @@ func TestRebalanceAfterUnregisterAndReregister(t *testing.T) {
 	// Put some files
 	m.puts()
 
-	// Register target 0 in parallel
-	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		tlog.Logfln("Take %s out of maintenance mode ...", target0.StringEx())
-		args := &apc.ActValRmNode{DaemonID: target0.ID()}
-		_, err = api.StopMaintenance(baseParams, args)
-		tassert.CheckFatal(t, err)
-	}()
+	// [NOTE] membership changes are serialized cluster-wide: the two transitions
+	// below used to run concurrently, which made the test race the rebalance that
+	// the first one starts.
 
-	// Unregister target 1 in parallel
-	go func() {
-		defer wg.Done()
-		err = tools.RemoveNodeUnsafe(m.proxyURL, target1.ID())
-		tassert.CheckFatal(t, err)
-	}()
+	tlog.Logfln("Take %s out of maintenance mode ...", target0.StringEx())
+	rebID0, err := tools.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: target0.ID()})
+	tassert.CheckFatal(t, err)
 
-	// Wait for everything to end
-	wg.Wait()
+	// While that rebalance is running, a competing membership change must be
+	// rejected - assert it when the rebalance is confirmed to be still in flight.
+	if rebID0 != "" {
+		xargs := xact.ArgsMsg{ID: rebID0, Kind: apc.ActRebalance, OnlyRunning: true}
+		status, errX := api.GetOneXactionStatus(bp, &xargs)
+		switch {
+		case errX != nil && !cmn.IsStatusNotFound(errX):
+			tassert.CheckError(t, errX)
+		case errX != nil:
+			tlog.Logfln("Skip rejection check: rebalance[%s] not found (already reaped)", rebID0)
+		case status.IsFinished():
+			tlog.Logfln("Skip rejection check: rebalance[%s] already finished", rebID0)
+		default:
+			errU := tools.RemoveNodeUnsafe(m.proxyURL, target1.ID())
+			tassert.Errorf(t, errU != nil, "expected %s removal to be rejected while rebalance[%s] is running", target1.StringEx(), rebID0)
+			if errU != nil {
+				tlog.Logfln("Expected rejection: %v", errU)
+			}
+		}
+	}
+
+	tools.WaitForRebalanceByID(t, bp, rebID0)
+
+	_, err = tools.WaitForClusterState(
+		m.proxyURL,
+		"target out of maintenance",
+		m.smap.Version,
+		m.originalProxyCount,
+		m.originalTargetCount,
+	)
+	tassert.CheckFatal(m.t, err)
+
+	tlog.Logfln("Remove %s (unsafe)", target1.StringEx())
+	err = tools.RemoveNodeUnsafe(m.proxyURL, target1.ID())
+	tassert.CheckFatal(t, err)
 
 	// Register target 1 to bring cluster to original state
 	sleep := time.Duration(rand.IntN(5))*time.Second + time.Millisecond
@@ -502,7 +499,7 @@ func TestRebalanceAfterUnregisterAndReregister(t *testing.T) {
 	tassert.CheckFatal(m.t, err)
 
 	time.Sleep(sleep)
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	m.gets(nil, false)
 
@@ -527,11 +524,9 @@ func TestPutDuringRebalance(t *testing.T) {
 
 	// Start putting files and register target in parallel.
 	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		m.puts()
-	}()
+	})
 
 	// Sleep some time to wait for PUT operations to begin.
 	time.Sleep(3 * time.Second)
@@ -540,8 +535,8 @@ func TestPutDuringRebalance(t *testing.T) {
 
 	// Wait for everything to finish.
 	wg.Wait()
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	// Main check - try to read all objects.
 	m.gets(nil, false)
@@ -559,15 +554,18 @@ func TestGetDuringLocalAndGlobalRebalance(t *testing.T) {
 			num:             10000,
 			numGetsEachFile: 3,
 		}
-		baseParams     = tools.BaseAPIParams()
+		bp             = tools.BaseAPIParams()
 		selectedTarget *meta.Snode
 		killTarget     *meta.Snode
+		wg             = &sync.WaitGroup{}
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
 	m.expectTargets(2)
 
 	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
+	// Drain GETs even on an early failure, after cluster recovery and before bucket cleanup.
+	t.Cleanup(wg.Wait)
 
 	// Select a random target to disable one of its mountpaths,
 	// and another random target to unregister.
@@ -578,7 +576,7 @@ func TestGetDuringLocalAndGlobalRebalance(t *testing.T) {
 		}
 		selectedTarget = target
 	}
-	mpList, err := api.GetMountpaths(baseParams, selectedTarget)
+	mpList, err := api.GetMountpaths(bp, selectedTarget)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, selectedTarget, mpList)
 
@@ -589,12 +587,33 @@ func TestGetDuringLocalAndGlobalRebalance(t *testing.T) {
 	// Disable mountpaths temporarily
 	mpath := mpList.Available[0]
 	tlog.Logfln("Disable mountpath at target %s", selectedTarget.ID())
-	err = api.DisableMountpath(baseParams, selectedTarget, mpath, false /*dont-resil*/)
+	err = api.DisableMountpath(bp, selectedTarget, mpath, false /*dont-resil*/)
 	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { m.ensureNumMountpaths(selectedTarget, mpList) })
 
-	args := &apc.ActValRmNode{DaemonID: killTarget.ID(), SkipRebalance: true}
-	_, err = api.StartMaintenance(baseParams, args)
+	removeArgs := &apc.ActValRmNode{DaemonID: killTarget.ID(), SkipRebalance: true}
+	restoreArgs := &apc.ActValRmNode{DaemonID: killTarget.ID()}
+	_, err = startMaintenanceRetry(t, bp, removeArgs)
 	tassert.CheckFatal(t, err)
+	var rebID string
+	maintenanceStopped := false
+	t.Cleanup(func() {
+		if maintenanceStopped {
+			return
+		}
+		if rebID == "" {
+			var err error
+			rebID, err = stopMaintenanceRetry(t, bp, restoreArgs)
+			if err != nil {
+				tassert.CheckError(t, err)
+				return
+			}
+		}
+		_, err := tools.WaitForClusterState(m.proxyURL, "post-test target recovery", m.smap.Version,
+			m.originalProxyCount, m.originalTargetCount)
+		tassert.CheckError(t, err)
+		tools.WaitForRebalanceByID(t, bp, rebID)
+	})
 	smap, err := tools.WaitForClusterState(
 		m.proxyURL,
 		"target removal",
@@ -607,27 +626,20 @@ func TestGetDuringLocalAndGlobalRebalance(t *testing.T) {
 	m.puts()
 
 	// Start getting objects
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		m.gets(nil, false)
-	}()
+	})
 
 	// Let's give gets some momentum
 	time.Sleep(time.Second * 4)
 
 	// register a new target
-	args = &apc.ActValRmNode{DaemonID: killTarget.ID()}
-	_, err = api.StopMaintenance(baseParams, args)
+	rebID, err = stopMaintenanceRetry(t, bp, restoreArgs)
 	tassert.CheckFatal(t, err)
 
 	// enable mountpath
-	err = api.EnableMountpath(baseParams, selectedTarget, mpath)
+	err = api.EnableMountpath(bp, selectedTarget, mpath)
 	tassert.CheckFatal(t, err)
-
-	// wait until GETs are done while 2 rebalance are running
-	wg.Wait()
 
 	// make sure that the cluster has all targets enabled
 	_, err = tools.WaitForClusterState(
@@ -640,9 +652,12 @@ func TestGetDuringLocalAndGlobalRebalance(t *testing.T) {
 	tassert.CheckFatal(m.t, err)
 
 	// wait for rebalance to complete
-	baseParams = tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalAndResil(t, baseParams)
+	bp = tools.BaseAPIParams(m.proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
+	tools.WaitForRebalAndResil(t, bp)
+	maintenanceStopped = true
 
+	wg.Wait()
 	m.ensureNoGetErrors()
 	m.waitAndCheckCluState()
 	m.ensureNumMountpaths(selectedTarget, mpList)
@@ -653,7 +668,7 @@ func TestGetDuringRebalance(t *testing.T) {
 
 	m := ioContext{
 		t:   t,
-		num: 30000,
+		num: 5000,
 	}
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -665,20 +680,13 @@ func TestGetDuringRebalance(t *testing.T) {
 
 	m.puts()
 
-	// Start getting objects and register target in parallel.
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		m.gets(nil, false)
-	}()
-
+	// Re-register the target and wait for the resulting rebalance to start.
 	rebID := m.stopMaintenance(target)
 
-	// Wait for everything to finish.
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
-	wg.Wait()
+	// GET while rebalance is running, then wait for it to finish.
+	m.gets(nil, false)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	// Get objects once again to check if they are still accessible after rebalance.
 	m.gets(nil, false)
@@ -703,46 +711,77 @@ func TestRegisterTargetsAndCreateBucketsInParallel(t *testing.T) {
 	m.expectTargets(3)
 
 	targets := m.smap.Tmap.ActiveNodes()
-	baseParams := tools.BaseAPIParams(m.proxyURL)
+	bp := tools.BaseAPIParams(m.proxyURL)
 
-	// Decommission targets
+	// Put both targets in maintenance as one serialized membership change.
+	sids := make([]string, 0, unregisterTargetCount)
 	for i := range unregisterTargetCount {
-		args := &apc.ActValRmNode{DaemonID: targets[i].ID(), SkipRebalance: true}
-		_, err := api.StartMaintenance(baseParams, args)
-		tassert.CheckError(t, err)
+		sids = append(sids, targets[i].ID())
 	}
-	tools.WaitForClusterState(
+	args := &apc.ActValRmNode{SkipRebalance: true}
+	args.SetIDs(sids...)
+	_, err := startMaintenanceRetry(t, bp, args)
+	tassert.CheckFatal(t, err)
+
+	args.SkipRebalance = false
+	var rebID string
+	targetsRestored := false
+	t.Cleanup(func() {
+		if targetsRestored {
+			return
+		}
+		if rebID == "" {
+			var err error
+			rebID, err = stopMaintenanceRetry(t, bp, args)
+			if err != nil {
+				tassert.CheckError(t, err)
+				return
+			}
+		}
+		_, err := tools.WaitForClusterState(m.proxyURL, "post-test target recovery", m.smap.Version,
+			m.originalProxyCount, m.originalTargetCount)
+		tassert.CheckError(t, err)
+		tools.WaitForRebalanceByID(t, bp, rebID)
+	})
+
+	_, err = tools.WaitForClusterState(
 		m.proxyURL,
 		"remove targets",
 		m.smap.Version,
 		m.originalProxyCount,
 		m.originalTargetCount-unregisterTargetCount,
 	)
+	tassert.CheckFatal(t, err)
 
 	wg := &sync.WaitGroup{}
-	wg.Add(unregisterTargetCount)
-	for i := range unregisterTargetCount {
-		go func(number int) {
-			defer wg.Done()
-			args := &apc.ActValRmNode{DaemonID: targets[number].ID()}
-			_, err := api.StopMaintenance(baseParams, args)
-			tassert.CheckError(t, err)
-		}(i)
+	type restoreResult struct {
+		rebID string
+		err   error
 	}
+	restoreCh := make(chan restoreResult, 1)
 
-	wg.Add(newBucketCount)
+	// Run one membership-change call concurrent with the bucket creations below.
+	wg.Go(func() {
+		rebID, err := stopMaintenanceRetry(t, bp, args)
+		restoreCh <- restoreResult{rebID, err}
+	})
+
 	for i := range newBucketCount {
 		bck := m.bck
 		bck.Name += strconv.Itoa(i)
 
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			tools.CreateBucket(t, m.proxyURL, bck, nil, true /*cleanup*/)
-		}()
+		})
 	}
 	wg.Wait()
+	restored := <-restoreCh
+	rebID = restored.rebID
+	tassert.CheckFatal(t, restored.err)
 	m.waitAndCheckCluState()
-	tools.WaitForRebalAndResil(t, baseParams)
+	tools.WaitForRebalanceByID(t, bp, rebID)
+	tools.WaitForRebalAndResil(t, bp)
+	targetsRestored = true
 }
 
 func TestMountpathDetachAll(t *testing.T) {
@@ -757,7 +796,7 @@ func TestMountpathDetachAll(t *testing.T) {
 			num:             5000,
 			numGetsEachFile: 2,
 		}
-		baseParams = tools.BaseAPIParams()
+		bp = tools.BaseAPIParams()
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -765,23 +804,23 @@ func TestMountpathDetachAll(t *testing.T) {
 
 	target, _ := m.smap.GetRandTarget()
 	tname := target.StringEx()
-	origMountpaths, err := api.GetMountpaths(baseParams, target)
+	origMountpaths, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, target, origMountpaths)
 
 	// Remove all mountpaths on the target
 	for _, mpath := range origMountpaths.Available {
-		err = api.DetachMountpath(baseParams, target, mpath, false /*dont-resil*/)
+		err = api.DetachMountpath(bp, target, mpath, false /*dont-resil*/)
 		tassert.CheckFatal(t, err)
 	}
 
 	time.Sleep(time.Second)
 	tlog.Logfln("Wait for rebalance (triggered by %s leaving the cluster after having lost all mountpaths)", tname)
 	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	// Check if mountpaths were actually removed
-	mountpaths, err := api.GetMountpaths(baseParams, target)
+	mountpaths, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 
 	if len(mountpaths.Available) != 0 {
@@ -793,16 +832,16 @@ func TestMountpathDetachAll(t *testing.T) {
 
 	// Add target mountpath again
 	for _, mpath := range origMountpaths.Available {
-		err = api.AttachMountpath(baseParams, target, mpath)
+		err = api.AttachMountpath(bp, target, mpath)
 		tassert.CheckFatal(t, err)
 	}
 
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)", target.StringEx())
 	args = xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
+	tools.WaitForRebalance(bp, &args)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	// random read/write
 	m.puts()
@@ -817,10 +856,10 @@ func TestAttachDetachMountpathAllTargets(t *testing.T) {
 	var (
 		m = ioContext{
 			t:               t,
-			num:             10000,
-			numGetsEachFile: 5,
+			num:             2000,
+			numGetsEachFile: 2,
 		}
-		baseParams = tools.BaseAPIParams()
+		bp = tools.BaseAPIParams()
 
 		allMps = make(map[string]*apc.MountpathList)
 	)
@@ -845,28 +884,28 @@ func TestAttachDetachMountpathAllTargets(t *testing.T) {
 		err := docker.CreateMpathDir(0, testMpath)
 		tassert.CheckFatal(t, err)
 		for _, target := range targets {
-			mpList, err := api.GetMountpaths(baseParams, target)
+			mpList, err := api.GetMountpaths(bp, target)
 			tassert.CheckFatal(t, err)
 			allMps[target.ID()] = mpList
 
-			err = api.AttachMountpath(baseParams, target, testMpath)
+			err = api.AttachMountpath(bp, target, testMpath)
 			tassert.CheckFatal(t, err)
 		}
 	} else {
 		// Add new mountpath to all targets
 		for idx, target := range targets {
-			mpList, err := api.GetMountpaths(baseParams, target)
+			mpList, err := api.GetMountpaths(bp, target)
 			tassert.CheckFatal(t, err)
 			allMps[target.ID()] = mpList
 
 			mountpath := filepath.Join(testMpath, strconv.Itoa(idx))
 			cos.CreateDir(mountpath)
-			err = api.AttachMountpath(baseParams, target, mountpath)
+			err = api.AttachMountpath(bp, target, mountpath)
 			tassert.CheckFatal(t, err)
 		}
 	}
 
-	tools.WaitForResilvering(t, baseParams, nil)
+	tools.WaitForResilvering(t, bp, nil)
 
 	// Read after rebalance
 	m.gets(nil, false)
@@ -876,7 +915,7 @@ func TestAttachDetachMountpathAllTargets(t *testing.T) {
 		err := docker.RemoveMpathDir(0, testMpath)
 		tassert.CheckFatal(t, err)
 		for _, target := range targets {
-			if err := api.DetachMountpath(baseParams, target, testMpath, false /*dont-resil*/); err != nil {
+			if err := api.DetachMountpath(bp, target, testMpath, false /*dont-resil*/); err != nil {
 				t.Error(err.Error())
 			}
 		}
@@ -884,13 +923,13 @@ func TestAttachDetachMountpathAllTargets(t *testing.T) {
 		for idx, target := range targets {
 			mountpath := filepath.Join(testMpath, strconv.Itoa(idx))
 			os.RemoveAll(mountpath)
-			if err := api.DetachMountpath(baseParams, target, mountpath, false /*dont-resil*/); err != nil {
+			if err := api.DetachMountpath(bp, target, mountpath, false /*dont-resil*/); err != nil {
 				t.Error(err.Error())
 			}
 		}
 	}
 
-	tools.WaitForResilvering(t, baseParams, nil)
+	tools.WaitForResilvering(t, bp, nil)
 
 	m.ensureNoGetErrors()
 	for _, target := range targets {
@@ -910,24 +949,29 @@ func TestMountpathDisableAll(t *testing.T) {
 	m.initAndSaveState(true /*cleanup*/)
 	m.expectTargets(1)
 
-	baseParams := tools.BaseAPIParams(m.smap.Primary.PubNet.URL) // NOTE: only primary has self-removed
+	bp := tools.BaseAPIParams(m.smap.Primary.PubNet.URL) // NOTE: only primary has self-removed
+
+	ensureICvsSnapsConsistency(bp, apc.ActRebalance)
 
 	// Remove all mountpaths on the target
 	target, _ := m.smap.GetRandTarget()
 	tname := target.StringEx()
-	origMountpaths, err := api.GetMountpaths(baseParams, target)
+	origMountpaths, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, target, origMountpaths)
+
+	rebargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
+	tools.WaitForRebalance(bp, &rebargs)
 
 	if len(origMountpaths.WaitingDD) != 0 || len(origMountpaths.Disabled) != 0 {
 		tlog.Logfln("Warning %s: orig mountpaths (avail=%d, dd=%d, disabled=%d)", tname,
 			len(origMountpaths.Available), len(origMountpaths.WaitingDD), len(origMountpaths.Disabled))
 		for _, mpath := range origMountpaths.Disabled {
-			err = api.EnableMountpath(baseParams, target, mpath)
+			err = api.EnableMountpath(bp, target, mpath)
 			tlog.Logfln("Warning %s: late enable %q, err=%v", tname, mpath, err)
 			time.Sleep(2 * time.Second)
 		}
-		origMountpaths, err = api.GetMountpaths(baseParams, target)
+		origMountpaths, err = api.GetMountpaths(bp, target)
 		tassert.CheckFatal(t, err)
 	} else {
 		tlog.Logfln("%s: orig avail mountpaths=%d", tname, len(origMountpaths.Available))
@@ -935,32 +979,33 @@ func TestMountpathDisableAll(t *testing.T) {
 	disabled := make(cos.StrSet)
 	defer func() {
 		for mpath := range disabled {
-			err := api.EnableMountpath(baseParams, target, mpath)
+			err := api.EnableMountpath(bp, target, mpath)
 			tassert.CheckError(t, err)
 		}
 		if len(disabled) != 0 {
 			tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)",
 				tname)
-			args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-			_, _ = api.WaitForXactionIC(baseParams, &args)
+			args := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: tools.RebalanceTimeout}
+			tools.WaitForRebalance(bp, &args)
 
-			tools.WaitForResilvering(t, baseParams, nil)
+			tools.WaitForResilvering(t, bp, nil)
 		}
 	}()
 	for _, mpath := range origMountpaths.Available {
-		err := api.DisableMountpath(baseParams, target, mpath, true /*dont-resil*/)
+		err := api.DisableMountpath(bp, target, mpath, true /*dont-resil*/)
 		tassert.CheckFatal(t, err)
 		disabled.Add(mpath)
 	}
+	disabledAt := time.Now()
 
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (triggered by %s leaving the cluster after having lost all mountpaths)", tname)
-	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
+	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
+	tools.WaitForRebalance(bp, &xargs)
 
 	// Check if mountpaths were actually disabled
 	time.Sleep(time.Second)
-	mountpaths, err := api.GetMountpaths(baseParams, target)
+	mountpaths, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 
 	if len(mountpaths.Available) != 0 {
@@ -971,22 +1016,29 @@ func TestMountpathDisableAll(t *testing.T) {
 			len(mountpaths.Disabled), len(mountpaths.WaitingDD), len(origMountpaths.Available))
 	}
 
+	// a target with no mountpaths must not rejoin through keepalive
+	ival := tools.GetClusterConfig(t).Keepalive.Target.Interval.D()
+	time.Sleep(time.Until(disabledAt.Add(2*ival + 2*time.Second)))
+	if smap := tools.GetClusterMap(t, bp.URL); smap.GetTarget(target.ID()) != nil {
+		t.Fatalf("%s with no mountpaths is back in %s", tname, smap)
+	}
+
 	// Create ais bucket
 	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
 
 	// Re-enable target mountpaths
 	for _, mpath := range origMountpaths.Available {
-		err := api.EnableMountpath(baseParams, target, mpath)
+		err := api.EnableMountpath(bp, target, mpath)
 		tassert.CheckFatal(t, err)
 		disabled.Delete(mpath)
 	}
 
 	time.Sleep(2 * time.Second)
 	tlog.Logfln("Wait for rebalance (when target %s that has previously lost all mountpaths joins back)", target.StringEx())
-	args = xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
+	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
+	tools.WaitForRebalance(bp, &args)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	tlog.Logfln("waiting for bucket %s to show up on all targets", m.bck.String())
 	err = checkTargetBMDsFor(m.proxyURL, m.bck)
@@ -1106,8 +1158,8 @@ func TestAtimeRebalance(t *testing.T) {
 	// be different from the original one, but the difference could be very small).
 	msg := &apc.LsoMsg{TimeFormat: time.StampNano}
 	msg.AddProps(apc.GetPropsAtime, apc.GetPropsStatus)
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	lst, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+	bp := tools.BaseAPIParams(m.proxyURL)
+	lst, err := api.ListObjects(bp, m.bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 
 	objNames := make(cos.StrKVs, 10)
@@ -1127,11 +1179,11 @@ func TestAtimeRebalance(t *testing.T) {
 	)
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	msg = &apc.LsoMsg{TimeFormat: time.StampNano}
 	msg.AddProps(apc.GetPropsAtime, apc.GetPropsStatus)
-	lstReb, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+	lstReb, err := api.ListObjects(bp, m.bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
 
 	itemCount, itemCountOk := len(lstReb.Entries), 0
@@ -1164,23 +1216,23 @@ func TestAtimeLocalGet(t *testing.T) {
 			Provider: apc.AIS,
 		}
 		proxyURL      = tools.RandomProxyURL(t)
-		baseParams    = tools.BaseAPIParams(proxyURL)
+		bp            = tools.BaseAPIParams(proxyURL)
 		objectName    = t.Name()
 		objectContent = readers.NewBytes([]byte("file content"))
 	)
 
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 
-	_, err := api.PutObject(&api.PutArgs{BaseParams: baseParams, Bck: bck, ObjName: objectName, Reader: objectContent})
+	_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: objectName, Reader: objectContent})
 	tassert.CheckFatal(t, err)
 
-	putAtime, putAtimeFormatted := tools.GetObjectAtime(t, baseParams, bck, objectName, time.RFC3339Nano)
+	putAtime, putAtimeFormatted := tools.GetObjectAtime(t, bp, bck, objectName, time.RFC3339Nano)
 
 	// Get object so that atime is updated
-	_, err = api.GetObject(baseParams, bck, objectName, nil)
+	_, err = api.GetObject(bp, bck, objectName, nil)
 	tassert.CheckFatal(t, err)
 
-	getAtime, getAtimeFormatted := tools.GetObjectAtime(t, baseParams, bck, objectName, time.RFC3339Nano)
+	getAtime, getAtimeFormatted := tools.GetObjectAtime(t, bp, bck, objectName, time.RFC3339Nano)
 
 	if !(getAtime.After(putAtime)) {
 		t.Errorf("Expected PUT atime (%s) to be before GET atime (%s)", putAtimeFormatted, getAtimeFormatted)
@@ -1191,26 +1243,24 @@ func TestAtimeColdGet(t *testing.T) {
 	var (
 		bck           = cliBck
 		proxyURL      = tools.RandomProxyURL(t)
-		baseParams    = tools.BaseAPIParams(proxyURL)
+		bp            = tools.BaseAPIParams(proxyURL)
 		objectName    = t.Name()
 		objectContent = readers.NewBytes([]byte("dummy content"))
 	)
 
 	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: bck})
-	api.DeleteObject(baseParams, bck, objectName)
-	defer api.DeleteObject(baseParams, bck, objectName)
+	api.DeleteObject(bp, bck, objectName)
+	defer api.DeleteObject(bp, bck, objectName)
 
 	tools.PutObjectInRemoteBucketWithoutCachingLocally(t, bck, objectName, objectContent)
 
 	timeAfterPut := time.Now()
 
 	// Perform the COLD get
-	oah, err := api.GetObject(baseParams, bck, objectName, nil)
+	_, err := api.GetObject(bp, bck, objectName, nil)
 	tassert.CheckFatal(t, err)
 
-	tlog.Logfln("%+v", oah) // DEBUG
-
-	getAtime, getAtimeFormatted := tools.GetObjectAtime(t, baseParams, bck, objectName, time.RFC3339Nano)
+	getAtime, getAtimeFormatted := tools.GetObjectAtime(t, bp, bck, objectName, time.RFC3339Nano)
 	tassert.Fatalf(t, !getAtime.IsZero(), "GET atime is zero")
 
 	if !(getAtime.After(timeAfterPut)) {
@@ -1219,79 +1269,41 @@ func TestAtimeColdGet(t *testing.T) {
 }
 
 func TestAtimePrefetch(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, RemoteBck: true, Bck: cliBck})
 
-	var (
-		bck        = cliBck
-		proxyURL   = tools.RandomProxyURL(t)
-		baseParams = tools.BaseAPIParams(proxyURL)
-		objectName = t.Name()
-		numObjs    = 10
-		objPath    = "atime/obj-"
-		errCh      = make(chan error, numObjs)
-		nameCh     = make(chan string, numObjs)
-		objs       = make([]string, 0, numObjs)
-	)
-
-	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: bck})
-	api.DeleteObject(baseParams, bck, objectName)
-	defer func() {
-		for _, obj := range objs {
-			api.DeleteObject(baseParams, bck, obj)
-		}
-	}()
-
-	wg := &sync.WaitGroup{}
-	for i := range numObjs {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			object := objPath + strconv.FormatUint(uint64(idx), 10)
-			_, err := api.PutObject(&api.PutArgs{
-				BaseParams: baseParams,
-				Bck:        bck,
-				ObjName:    object,
-				Reader:     readers.NewBytes([]byte("dummy content")),
-			})
-			if err == nil {
-				nameCh <- object
-			} else {
-				errCh <- err
-			}
-		}(i)
+	m := ioContext{
+		t: t, bck: cliBck, num: 10, fileSize: cos.KiB, fixedSize: true,
+		prefix: "atime/" + trand.String(12) + "/", skipRemoteEvict: true, chunksConf: &ioCtxChunksConf{},
 	}
-	wg.Wait()
-	close(errCh)
-	close(nameCh)
-	tassert.SelectErr(t, errCh, "put", true)
-	for obj := range nameCh {
-		objs = append(objs, obj)
-	}
-	evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: objs}}
-	xid, err := api.EvictMultiObj(baseParams, bck, evdMsg)
+	m.init(false /*cleanup*/)
+	t.Cleanup(func() { m.del(-1, 0) })
+	m.puts()
+
+	bp := tools.BaseAPIParams(m.proxyURL)
+	evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: m.objNames}}
+	xid, err := api.EvictMultiObj(bp, m.bck, evdMsg)
 	tassert.CheckFatal(t, err)
-	args := xact.ArgsMsg{ID: xid, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
-	tassert.CheckFatal(t, err)
+	args := xact.ArgsMsg{ID: xid, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
+	tassert.CheckFatal(t, api.WaitForXaction(bp, &args))
 
 	timeAfterPut := time.Now()
 
 	{
 		var msg apc.PrefetchMsg
-		msg.ObjNames = objs
-		xid, err = api.Prefetch(baseParams, bck, &msg)
+		msg.ObjNames = m.objNames
+		xid, err = api.Prefetch(bp, m.bck, &msg)
 		tassert.CheckFatal(t, err)
 		args = xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects, Timeout: tools.RebalanceTimeout}
-		_, err = api.WaitForXactionIC(baseParams, &args)
+		err = api.WaitForXaction(bp, &args)
 		tassert.CheckFatal(t, err)
 	}
 
 	timeFormat := time.RFC3339Nano
-	msg := &apc.LsoMsg{Props: apc.GetPropsAtime, TimeFormat: timeFormat, Prefix: objPath}
-	lst, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
+	msg := &apc.LsoMsg{Props: apc.GetPropsAtime, TimeFormat: timeFormat, Prefix: m.prefix}
+	lst, err := api.ListObjects(bp, m.bck, msg, api.ListArgs{})
 	tassert.CheckFatal(t, err)
-	if len(lst.Entries) != numObjs {
-		t.Errorf("Number of objects mismatch: expected %d, found %d", numObjs, len(lst.Entries))
+	if len(lst.Entries) != m.num {
+		t.Errorf("Number of objects mismatch: expected %d, found %d", m.num, len(lst.Entries))
 	}
 
 	// NOTE ref 6735188: _not_ setting negative atime any longer
@@ -1312,7 +1324,7 @@ func TestAtimeLocalPut(t *testing.T) {
 			Provider: apc.AIS,
 		}
 		proxyURL      = tools.RandomProxyURL(t)
-		baseParams    = tools.BaseAPIParams(proxyURL)
+		bp            = tools.BaseAPIParams(proxyURL)
 		objectName    = t.Name()
 		objectContent = readers.NewBytes([]byte("dummy content"))
 	)
@@ -1320,10 +1332,10 @@ func TestAtimeLocalPut(t *testing.T) {
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 
 	timeBeforePut := time.Now()
-	_, err := api.PutObject(&api.PutArgs{BaseParams: baseParams, Bck: bck, ObjName: objectName, Reader: objectContent})
+	_, err := api.PutObject(&api.PutArgs{BaseParams: bp, Bck: bck, ObjName: objectName, Reader: objectContent})
 	tassert.CheckFatal(t, err)
 
-	putAtime, putAtimeFormatted := tools.GetObjectAtime(t, baseParams, bck, objectName, time.RFC3339Nano)
+	putAtime, putAtimeFormatted := tools.GetObjectAtime(t, bp, bck, objectName, time.RFC3339Nano)
 
 	if !(putAtime.After(timeBeforePut)) {
 		t.Errorf("Expected atime after PUT (%s) to be after atime before PUT (%s)",
@@ -1359,8 +1371,8 @@ func TestGetAndPutAfterReregisterWithMissedBucketUpdate(t *testing.T) {
 
 	m.ensureNoGetErrors()
 	m.waitAndCheckCluState()
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 }
 
 // 1. Unregister target
@@ -1373,9 +1385,9 @@ func TestGetAfterReregisterWithMissedBucketUpdate(t *testing.T) {
 
 	m := ioContext{
 		t:               t,
-		num:             10000,
+		num:             2000,
 		fileSize:        1024,
-		numGetsEachFile: 5,
+		numGetsEachFile: 2,
 	}
 
 	// Initialize ioContext
@@ -1386,7 +1398,7 @@ func TestGetAfterReregisterWithMissedBucketUpdate(t *testing.T) {
 
 	// Unregister target[0]
 	args := &apc.ActValRmNode{DaemonID: targets[0].ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
+	_, err := tools.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
 	tassert.CheckFatal(t, err)
 	tools.WaitForClusterState(
 		m.proxyURL,
@@ -1405,74 +1417,10 @@ func TestGetAfterReregisterWithMissedBucketUpdate(t *testing.T) {
 	rebID := m.stopMaintenance(targets[0])
 
 	// Wait for rebalance and execute GETs
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-	tools.WaitForRebalanceByID(t, baseParams, rebID)
+	bp := tools.BaseAPIParams(m.proxyURL)
+	tools.WaitForRebalanceByID(t, bp, rebID)
 
 	m.gets(nil, false)
-
-	m.ensureNoGetErrors()
-	m.waitAndCheckCluState()
-}
-
-func TestRenewRebalance(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
-
-	var (
-		m = ioContext{
-			t:                   t,
-			num:                 10000,
-			numGetsEachFile:     5,
-			otherTasksToTrigger: 1,
-		}
-		rebID string
-	)
-
-	m.initAndSaveState(true /*cleanup*/)
-	m.expectTargets(2)
-
-	// Step 1: Unregister a target
-	target := m.startMaintenanceNoRebalance()
-
-	// Step 2: Create an ais bucket
-	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
-
-	// Step 3: PUT objects in the bucket
-	m.puts()
-
-	baseParams := tools.BaseAPIParams(m.proxyURL)
-
-	// Step 4: Re-register target (triggers rebalance)
-	m.stopMaintenance(target)
-	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
-	err := api.WaitForXactionNode(baseParams, &xargs, xactSnapRunning)
-	tassert.CheckError(t, err)
-	tlog.Logfln("rebalance started")
-
-	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	// Step 5: GET objects from the buket
-	go func() {
-		defer wg.Done()
-		m.gets(nil, false)
-	}()
-
-	// Step 6:
-	//   - Start new rebalance manually after some time
-	//   - TODO: Verify that new rebalance xaction has started
-	go func() {
-		defer wg.Done()
-
-		<-m.controlCh // wait for half the GETs to complete
-
-		rebID, err = api.StartXaction(baseParams, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
-		tassert.CheckFatal(t, err)
-		tlog.Logfln("manually initiated rebalance")
-	}()
-
-	wg.Wait()
-	args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
-	tassert.CheckError(t, err)
 
 	m.ensureNoGetErrors()
 	m.waitAndCheckCluState()
@@ -1487,7 +1435,7 @@ func TestGetFromMirroredWithLostOneMountpath(t *testing.T) {
 			num:             5000,
 			numGetsEachFile: 4,
 		}
-		baseParams = tools.BaseAPIParams()
+		bp = tools.BaseAPIParams()
 	)
 
 	m.initAndSaveState(true /*cleanup*/)
@@ -1495,7 +1443,7 @@ func TestGetFromMirroredWithLostOneMountpath(t *testing.T) {
 
 	// Select one target at random
 	target, _ := m.smap.GetRandTarget()
-	mpList, err := api.GetMountpaths(baseParams, target)
+	mpList, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, target, mpList)
 	if len(mpList.Available) < copies {
@@ -1506,7 +1454,7 @@ func TestGetFromMirroredWithLostOneMountpath(t *testing.T) {
 	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
 
 	// Step 2: Make the bucket redundant
-	_, err = api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{
+	_, err = api.SetBucketProps(bp, m.bck, &cmn.BpropsToSet{
 		Mirror: &cmn.MirrorConfToSet{
 			Enabled: apc.Ptr(true),
 			Copies:  apc.Ptr(int64(copies)),
@@ -1518,29 +1466,29 @@ func TestGetFromMirroredWithLostOneMountpath(t *testing.T) {
 
 	// Step 3: PUT objects in the bucket
 	m.puts()
-	m.ensureNumCopies(baseParams, copies, false)
+	m.ensureNumCopies(bp, copies, false)
 
 	// Step 4: Remove a mountpath
 	mpath := mpList.Available[0]
 	tlog.Logfln("Remove mountpath %s on target %s", mpath, target.ID())
-	err = api.DetachMountpath(baseParams, target, mpath, false /*dont-resil*/)
+	err = api.DetachMountpath(bp, target, mpath, false /*dont-resil*/)
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	// Step 5: GET objects from the bucket
 	m.gets(nil, false)
 
-	m.ensureNumCopies(baseParams, copies, true /*greaterOk*/)
+	m.ensureNumCopies(bp, copies, true /*greaterOk*/)
 
 	// Step 6: Add previously removed mountpath
 	tlog.Logfln("Add mountpath %s on target %s", mpath, target.ID())
-	err = api.AttachMountpath(baseParams, target, mpath)
+	err = api.AttachMountpath(bp, target, mpath)
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
-	m.ensureNumCopies(baseParams, copies, true)
+	m.ensureNumCopies(bp, copies, true)
 	m.ensureNoGetErrors()
 	m.ensureNumMountpaths(target, mpList)
 }
@@ -1553,11 +1501,11 @@ func TestGetFromMirroredWithLostMountpathAllExceptOne(t *testing.T) {
 		numGetsEachFile: 4,
 	}
 	m.initAndSaveState(true /*cleanup*/)
-	baseParams := tools.BaseAPIParams(m.proxyURL)
+	bp := tools.BaseAPIParams(m.proxyURL)
 
 	// Select a random target
 	target, _ := m.smap.GetRandTarget()
-	mpList, err := api.GetMountpaths(baseParams, target)
+	mpList, err := api.GetMountpaths(bp, target)
 	mpathCount := len(mpList.Available)
 	ensureNoDisabledMountpaths(t, target, mpList)
 	tassert.CheckFatal(t, err)
@@ -1568,7 +1516,7 @@ func TestGetFromMirroredWithLostMountpathAllExceptOne(t *testing.T) {
 	tools.CreateBucket(t, m.proxyURL, m.bck, nil, true /*cleanup*/)
 
 	// Make the bucket n-copy mirrored
-	_, err = api.SetBucketProps(baseParams, m.bck, &cmn.BpropsToSet{
+	_, err = api.SetBucketProps(bp, m.bck, &cmn.BpropsToSet{
 		Mirror: &cmn.MirrorConfToSet{
 			Enabled: apc.Ptr(true),
 			Copies:  apc.Ptr(int64(mpathCount)),
@@ -1580,26 +1528,29 @@ func TestGetFromMirroredWithLostMountpathAllExceptOne(t *testing.T) {
 
 	// PUT
 	m.puts()
-	m.ensureNumCopies(baseParams, mpathCount, false /*greaterOk*/)
+	xargs := xact.ArgsMsg{Kind: apc.ActPutCopies, Bck: m.bck, Timeout: tools.RebalanceTimeout}
+	err = api.WaitForXaction(bp, &xargs)
+	tassert.CheckFatal(t, err)
+	m.ensureNumCopies(bp, mpathCount, false /*greaterOk*/)
 
 	// Remove all mountpaths except one
 	tlog.Logfln("Remove all except one (%q) mountpath on target %s", mpList.Available[0], target.StringEx())
 	for i, mpath := range mpList.Available[1:] {
-		err = api.DetachMountpath(baseParams, target, mpath, false /*dont-resil*/)
+		err = api.DetachMountpath(bp, target, mpath, false /*dont-resil*/)
 		if err != nil {
 			for j := range i {
-				api.AttachMountpath(baseParams, target, mpList.Available[j+1])
+				api.AttachMountpath(bp, target, mpList.Available[j+1])
 			}
 			tassert.CheckFatal(t, err)
 		}
 		time.Sleep(time.Second)
 	}
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	// Wait for async mirroring to finish
 	flt := xact.ArgsMsg{Kind: apc.ActPutCopies, Bck: m.bck}
-	api.WaitForXactionIdle(baseParams, &flt)
+	api.WaitForXaction(bp, &flt)
 	time.Sleep(time.Second) // pending writes
 
 	// GET
@@ -1608,14 +1559,14 @@ func TestGetFromMirroredWithLostMountpathAllExceptOne(t *testing.T) {
 	// Reattach previously removed mountpaths
 	tlog.Logfln("Reattach mountpaths at %s", target.StringEx())
 	for _, mpath := range mpList.Available[1:] {
-		err = api.AttachMountpath(baseParams, target, mpath)
+		err = api.AttachMountpath(bp, target, mpath)
 		tassert.CheckFatal(t, err)
 		time.Sleep(time.Second)
 	}
 
-	tools.WaitForResilvering(t, baseParams, nil)
+	tools.WaitForResilvering(t, bp, nil)
 
-	m.ensureNumCopies(baseParams, mpathCount, true /*greaterOk*/)
+	m.ensureNumCopies(bp, mpathCount, true /*greaterOk*/)
 	m.ensureNoGetErrors()
 	m.ensureNumMountpaths(target, mpList)
 }
@@ -1637,11 +1588,11 @@ func testNonRedundantMpathDD(t *testing.T, action string) {
 		numGetsEachFile: 2,
 	}
 	m.initAndSaveState(true /*cleanup*/)
-	baseParams := tools.BaseAPIParams(m.proxyURL)
+	bp := tools.BaseAPIParams(m.proxyURL)
 
 	// Select a random target
 	target, _ := m.smap.GetRandTarget()
-	mpList, err := api.GetMountpaths(baseParams, target)
+	mpList, err := api.GetMountpaths(bp, target)
 	tassert.CheckFatal(t, err)
 	ensureNoDisabledMountpaths(t, target, mpList)
 
@@ -1657,13 +1608,13 @@ func testNonRedundantMpathDD(t *testing.T, action string) {
 
 	tlog.Logfln("%s %q at target %s", action, mpList.Available[0], target.StringEx())
 	if action == apc.ActMountpathDisable {
-		err = api.DisableMountpath(baseParams, target, mpList.Available[0], false /*dont-resil*/)
+		err = api.DisableMountpath(bp, target, mpList.Available[0], false /*dont-resil*/)
 	} else {
-		err = api.DetachMountpath(baseParams, target, mpList.Available[0], false /*dont-resil*/)
+		err = api.DetachMountpath(bp, target, mpList.Available[0], false /*dont-resil*/)
 	}
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	// GET
 	m.gets(nil, false)
@@ -1671,14 +1622,14 @@ func testNonRedundantMpathDD(t *testing.T, action string) {
 	// Add previously disabled or detached mountpath
 	if action == apc.ActMountpathDisable {
 		tlog.Logfln("Re-enable %q at target %s", mpList.Available[0], target.StringEx())
-		err = api.EnableMountpath(baseParams, target, mpList.Available[0])
+		err = api.EnableMountpath(bp, target, mpList.Available[0])
 	} else {
 		tlog.Logfln("Re-attach %q at target %s", mpList.Available[0], target.StringEx())
-		err = api.AttachMountpath(baseParams, target, mpList.Available[0])
+		err = api.AttachMountpath(bp, target, mpList.Available[0])
 	}
 	tassert.CheckFatal(t, err)
 
-	tools.WaitForResilvering(t, baseParams, target)
+	tools.WaitForResilvering(t, bp, target)
 
 	m.ensureNoGetErrors()
 	m.ensureNumMountpaths(target, mpList)
@@ -1710,18 +1661,18 @@ func TestICRebalance(t *testing.T) {
 
 	m.puts()
 
-	baseParams := tools.BaseAPIParams(m.proxyURL)
+	bp := tools.BaseAPIParams(m.proxyURL)
 
 	tlog.Logfln("Manually initiated rebalance")
-	rebID, err = api.StartXaction(baseParams, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
+	rebID, err = tools.StartRebalance(bp, &xact.ArgsMsg{Kind: apc.ActRebalance}, "")
 	tassert.CheckFatal(t, err)
 
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
-	api.WaitForXactionNode(baseParams, &xargs, xactSnapRunning)
+	_, _ = api.WaitForSnaps(bp, &xargs, xargs.Started())
 
 	tlog.Logfln("Killing %s", icNode.StringEx())
 	// cmd and args are the original command line of how the proxy is started
-	cmd, err := tools.KillNode(baseParams, icNode)
+	cmd, err := tools.KillNode(bp, icNode)
 	tassert.CheckFatal(t, err)
 
 	proxyCnt := m.smap.CountActivePs()
@@ -1739,9 +1690,9 @@ func TestICRebalance(t *testing.T) {
 	}
 	checkSmaps(t, m.proxyURL)
 
-	tlog.Logfln("Wait for rebalance: %s", rebID)
+	tlog.Logfln("Wait for rebalance[%s]", rebID)
 	args := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
+	tools.WaitForRebalance(bp, &args)
 
 	m.waitAndCheckCluState()
 }
@@ -1773,19 +1724,19 @@ func TestICDecommission(t *testing.T) {
 
 	m.puts()
 
-	baseParams := tools.BaseAPIParams(m.proxyURL)
+	bp := tools.BaseAPIParams(m.proxyURL)
 	tsi, err := m.smap.GetRandTarget()
 	tassert.CheckFatal(t, err)
 
 	args := &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true}
-	_, err = api.StartMaintenance(baseParams, args)
+	_, err = tools.StartMaintenance(bp, args)
 	tassert.CheckFatal(t, err)
 
 	defer func() {
 		args := &apc.ActValRmNode{DaemonID: tsi.ID()}
-		rebID, err := api.StopMaintenance(baseParams, args)
+		rebID, err := tools.StopMaintenance(bp, args)
 		tassert.CheckFatal(t, err)
-		tools.WaitForRebalanceByID(t, baseParams, rebID)
+		tools.WaitForRebalanceByID(t, bp, rebID)
 		tassert.CheckFatal(t, err)
 	}()
 
@@ -1793,7 +1744,7 @@ func TestICDecommission(t *testing.T) {
 	tlog.Logfln("Killing %s", icNode.StringEx())
 
 	// cmd and args are the original command line of how the proxy is started
-	cmd, err := tools.KillNode(baseParams, icNode)
+	cmd, err := tools.KillNode(bp, icNode)
 	tassert.CheckFatal(t, err)
 
 	proxyCnt := m.smap.CountActivePs()

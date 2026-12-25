@@ -1,8 +1,9 @@
 #
-# Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import logging
-from typing import Dict, List, Iterable, Optional
+from typing import Dict, List, Iterable, Optional, Union
 
 from aistore.sdk.ais_source import AISSource
 from aistore.sdk.const import (
@@ -11,6 +12,7 @@ from aistore.sdk.const import (
     HTTP_METHOD_PUT,
     ACT_DELETE_OBJECTS,
     ACT_PREFETCH_OBJECTS,
+    QPARAM_TID,
     ACT_EVICT_OBJECTS,
     ACT_COPY_OBJECTS,
     ACT_TRANSFORM_OBJECTS,
@@ -28,6 +30,7 @@ from aistore.sdk.types import (
     TCBckMsg,
     ArchiveMultiObj,
     PrefetchMsg,
+    Snode,
 )
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.etl import ETLConfig
@@ -43,6 +46,9 @@ class ObjectGroup(AISSource):
         obj_names (list[str], optional): List of object names to include in this collection
         obj_range (ObjectRange, optional): Range defining which object names in the bucket should be included
         obj_template (str, optional): String argument to pass as template value directly to api
+
+    Raises:
+        ValueError: If the selection is empty or more than one selection is provided.
     """
 
     def __init__(
@@ -60,6 +66,8 @@ class ObjectGroup(AISSource):
             raise ValueError(
                 "ObjectGroup accepts one and only one of: obj_names, obj_range, or obj_template"
             )
+        if (obj_names is not None and not obj_names) or obj_template == "":
+            raise ValueError("Object selection must not be empty")
         if obj_range and not isinstance(obj_range, ObjectRange):
             raise TypeError("obj_range must be of type ObjectRange")
 
@@ -101,17 +109,21 @@ class ObjectGroup(AISSource):
         of full URLs to every object in this bucket matching the specified prefix
         Args:
             prefix (str, optional): Limit objects selected by a given string prefix
-            etl (Optional[ETLConfig], optional): An optional ETL configuration. If provided, the URLs
+            etl (ETLConfig, optional): An optional ETL configuration. If provided, the URLs
                 will include ETL processing parameters. Defaults to None.
 
         Yields:
-            str: Full URLs of objects in the group.
+            str: Full URLs of objects in the group matching the specified prefix.
         """
         for obj_name in self._obj_collection:
+            # Same rule list_all_objects_iter applies below
+            if not obj_name.startswith(prefix):
+                continue
+
             yield self.bck.object(obj_name).get_url(etl=etl)
 
     def list_all_objects_iter(
-        self, prefix: str = "", props: str = "name,size"
+        self, prefix: str = "", props: Optional[str] = "name,size"
     ) -> Iterable[Object]:
         """
         Implementation of the abstract method from AISSource that provides an iterator
@@ -119,14 +131,13 @@ class ObjectGroup(AISSource):
 
         Args:
             prefix (str, optional): Limit objects selected by a given string prefix
-            props (str, optional): By default, will include all object properties.
-                Pass in None to skip and avoid the extra API call.
+            props (str, optional): Comma-separated properties to retrieve.
+                Pass None to skip the HEAD request.
 
         Yields:
             Object: Objects in the group matching the specified prefix.
         """
         for obj_name in self._obj_collection:
-
             # If object does not start the prefix, skip it
             if not obj_name.startswith(prefix):
                 continue
@@ -134,7 +145,7 @@ class ObjectGroup(AISSource):
             obj = self.bck.object(obj_name)
 
             if props is not None:
-                obj.head()  # Updates the objects props as well
+                obj.head(props)
 
             yield obj
 
@@ -145,7 +156,7 @@ class ObjectGroup(AISSource):
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -169,7 +180,7 @@ class ObjectGroup(AISSource):
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -185,12 +196,14 @@ class ObjectGroup(AISSource):
             value=self._obj_collection.get_value(),
         ).text
 
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
     def prefetch(
         self,
         blob_threshold: Optional[int] = None,
         num_workers: Optional[int] = None,
         latest: bool = False,
         continue_on_error: bool = False,
+        targets: Optional[List[Union[str, Snode]]] = None,
     ):
         """
         Prefetches a list or range of objects in a bucket so that they are cached in AIS
@@ -200,15 +213,22 @@ class ObjectGroup(AISSource):
             latest (bool, optional): GET the latest object version from the associated remote bucket
             continue_on_error (bool, optional): Whether to continue if there is an error prefetching a single object
             blob_threshold (int, optional): Utilize built-in blob-downloader for remote objects
-                greater than the specified (threshold) size in bytes
+                at or above the specified (threshold) size in bytes. Minimum 1 MiB (smaller
+                positive values are raised to 1 MiB); negative values are rejected
             num_workers (int, optional): Number of concurrent workers (readers). Defaults to the number of target
                 mountpaths if omitted or zero. A value of -1 indicates no workers at all (i.e., single-threaded
                 execution). Any positive value will be adjusted not to exceed the number of target CPUs.
+            targets (List[Union[str, Snode]], optional): Run only on these active targets, each fetching only
+                the objects it owns; objects owned by other targets are skipped. Accepts target IDs or
+                `Snode` entries of the cluster map. If omitted or empty, runs on all active targets.
+                The cluster rejects duplicates, unknown nodes, proxies, and targets in maintenance.
+                Requires AIStore v5.3 or later; older clusters ignore it and run on all targets.
 
         Raises:
+            TypeError: If targets is a single str and not a list
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -216,7 +236,26 @@ class ObjectGroup(AISSource):
         Returns:
             Job ID (as str) that can be used to check the status of the operation
 
+        Example:
+            # Prefetch a list of objects
+            job_id = bucket.objects(obj_names=["a.jpg", "b.jpg"]).prefetch()
+
+            # Prefetch a range of shards, combining options
+            shards = bucket.objects(obj_template="shard-{000..999}.tar")
+            job_id = shards.prefetch(latest=True, num_workers=16, blob_threshold=64 * 1024 * 1024)
+
+            # Prefetch the same range on two active targets only: cluster-map nodes or target IDs
+            smap = client.cluster().get_info()
+            targets = [tsi for tsi in smap.tmap.values() if not tsi.in_maint_or_decomm()]
+            job_id = shards.prefetch(targets=targets[:2])
+            job_id = shards.prefetch(targets=[tsi.daemon_id for tsi in targets[:2]])
+
+            # Wait for the job to finish
+            client.job(job_id).wait()
+
         """
+        if isinstance(targets, str):
+            raise TypeError("targets must be a list of target IDs or Snode entries")
         self.bck.verify_cloud_bucket()
 
         value = PrefetchMsg(
@@ -227,10 +266,18 @@ class ObjectGroup(AISSource):
             num_workers=num_workers,
         ).as_dict()
 
+        kwargs = {}
+        if targets:
+            target_ids = [
+                target.daemon_id if isinstance(target, Snode) else target
+                for target in targets
+            ]
+            kwargs["params"] = {**self.bck.qparam, QPARAM_TID: target_ids}
         return self.bck.make_request(
             HTTP_METHOD_POST,
             ACT_PREFETCH_OBJECTS,
             value=value,
+            **kwargs,
         ).text
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -264,7 +311,7 @@ class ObjectGroup(AISSource):
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -273,13 +320,14 @@ class ObjectGroup(AISSource):
             List[str]: List of job IDs that can be used to check the status of the operation
 
         """
+        object_selection = self._obj_collection.get_value()
         if dry_run:
             logger = logging.getLogger(f"{__name__}.copy")
             logger.info(
                 "Copy dry-run. Running with dry_run=False will copy the following objects from bucket '%s' to '%s': %s",
                 f"{self.bck.get_path()}",
                 f"{to_bck.get_path()}",
-                list(self._obj_collection),
+                object_selection,
             )
         copy_msg = CopyBckMsg(
             prepend=prepend, dry_run=dry_run, force=force, latest=latest, sync=sync
@@ -288,7 +336,7 @@ class ObjectGroup(AISSource):
         value = TCMultiObj(
             to_bck=to_bck.as_model(),
             tc_msg=TCBckMsg(copy_msg=copy_msg),
-            object_selection=self._obj_collection.get_value(),
+            object_selection=object_selection,
             continue_on_err=continue_on_error,
             num_workers=num_workers,
         ).as_dict()
@@ -341,7 +389,7 @@ class ObjectGroup(AISSource):
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ReadTimeout: Timed out receiving response from AIStore
@@ -350,12 +398,13 @@ class ObjectGroup(AISSource):
             Job ID (as str) that can be used to check the status of the operation
 
         """
+        object_selection = self._obj_collection.get_value()
         if dry_run:
             logger = logging.getLogger(f"{__name__}.transform")
             logger.info(
                 "Transform dry-run. Running with dry_run=False will apply ETL '%s' to objects %s",
                 etl_name,
-                list(self._obj_collection),
+                object_selection,
             )
 
         copy_msg = CopyBckMsg(
@@ -367,13 +416,46 @@ class ObjectGroup(AISSource):
         value = TCMultiObj(
             to_bck=to_bck.as_model(),
             tc_msg=TCBckMsg(ext=ext, transform_msg=transform_msg, copy_msg=copy_msg),
-            object_selection=self._obj_collection.get_value(),
+            object_selection=object_selection,
             continue_on_err=continue_on_error,
             num_workers=num_workers,
         ).as_dict()
         return self.bck.make_request(
             HTTP_METHOD_POST, ACT_TRANSFORM_OBJECTS, value=value
         ).text
+
+    def inspect(
+        self,
+        etl_name: str,
+        timeout: str = DEFAULT_ETL_TIMEOUT,
+        latest: bool = False,
+        num_workers: Optional[int] = None,
+        etl_pipeline: Optional[List[str]] = None,
+    ):
+        """
+        Inspect each object with the specified ETL transformation for validation
+        or other custom checks.
+
+        Args:
+            etl_name (str): Name of the ETL to run.
+            timeout (str, optional): ETL request timeout.
+            latest (bool, optional): Use the latest remote object version.
+            num_workers (Optional[int], optional): Number of workers per target.
+            etl_pipeline (Optional[List[str]], optional): Ordered ETL pipeline.
+
+        Returns:
+            Job ID (as str) that can be used to check the status of the operation.
+        """
+        return self.transform(
+            to_bck=self.bck,
+            etl_name=etl_name,
+            timeout=timeout,
+            continue_on_error=True,
+            dry_run=True,
+            latest=latest,
+            num_workers=num_workers,
+            etl_pipeline=etl_pipeline,
+        )
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     def archive(

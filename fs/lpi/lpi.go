@@ -1,6 +1,7 @@
 // Package lpi: local page iterator
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package lpi
 
@@ -17,6 +18,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/fs"
 
 	"github.com/karrick/godirwalk"
 )
@@ -60,7 +62,7 @@ var (
 
 func New(root, prefix string, smap *meta.Smap) (*Iter, error) {
 	// validate root
-	debug.Assert(!cos.IsLastB(root, filepath.Separator), root)
+	debug.AssertFunc(func() bool { return !cos.IsLastB(root, filepath.Separator) }, root)
 	finfo, err := os.Lstat(root)
 	if err != nil {
 		return nil, fmt.Errorf("root fstat: %w", err)
@@ -92,17 +94,15 @@ func (lpi *Iter) Next(msg Msg, out Page) error {
 		lpi.msg = msg
 		lpi.current, lpi.next = lpi.next, ""
 	}
-	debug.Assert(strings.HasPrefix(lpi.current, lpi.root), lpi.current, " vs ", lpi.root)
+	debug.AssertFunc(func() bool { return strings.HasPrefix(lpi.current, lpi.root) }, lpi.current, " vs ", lpi.root)
 
-	if lpi.msg.EOP != AllPages {
-		if lpi.current > lpi.msg.EOP {
-			return fmt.Errorf("expected (end-of-page) %q > %q (current)", lpi.msg.EOP, lpi.current)
-		}
+	if lpi.msg.EOP != AllPages && lpi.current > lpi.msg.EOP {
+		lpi.next = lpi.current // no local names in this page
+		return nil
 	}
 
 	// next page
-	err := godirwalk.Walk(lpi.root, &godirwalk.Options{
-		Unsorted:      false,
+	err := fs.WalkSorted(lpi.root, &godirwalk.Options{
 		Callback:      lpi.Callback,
 		ErrorCallback: lpi.ErrorCallback,
 	})
@@ -117,7 +117,7 @@ func (lpi *Iter) Callback(pathname string, de *godirwalk.Dirent) (err error) {
 	switch {
 	case de.IsDir():
 		// skip or SkipDir
-		debug.Assert(!cos.IsLastB(pathname, filepath.Separator), pathname)
+		debug.AssertFunc(func() bool { return !cos.IsLastB(pathname, filepath.Separator) }, pathname)
 		if pathname == lpi.root {
 			break
 		}
@@ -150,7 +150,7 @@ func (lpi *Iter) Callback(pathname string, de *godirwalk.Dirent) (err error) {
 		// - must contain prefix
 		// - skip or SkipDir
 		// - refine; see also `ObjHasPrefix`
-		if lpi.lp > 0 && len(rel) >= lpi.lp {
+		if lpi.lp > 0 && len(rel) >= lpi.lp && !fs.IsShortFntl(rel) {
 			if s := rel[0:lpi.lp]; s != lpi.prefix {
 				if s > lpi.prefix {
 					return filepath.SkipDir
@@ -186,7 +186,7 @@ func (lpi *Iter) _cb(fqn, rel string, lom *core.LOM) (err error) {
 	if err = lom.PreInit(fqn); err != nil {
 		goto rerr
 	}
-	debug.Assert(lom.ObjName == rel, lom.ObjName, " vs ", rel)
+	debug.Assert(lom.ObjName == rel || fs.IsShortFntl(rel), lom.ObjName, " vs ", rel)
 	if lpi.prefix != "" && !cmn.ObjHasPrefix(lom.ObjName, lpi.prefix) {
 		return nil
 	}
@@ -205,7 +205,9 @@ func (lpi *Iter) _cb(fqn, rel string, lom *core.LOM) (err error) {
 	}
 
 	// add
-	lpi.page[rel] = lom.Lsize()
+	if !lom.IsLoadedUnresolvedFntl() {
+		lpi.page[lom.ObjName] = lom.Lsize()
+	}
 	return nil
 
 rerr:

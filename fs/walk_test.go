@@ -1,6 +1,7 @@
 // Package fs_test provides tests for fs package
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs_test
 
@@ -36,7 +37,7 @@ func TestWalkBck(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			fs.TestNew(mock.NewIOS())
+			fs.NewTestMFS(mock.NewIOS())
 
 			mpaths := make([]string, 0, test.mpathCnt)
 			defer func() {
@@ -51,7 +52,7 @@ func TestWalkBck(t *testing.T) {
 				err := cos.CreateDir(mpath)
 				tassert.CheckFatal(t, err)
 
-				_, err = fs.Add(mpath, "daeID")
+				_, err = fs.AddTestMpath(mpath, "daeID")
 				tassert.CheckFatal(t, err)
 
 				mpaths = append(mpaths, mpath)
@@ -121,7 +122,7 @@ func TestWalkBckSkipDir(t *testing.T) {
 		mpaths        = make(map[string]*mpathMeta)
 	)
 
-	fs.TestNew(mock.NewIOS())
+	fs.NewTestMFS(mock.NewIOS())
 
 	defer func() {
 		for mpath := range mpaths {
@@ -135,7 +136,7 @@ func TestWalkBckSkipDir(t *testing.T) {
 		err := cos.CreateDir(mpath)
 		tassert.CheckFatal(t, err)
 
-		_, err = fs.Add(mpath, "daeID")
+		_, err = fs.AddTestMpath(mpath, "daeID")
 		tassert.CheckFatal(t, err)
 		mpaths[mpath] = &mpathMeta{total: 0, done: false}
 	}
@@ -188,4 +189,47 @@ func TestWalkBckSkipDir(t *testing.T) {
 		expectedTotal += meta.total
 	}
 	tassert.Fatalf(t, expectedTotal == len(fqns), "expected %d objects, got %d", expectedTotal, len(fqns))
+}
+
+func TestWalkPrefix(t *testing.T) {
+	bck := cmn.Bck{Name: "name", Provider: apc.AIS}
+	fs.NewTestMFS(mock.NewIOS())
+	mpath := t.TempDir()
+	mi, err := fs.AddTestMpath(mpath, "daeID")
+	tassert.CheckFatal(t, err)
+	bdir := mi.MakePathCT(&bck, fs.ObjCT)
+
+	short := fs.ShortenFntl("long")
+	for _, name := range []string{"abc/x", "abc/y/z", "abcdef", "abcd/w", "ab/q", "zzz", short} {
+		fqn := filepath.Join(bdir, name)
+		tassert.CheckFatal(t, cos.CreateDir(filepath.Dir(fqn)))
+		tassert.CheckFatal(t, os.WriteFile(fqn, nil, cos.PermRWR))
+	}
+
+	tests := []struct {
+		prefix string
+		want   []string
+	}{
+		{"abc/", []string{short, "abc/x", "abc/y/z"}},
+		{"abc", []string{short, "abc/x", "abc/y/z", "abcd/w", "abcdef"}},
+		{"abc/y", []string{short, "abc/y/z"}},
+		{"ab/", []string{short, "ab/q"}},
+	}
+	for _, test := range tests {
+		var got []string
+		opts := &fs.WalkOpts{
+			Mi:  mi,
+			Bck: bck,
+			CTs: []string{fs.ObjCT},
+			Callback: func(fqn string, de fs.DirEntry) error {
+				if !de.IsDir() {
+					got = append(got, fqn[len(bdir)+1:])
+				}
+				return nil
+			},
+		}
+		tassert.CheckFatal(t, fs.WalkPrefix(opts, test.prefix))
+		sort.Strings(got)
+		tassert.Errorf(t, reflect.DeepEqual(got, test.want), "prefix %q: got %v, want %v", test.prefix, got, test.want)
+	}
 }

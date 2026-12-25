@@ -1,21 +1,21 @@
 // Package reb provides global cluster-wide rebalance upon adding/removing storage nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package reb
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
-	"strings"
 	"sync"
 	ratomic "sync/atomic"
 	"time"
 
-	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -41,195 +41,112 @@ const (
 	trname = "reb"
 )
 
-// rebalance stage enum
+// rebalance stage enum (see reb/stages.go for `isInStage` etc. helpers)
 const (
 	rebStageInactive = iota
 	rebStageInit
 	rebStageTraverse
-	rebStageWaitAck
+	rebStagePostTraverse // post-traverse (post-Tx) barrier
 	rebStageFin
 	rebStageFinStreams
 	rebStageDone
-	rebStageAbort // one of targets aborts the rebalancing (never set, only sent)
+	rebStageAbort // one target aborts the rebalancing and notifies all (wire-only stage: never set, only sent)
 )
-
-const maxWackTargets = 4
-
-const initCapLomAcks = 128
 
 type (
 	Reb struct {
-		smap      ratomic.Pointer[meta.Smap] // next smap (new that'll become current after rebalance)
-		xreb      ratomic.Pointer[xs.Rebalance]
-		dm        *bundle.DM
+		cur       ratomic.Pointer[rargs] // installed generation (nil when idle)
 		filterGFN *prob.Filter
 		ecClient  *http.Client
-		stages    *nodeStages
-		lomacks   [cos.MultiHashMapCount]*lomAcks
-		awaiting  struct {
-			targets meta.Nodes // targets for which we are waiting for
-			ts      int64      // last time we have recomputed
-			mtx     sync.Mutex
-		}
-		lazydel lazydel
-		// (smap, xreb) + atomic state
-		id atomic.Int64
-		// quiescence
-		lastrx atomic.Int64 // mono time
-		// renewal and fini()
-		mu sync.Mutex
+		// latest installed generation (survives fini; compare w/ cur.id)
+		id      atomic.Int64
+		runSlot *cos.Semaphore // serialize the installed run through DM teardown
 	}
 	ExtArgs struct {
 		Tstats cos.StatsUpdater
 		Notif  *xact.NotifXact
 		Bck    *meta.Bck // advanced usage, limited scope
 		Prefix string    // ditto
-		Oxid   string    // oldRMD g[version]
 		NID    int64     // newRMD version
 		Flags  uint32    // xact.ArgsMsg.Flags
 	}
 )
 
+const regOpaqueSize = 1 + cos.SizeofI64
+
 type (
-	lomAcks struct {
-		mu *sync.Mutex
-		q  map[string]*core.LOM // on the wire, waiting for ACK
-	}
-	joggerBase struct {
-		m    *Reb
-		xreb *xs.Rebalance
-		wg   *sync.WaitGroup
-	}
 	rebJogger struct {
-		joggerBase
-		rargs *rebArgs
+		rargs *rargs
 		opts  fs.WalkOpts
 		ver   int64
+		wg    *sync.WaitGroup
 	}
-	// internal runtime context (compare with caller's ExtArgs{} above)
-	rebArgs struct {
+	// internal runtime context (lifecycle: a single reb.run())
+	rargs struct {
+		m      *Reb
 		smap   *meta.Smap
 		config *cmn.Config
 		xreb   *xs.Rebalance
-		bck    *meta.Bck // advanced usage, limited scope
-		apaths fs.MPI
-		logHdr string
-		prefix string // ditto, as in: traverse only bck[/prefix]
-		id     int64
+		dm     *bundle.DM          // this generation's data mover (nil when no streams)
+		bck    *meta.Bck           // advanced usage, limited scope
+		nwp    *nwp                // num-workers parallelism (when not used read-and-transmit happens in joggers)
+		avail  fs.MPI              // mountpaths
+		logHdr string              // prefix "t[xyz] g[ID] smap V..." in log records
+		prefix string              // ditto, as in: traverse only bck[/prefix]
+		id     int64               // as in "g[id]"
+		opaque [regOpaqueSize]byte // []byte{rebMsgRegular, rebID} => hdr.Opaque
+		stages *nodeStages         // local and peer stages
+		lastrx atomic.Int64        // mono time of last receive
+		stats  rebStats            // observability: stage waiting times, counters via CtlMsg (`ais show job`)
 		ecUsed bool
 	}
 )
 
 var stages = map[uint32]string{
-	rebStageInactive:   "<inactive>",
-	rebStageInit:       "<init>",
-	rebStageTraverse:   "<traverse>",
-	rebStageWaitAck:    "<wack>",
-	rebStageFin:        "<fin>",
-	rebStageFinStreams: "<fin-streams>",
-	rebStageDone:       "<done>",
-	rebStageAbort:      "<abort>",
+	rebStageInactive:     "<inactive>",
+	rebStageInit:         "<init>",
+	rebStageTraverse:     "<traverse>",
+	rebStagePostTraverse: "<post-traverse>",
+	rebStageFin:          "<fin>",
+	rebStageFinStreams:   "<fin-streams>",
+	rebStageDone:         "<done>",
+	rebStageAbort:        "<abort>",
 }
 
 func New(config *cmn.Config) *Reb {
 	var (
 		reb = &Reb{
 			filterGFN: prob.NewDefaultFilter(),
-			stages:    newNodeStages(),
+			runSlot:   cos.NewSemaphore(1),
 		}
-		cargs = cmn.TransportArgs{Timeout: config.Client.Timeout.D()}
+		cargs = cmn.TransportArgs{ClientTimeout: config.Client.Timeout.D()}
 	)
 	if config.Net.HTTP.UseHTTPS {
 		reb.ecClient = cmn.NewIntraClientTLS(cargs, config)
 	} else {
 		reb.ecClient = cmn.NewClient(cargs)
 	}
-	dmExtra := bundle.Extra{
-		RecvAck:     reb.recvAckNtfn,
-		Config:      config,
-		Compression: config.Rebalance.Compression,
-		Multiplier:  config.Rebalance.SbundleMult,
-	}
-	reb.dm = bundle.NewDM(trname, reb.recvObj, cmn.OwtRebalance, dmExtra) // (compare with dm.Renew below)
-
-	reb.lazydel.init()
 
 	return reb
 }
 
-func (reb *Reb) _preempt(logHdr, oxid string) error {
-	const (
-		retries = 10 // TODO: config
-	)
-	oxreb, err := xreg.GetXact(oxid)
-	if err != nil {
-		return err
-	}
-	if oxreb != nil && oxreb.IsRunning() {
-		oxreb.Abort(cmn.ErrXactRenewAbort)
-		nlog.Warningln(logHdr, "[", cmn.ErrXactRenewAbort, oxreb.String(), "]", reb.dm.String())
-	}
-	for i := range retries {
-		if reb.dm.IsFree() {
-			return nil
-		}
-		time.Sleep(time.Second)
-		if i > 2 && i&1 == 1 {
-			nlog.Warningln(logHdr, "preempt: polling for", reb.dm.String())
-		}
-	}
-	// force
-	reb.dm.Abort()
-	reb.dm.UnregRecv()
-	return nil
-}
-
-func _preempt2(logHdr string, id int64) bool {
-	flt := xreg.Flt{Kind: apc.ActRebalance}
-	entry := xreg.GetRunning(&flt)
-	if entry == nil {
-		return true
-	}
-	oxreb := entry.Get()
-	if oid, err := xact.S2RebID(oxreb.ID()); err != nil /*unlikely*/ || oid >= id {
-		return false // already running
-	}
-
-	s := oxreb.String()
-	if oxreb.IsRunning() {
-		oxreb.Abort(cmn.ErrXactRenewAbort)
-		nlog.Warningln(logHdr, "aborted _older_", s)
-	} else {
-		nlog.Warningln(logHdr, "found _older_", s)
-	}
-	return true
-}
-
-// run sequence: non-EC and EC global
+// run a global rebalance; xreg resolves generation conflicts, and runSlot
+// protects the installed run through stream close and receiver unregistration.
 //
-// main method: serialized to run one at a time and goes through controlled enumerated stages
 // A note on stage management:
 //  1. Non-EC and EC rebalances run in parallel
 //  2. Execution starts after the `Reb` sets the current stage to rebStageTraverse
 //  3. Only EC rebalance changes the current stage
 //  4. Global rebalance performs checks such as `stage > rebStageTraverse` or
-//     `stage < rebStageWaitAck`. Since all EC stages are between
-//     `Traverse` and `WaitAck` non-EC rebalance does not "notice" stage changes.
+//     `stage < rebStagePostTraverse`. Since all EC stages are between
+//     `Traverse` and `PostTraverse` non-EC rebalance does not "notice" stage changes.
+//
+// See also: README.md in this package.
 func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
-	if reb.rebID() == extArgs.NID {
+	if reb.skip(extArgs.NID) {
 		return
 	}
-
-	reb.lazydel.stop()
-
-	logHdr := reb.logHdr(extArgs.NID, smap, true /*initializing*/)
-	// preempt
-	if xact.IsValidRebID(extArgs.Oxid) {
-		if err := reb._preempt(logHdr, extArgs.Oxid); err != nil {
-			nlog.Errorln(logHdr, "failed to preempt:", err)
-			return
-		}
-	}
+	logHdr := logHdr(extArgs.NID, smap)
 
 	if extArgs.Bck != nil && extArgs.Bck.IsEmpty() {
 		extArgs.Bck = nil
@@ -238,7 +155,8 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 	var (
 		bmd = core.T.Bowner().Get()
 		// runtime context (scope: this uniquely ID-ed rebalance)
-		rargs = &rebArgs{
+		rargs = &rargs{
+			m:      reb,
 			id:     extArgs.NID, // == newRMD.Version
 			smap:   smap,
 			config: cmn.GCO.Get(),
@@ -249,89 +167,103 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 		}
 	)
 	if rargs.bck != nil {
-		debug.Assert(!rargs.bck.IsEmpty(), extArgs.Bck)
+		debug.AssertFunc(func() bool { return !rargs.bck.IsEmpty() }, extArgs.Bck)
 		rargs.logHdr += "::" + rargs.bck.Cname(rargs.prefix)
 	}
-	if !_pingall(rargs) {
+	if !rargs.pingall() {
 		return
 	}
-	if reb.rebID() == extArgs.NID {
+	if reb.skip(extArgs.NID) {
 		return
 	}
-	if err := reb.dm.RegRecv(); err != nil {
-		if !_preempt2(logHdr, extArgs.NID) {
-			nlog.Errorln(logHdr, "failed to preempt #2:", err)
-			return
-		}
-		// sleep and retry just once
-		time.Sleep(rargs.config.Timeout.MaxKeepalive.D())
-		if err = reb.dm.RegRecv(); err != nil {
-			nlog.Errorln(logHdr, err)
-			return
-		}
-	}
+
+	// transport.Hdr.Opaque: message kind + this rebalance ID (checked by recv)
+	rargs.opaque[0] = rebMsgRegular
+	binary.BigEndian.PutUint64(rargs.opaque[1:], uint64(rargs.id))
+
 	haveStreams := smap.HasPeersToRebalance(core.T.SID())
 	if bmd.IsEmpty() {
 		haveStreams = false
 	}
-	if !reb.initRenew(rargs, extArgs, haveStreams) {
-		reb.dm.UnregRecv()
+	if !reb.initRenew(rargs, extArgs, rargs.ctlMsg, haveStreams) {
 		return
 	}
+	defer reb.runSlot.Release()
 	if !haveStreams {
+		debug.Assert(rargs.dm == nil)
 		// cleanup and leave
 		nlog.Infof("%s: nothing to do: %s, %s", logHdr, smap.StringEx(), bmd.StringEx())
-		reb.stages.stage.Store(rebStageDone)
-		reb.dm.UnregRecv()
+		rargs.stages.stage.Store(rebStageDone)
 		fs.RemoveMarker(fname.RebalanceMarker, extArgs.Tstats, false /*stopping*/)
 		fs.RemoveMarker(fname.NodeRestartedPrev, extArgs.Tstats, false)
 		rargs.xreb.Finish()
+		reb.cur.Store(nil)
 		return
 	}
 
+	debug.Assert(rargs.dm != nil)
+	debug.AssertFunc(func() bool { return rargs.dm.IsOpen() })
 	if extArgs.Bck == nil {
 		nlog.Infoln(logHdr, "initializing")
 	} else {
 		nlog.Warningln(logHdr, "initializing - limited scope: [", extArgs.Bck.Cname(extArgs.Prefix), "]")
 	}
 
-	// abort all running `dtor.AbortRebRes` xactions (download, dsort, etl)
+	// abort all running xactions that have `AbortByReb: true`
+	// in static descriptor table (xact.Table)
 	xreg.AbortByNewReb(errors.New("reason: starting " + rargs.xreb.Name()))
 
 	// only one rebalance is running -----------------
 
-	reb.lastrx.Store(0)
-
 	if rargs.ecUsed {
+		// rebalance can open EC streams; it has no authority, however, to close them - primary has
+		// that's why all we do here is decrement ref-count back to what it was before this run
 		ec.ECM.OpenStreams(true /*with refc*/)
+		defer ec.ECM.CloseStreams(true /*just refc*/)
 	}
 	onGFN()
 
-	extArgs.Tstats.SetFlag(cos.NodeAlerts, cos.Rebalancing)
+	// starting a new rebalance: set Rebalancing and clear a stale RebalanceInterrupted
+	// left over from a previously aborted/interrupted run (or a node restart)
+	extArgs.Tstats.SetClrFlag(cos.NodeAlerts, cos.Rebalancing, cos.RebalanceInterrupted)
 
-	// run
-	go reb.lazydel.run(rargs.xreb, rargs.config, rargs.id)
+	// run: rebalance joggers (no-EC[, EC]) and nwp workers (if any)
 	err := reb.run(rargs)
+
 	if err == nil {
-		errCnt := reb.rebWaitAck(rargs)
-		if errCnt == 0 {
-			nlog.Infoln(logHdr, "=> stage-fin")
-		} else {
-			nlog.Warningln(logHdr, "=> stage-fin", "[ num-errors:", errCnt, "]")
+		// synchronize: wait for peers to finish traversing
+		rargs.changeStage(rebStagePostTraverse)
+		nlog.Infof("%s: poll peers for stage >= %s", rargs.logHdr, stages[rebStagePostTraverse])
+		errCnt := bcast(rargs, reb.waitPostTraverse)
+		if err = rargs.xreb.AbortErr(); err != nil {
+			nlog.Infoln(rargs.logHdr, "post-traverse abort", err, "num-fail", errCnt)
+		} else if errCnt > 0 {
+			nlog.Warningln(rargs.logHdr, "post-traverse num-fail", errCnt)
 		}
 	} else {
 		nlog.Errorln(logHdr, "fail => stage-fin:", err)
 	}
-	reb.changeStage(rebStageFin)
+
+	rargs.changeStage(rebStageFin)
 
 	reb.fini(rargs, err, extArgs.Tstats)
+	rargs.xreb.FinalCtlMsg()
 	extArgs.Tstats.ClrFlag(cos.NodeAlerts, cos.Rebalancing)
 
 	offGFN()
-	if rargs.ecUsed {
-		// rebalance can open EC streams; it has no authority, however, to close them - primary has
-		// that's why all we do here is decrement ref-count back to what it was before this run
-		ec.ECM.CloseStreams(true /*just refc*/)
+}
+
+func (reb *Reb) skip(nid int64) bool {
+	// before _renew() commits successfully, reb.rebID() still reflects the previous generation
+	cur := reb.rebID()
+	switch {
+	case cur < nid:
+		return false
+	case cur > nid:
+		nlog.Warningf("skip rebalance g[%d] - already superseded by newer g[%d]", nid, cur)
+		return true
+	default:
+		return true
 	}
 }
 
@@ -340,11 +272,21 @@ func (reb *Reb) Run(smap *meta.Smap, extArgs *ExtArgs) {
 //     whether a bucket is erasure coded (goroutine is not used).
 //  2. Multi-bucket rebalance may start both non-EC and EC in parallel.
 //     It then waits until everything finishes.
-func (reb *Reb) run(rargs *rebArgs) error {
-	reb.stages.stage.Store(rebStageTraverse)
+func (reb *Reb) run(rargs *rargs) error {
+	rargs.stages.stage.Store(rebStageTraverse)
+	rargs.stats.stage(rebStageTraverse)
+
+	// wait for peers before starting either traversal (timeout aborts cluster-wide)
+	errCnt := bcast(rargs, reb.rxReady)
+	if err := rargs.xreb.AbortErr(); err != nil {
+		nlog.Infoln(rargs.logHdr, "abort rx-ready", err, "num-fail", errCnt)
+		return err
+	}
+	debug.Assert(errCnt == 0, rargs.logHdr, " rx-ready num-fail: ", errCnt)
 
 	// No EC-enabled buckets - run only regular rebalance
 	if !rargs.ecUsed {
+		reb.runNwp(rargs)
 		return reb.runNoEC(rargs)
 	}
 
@@ -354,154 +296,167 @@ func (reb *Reb) run(rargs *rebArgs) error {
 		return reb.runNoEC(rargs)
 	})
 	group.Go(func() error {
-		return reb.runEC(rargs)
+		return rargs.runEC()
 	})
 	return group.Wait()
 }
 
-func _pingall(rargs *rebArgs) bool {
-	debug.Assert(rargs.smap.Version > 0) // validated in _runRe
-
-	// whether other targets are up and running
-	if errCnt := bcast(rargs, _pingTarget); errCnt > 0 {
-		nlog.Errorln(rargs.logHdr, "not starting: ping err-s", errCnt)
-		return false
+func (reb *Reb) initRenew(rargs *rargs, extArgs *ExtArgs, ctlMsg func(core.Xact, *cos.SB), haveStreams bool) bool {
+	xargs := &xreg.RebArgs{
+		Bck:    rargs.bck,
+		Prefix: rargs.prefix,
+		CtlMsg: ctlMsg,
+		Flags:  extArgs.Flags,
 	}
-	rargs.apaths = fs.GetAvail()
-	return true
-}
-
-func (reb *Reb) initRenew(rargs *rebArgs, extArgs *ExtArgs, haveStreams bool) bool {
-	rns := xreg.RenewRebalance(rargs.id, &xreg.RebArgs{Bck: rargs.bck, Prefix: rargs.prefix, Flags: extArgs.Flags})
+	rns := xreg.RenewRebalance(rargs.id, xargs)
 	if rns.Err != nil {
+		nlog.Warningln(rargs.logHdr, "not renewed:", rns.Err)
 		return false
 	}
-	if rns.IsRunning() {
+	if !rns.IsNew() {
 		return false
 	}
 	xctn := rns.Entry.Get()
 	xreb, ok := xctn.(*xs.Rebalance)
 	debug.Assert(ok)
-
-	reb.mu.Lock() // ----------------------------
-	origSmap, origStage := reb.smap.Load(), reb.stages.stage.Load()
-	err := reb._renew(rargs, xreb, haveStreams)
-
-	if err == nil {
-		reb.mu.Unlock() // ok ------
-		extArgs.Notif.Xact = xreb
-		xreb.AddNotif(extArgs.Notif)
-		nlog.Infoln(rargs.logHdr, "- running", xreb.String())
-		return true
+	if xreb.RebID() != rargs.id {
+		err := fmt.Errorf("reb-id mismatch: g[%d] != g[%d]", xreb.RebID(), rargs.id)
+		debug.AssertNoErr(err)
+		return false
 	}
 
-	if rargs.xreb == xreb {
-		xreb.Abort(err)
-		reb.setXact(nil)
-	}
-	reb.smap.Store(origSmap)
-	reb.stages.stage.Store(origStage)
-	reb.mu.Unlock() // fail ------
+	extArgs.Notif.Xact = xreb
+	xreb.AddNotif(extArgs.Notif)
 
-	nlog.Errorln(err)
+	cleanup := extArgs.Flags&xact.FlagRemoveMisplaced != 0
+	err := reb.acquireRun(xreb, cleanup)
+	acquired := err == nil
+	if acquired {
+		err = xreb.AbortErr()
+		if err == nil {
+			err = reb._renew(rargs, xreb, haveStreams)
+		}
+		if err == nil {
+			nlog.Infoln(rargs.logHdr, "- running", xreb.String())
+			return true
+		}
+	}
+	xreb.AbortByOwner(err)
+	xreb.Finish()
+	if acquired {
+		reb.runSlot.Release()
+	}
+	nlog.Errorln(rargs.logHdr, "not started:", err)
 	return false
 }
 
-func (reb *Reb) _renew(rargs *rebArgs, xreb *xs.Rebalance, haveStreams bool) error {
-	if xreb.RebID() != rargs.id {
-		return fmt.Errorf("reb-id mismatch: g[%d] != g[%d]", xreb.RebID(), rargs.id)
+// wait for the installed run to release its resources; xreg owns preemption
+func (reb *Reb) acquireRun(xreb *xs.Rebalance, cleanup bool) error {
+	select {
+	case <-reb.runSlot.TryAcquire():
+		return nil
+	default:
+	}
+	if cleanup {
+		return cmn.NewErrBusy("rebalance", "previous generation still active or closing")
 	}
 
-	rargs.xreb = xreb
-
-	// prior to opening streams:
-	// not every change in Smap warants a different rebalance but this one (below) definitely does
-	// check for post-renew change
-	smap := core.T.Sowner().Get()
-	if smap.Version != rargs.smap.Version {
-		if !smap.SameTargets(rargs.smap) {
-			debug.Assert(smap.Version > rargs.smap.Version)
-			return fmt.Errorf("%s post-renew change %s => %s", xreb, rargs.smap.StringEx(), smap.StringEx())
-		}
-	}
-	reb.smap.Store(rargs.smap)
-
-	// 3. init streams and data structures
-	reb.stages.stage.Store(rebStageInit)
-	if haveStreams {
-		dmExtra := bundle.Extra{
-			RecvAck:     reb.recvAckNtfn,
-			Config:      rargs.config,
-			Compression: rargs.config.Rebalance.Compression,
-			Multiplier:  rargs.config.Rebalance.SbundleMult,
-		}
-		if dm := reb.dm.Renew(trname, reb.recvObj, cmn.OwtRebalance, dmExtra); dm != nil {
-			reb.dm = dm
-		}
-		if err := reb.beginStreams(rargs); err != nil {
+	timeout := reb.handoffTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-reb.runSlot.TryAcquire():
+		return nil
+	case <-xreb.ChanAbort():
+		if err := xreb.AbortErr(); err != nil {
 			return err
 		}
+		return cmn.ErrXactRenewAbort
+	case <-timer.C:
+		return fmt.Errorf("previous rebalance did not release its runtime within %v", timeout)
+	}
+}
+
+func (reb *Reb) handoffTimeout() time.Duration {
+	config := cmn.GCO.Get()
+	if prev := reb.cur.Load(); prev != nil {
+		config = prev.config
+	}
+	// budget for rebalance quiescence and Rx drain; cap before doubling
+	// - upper bound, aborted or not: acquireRun returns as soon as the slot is released
+	quiesce := min(config.Transport.QuiesceTime.D(), cmn.RebHandoffMax/2)
+	return cos.ClampDuration(2*quiesce+cmn.RebHandoffMargin, cmn.RebHandoffMin, cmn.RebHandoffMax)
+}
+
+func (reb *Reb) _renew(rargs *rargs, xreb *xs.Rebalance, haveStreams bool) error {
+	rargs.xreb = xreb
+
+	smapCurr := core.T.Sowner().Get()
+	if err := rargs.smap.CheckSameTargets(smapCurr, xreb.Name()+" post-renew"); err != nil {
+		return err
+	}
+	if haveStreams {
+		extra := bundle.Extra{
+			RecvAck:          rargs.recvAckNtfn,
+			Config:           rargs.config,
+			Smap:             rargs.smap,
+			XactConf:         rargs.config.Rebalance.XactConf,
+			SkipGenericStats: true, // do not auto-increment In/OutObjs
+		}
+		dm := bundle.NewDM(trname, rargs.recvObj, cmn.OwtRebalance, extra)
+		rargs.dm = dm
+		dm.SetXact(xreb)
+		if err := dm.RegRecv(); err != nil {
+			return err
+		}
+		dm.Open()
 	}
 
-	if reb.awaiting.targets == nil {
-		reb.awaiting.targets = make(meta.Nodes, 0, maxWackTargets)
-	} else {
-		reb.awaiting.targets = reb.awaiting.targets[:0]
-	}
-	acks := reb.lomAcks()
-	for i := range len(acks) { // init lom acks
-		acks[i] = &lomAcks{mu: &sync.Mutex{}, q: make(map[string]*core.LOM, initCapLomAcks)}
-	}
-
-	// 4. create persistent mark
 	fatalErr, warnErr := fs.PersistMarker(fname.RebalanceMarker, true /*quiet*/)
 	if fatalErr != nil {
-		_, _ = reb.endStreams(fatalErr)
+		if dm := rargs.dm; dm != nil {
+			dm.Close(fatalErr)
+			dm.UnregRecv()
+		}
 		return fatalErr
 	}
 	if warnErr != nil {
 		nlog.Warningln(core.T.String(), xreb.Name(), "[ mark err:", warnErr, "]")
 	}
 
-	reb.setXact(xreb)
+	// install this generation only after its DM is ready, then advertise its ID
+	rargs.stages = newNodeStages()
+	rargs.stages.stage.Store(rebStageInit)
+	reb.cur.Store(rargs)
 	reb.id.Store(rargs.id)
-
-	// 5. ready - can receive objects
-	reb.stages.cleanup()
 	return nil
 }
 
-func (reb *Reb) beginStreams(rargs *rebArgs) error {
-	if reb.stages.stage.Load() != rebStageInit {
-		return fmt.Errorf("%s: cannot begin at stage %d", rargs.logHdr, reb.stages.stage.Load())
+func (rargs *rargs) endStreams(err error) (ok bool, stage uint32) {
+	stage = rargs.stages.stage.Load()
+	ok = rargs.stages.stage.CAS(rebStageFin, rebStageFinStreams)
+
+	dm := rargs.dm
+	debug.Assert(dm != nil || !ok, "rebalance fin-streams without DM")
+
+	if dm != nil {
+		if ok {
+			rargs.stats.stage(rebStageFinStreams)
+		}
+		dm.Close(err)
+		dm.UnregRecv()
+		if ok {
+			rargs.stats.finalize()
+		}
 	}
-
-	reb.dm.SetXact(rargs.xreb)
-	reb.dm.Open()
-	return nil
-}
-
-func (reb *Reb) endStreams(err error) (ok bool, stage uint32) {
-	stage = reb.stages.stage.Load()
-	ok = reb.stages.stage.CAS(rebStageFin, rebStageFinStreams)
-	reb.dm.Close(err)
 	return
 }
 
 // when at least one bucket has EC enabled
-func (reb *Reb) runEC(rargs *rebArgs) error {
+func (rargs *rargs) runEC() error {
 	nlog.Infoln(rargs.logHdr, "start ec run")
 
-	errCnt := bcast(rargs, reb.rxReady) // ignore timeout
-	if err := rargs.xreb.AbortErr(); err != nil {
-		nlog.Infoln(rargs.logHdr, "abort ec rx-ready", err, "num-fail", errCnt)
-		return err
-	}
-	if errCnt > 0 {
-		nlog.Errorln(rargs.logHdr, "ec rx-ready num-fail", errCnt) // unlikely
-	}
-
-	reb.runECjoggers(rargs)
+	rargs.runECjoggers()
 
 	if err := rargs.xreb.AbortErr(); err != nil {
 		nlog.Warningln(rargs.logHdr, "finish ec run, abort ec-joggers: [", err)
@@ -511,32 +466,33 @@ func (reb *Reb) runEC(rargs *rebArgs) error {
 	return nil
 }
 
-// when not a single bucket has EC enabled
-func (reb *Reb) runNoEC(rargs *rebArgs) error {
+// when not a single bucket has EC enabled (or in parallel with runEC, with no nwp workers)
+func (reb *Reb) runNoEC(rargs *rargs) error {
+	debug.Assert(rargs.m == reb)
 	nlog.Infoln(rargs.logHdr, "start no-ec run")
 
-	errCnt := bcast(rargs, reb.rxReady) // ignore timeout
-	if err := rargs.xreb.AbortErr(); err != nil {
-		nlog.Infoln(rargs.logHdr, "abort rx-ready", err, "num-fail", errCnt)
-		return err
-	}
-	if errCnt > 0 {
-		nlog.Errorln(rargs.logHdr, "rx-ready num-fail:", errCnt) // unlikely
-	}
 	var (
 		wg  = &sync.WaitGroup{}
 		ver = rargs.smap.Version
 	)
-	for _, mi := range rargs.apaths {
+	for _, mi := range rargs.avail {
 		rl := &rebJogger{
-			joggerBase: joggerBase{m: reb, xreb: rargs.xreb, wg: wg},
-			rargs:      rargs,
-			ver:        ver,
+			rargs: rargs,
+			ver:   ver,
+			wg:    wg,
 		}
+		rl.opts.Callback = rl.visitObj
 		wg.Add(1)
 		go rl.jog(mi)
 	}
 	wg.Wait()
+
+	// drain workers
+	if nwp := rargs.nwp; nwp != nil {
+		close(nwp.workCh)
+		nwp.wg.Wait()
+		debug.Assert(len(rargs.nwp.workCh) == 0)
+	}
 
 	if err := rargs.xreb.AbortErr(); err != nil {
 		nlog.Warningln(rargs.logHdr, "finish no-ec run, abort joggers: [", err, "]")
@@ -546,196 +502,47 @@ func (reb *Reb) runNoEC(rargs *rebArgs) error {
 	return nil
 }
 
-func (reb *Reb) rebWaitAck(rargs *rebArgs) (errCnt int) {
-	var (
-		cnt   int
-		sleep = rargs.config.Timeout.CplaneOperation.D()
-		maxwt = rargs.config.Rebalance.DestRetryTime.D()
-		xreb  = rargs.xreb
-		smap  = rargs.smap
-	)
-	maxwt += time.Duration(int64(time.Minute) * int64(rargs.smap.CountTargets()/10))
-	maxwt = min(maxwt, rargs.config.Rebalance.DestRetryTime.D()*2)
-	reb.changeStage(rebStageWaitAck)
-
-	for {
-		curwt := time.Duration(0)
-		// poll for no more than maxwt while keeping track of the cumulative polling time via curwt
-		// (here and elsewhere)
-		for curwt < maxwt {
-			cnt = 0
-			var logged bool
-			for _, lomack := range reb.lomAcks() {
-				lomack.mu.Lock()
-				if l := len(lomack.q); l > 0 {
-					cnt += l
-					if !logged {
-						for _, lom := range lomack.q {
-							tsi, err := smap.HrwHash2T(lom.Digest())
-							if err == nil {
-								nlog.Infoln(rargs.logHdr, "waiting for", lom.String(), "ACK from", tsi.StringEx())
-								logged = true
-								break
-							}
-						}
-					}
-				}
-				lomack.mu.Unlock()
-
-				if err := xreb.AbortErr(); err != nil {
-					nlog.Infoln(rargs.logHdr, "abort wait-ack:", err)
-					return 0
-				}
-			}
-			if cnt == 0 {
-				nlog.Infoln(rargs.logHdr, "received all ACKs")
-				break
-			}
-			if err := xreb.AbortedAfter(sleep); err != nil {
-				nlog.Infoln(rargs.logHdr, "abort wait-ack:", err)
-				return 0
-			}
-
-			nlog.Warningln(rargs.logHdr, "waiting for", cnt, "ACKs")
-			curwt += sleep
-		}
-		if cnt > 0 {
-			nlog.Warningf("%s timed out waiting for %d ACK%s", rargs.logHdr, cnt, cos.Plural(cnt))
-		}
-		if xreb.IsAborted() {
-			return 0
-		}
-
-		// NOTE: requires locally migrated objects *not* to be removed at the src
-		aPaths, _ := fs.Get()
-		if len(aPaths) > len(rargs.apaths) {
-			nlog.Warningf("%s mountpath changes detected (%d, %d)", rargs.logHdr, len(aPaths), len(rargs.apaths))
-		}
-
-		// 8. synchronize
-		nlog.Infof("%s poll targets for: stage=(%s or %s***)", rargs.logHdr, stages[rebStageFin], stages[rebStageWaitAck])
-		errCnt = bcast(rargs, reb.waitAcksExtended)
-		if xreb.IsAborted() {
-			return errCnt
-		}
-
-		// 9. retransmit if needed
-		cnt = reb.retransmit(rargs)
-		if cnt == 0 || xreb.IsAborted() {
-			break
-		}
-		nlog.Warningln(rargs.logHdr, "retransmitted", cnt, "keeping wack...")
-	}
-
-	return errCnt
-}
-
-func (reb *Reb) retransmit(rargs *rebArgs) (cnt int) {
-	xreb := rargs.xreb
-	if xreb.IsAborted() {
-		return 0
-	}
-	var (
-		rj = &rebJogger{
-			joggerBase: joggerBase{
-				m:    reb,
-				xreb: rargs.xreb,
-				wg:   &sync.WaitGroup{},
-			},
-			rargs: rargs,
-		}
-		loghdr = rargs.logHdr
-	)
-	for _, lomAck := range reb.lomAcks() {
-		lomAck.mu.Lock()
-		for uname, lom := range lomAck.q {
-			if err := lom.Load(false /*cache it*/, false /*locked*/); err != nil {
-				if cos.IsNotExist(err) {
-					if cmn.Rom.V(5, cos.ModReb) {
-						nlog.Infoln(loghdr, lom.Cname(), "not found")
-					}
-				} else {
-					err = cmn.NewErrFailedTo(core.T, "load", lom.Cname(), err)
-					rj.xreb.AddErr(err)
-				}
-				delete(lomAck.q, uname)
-				continue
-			}
-			tsi, _ := rargs.smap.HrwHash2T(lom.Digest())
-			if core.T.HeadObjT2T(lom, tsi) {
-				if cmn.Rom.V(4, cos.ModReb) {
-					nlog.Infof("%s: HEAD ok %s at %s", loghdr, lom, tsi.StringEx())
-				}
-				delete(lomAck.q, uname)
-				continue
-			}
-			// retransmit
-			roc, err := _getReader(lom)
-			if err == nil {
-				err = rj.doSend(lom, tsi, roc)
-			}
-			if err == nil {
-				if cmn.Rom.V(4, cos.ModReb) {
-					nlog.Infof("%s: retransmit %s => %s", loghdr, lom, tsi.StringEx())
-				}
-				cnt++
-			} else {
-				if cmn.IsErrStreamTerminated(err) {
-					xreb.Abort(err)
-					nlog.Errorln(loghdr, "stream term-ed:", err)
-				} else {
-					err = fmt.Errorf("%s: failed to retransmit %s => %s: %w", loghdr, lom, tsi.StringEx(), err)
-					rj.xreb.AddErr(err)
-				}
-			}
-
-			if xreb.IsAborted() {
-				lomAck.mu.Unlock()
-				return 0
-			}
-		}
-
-		lomAck.mu.Unlock()
-		if xreb.IsAborted() {
-			return 0
-		}
-	}
-
-	return cnt
-}
-
-func (reb *Reb) fini(rargs *rebArgs, err error, tstats cos.StatsUpdater) {
+func (reb *Reb) fini(rargs *rargs, err error, tstats cos.StatsUpdater) {
 	var (
 		stats core.Stats
 		qui   = &qui{rargs: rargs, reb: reb}
 		xreb  = rargs.xreb
-		cnt   = xreb.ErrCnt()
+		ecnt  = xreb.ErrCnt()
 	)
-	if cnt == 0 {
+	if ecnt == 0 {
 		nlog.Infoln(rargs.logHdr, "fini => quiesce")
 	} else {
-		nlog.Warningln(rargs.logHdr, "fini [", cnt, "] => quiesce")
+		nlog.Warningln(rargs.logHdr, "fini [ errors:", ecnt, "] => quiesce")
 	}
 
 	// prior to closing streams
 	que := xreb.Quiesce(rargs.config.Transport.QuiesceTime.D(), qui.quicb)
-	cnt = xreb.ErrCnt()
+	ecnt = xreb.ErrCnt()
 
 	// cleanup markers
 	if que != core.QuiAborted && que != core.QuiTimeout {
+		// TODO: fix race condition where a stop request arrives after Quiesce() returns but before xreb.Finish().
+		// The marker is already removed here, but the xaction is still running, so the stop is accepted.
+		// Finish() then records it as aborted while the marker and Prometheus flag indicate success.
 		if fs.RemoveMarker(fname.RebalanceMarker, tstats, false /*stopping*/) {
 			nlog.Infoln(rargs.logHdr, "removed marker ok")
 		}
 		_ = fs.RemoveMarker(fname.NodeRestartedPrev, tstats, false /*stopping*/)
+	} else {
+		tstats.SetFlag(cos.NodeAlerts, cos.RebalanceInterrupted)
 	}
 
-	reb.mu.Lock() // ---------------------------------------
-
-	if xctn := reb.xctn(); xctn == nil || xctn.ID() != xreb.ID() { // (unlikely)
-		reb.mu.Unlock()
-		return
+	// Close and Rx-unregister data mover:
+	// - inbound drain is bounded by transport.Quiescent (Config.Transport.QuiesceTime, default 10s) of inbound silence;
+	// - enforced by UnregRecv inside endStreams;
+	// - endStreams transitions stage to <fin-streams>;
+	// - MUST run lock-free.
+	ok, curStage := rargs.endStreams(err)
+	if !ok {
+		nlog.Warningln(rargs.logHdr, "ended streams when curr. stage:", stages[curStage])
 	}
-	ok, curStage := reb.endStreams(err)
+
+	debug.Assert(reb.cur.Load() == rargs)
 	reb.filterGFN.Reset()
 
 	xreb.ToStats(&stats)
@@ -746,32 +553,26 @@ func (reb *Reb) fini(rargs *rebArgs, err error, tstats cos.StatsUpdater) {
 		debug.AssertNoErr(e)
 		finStats = string(s)
 	}
-	reb.stages.stage.Store(rebStageDone)
-	reb.stages.cleanup()
+	rargs.stages.stage.Store(rebStageDone)
 
-	reb.dm.UnregRecv()
 	xreb.Finish()
-
 	xname := xreb.String()
 
-	reb.setXact(nil)
-	reb.smap.Store(nil)
+	reb.cur.Store(nil)
 
-	reb.mu.Unlock() // ---------------------------------------
-
-	if !ok {
-		nlog.Warningln(rargs.logHdr, "ended streams when curr. stage:", stages[curStage])
-	}
 	if finStats != "" {
 		nlog.Infoln(finStats)
 	}
+	if nwp := rargs.nwp; nwp != nil {
+		if a := nwp.chanFull.Load(); a > 0 {
+			nlog.Warningln(rargs.logHdr, "work channel full (final)", a)
+		}
+	}
 	switch {
-	case que != core.QuiAborted && que != core.QuiTimeout && cnt == 0:
+	case que != core.QuiAborted && que != core.QuiTimeout && ecnt == 0:
 		nlog.Infoln(rargs.logHdr, "done", xname)
-	case cnt == 0:
-		nlog.Warningln(rargs.logHdr, "finished with errors: [ que =", que, "]", xname)
 	default:
-		nlog.Warningln(rargs.logHdr, "finished with errors: [ que =", que, "errs =", cnt, "]", xname)
+		nlog.Warningln(rargs.logHdr, "finished [ que:", que, "errors:", ecnt, "]", xname)
 	}
 }
 
@@ -780,13 +581,11 @@ func (reb *Reb) fini(rargs *rebArgs, err error, tstats cos.StatsUpdater) {
 //////////////////////////////
 
 func (rj *rebJogger) jog(mi *fs.Mountpath) {
-	// the jogger is running in separate goroutine, so use defer to be
-	// sure that `Done` is called even if the jogger crashes to avoid hang up
+	debug.Assert(rj.opts.Callback != nil) // caller (globrun, cleanup) must set it
 	defer rj.wg.Done()
 	{
 		rj.opts.Mi = mi
 		rj.opts.CTs = []string{fs.ObjCT}
-		rj.opts.Callback = rj.visitObj
 		rj.opts.Sorted = false
 	}
 	// limited scope
@@ -801,53 +600,36 @@ func (rj *rebJogger) jog(mi *fs.Mountpath) {
 
 func (rj *rebJogger) walkBck(bck *meta.Bck) bool {
 	rj.opts.Bck.Copy(bck.Bucket())
-	err := fs.Walk(&rj.opts)
+	err := fs.WalkPrefix(&rj.opts, rj.rargs.prefix)
+	xreb := rj.rargs.xreb
 	if err == nil {
-		return rj.xreb.IsAborted()
+		return xreb.IsAborted()
 	}
-	if rj.xreb.IsAborted() {
-		nlog.Infoln(rj.xreb.Name(), "aborting traversal")
-	} else {
-		nlog.Errorln(core.T.String(), rj.xreb.Name(), "failed to traverse", err)
+	if xreb.IsAborted() {
+		nlog.Infoln(xreb.Name(), "aborting traversal")
+		return true
 	}
-	return true
-}
-
-// send completion
-func (rj *rebJogger) objSentCallback(hdr *transport.ObjHdr, _ io.ReadCloser, arg any, err error) {
-	if err == nil {
-		rj.xreb.OutObjsAdd(1, hdr.ObjAttrs.Size) // NOTE: double-counts retransmissions
-		return
-	}
-
-	// err
-	if cmn.Rom.V(4, cos.ModReb) || !cos.IsErrRetriableConn(err) {
-		switch {
-		case bundle.IsErrDestinationMissing(err):
-			nlog.Errorf("%s: %v, %s", rj.xreb.Name(), err, rj.rargs.smap.StringEx())
-		case cmn.IsErrStreamTerminated(err):
-			rj.xreb.Abort(err)
-			nlog.Errorln("stream term-ed: [", err, rj.xreb.Name(), "]")
-		default:
-			lom, ok := arg.(*core.LOM)
-			debug.Assert(ok)
-			nlog.Errorf("%s: %s failed to send %s: %v (%T)", core.T, rj.xreb.Name(), lom, err, err) // abort???
-		}
-	}
+	// fs.Walk halted this bucket: record the failure and resume with the remaining ones
+	nlog.Errorln(core.T.String(), xreb.Name(), "failed to traverse", bck.Cname(""), err)
+	xreb.AddErr(err)
+	return false
 }
 
 func (rj *rebJogger) visitObj(fqn string, de fs.DirEntry) error {
-	if err := rj.xreb.AbortErr(); err != nil {
-		nlog.Infoln(rj.xreb.Name(), "rj-walk-visit aborted", err)
+	xreb := rj.rargs.xreb
+	if err := xreb.AbortErr(); err != nil {
+		nlog.Infoln(xreb.Name(), "rj-walk-visit aborted", err)
 		return err
 	}
 	if de.IsDir() {
 		return nil
 	}
 	lom := core.AllocLOM(fqn)
-	err := rj._lwalk(lom, fqn)
+	handedOff, err := rj._lwalk(lom, fqn)
 	if err != nil {
-		core.FreeLOM(lom)
+		if !handedOff {
+			core.FreeLOM(lom)
+		}
 		if err == cmn.ErrSkip {
 			err = nil
 		}
@@ -855,101 +637,159 @@ func (rj *rebJogger) visitObj(fqn string, de fs.DirEntry) error {
 	return err
 }
 
-func (rj *rebJogger) _lwalk(lom *core.LOM, fqn string) error {
+// handedOff => objSentCallback frees the LOM via doCmpl
+func (rj *rebJogger) _lwalk(lom *core.LOM, fqn string) (bool /*handedOff*/, error) {
 	if err := lom.InitFQN(fqn, nil); err != nil {
 		if cmn.IsErrBucketLevel(err) {
 			nlog.Errorln(rj.rargs.logHdr, err)
-			return err
+			return false, err
 		}
-		return cmn.ErrSkip
+		return false, cmn.ErrSkip
 	}
 	// skip EC.Enabled bucket - leave the job for EC rebalance
 	if lom.ECEnabled() {
-		return filepath.SkipDir
-	}
-	// limited scope
-	if rj.rargs.prefix != "" {
-		debug.Assert(rj.rargs.bck != nil)
-		if !cmn.ObjHasPrefix(lom.ObjName, rj.rargs.prefix) {
-			//
-			// TODO: unify via (fs.WalkBck => validateCb => cmn.DirHasOrIsPrefix)
-			//
-			i := strings.IndexByte(lom.ObjName, filepath.Separator)
-			if i > 0 && !cmn.DirHasOrIsPrefix(lom.ObjName[:i], rj.rargs.prefix) {
-				if cmn.Rom.V(4, cos.ModReb) {
-					nlog.Warningln(rj.rargs.logHdr, "skip-dir", lom.ObjName, "prefix", rj.rargs.prefix)
-				}
-				return filepath.SkipDir
-			}
-			return cmn.ErrSkip
-		}
+		return false, filepath.SkipDir
 	}
 
-	tsi, err := rj.rargs.smap.HrwHash2T(lom.Digest())
+	rargs := rj.rargs
+
+	if rargs.prefix != "" && !cmn.ObjHasPrefix(lom.ObjName, rargs.prefix) {
+		return false, cmn.ErrSkip
+	}
+
+	tsi, err := rargs.smap.HrwObjHash2T(lom.Bck(), lom.Digest())
 	if err != nil {
-		return err
+		rargs.xreb.Abort(err) // smap unusable (abort the whole xaction)
+		return false, err
 	}
 	if tsi.ID() == core.T.SID() {
-		return cmn.ErrSkip
+		return false, cmn.ErrSkip
 	}
 
 	// skip objects that were already sent via GFN (due to probabilistic filtering
 	// false-positives, albeit rare, are still possible)
 	uname := lom.UnamePtr()
 	bname := cos.UnsafeBptr(uname)
-	if rj.m.filterGFN.Lookup(*bname) {
-		rj.m.filterGFN.Delete(*bname)
-		return cmn.ErrSkip
+	m := rargs.m
+	if m.filterGFN.Lookup(*bname) {
+		m.filterGFN.Delete(*bname)
+		return false, cmn.ErrSkip
 	}
-	// prepare to send: rlock, load, new roc
+
+	// nwp: delegate to a worker
+	if nwp := rargs.nwp; nwp != nil {
+		l, c := len(nwp.workCh), cap(nwp.workCh)
+		nwp.chanFull.Check(l, c) // TODO: consider to-jogger "fallback" when full
+		nwp.workCh <- wi{lom, tsi}
+		return false, nil
+	}
+
+	// no workers: jogger does everything
 	var roc cos.ReadOpenCloser
-	if roc, err = _getReader(lom); err != nil {
-		return err
+	if roc, err = getROC(lom); err != nil { // rlock, load, new roc
+		rargs.addErrRead(lom, err)
+		return false, cmn.ErrSkip
 	}
 
 	// transmit (unlock via transport completion => roc.Close)
-	rj.m.addLomAck(lom)
-	if err := rj.doSend(lom, tsi, roc); err != nil {
-		rj.m.cleanupLomAck(lom)
-		return err
+	if err := rargs.doSend(lom, tsi, roc); err != nil {
+		rargs.xreb.Abort(err) // NOTE: failure to send == abort
+		return true, err
 	}
 
-	return nil
+	return true, nil
 }
 
-// takes rlock and keeps it _iff_ successful
-func _getReader(lom *core.LOM) (roc cos.ReadOpenCloser, err error) {
-	lom.Lock(false)
-	if err = lom.Load(false /*cache it*/, true /*locked*/); err != nil {
-		lom.Unlock(false)
+// getROC error: count and record all but benign object-level races
+func (rargs *rargs) addErrRead(lom *core.LOM, err error) {
+	if err == cmn.ErrSkip || cmn.IsErrObjLevel(err) {
 		return
+	}
+	rargs.stats.errRead.Inc()
+	// cname: cos.Errs dedups by message and lom.Load errors carry none
+	rargs.xreb.AddErr(fmt.Errorf("%s: %w", lom.Cname(), err), 5, cos.ModReb)
+}
+
+// upon success: take rlock and keep it until Close()
+// on error: always unlock
+func getROC(lom *core.LOM) (cos.ReadOpenCloser, error) {
+	lom.Lock(false)
+	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+		lom.Unlock(false)
+		return nil, err
+	}
+	if lom.IsLoadedUnresolvedFntl() {
+		lom.Unlock(false)
+		return nil, cmn.NewErrFntlUnresolved(lom.FQN)
 	}
 	if lom.IsCopy() {
 		lom.Unlock(false)
-		err = cmn.ErrSkip
-		return
+		return nil, cmn.ErrSkip
 	}
 	if lom.Checksum() == nil {
-		if _, err = lom.ComputeSetCksum(true); err != nil {
+		if _, err := lom.ComputeSetCksum(true); err != nil {
 			lom.Unlock(false)
-			return
+			return nil, err
 		}
 	}
-	debug.Assert(lom.Checksum() != nil, lom.String())
+	debug.Func(func() { debug.Assert(lom.Checksum() != nil, lom.String()) })
 	return lom.NewDeferROC(true /*loaded*/)
 }
 
-func (rj *rebJogger) doSend(lom *core.LOM, tsi *meta.Snode, roc cos.ReadOpenCloser) error {
-	var (
-		ack    = regularAck{rebID: rj.m.rebID(), daemonID: core.T.SID()}
-		o      = transport.AllocSend()
-		opaque = ack.NewPack()
-	)
-	debug.Assert(ack.rebID != 0)
+///////////
+// rargs //
+///////////
+
+func (rargs *rargs) pingall() bool {
+	debug.Assert(rargs.smap.Version > 0) // validated in _runRe
+
+	// whether other targets are up and running
+	if errCnt := bcast(rargs, _pingTarget); errCnt > 0 {
+		nlog.Errorln(rargs.logHdr, "not starting: ping err-s", errCnt)
+		return false
+	}
+	rargs.avail = fs.GetAvail()
+	return true
+}
+
+func (rargs *rargs) doSend(lom *core.LOM, tsi *meta.Snode, roc cos.ReadOpenCloser) error {
+	debug.AssertFunc(func() bool { return tsi.ID() != core.T.SID() }, "unexpected local destination")
+	o := transport.AllocSend()
 	o.Hdr.Bck.Copy(lom.Bucket())
 	o.Hdr.ObjName = lom.ObjName
-	o.Hdr.Opaque = opaque
+	o.Hdr.Opaque = rargs.opaque[:]
 	o.Hdr.ObjAttrs.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
-	o.SentCB, o.CmplArg = rj.objSentCallback, lom
-	return rj.m.dm.Send(o, roc, tsi)
+	o.SentCB, o.CmplArg = rargs.objSentCallback, lom
+	return rargs.dm.Send(o, roc, tsi)
+}
+
+// send completion
+func (rargs *rargs) objSentCallback(hdr *transport.ObjHdr, _ io.ReadCloser, arg any, err error) {
+	lom, ok := arg.(*core.LOM)
+	debug.Assert(ok)
+	if err == nil {
+		rargs.xreb.OutObjsAdd(1, hdr.ObjAttrs.Size)
+		if ok {
+			core.FreeLOM(lom)
+		}
+		return
+	}
+
+	// err
+	if cmn.Rom.V(4, cos.ModReb) || !cos.IsErrRetriableConn(err) {
+		if !rargs.xreb.IsAborted() {
+			switch {
+			case bundle.IsErrDestinationMissing(err):
+				nlog.Errorf("%s: %v, %s", rargs.xreb.Name(), err, rargs.smap.StringEx())
+			case cmn.IsErrStreamTerminated(err):
+				rargs.xreb.Abort(err)
+				nlog.Errorln("stream term-ed: [", err, rargs.xreb.Name(), "]")
+			default:
+				nlog.Errorf("%s: %s failed to send %s: %v (%T)", core.T, rargs.xreb.Name(), lom, err, err) // abort???
+			}
+		}
+	}
+	if ok {
+		core.FreeLOM(lom)
+	}
 }

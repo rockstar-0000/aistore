@@ -1,7 +1,9 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Utils for AIS PyTorch Plugin
-
-Copyright (c) 2022-2024, NVIDIA CORPORATION. All rights reserved.
 """
 
 from urllib.parse import urlunparse
@@ -78,7 +80,8 @@ def get_extension(name: str) -> str:
         str: File extension of the object
     """
 
-    return name.split(".")[1]
+    _, separator, extension = name.rsplit("/", 1)[-1].partition(".")
+    return extension if separator else ""
 
 
 def parse_url(url: str) -> Tuple[str, str, str]:

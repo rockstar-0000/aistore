@@ -1,6 +1,7 @@
 // Package mock provides a variety of mock implementations used for testing.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mock
 
@@ -30,6 +31,7 @@ func (*StatsTracker) Inc(string)                                                
 func (*StatsTracker) IncWith(string, map[string]string)                         {}
 func (*StatsTracker) IncBck(string, *cmn.Bck)                                   {}
 func (*StatsTracker) Add(string, int64)                                         {}
+func (*StatsTracker) Observe(string, float64)                                   {}
 func (*StatsTracker) SetFlag(string, cos.NodeStateFlags)                        {}
 func (*StatsTracker) ClrFlag(string, cos.NodeStateFlags)                        {}
 func (*StatsTracker) SetClrFlag(string, cos.NodeStateFlags, cos.NodeStateFlags) {}

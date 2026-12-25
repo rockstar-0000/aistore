@@ -1,10 +1,21 @@
-AIStore fully supports extremely long object names through both its native API and S3-compatible API. This flexibility allows for complex naming schemes, deeply nested directory structures, and detailed metadata encoding within object names.
+# Long object names (FNTL)
 
-# Table of Contents
-- [Example: Using S3-Compatible API](#example-using-s3-compatible-api)
-- [Example: Using Native API](#example-using-native-api)
-- [Features](#features)
-- [References](#references)
+AIS clients use the full logical object name for all operations through the native and S3-compatible APIs. On a storage node, AIS shortens the filename when either of these conditions holds:
+
+1. any slash-separated component of the object name exceeds 255 bytes, or
+2. the entire object name, including slashes, exceeds 3,072 bytes
+
+The byte counts apply to the object name alone. For example, a 256-byte directory component triggers shortening even if the final component is just `a.jpg`.
+
+## Storage and maintenance
+
+For a long name, the target stores the main object under a filename beginning with `.x` followed by a hex digest. Its metadata records the original full path in `orig_fntl`. AIS uses this mapping to recover the logical name when walking the filesystem. Chunks and other files derived from a long-name object share its shortened name; chunks written by earlier versions keep the paths recorded in the object's chunk manifest. In the source, FNTL stands for "file name too long."
+
+The shortened filename is local to storage operations. Placement, object locks, metadata caching, listing, and transfers between targets use the original object identity.
+
+**Upgrading to 5.3.** Earlier targets could store a name longer than 3,072 bytes at its full path if the filesystem accepted it. After upgrade, a lookup by logical name uses the shortened filename and misses a file stored at the old full path. See the [5.3 upgrade notes](/docs/relnotes/5.3.md#long-object-names).
+
+If the original name cannot be resolved, rebalance skips the transfer, rebalance cleanup retains the source, and listing skips the unresolved object with a warning. Space cleanup remains conservative: it skips loaded long-name objects and ambiguous shortened chunk or manifest names until their reclamation is fully supported. This can leave reclaimable space on disk. A literal object name that resembles a shortened filename is classified by its metadata. See [Space Cleanup](https://github.com/NVIDIA/aistore/blob/main/space/README.md).
 
 ## Example: Using S3-Compatible API
 
@@ -75,7 +86,7 @@ $ ais ls ais://mybucket/$longname
 PROPERTY         VALUE
 atime            09 Apr 25 09:54 EDT
 checksum         md5[2940e853a9b97580...]
-name             ais://nnn/.x9a4cca2da6fffe8cd9aa78442e66f1c2f722caa28293024ddcce5b25c162586c
+name             ais://mybucket/<original 1024-character name>
 size             16.84KiB
 
 #
@@ -89,12 +100,7 @@ $ ais show mybucket/$longname
 $ ais get mybucket/$longname ./downloaded-file.md
 ```
 
-## Features
-
-- **No Practical Length Limits**: AIStore can handle object names that are 4000+ characters long
-- **Dual API Support**: Access the same capabilities through either native API or S3 API
-- **Full Path Preservation**: Deep directory structures are maintained as-is
-- **Consistent Performance**: Long object names do not impact operational speed
+The `name` above is abbreviated for display; the response contains the complete original object name.
 
 ## References
 

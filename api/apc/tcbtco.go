@@ -1,6 +1,7 @@
 // Package apc: API control messages and constants
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package apc
 
@@ -17,49 +18,73 @@ import (
 // TODO: `ContinueOnError` not implemented for the most part
 
 type (
-	// swagger:model
+	// CopyBckMsg is the shared knobs subset used by offline
+	// bucket-to-bucket and multi-object copy/transform.
 	CopyBckMsg struct {
-		Prepend   string `json:"prepend"`              // destination naming, as in: dest-obj-name = Prepend + source-obj-name
-		Prefix    string `json:"prefix"`               // prefix to select matching _source_ objects or virtual directories
-		DryRun    bool   `json:"dry_run"`              // visit all source objects, don't make any modifications
-		Force     bool   `json:"force"`                // force running in presence of "limited coexistence" type conflicts
-		LatestVer bool   `json:"latest-ver"`           // see also: QparamLatestVer, 'versioning.validate_warm_get', PrefetchMsg
-		Sync      bool   `json:"synchronize"`          // see also: 'versioning.synchronize'
-		NonRecurs bool   `json:"non-recurs,omitempty"` // do not copy contents of nested virtual subdirectories (see also: `apc.LsNoRecursion`, `apc.EvdMsg`)
+		// Prefix prepended to destination object names.
+		Prepend string `json:"prepend"` // +gen:optional
+		// Select only source objects (or virtual subdirectories)
+		// whose names start with this prefix.
+		Prefix string `json:"prefix"` // +gen:optional
+		// Visit all source objects but make no modifications (preview).
+		DryRun bool `json:"dry_run"` // +gen:optional
+		// Force the operation even when other xactions with limited
+		// coexistence are already running.
+		Force bool `json:"force"` // +gen:optional
+		// For remote sources, revalidate each object's latest version
+		// before copying. Overrides the bucket's
+		// `versioning.validate_warm_get`.
+		LatestVer bool `json:"latest-ver"` // +gen:optional
+		// Synchronize destination with source by deleting destination
+		// objects no longer present at source. Overrides the bucket's
+		// `versioning.synchronize`.
+		Sync bool `json:"synchronize"` // +gen:optional
+		// Do not recurse into nested virtual subdirectories.
+		NonRecurs bool `json:"non-recurs,omitempty"` // +gen:optional
 	}
 
-	// swagger:model
+	// Transform selects an ETL transformation (or pipeline) to apply
+	// to each object during copy/transform. All fields are interpreted
+	// only for the ETL actions (etl-bck, etl-objects, etl-listrange);
+	// ignored for the plain copy actions (copy-bck, copy-objects,
+	// copy-listrange).
 	Transform struct {
-		Name     string       `json:"id,omitempty"`
-		Pipeline []string     `json:"pipeline,omitempty"`
-		Timeout  cos.Duration `json:"request_timeout,omitempty" swaggertype:"primitive,integer"`
+		// Name of the ETL to apply as the primary transform.
+		Name string `json:"id,omitempty"` // +gen:optional
+		// Additional ETL names, applied in order after the primary.
+		Pipeline []string `json:"pipeline,omitempty"` // +gen:optional
+		// Per-object transform request timeout (Go duration, e.g. `"30s"`).
+		Timeout cos.Duration `json:"request_timeout,omitempty"` // +gen:optional
 	}
 
-	// swagger:model
+	// TCBMsg parameterizes offline bucket-to-bucket copy and transform
+	// (TCB). The multi-object variant is cmn.TCOMsg.
 	TCBMsg struct {
-		// Objname Extension ----------------------------------------------------------------------
-		// - resulting object names will have this extension, if specified.
-		// - if source bucket has two (or more) objects with the same base name but different extension,
-		//   specifying this field might cause unintended override.
-		// - this field might not be any longer required
-		Ext cos.StrKVs `json:"ext"`
+		// Destination object extension remap (e.g. `{"jpg": "png"}`).
+		// Warning: if source objects share a base name but differ only
+		// in extension, remapping may cause overwrites at the
+		// destination. May be deprecated in a future release.
+		Ext cos.StrKVs `json:"ext"` // +gen:optional
 
 		CopyBckMsg
 		Transform
 
-		// user-defined number of concurrent workers:
-		// * 0:  number of mountpaths (default)
-		// * -1: single thread, serial execution
-		NumWorkers int `json:"num-workers,omitempty"`
+		// Number of concurrent workers:
+		//   - `0`: Auto-computed.
+		//   - `-1`: Run serially (TCO) or one worker per mountpath (TCB).
+		//   - `>0`: Exact worker count.
+		NumWorkers int `json:"num-workers,omitempty"` // +gen:optional
 
-		ContinueOnError bool `json:"coer,omitempty"`
+		// Soft-error semantics for per-object retrieval or processing
+		// failures. Support varies by job.
+		ContinueOnError bool `json:"coer,omitempty"` // +gen:optional
 	}
 
-	// multi-object
-	// (cmn.TCOMsg = TCOMsg +  source and destination buckets)
-	// swagger:model
+	// TCOMsg is the multi-object copy & transform payload. Source
+	// objects are selected via ListRange. See cmn.TCOMsg for the full
+	// request that wraps this with a destination bucket.
 	TCOMsg struct {
-		TxnUUID string // (plstcx client; one control message)
+		TxnUUID string // Internal plstcx client transaction ID (one control message).
 		ListRange
 		TCBMsg
 	}
@@ -89,29 +114,31 @@ func (msg *TCBMsg) ToName(name string) string {
 // CopyBckMsg //
 ////////////////
 
-func (msg *CopyBckMsg) Str(sb *strings.Builder, fromCname, toCname, tag string) {
+func (msg *CopyBckMsg) Str(sb *cos.SB, fromCname, toCname, tag string) {
 	sb.WriteString(tag)
 	sb.WriteString(fromCname)
 	sb.WriteString("=>")
 	sb.WriteString(toCname)
 
-	sb.WriteString(", flags:")
-	first := true
-	if msg.LatestVer {
-		sb.WriteString("latest")
-		first = false
-	}
-	if msg.Sync {
-		if !first {
-			sb.WriteByte(',')
+	if msg.LatestVer || msg.Sync || msg.NonRecurs {
+		sb.WriteString(", flags:")
+		first := true
+		if msg.LatestVer {
+			sb.WriteString("latest")
+			first = false
 		}
-		sb.WriteString("sync")
-		first = false
-	}
-	if msg.NonRecurs {
-		if !first {
-			sb.WriteByte(',')
+		if msg.Sync {
+			if !first {
+				sb.WriteUint8(',')
+			}
+			sb.WriteString("sync")
+			first = false
 		}
-		sb.WriteString("non-recurs")
+		if msg.NonRecurs {
+			if !first {
+				sb.WriteUint8(',')
+			}
+			sb.WriteString("non-recurs")
+		}
 	}
 }

@@ -1,6 +1,7 @@
 // Package integration contains AIS integration tests.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package main
 
@@ -45,6 +46,7 @@ var (
 func fillBucket(tb testing.TB, proxyURL string, bck cmn.Bck, objSize uint64, objCount int) {
 	tlog.Logf("PUT %d objects of size %d into bucket %s...\n", objCount, objSize, bck.String())
 	_, _, err := tools.PutRandObjs(tools.PutObjectsArgs{
+		Context:   tb.Context(),
 		ProxyURL:  proxyURL,
 		Bck:       bck,
 		ObjCnt:    objCount,

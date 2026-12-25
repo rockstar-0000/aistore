@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file provides advanced commands that are useful for testing or development but not everyday use.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -274,7 +275,7 @@ func _checkLockMany(c *cli.Context, bck cmn.Bck, prefix, uri string) error {
 
 	for {
 		// next page
-		lst, err := api.ListObjectsPage(apiBP, bck, msg, api.ListArgs{})
+		lst, err := lsoPage(bck, msg, api.ListArgs{})
 		if err != nil {
 			return lsoErr(msg, err)
 		}
@@ -301,8 +302,7 @@ func _checkLockMany(c *cli.Context, bck cmn.Bck, prefix, uri string) error {
 		for _, entry := range out {
 			lockState, err := _checkLockOne(bck, entry.Name)
 			if err != nil {
-				warn := fmt.Sprintf("%s: %v", bck.Cname(entry.Name), err)
-				actionWarn(c, warn)
+				actionWarnf(c, "%s: %v", bck.Cname(entry.Name), err)
 				continue
 			}
 			results = append(results, res{Name: bck.Cname(entry.Name), Status: lockState})

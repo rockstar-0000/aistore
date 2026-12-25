@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -11,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -31,7 +31,7 @@ import (
 // members. Henceforth, IC acts as information source as far as status (running,
 // aborted, finished), progress, and statistics.
 //
-// Non-IC AIS proxies, on the other hand, redirect all corresponding requests to
+// Non-IC AIS proxies, on the other hand, reverse-proxy all corresponding requests to
 // one (anyone) of the IC (proxy) members.
 
 const (
@@ -46,7 +46,6 @@ type (
 		nl    nl.Listener
 		smap  *smapX
 		query url.Values
-		msg   any
 	}
 
 	xactRegMsg struct {
@@ -69,12 +68,17 @@ func (ic *ic) init(p *proxy) {
 	ic.p = p
 }
 
+// return true if self is an active IC member
+func (ic *ic) isMember(smap *smapX) bool {
+	return smap.IsIC(ic.p.si) && !smap.InMaintOrDecomm(ic.p.SID())
+}
+
 func (ic *ic) reverseToOwner(w http.ResponseWriter, r *http.Request, uuid string, msg any) (reversedOrFailed bool) {
 	retry := true
 begin:
 	var (
 		smap          = ic.p.owner.smap.get()
-		selfIC        = smap.IsIC(ic.p.si)
+		selfIC        = ic.isMember(smap)
 		owner, exists = ic.p.notifs.getOwner(uuid)
 		psi           *meta.Snode
 	)
@@ -83,7 +87,7 @@ begin:
 	}
 	if selfIC {
 		if !exists && !retry {
-			err := fmt.Errorf("x-[%s] not found (%s)", uuid, smap.StrIC(ic.p.si))
+			err := cos.NewErrNotFoundFmt(ic.p.si, "x-[%s]", uuid)
 			ic.p.writeErr(w, r, err, http.StatusNotFound, Silent)
 			return true
 		}
@@ -112,27 +116,20 @@ outer:
 		return false
 	case equalIC:
 		if selfIC {
-			owner = ic.p.SID()
-		} else {
-			for pid, si := range smap.Pmap {
-				if !smap.IsIC(psi) {
-					continue
-				}
-				owner = pid
-				psi = si
-				break outer
-			}
+			return false
 		}
+		fallthrough
 	default: // cached + owned
 		psi = smap.GetProxy(owner)
-		if psi == nil || !smap.IsIC(psi) {
+		if psi == nil || !smap.IsIC(psi) || psi.InMaintOrDecomm() {
 			var err error
 			if psi, err = smap.HrwIC(uuid); err != nil {
 				ic.p.writeErr(w, r, err, http.StatusInternalServerError)
 				return true
 			}
+			owner = psi.ID()
 		}
-		debug.Assertf(smap.IsIC(psi), "%s, %s", psi, smap.StrIC(ic.p.si))
+		debug.Func(func() { debug.Assertf(smap.IsIC(psi), "%s, %s", psi, smap.StrIC(ic.p.si)) })
 	}
 	if owner == ic.p.SID() {
 		return false
@@ -143,38 +140,51 @@ outer:
 		r.ContentLength = int64(len(body))
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
-	ic.p.reverseNodeRequest(w, r, psi)
+	ic.p.reverseNodeRequest(w, r, smap, psi)
 	return true
 }
 
-func (ic *ic) redirectToIC(w http.ResponseWriter, r *http.Request) bool {
+// relay to an IC member; return false if self is one (for relay paths, see ais/prxrev.go)
+// - always reverse-proxy: clients drop Authorization when redirected to a different host
+// - never relay twice, e.g., when the sender and this proxy have different Smaps
+func (ic *ic) reverseToIC(w http.ResponseWriter, r *http.Request, msg *xact.QueryMsg) (reversedOrFailed bool) {
 	smap := ic.p.owner.smap.get()
-	if smap.IsIC(ic.p.si) {
+	if ic.isMember(smap) {
 		return false
 	}
-
-	var node *meta.Snode
-	for _, psi := range smap.Pmap {
-		if smap.IsIC(psi) {
-			node = psi
-			break
+	if !reqIsPub(r) {
+		if withRetry(cmn.Rom.CplaneOperation(), func() bool { return ic.isMember(ic.p.owner.smap.get()) }) {
+			return false
 		}
+		ic.p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s: not an IC member", ic.p.si)
+		return true
 	}
-	now := time.Now().UnixNano()
-	redurl := ic.p.redurl(r, node, smap.Version, now, cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	psi, err := smap.HrwIC(ic.p.SID())
+	if err != nil {
+		ic.p.writeErr(w, r, err, http.StatusServiceUnavailable)
+		return true
+	}
+	setBufferedBody(r, cos.MustMarshal(msg))
+	ic.p.reverseNodeRequest(w, r, smap, psi)
 	return true
 }
 
 func (ic *ic) xstatusAll(w http.ResponseWriter, r *http.Request, query url.Values) {
+	if !ic.p.ClusterStarted() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	msg := &xact.QueryMsg{}
 	if err := cmn.ReadJSON(w, r, msg); err != nil {
 		return
 	}
-	flt := nlFilter{ID: msg.ID, Kind: msg.Kind, Bck: (*meta.Bck)(&msg.Bck), OnlyRunning: msg.OnlyRunning}
-	if !msg.Bck.IsEmpty() {
-		flt.Bck = (*meta.Bck)(&msg.Bck)
+	if kind, _ := xact.GetKindName(msg.Kind); kind != "" {
+		msg.Kind = kind
 	}
+	if ic.reverseToIC(w, r, msg) {
+		return
+	}
+	flt := nlFilter{ID: msg.ID, Kind: msg.Kind, Bck: (*meta.Bck)(&msg.Bck), OnlyRunning: msg.OnlyRunning}
 
 	var (
 		vec nl.StatusVec
@@ -208,6 +218,10 @@ func (ic *ic) xstatusAll(w http.ResponseWriter, r *http.Request, query url.Value
 }
 
 func (ic *ic) xstatusOne(w http.ResponseWriter, r *http.Request) {
+	if !ic.p.ClusterStarted() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	var (
 		nl  nl.Listener
 		bck *meta.Bck
@@ -223,7 +237,7 @@ func (ic *ic) xstatusOne(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// for queries of the type {Kind: apc.ActRebalance}
-	if msg.ID == "" && ic.redirectToIC(w, r) {
+	if msg.ID == "" && ic.reverseToIC(w, r, msg) {
 		return
 	}
 	if msg.ID != "" && ic.reverseToOwner(w, r, msg.ID, msg) {
@@ -244,7 +258,8 @@ func (ic *ic) xstatusOne(w http.ResponseWriter, r *http.Request) {
 	})
 	if nl == nil {
 		smap := ic.p.owner.smap.get()
-		err := fmt.Errorf("nl not found: %s, %s", smap.StrIC(ic.p.si), msg)
+		s := "nl [" + smap.StrIC(ic.p.si) + ", " + msg.String() + "]"
+		err := cos.NewErrNotFound(ic.p, s)
 		ic.p.writeErr(w, r, err, http.StatusNotFound, Silent)
 		return
 	}
@@ -413,13 +428,13 @@ func (ic *ic) syncICBundle() error {
 	smap := ic.p.owner.smap.get()
 	si := ic.p.si
 	for _, psi := range smap.Pmap {
-		if smap.IsIC(psi) && psi.ID() != si.ID() {
+		if smap.IsIC(psi) && !psi.InMaintOrDecomm() && psi.ID() != si.ID() {
 			si = psi
 			break
 		}
 	}
 
-	if si.Eq(ic.p.si) {
+	if si.EqNetID(ic.p.si) {
 		return nil
 	}
 	cargs := allocCargs()
@@ -440,7 +455,9 @@ func (ic *ic) syncICBundle() error {
 	}
 
 	bundle := res.v.(*icBundle)
-	debug.Assertf(smap.UUID == bundle.Smap.UUID, "%s vs %s", smap.StringEx(), bundle.Smap.StringEx())
+	debug.Func(func() {
+		debug.Assertf(smap.UUID == bundle.Smap.UUID, "%s vs %s", smap.StringEx(), bundle.Smap.StringEx())
+	})
 
 	if err := ic.p.owner.smap.synchronize(ic.p.si, bundle.Smap, nil /*ms payload*/, ic.p.htrun.smapUpdatedCB); err != nil {
 		if !isErrDowngrade(err) {
@@ -454,7 +471,7 @@ func (ic *ic) syncICBundle() error {
 	if !smap.IsIC(ic.p.si) {
 		return nil
 	}
-	if err := jsoniter.Unmarshal(bundle.OwnershipTbl, &ic.p.notifs); err != nil {
+	if err := cos.JSON.Unmarshal(bundle.OwnershipTbl, &ic.p.notifs); err != nil {
 		return fmt.Errorf(cmn.FmtErrUnmarshal, ic.p, "ownership table", cos.BHead(bundle.OwnershipTbl), err)
 	}
 	return nil

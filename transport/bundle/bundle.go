@@ -1,15 +1,15 @@
 // Package bundle provides multi-streaming transport with the functionality
 // to dynamically (un)register receive endpoints, establish long-lived flows, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package bundle
 
 import (
+	"context"
 	"fmt"
 	"maps"
-	"strconv"
-	"strings"
 	"sync"
 	ratomic "sync/atomic"
 
@@ -23,11 +23,6 @@ import (
 	"github.com/NVIDIA/aistore/transport"
 )
 
-const (
-	closeFin = iota
-	closeStop
-)
-
 type (
 	// multiple streams to the same destination with round-robin selection
 	stsdest []*transport.Stream
@@ -38,28 +33,39 @@ type (
 	bundle map[string]*robin // stream "bundle" indexed by node ID
 )
 
+// Stream bundles maintain long-lived peer-to-peer streams -
+// target-to-target data paths used by AIS xactions (batch jobs).
+//
+// Each xaction owns its membership and recovery policy. ConflictRebRes and
+// AbortByReb (see xact/api_table.go) govern coexistence with rebalance/resilver;
+// they do not fully describe tolerance of peer restarts or membership changes.
+// Transport repair restores connectivity; the xaction decides whether to
+// continue, recover missing work, or terminate.
+//
+// The bundle itself records the Smap snapshot used to establish its streams:
+// caller-provided Extra.Smap, if present, or the current Smap otherwise.
+// Callers can use DM.Smap() to send control messages to the same peer set/epoch.
+//
+// ReopenPeerStream replaces streams to an existing peer without adding/removing
+// peers. The caller validates the snapshot (see meta.Smap.CompareTargets).
+
 type (
 	Streams struct {
-		client       transport.Client
-		smap         *meta.Smap // current Smap
-		smaplock     *sync.Mutex
-		streams      ratomic.Pointer[bundle] // stream bundle
-		trname       string
-		network      string
-		lid          string
-		extra        transport.Extra
-		rxNodeType   int // receiving nodes: [Targets, ..., AllNodes ] enum above
-		multiplier   int // optionally: multiple streams per destination (round-robin)
-		manualResync bool
+		client     transport.Client
+		smap       *meta.Smap              // assigned at sb.open() for the lifetime; used to build the bundle
+		streams    ratomic.Pointer[bundle] // stream bundle (CoW atomic by ReopenPeerStream)
+		trname     string
+		network    string
+		lid        string
+		extra      transport.Extra
+		multiplier int // optionally: multiple streams per destination (round-robin a.k.a. `robin`)
+		reopenMu   sync.Mutex
 	}
 
 	Args struct {
-		Extra        *transport.Extra // additional parameters
-		Net          string           // one of cmn.KnownNetworks, empty defaults to cmn.NetIntraData
-		Trname       string           // transport endpoint name
-		Ntype        int              // core.Target (0) by default
-		Multiplier   int              // so-many TCP connections per Rx endpoint, with round-robin
-		ManualResync bool             // auto-resync by default
+		Extra  *transport.Extra // additional parameters
+		Net    string           // one of cmn.KnownNetworks, empty defaults to cmn.NetIntraData
+		Trname string           // transport endpoint name
 	}
 
 	ErrDestinationMissing struct {
@@ -69,48 +75,31 @@ type (
 	}
 )
 
-// interface guard
-var _ meta.Slistener = (*Streams)(nil)
-
 //
 // public
 //
 
-func (sb *Streams) UsePDU() bool   { return sb.extra.UsePDU() }
-func (sb *Streams) Trname() string { return sb.trname }
-
 func New(cl transport.Client, args Args) (sb *Streams) {
 	if args.Net == "" {
-		args.Net = cmn.NetIntraData // intra-cluster default
+		args.Net = cmn.NetIntraData // default net
 	}
 	sb = &Streams{
-		smap:         &meta.Smap{}, // empty on purpose (see Resync)
-		smaplock:     &sync.Mutex{},
-		client:       cl,
-		network:      args.Net,
-		trname:       args.Trname,
-		rxNodeType:   args.Ntype,
-		manualResync: args.ManualResync,
+		client:  cl,
+		network: args.Net,
+		trname:  args.Trname,
 	}
 	sb.extra = *args.Extra
-	sb.multiplier = cos.NonZero(args.Multiplier, int(1))
+	sb.multiplier = cos.NonZero(args.Extra.SbundleMult, int(1))
 	if sb.extra.Config == nil {
 		sb.extra.Config = cmn.GCO.Get()
 	}
 
-	// update streams when Smap changes
-	sb.smaplock.Lock()
-	sb.Resync()
-	sb.smaplock.Unlock()
+	// open streams (or stream "robins") to all peer targets
+	sb.open()
 
 	sb.lid = sb._lid()
 	nlog.Infoln("open", sb.lid)
 
-	// for auto-resync, register this stream-bundle as Smap listener
-	if !sb.manualResync {
-		listeners := core.T.Sowner().Listeners()
-		listeners.Reg(sb)
-	}
 	return sb
 }
 
@@ -118,45 +107,66 @@ func (sb *Streams) String() string { return sb.lid }
 
 // (compare w/ transport._loghdr)
 func (sb *Streams) _lid() string {
-	var s strings.Builder
-	s.Grow(20 + len(sb.trname))
+	var s cos.SB
+	s.Init(20 + len(sb.trname))
 
 	s.WriteString(cos.Ternary(sb.extra.Compressed(), "sb(z)-[", "sb-["))
 	s.WriteString(core.T.SID())
 	if sb.network != cmn.NetIntraData {
-		s.WriteByte('-')
+		s.WriteUint8('-')
 		s.WriteString(sb.network)
 	}
 	s.WriteString("-v")
-	s.WriteString(strconv.FormatInt(sb.smap.Version, 10))
-	s.WriteByte('-')
+	s.WriteInt64(sb.smap.Version)
+	s.WriteUint8('-')
 	s.WriteString(sb.trname)
 
-	s.WriteByte(']')
+	s.WriteUint8(']')
 
 	return s.String()
 }
 
-// Close closes all contained streams and unregisters the bundle from Smap listeners;
-// graceful=true blocks until all pending objects get completed (for "completion", see transport/README.md)
-func (sb *Streams) Close(gracefully bool) {
-	if gracefully {
-		nlog.Infoln("close", sb.lid)
-		sb.apply(closeFin)
-	} else {
+// graceful close finishes all streams concurrently (one shared timeout.send_file_time deadline)
+// and joins the errors
+func (sb *Streams) Close(gracefully bool) error {
+	if !gracefully {
 		nlog.Infoln("stop", sb.lid)
-		sb.apply(closeStop)
+		sb.Abort()
+		return nil
 	}
-	if !sb.manualResync {
-		listeners := core.T.Sowner().Listeners()
-		listeners.Unreg(sb)
+
+	nlog.Infoln("close", sb.lid)
+	var (
+		peers = sb.get()
+		wg    sync.WaitGroup
+		errs  = cos.NewErrs()
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), sb.extra.Config.Timeout.SendFile.D())
+	defer cancel()
+	for _, peer := range peers {
+		for _, s := range peer.stsdest {
+			wg.Go(func() {
+				if err := s.FinContext(ctx); err != nil {
+					errs.Add(fmt.Errorf("%s: %w", s, err))
+				}
+			})
+		}
 	}
+	wg.Wait()
+	_, err := errs.JoinErr()
+	return err
 }
 
 // when (nodes == nil) transmit via all established streams in a bundle
-// otherwise, restrict to the specified subset (nodes)
+// otherwise, restrict to the specified subset (nodes);
+// rules:
+// - validation and reader-reopen failures complete locally, before SetCmpl
+// - once the refcount is initialized, attempt every destination even after an error
+// - transport completes every attempt and invokes the shared callback exactly once
+// - return the first immediate send error.
+// - transport consumes `obj` and `roc`, including on validation and reader-reopen failures.
 func (sb *Streams) Send(obj *transport.Obj, roc cos.ReadOpenCloser, nodes ...*meta.Snode) error {
-	debug.Assert(!transport.ReservedOpcode(obj.Hdr.Opcode))
+	debug.AssertFunc(func() bool { return !transport.ReservedOpcode(obj.Hdr.Opcode) })
 	streams := sb.get()
 
 	if err := sb._validate(obj, streams, nodes); err != nil {
@@ -164,53 +174,102 @@ func (sb *Streams) Send(obj *transport.Obj, roc cos.ReadOpenCloser, nodes ...*me
 			nlog.Warningln(err)
 		}
 		// compare w/ transport doCmpl()
-		_doCmpl(obj, roc, err)
+		sb._doCmpl(obj, roc, err)
 		return err
 	}
 
 	if obj.IsHeaderOnly() {
-		roc = nil
+		if roc != nil {
+			cmn.CloseRemote(roc, obj, 4, cos.ModTransport)
+			roc = nil
+		}
 	}
 
+	// 1) count destinations
+	var cnt int
 	if nodes == nil {
-		idx, cnt := 0, len(streams)
-		obj.SetPrc(cnt)
-		// Reader-reopening logic: since the streams in a bundle are mutually independent
-		// and asynchronous, reader.Open() (aka reopen) is skipped for the 1st replica
-		// that we put on the wire and is done for the 2nd, 3rd, etc. replicas.
-		// In other words, for the N object replicas over the N bundled streams, the
-		// original reader will get reopened (N-1) times.
-		for sid, robin := range streams {
-			if core.T.SID() == sid {
-				continue
-			}
-			if err := sb.sendOne(obj, roc, robin, idx, cnt); err != nil {
-				return err
-			}
-			idx++
-		}
+		cnt = len(streams)
+		debug.Func(func() {
+			_, ok := streams[core.T.SID()]
+			debug.Assert(!ok, sb.String(), ": self in bundle") // (see _open)
+		})
 	} else {
-		// first, check streams vs destinations
+		// check streams vs destinations
 		for _, di := range nodes {
 			if _, ok := streams[di.ID()]; ok {
 				continue
 			}
 			err := &ErrDestinationMissing{sb.String(), di.StringEx(), sb.smap.String()}
-			_doCmpl(obj, roc, err) // ditto
+			sb._doCmpl(obj, roc, err) // ditto
 			return err
 		}
-		// second, do send. Same comment wrt reopening.
-		cnt := len(nodes)
-		obj.SetPrc(cnt)
+		cnt = len(nodes)
+	}
+
+	// 2) one reader per destination
+	// Reopen (cnt-1) readers before SetCmpl and before transferring ownership to
+	// asynchronous streams. On failure, complete locally without a hanging refcount.
+	readers, err := _reopen(roc, cnt)
+	if err != nil {
+		err = fmt.Errorf("%s failed to reopen %q reader: %w", sb, obj, err)
+		sb._doCmpl(obj, roc, err)
+		return err
+	}
+
+	// 3) send
+	if cnt > 1 {
+		obj.SetCmpl(cnt)
+	}
+	if nodes == nil {
+		idx := 0
+		for _, robin := range streams {
+			if e := sb.sendOne(obj, _reader(readers, roc, idx), robin, idx, cnt); e != nil && err == nil {
+				err = e
+			}
+			idx++
+		}
+	} else {
 		for idx, di := range nodes {
 			robin := streams[di.ID()]
-			if err := sb.sendOne(obj, roc, robin, idx, cnt); err != nil {
-				return err
+			if e := sb.sendOne(obj, _reader(readers, roc, idx), robin, idx, cnt); e != nil && err == nil {
+				err = e
 			}
 		}
 	}
 
-	return nil
+	return err
+}
+
+// Open (cnt-1) additional readers, one per destination except the first.
+// On error, close all successfully reopened readers; the caller closes the original.
+func _reopen(roc cos.ReadOpenCloser, cnt int) ([]cos.ReadOpenCloser, error) {
+	if roc == nil || cnt < 2 {
+		return nil, nil
+	}
+	readers := make([]cos.ReadOpenCloser, cnt)
+	readers[0] = roc
+	for i := 1; i < cnt; i++ {
+		reader, err := roc.Open()
+		if err != nil {
+			if reader != nil {
+				debug.Assert(false)
+				cos.Close(reader)
+			}
+			for j := 1; j < i; j++ {
+				cos.Close(readers[j])
+			}
+			return nil, err
+		}
+		readers[i] = reader
+	}
+	return readers, nil
+}
+
+func _reader(readers []cos.ReadOpenCloser, roc cos.ReadOpenCloser, idx int) cos.ReadOpenCloser {
+	if readers == nil {
+		return roc // header-only (nil), or a single destination
+	}
+	return readers[idx]
 }
 
 func (sb *Streams) _validate(obj *transport.Obj, bun bundle, nodes []*meta.Snode) error {
@@ -225,212 +284,29 @@ func (sb *Streams) _validate(obj *transport.Obj, bun bundle, nodes []*meta.Snode
 	return nil
 }
 
-func _doCmpl(obj *transport.Obj, roc cos.ReadOpenCloser, err error) {
+// compare with transport.Stream.doCmpl
+// (the object's callback, when defined, overrides the parent callback from transport.Extra)
+func (sb *Streams) _doCmpl(obj *transport.Obj, roc cos.ReadOpenCloser, err error) {
 	if roc != nil {
-		cos.Close(roc)
+		cmn.CloseRemote(roc, obj, 4, cos.ModTransport)
 	}
-	if obj.SentCB != nil {
+	switch {
+	case obj.SentCB != nil:
 		obj.SentCB(&obj.Hdr, roc, obj.CmplArg, err)
+	case sb.extra.Parent != nil && sb.extra.Parent.SentCB != nil:
+		sb.extra.Parent.SentCB(&obj.Hdr, roc, obj.CmplArg, err)
 	}
 }
 
 func (sb *Streams) Smap() *meta.Smap { return sb.smap }
 
-// keep streams to => (clustered nodes as per rxNodeType) in sync at all times
-func (sb *Streams) ListenSmapChanged() {
-	smap := core.T.Sowner().Get()
-	if smap.Version <= sb.smap.Version {
-		return
-	}
-
-	sb.smaplock.Lock()
-	sb.Resync()
-	sb.smaplock.Unlock()
-}
-
-//
-// private methods
-//
-
-func (sb *Streams) get() (bun bundle) {
-	optr := sb.streams.Load()
-	if optr != nil {
-		bun = *optr
-	}
-	return
-}
-
-// one obj, one stream
-func (sb *Streams) sendOne(obj *transport.Obj, roc cos.ReadOpenCloser, robin *robin, idx, cnt int) error {
-	obj.Hdr.SID = core.T.SID()
-	one := obj
-	one.Reader = roc
-	if cnt == 1 {
-		goto snd
-	}
-	one = transport.AllocSend()
-	*one = *obj
-	if idx > 0 && roc != nil {
-		reader, err := roc.Open()
-		if err != nil { // reopen for every destination
-			err := fmt.Errorf("%s failed to reopen %q reader: %v", sb, obj, err)
-			debug.AssertNoErr(err) // must never happen
-			return err
-		}
-		one.Reader = reader
-	}
-snd:
-	i := 0
-	if sb.multiplier > 1 {
-		i = int(robin.i.Inc()) % len(robin.stsdest)
-	}
-	s := robin.stsdest[i]
-	return s.Send(one)
-}
-
-func (sb *Streams) Abort() {
-	streams := sb.get()
-	for _, robin := range streams {
-		for _, s := range robin.stsdest {
-			s.Abort()
-		}
-	}
-}
-
-func (sb *Streams) apply(action int) {
-	debug.Assert(action == closeFin || action == closeStop)
-	var (
-		streams = sb.get()
-		wg      = &sync.WaitGroup{}
-	)
-	for _, robin := range streams {
-		wg.Add(1)
-		go func(stsdest stsdest, wg *sync.WaitGroup) {
-			for _, s := range stsdest {
-				if !s.IsTerminated() {
-					if action == closeFin {
-						s.Fin()
-					} else {
-						s.Stop()
-					}
-				}
-			}
-			wg.Done()
-		}(robin.stsdest, wg)
-	}
-	wg.Wait()
-}
-
-// Resync streams asynchronously
-// is a slowpath; is called under lock; NOTE: calls stream.Stop()
-func (sb *Streams) Resync() {
-	smap := core.T.Sowner().Get()
-	if smap.Version <= sb.smap.Version {
-		debug.Assertf(smap.Version == sb.smap.Version, "%s[%s]: %s vs %s", sb.trname, sb.lid, smap, sb.smap)
-		return
-	}
-
-	var (
-		oldm []meta.NodeMap
-		newm []meta.NodeMap
-		node = smap.GetNode(core.T.SID()) // upd flags
-	)
-	switch sb.rxNodeType {
-	case core.Targets:
-		oldm = []meta.NodeMap{sb.smap.Tmap}
-		newm = []meta.NodeMap{smap.Tmap}
-	case core.Proxies:
-		oldm = []meta.NodeMap{sb.smap.Pmap}
-		newm = []meta.NodeMap{smap.Pmap}
-	case core.AllNodes:
-		oldm = []meta.NodeMap{sb.smap.Tmap, sb.smap.Pmap}
-		newm = []meta.NodeMap{smap.Tmap, smap.Pmap}
-	default:
-		debug.Assert(false)
-	}
-	if node == nil {
-		// extremely unlikely
-		debug.Assert(false, core.T.SID())
-		newm = []meta.NodeMap{make(meta.NodeMap)}
-	} else {
-		core.T.Snode().Flags = node.Flags
-	}
-
-	added, removed := mdiff(oldm, newm)
-
-	obundle := sb.get()
-	l := len(added) - len(removed)
-	if obundle != nil {
-		l = max(len(obundle), len(obundle)+l)
-	}
-	nbundle := make(bundle, l)
-	maps.Copy(nbundle, obundle)
-
-	for id, si := range added {
-		if id == core.T.SID() {
-			continue
-		}
-		// not connecting to the peer that's in maintenance and already rebalanced-out
-		if si.InMaintPostReb() {
-			nlog.Infof("%s => %s[-/%s] per %s - skipping", sb, si.StringEx(), si.Fl2S(), smap)
-			continue
-		}
-
-		dstURL := si.URL(sb.network) + transport.ObjURLPath(sb.trname) // direct destination URL
-		nrobin := &robin{stsdest: make(stsdest, sb.multiplier)}
-		for k := range sb.multiplier {
-			ns := transport.NewObjStream(sb.client, dstURL, id /*dstID*/, &sb.extra)
-			nrobin.stsdest[k] = ns
-		}
-		nbundle[id] = nrobin
-	}
-	for id := range removed {
-		if id == core.T.SID() {
-			continue
-		}
-		orobin := nbundle[id]
-		for k := range sb.multiplier {
-			os := orobin.stsdest[k]
-			if !os.IsTerminated() {
-				os.Stop() // the node is gone but the stream appears to be still active - stop it
-			}
-		}
-		delete(nbundle, id)
-	}
-
-	sb.streams.Store(&nbundle)
-	sb.smap = smap
-}
-
-// helper to find out NodeMap "delta" or "diff"
-func mdiff(oldMaps, newMaps []meta.NodeMap) (added, removed meta.NodeMap) {
-	for i, mold := range oldMaps {
-		mnew := newMaps[i]
-		for id, si := range mnew {
-			if _, ok := mold[id]; !ok {
-				if added == nil {
-					added = make(meta.NodeMap, max(len(mnew)-len(mold), 1))
-				}
-				added[id] = si
-			}
-		}
-	}
-	for i, mold := range oldMaps {
-		mnew := newMaps[i]
-		for id, si := range mold {
-			if _, ok := mnew[id]; !ok {
-				if removed == nil {
-					removed = make(meta.NodeMap, 1)
-				}
-				removed[id] = si
-			}
-		}
-	}
-	return
-}
-
-// renew stream (or streams) to a given peer
+// ReopenPeerStream replaces streams to an existing destination using the bundle's
+// recorded endpoint. Caller validates the snapshot against current Smap.
+// Does not replay interrupted sends or restore remote request state.
 func (sb *Streams) ReopenPeerStream(dstID string) error {
+	sb.reopenMu.Lock()
+	defer sb.reopenMu.Unlock()
+
 	// 1) validate
 	old := sb.get()
 	orobin, ok := old[dstID]
@@ -441,23 +317,20 @@ func (sb *Streams) ReopenPeerStream(dstID string) error {
 		debug.Assert(false) // not expecting
 		return nil
 	}
-	smap := core.T.Sowner().Get()
-	if smap.Version != sb.smap.Version {
-		// to err on the side of caution
-		return fmt.Errorf("%s: reopening individual streams when cluster map changes is not supported yet (%s vs %s)",
-			sb, smap.StringEx(), sb.smap.StringEx())
-	}
 	si := sb.smap.GetNode(dstID)
 	if si == nil {
 		// (unlikely - checked above)
-		return fmt.Errorf("%s: destination %q not found in the streams' %s", sb, dstID, sb.smap.StringEx())
+		return cos.NewErrNotFoundFmt(sb, "destination %q (%s)", dstID, sb.smap.StringEx())
 	}
+
 	dstURL := si.URL(sb.network) + transport.ObjURLPath(sb.trname)
 
 	// 2) build new `robin` (same multiplier; consider setting nrobin.i)
 	nrobin := &robin{stsdest: make(stsdest, len(orobin.stsdest))}
+	config := cmn.GCO.Get()
 	for k := range nrobin.stsdest {
 		extra := sb.extra // by value
+		extra.Config = config
 		ns := transport.NewObjStream(sb.client, dstURL, dstID, &extra)
 		nrobin.stsdest[k] = ns
 	}
@@ -477,8 +350,111 @@ func (sb *Streams) ReopenPeerStream(dstID string) error {
 		}
 	}
 
-	nlog.Infoln(sb.String(), "successfully restablished connectivity to", dstID)
+	nlog.Infoln(sb.String(), "successfully re-established connectivity to", dstID)
 	return nil
+}
+
+//
+// private methods
+//
+
+func (sb *Streams) usePDU() bool { return sb.extra.UsePDU() }
+
+func (sb *Streams) get() (bun bundle) {
+	optr := sb.streams.Load()
+	if optr != nil {
+		bun = *optr
+	}
+	return
+}
+
+// one obj, one stream
+func (sb *Streams) sendOne(obj *transport.Obj, reader cos.ReadOpenCloser, robin *robin, idx, cnt int) error {
+	obj.Hdr.SID = core.T.SID()
+	one := obj
+	// Keep obj as the stable template until the final send. Earlier destinations
+	// get clones; the final destination takes ownership of obj itself.
+	if idx < cnt-1 {
+		one = transport.AllocSend()
+		*one = *obj
+	}
+	one.Reader = reader
+
+	i := 0
+	if sb.multiplier > 1 {
+		i = int(robin.i.Inc()) % len(robin.stsdest)
+	}
+	s := robin.stsdest[i]
+	return s.Send(one)
+}
+
+func (sb *Streams) Abort() {
+	streams := sb.get()
+	for _, robin := range streams {
+		for _, s := range robin.stsdest {
+			s.Abort()
+		}
+	}
+}
+
+// Open streams to all target peers from the given Smap.
+func (sb *Streams) open() {
+	smap := sb.extra.Smap
+	if smap == nil {
+		smap = core.T.Sowner().Get()
+	}
+	// drop the snapshot reference; bundle membership is fixed post-construction
+	sb.extra.Smap = nil
+
+	node := smap.GetNode(core.T.SID())
+	if node == nil {
+		debug.Func(func() { debug.Assert(false, core.T.SID()) })
+		// keep the post-open invariant: sb.streams is non-nil
+		sb.streams.Store(&bundle{})
+		sb.smap = smap
+		return
+	}
+	// Xactions that use intra-cluster transport may increase burstiness for their own
+	// data movers by setting their XactConf.Burst (work channel cap). Stream bundles
+	// then derive a per-destination stream burst from XactConf.Burst and the
+	// number of active peers.
+	if sb.extra.XactBurst > 0 {
+		if numPeers := smap.CountActiveTs() - 1; numPeers > 0 {
+			xburst := cos.DivRound(sb.extra.XactBurst, numPeers)
+			debug.Assert(sb.extra.Config.Transport.Burst >= cmn.TransportBurstMin)
+			sb.extra.Burst = cos.ClampInt(
+				xburst,
+				sb.extra.Config.Transport.Burst,
+				cmn.TransportBurstMax,
+			)
+		}
+	}
+
+	nbundle := make(bundle, smap.CountActiveTs())
+	sb._open(nbundle, smap.Tmap, smap)
+
+	sb.streams.Store(&nbundle)
+	sb.smap = smap
+}
+
+func (sb *Streams) _open(nbundle bundle, nm meta.NodeMap, smap *meta.Smap) {
+	for id, si := range nm {
+		if id == core.T.SID() {
+			continue
+		}
+		// not connecting to the peer that's in maintenance _and_ already rebalanced-out
+		if si.InMaintPostReb() {
+			nlog.Infof("%s => %s[-/%s] per %s - skipping", sb, si.StringEx(), si.Fl2S(), smap)
+			continue
+		}
+
+		dstURL := si.URL(sb.network) + transport.ObjURLPath(sb.trname)
+		nrobin := &robin{stsdest: make(stsdest, sb.multiplier)}
+		for k := range sb.multiplier {
+			nrobin.stsdest[k] = transport.NewObjStream(sb.client, dstURL, id /*dstID*/, &sb.extra)
+		}
+		nbundle[id] = nrobin
+	}
 }
 
 ///////////////////////////

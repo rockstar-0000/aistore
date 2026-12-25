@@ -1,6 +1,7 @@
 // Package mpather provides per-mountpath concepts.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mpather_test
 
@@ -46,7 +47,7 @@ func TestWorkerGroup(t *testing.T) {
 
 	for _, fqn := range out.FQNs[fs.ObjCT] {
 		lom := &core.LOM{}
-		err := lom.InitFQN(fqn, &out.Bck)
+		err := lom.InitFQN(fqn, out.Bck)
 		tassert.CheckError(t, err)
 
 		err = wg.PostLIF(lom)

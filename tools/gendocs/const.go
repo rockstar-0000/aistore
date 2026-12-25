@@ -1,6 +1,8 @@
 // Package main contains constants used throughout the documentation generator.
-//
-// Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
 package main
 
 const (
@@ -15,29 +17,17 @@ const (
 	dot          = "."
 	queryStart   = "?"
 	queryJoin    = "&"
-	dash         = "-"
-	underscore   = "_"
 	newlineChar  = "\n"
-	quote        = `"`
-	escapedQuote = `\"`
 
 	// Display and formatting constants
 	defaultLabel           = "Request"
-	bashLang               = "Bash"
 	supportedActionsHeader = "Supported actions: "
-	actionLabelFormat      = "%s - Available fields: "
-	modelExampleFormat     = "%s"
-	modelLabelFormat       = "%s - No fields available"
-	fieldDetailsNA         = "No fields available"
-	actionSeparator        = "; "
 
-	// HTML link templates
-	actionLinkFormat = "<a href='../Models/%s.html'>%s</a>"
-	apiLinkFormat    = "<a href='../Apis/%sApi.html#%s'>%s</a>"
+	// actMsgModel is the sentinel "model" in +gen:endpoint action annotations
+	// that marks a payloadless action — one whose ActMsg.Value is absent.
+	actMsgModel = "apc.ActMsg"
 
 	// Error and log messages
 	errorParsingEndpoint = "Error parsing endpoint: %v\n"
-	warningNoComment     = "Warning: no comment for %s\n"
-	cleanupMessage       = "Cleaning up temp directory %s\n"
 	malformedEndpointErr = "malformed endpoint line"
 )

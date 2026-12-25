@@ -1,39 +1,48 @@
-// Package sys provides methods to read system information
+// Package sys provides helpers to read system info (CPU, memory, loadavg, processes)
+// with support for cgroup v2 and a moving-average CPU estimator.
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package sys
 
 import (
-	"strings"
+	"fmt"
 
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
-// Memory stats for the host OS or for container, depending on where the app is running.
-// For the host, returns an error if memory cannot be read. If the function fails to read
-// container's stats, it returns host memory. Swap stats, however, are _always_ host stats.
+const errPrefixMem = "sys/mem"
 
 type MemStat struct {
-	Total      uint64
-	Used       uint64
-	Free       uint64
-	BuffCache  uint64
-	ActualFree uint64
-	ActualUsed uint64
-	SwapTotal  uint64
-	SwapFree   uint64
-	SwapUsed   uint64
+	Total      uint64 `msg:"t"`
+	Used       uint64 `msg:"u"`
+	Free       uint64 `msg:"f"`
+	BuffCache  uint64 `msg:"b"`
+	ActualFree uint64 `msg:"af"`
+	ActualUsed uint64 `msg:"au"`
+	SwapTotal  uint64 `msg:"st"`
+	SwapFree   uint64 `msg:"sf"`
+	SwapUsed   uint64 `msg:"su"`
 }
 
 func (mem *MemStat) Get() error {
-	if !containerized {
-		return mem.host()
+	var err error
+	switch cgroupVer {
+	case 2:
+		*mem, err = readMemCgroupV2()
+	case 1:
+		*mem, err = readMemCgroupV1()
+	default:
+		*mem, err = readMemHost()
 	}
-	return mem.container()
+	if err != nil {
+		return fmt.Errorf("%s: %w", errPrefixMem, err)
+	}
+	return nil
 }
 
-func (mem *MemStat) Str(sb *strings.Builder) {
+func (mem *MemStat) Str(sb *cos.SB) {
 	sb.WriteString("used ")
 	sb.WriteString(cos.IEC(int64(mem.Used), 0))
 	sb.WriteString(", ")

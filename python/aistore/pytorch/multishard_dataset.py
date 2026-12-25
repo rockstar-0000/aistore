@@ -1,7 +1,9 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 Multishard Stream Dataset for AIS.
-
-Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
 """
 
 from typing import Iterator, List, Iterable
@@ -57,10 +59,15 @@ class AISMultiShardStream(IterableDataset):
                 prefix=path, props="name", flags=[ListObjectFlag.ARCH_DIR]
             )
 
+            inside = path + "/"
             for obj in objects_iter:
-                if obj.name != path:
-                    obj_name = obj.name.replace(f"{path}/", "", 1)
-                    yield bucket.object(path).get_reader(
-                        etl=ETLConfig(name=etl_name),
-                        archive_config=ArchiveConfig(archpath=obj_name),
-                    ).read_all()
+                if obj.name.startswith(inside):
+                    obj_name = obj.name[len(inside) :]
+                    yield (
+                        bucket.object(path)
+                        .get_reader(
+                            etl=ETLConfig(name=etl_name),
+                            archive_config=ArchiveConfig(archpath=obj_name),
+                        )
+                        .read_all()
+                    )

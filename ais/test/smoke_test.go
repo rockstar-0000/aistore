@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -37,7 +38,7 @@ func _wrd(t *testing.T, nameLen int) {
 					tname += "/chunked"
 				}
 				t.Run(tname, func(_ *testing.T) {
-					if bck.IsAIS() || bck.IsRemoteAIS() {
+					if !testing.Short() && (bck.IsAIS() || bck.IsRemoteAIS()) {
 						m.num = 1000
 					}
 

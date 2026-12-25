@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -12,6 +13,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/fs"
@@ -23,14 +25,10 @@ import (
 )
 
 type fsprungroup struct {
-	t      *target
-	newVol bool
+	t *target
 }
 
-func (g *fsprungroup) init(t *target, newVol bool) {
-	g.t = t
-	g.newVol = newVol
-}
+func (g *fsprungroup) init(t *target) { g.t = t }
 
 //
 // add | re-enable
@@ -161,13 +159,17 @@ func (g *fsprungroup) doDD(action string, flags uint64, mpath string, dontResilv
 		return rmi, nil
 	}
 
-	prev := g.preempt(action, rmi)
-	marked := xreg.GetResilverMarked()
+	// Always use multi-jogger mode, and in particular when:
+	// - preempting an existing resilver (prev=true): ensures complete coverage across all mountpaths
+	// - resuming interrupted resilver (marked.Interrupted=true): continues with same parallelism
+	// - when we have chunked objects (with possibly misplaced chunks but not the main one..)
+	// TODO: remove SingleRmiJogger from res.Args
+
 	args := &res.Args{
 		Rmi:             rmi,
 		Action:          action,
-		PostDD:          g.postDD,                     // callback when done
-		SingleRmiJogger: !prev && !marked.Interrupted, // NOTE: future: also gate on !marked.Skipped once ResilverSkippedMarker gets added
+		PostDD:          g.postDD, // callback when done
+		SingleRmiJogger: false,
 		Custom:          xreg.ResArgs{Config: config},
 	}
 	go t.runResilver(args)
@@ -195,7 +197,7 @@ func (g *fsprungroup) preempt(action string, mi *fs.Mountpath) bool /*prev*/ {
 
 	// (unlikely)
 	time.Sleep(sleep)
-	debug.Assert(xres.IsAborted() || xres.IsDone(), xres.String())
+	debug.Func(func() { debug.Assert(xres.IsAborted() || xres.IsDone(), xres.String()) })
 	return true
 }
 
@@ -318,6 +320,10 @@ func (g *fsprungroup) checkEnable(action string, mi *fs.Mountpath) {
 		nlog.Infoln(action, mi.String())
 	} else {
 		nlog.Infoln(action, "the first mountpath", mi.String())
+		fs.PersistMarker(fname.NodeRestartedMarker, false /*quiet*/)
+		if cos.NodeStateFlags(g.t.statsT.Get(cos.NodeAlerts)).IsSet(cos.NodeRestarted) {
+			fs.PersistMarker(fname.NodeRestartedPrev, false /*quiet*/)
+		}
 		if err := g.t.enable(); err != nil {
 			nlog.Errorln(g.t.String(), "(self) failed to rejoin cluster:", err) // (FATAL, unlikely)
 		}

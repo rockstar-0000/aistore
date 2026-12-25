@@ -1,11 +1,30 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from abc import ABC, abstractmethod
-from typing import Generator
+from dataclasses import dataclass
+from typing import Generator, Optional, Union
 
+from aistore.sdk.obj.content_iterator.buffer import ParallelBuffer
 from aistore.sdk.obj.object_client import ObjectClient
+
+
+@dataclass
+class StreamBounds:
+    """
+    Byte positions of a single stream. A provider fills these in as it opens the stream,
+    so they are meaningful only once that stream yields or ends.
+
+    Attributes:
+        start (int): Logical byte position at which the stream begins.
+        expected_end (int, optional): Logical byte position at EOF, when response metadata
+            makes it known.
+    """
+
+    start: int = 0
+    expected_end: Optional[int] = None
 
 
 class BaseContentIterProvider(ABC):
@@ -32,12 +51,21 @@ class BaseContentIterProvider(ABC):
         return self._client
 
     @abstractmethod
-    def create_iter(self, offset: int = 0) -> Generator[bytes, None, None]:
+    def read_all(self) -> Union[bytes, ParallelBuffer]:
+        """Read all object content into memory and return it."""
+
+    @abstractmethod
+    def create_iter(
+        self, offset: int = 0, bounds: Optional[StreamBounds] = None
+    ) -> Generator[bytes, None, None]:
         """
         Create an iterator over the object content.
 
         Args:
             offset (int, optional): The offset in bytes to apply. Defaults to 0.
+            bounds (StreamBounds, optional): Receives the byte positions of the created
+                stream. One provider can back several concurrent streams, so each caller
+                that tracks positions must pass its own.
 
         Yields:
             bytes: Chunks of the object's content.

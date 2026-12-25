@@ -1,10 +1,12 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -86,6 +88,35 @@ func GetClusterMap(bp BaseParams) (smap *meta.Smap, err error) {
 	return smap, err
 }
 
+// SetPlacementWeights sets all target weights from an edited GetClusterMap result (v5.2)
+// - assign each target's weight via smap.Tmap[tid].SetPlacementWeight(); all zero clears
+// - returns rebalance ID, if any; stale Smap: HTTP 409
+func SetPlacementWeights(bp BaseParams, smap *meta.Smap) (xid string, err error) {
+	if smap == nil || len(smap.Tmap) == 0 {
+		return "", errors.New("cannot set placement weights: empty Smap")
+	}
+	value := apc.ActValPlacementWeights{
+		Weights: make(map[string]int64, len(smap.Tmap)), UUID: smap.UUID, Version: smap.Version,
+	}
+	for id, tsi := range smap.Tmap {
+		if tsi == nil {
+			return "", fmt.Errorf("cannot set placement weights: nil target %q", id)
+		}
+		value.Weights[id] = tsi.PlacementWeight()
+	}
+	bp.Method = http.MethodPut
+	reqParams := AllocRp()
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = apc.URLPathClu.S
+		reqParams.Body = cos.MustMarshal(apc.ActMsg{Action: apc.ActSetPlacementWeights, Value: value})
+		reqParams.Header = http.Header{cos.HdrContentType: []string{cos.ContentJSON}}
+	}
+	_, err = reqParams.doReqStr(&xid)
+	FreeRp(reqParams)
+	return xid, err
+}
+
 // GetNodeClusterMap retrieves cluster map from the specified node.
 func GetNodeClusterMap(bp BaseParams, sid string) (smap *meta.Smap, err error) {
 	q := qalloc()
@@ -164,6 +195,26 @@ func GetNodeMeta(bp BaseParams, sid, what string) (out any, err error) {
 	return out, err
 }
 
+// GetSoftVersions returns all members, including those in maintenance.
+func GetSoftVersions(bp BaseParams) (versions apc.SoftVersions, err error) {
+	q := qalloc()
+	q.Set(apc.QparamWhat, apc.WhatSoftVersion)
+	bp.Method = http.MethodGet
+	reqParams := AllocRp()
+	reqParams.BaseParams = bp
+	reqParams.Path = apc.URLPathClu.S
+	reqParams.Query = q
+	_, err = reqParams.DoReqAny(&versions)
+	FreeRp(reqParams)
+	qfree(q)
+	return versions, err
+}
+
+// SetSoftVersion requests immediate publication of the observed node versions.
+func SetSoftVersion(bp BaseParams) error {
+	return _putCluster(bp, apc.ActMsg{Action: apc.ActSetSoftVersion})
+}
+
 // GetClusterSysInfo retrieves cluster's system information
 func GetClusterSysInfo(bp BaseParams) (info apc.ClusterSysInfo, err error) {
 	q := qalloc()
@@ -199,6 +250,26 @@ func GetRemoteAIS(bp BaseParams) (remais meta.RemAisVec, err error) {
 	FreeRp(reqParams)
 	qfree(q)
 	return remais, err
+}
+
+// return remote clusters as currently seen by each node in the cluster
+// (compare with GetRemoteAIS above)
+func GetRemaisNodes(bp BaseParams) (nodes meta.RemAisNodes, err error) {
+	q := qalloc()
+	q.Set(apc.QparamWhat, apc.WhatRemaisNodes)
+
+	bp.Method = http.MethodGet
+	reqParams := AllocRp()
+	{
+		reqParams.BaseParams = bp
+		reqParams.Path = apc.URLPathClu.S
+		reqParams.Query = q
+	}
+	_, err = reqParams.DoReqAny(&nodes)
+
+	FreeRp(reqParams)
+	qfree(q)
+	return nodes, err
 }
 
 // (see also enable/disable backend below)
@@ -474,6 +545,9 @@ func _backend(bp BaseParams, path string) error {
 // - 'ais cluster add-remove-nodes --help'
 // - docs/lifecycle_node.md
 func membership(bp BaseParams, action string, actValue *apc.ActValRmNode) (xid string, err error) {
+	if _, err := actValue.GetIDs(); err != nil {
+		return "", err
+	}
 	msg := apc.ActMsg{
 		Action: action,
 		Value:  actValue,

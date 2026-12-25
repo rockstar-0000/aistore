@@ -2,9 +2,15 @@
 
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
+
+// ETag quoting:
+// - S3 returns quoted, opaque ETags: "<md5>" or "<md5>-<number-of-parts>" (multipart)
+// - store unquoted (see cmn.BackendHelpers.Amazon.EncodeETag)
+// - quote when sending If-Match (cmn.QuoteETag)
 
 import (
 	"context"
@@ -51,9 +57,19 @@ type (
 		mm *memsys.MMSA
 		base
 	}
+	// sessConf resolves the (profile, region, endpoint) tuple used to build - or
+	// look up in the `clients` cache - an *s3.Client for a given bucket.
+	//
+	// It is intentionally short-lived and local: one instance per backend call
+	// (HeadBucket, GetObjReader, PutObj, and so on). Unlike `sessConf`, the resulting
+	// *s3.Client is cached and shared across goroutines (SDK: concurrent-safe).
 	sessConf struct {
-		bck    *cmn.Bck
-		region string
+		bck *cmn.Bck
+
+		// selected S3 client (s3.Client) tuple
+		profile  string
+		region   string
+		endpoint string
 	}
 )
 
@@ -65,6 +81,20 @@ var (
 	s3Endpoint string
 	awsProfile string
 )
+
+// per call: single attempt (see sdkRetryNone)
+var (
+	s3NoRetry     = sdkRetryNone.s3()
+	s3NoRetryOpts = []func(*s3.Options){noRetryOpt}
+)
+
+// per-call options: single attempt when the caller retries on its own
+func awsCallOpts(ctx context.Context) []func(*s3.Options) {
+	if cmn.IsNoRetry(ctx) {
+		return s3NoRetryOpts
+	}
+	return nil
+}
 
 // interface guard
 var _ core.Backend = (*s3bp)(nil)
@@ -92,9 +122,17 @@ func NewAWS(t core.TargetPut, tstats stats.Tracker, startingUp bool) (core.Backe
 // HEAD BUCKET
 //
 
-const gotBucketLocation = "got_bucket_location"
-
+// HeadBucket queries the backend S3 bucket and returns props
+//
+// `sessConf.region` is normally expected to come from bucket props or from
+// AWS SDK config resolution (`sessConf.options()` back-fills it from
+// `options.Region`).
+//
+// If the bucket's region is still unknown after creating the client, HeadBucket
+// resolves it via `_location` and caches the client under the complete
+// (profile, region, endpoint) tuple.
 func (*s3bp) HeadBucket(_ context.Context, bck *meta.Bck) (cos.StrKVs, int, error) {
+	const tag = "[svc.head_bucket]"
 	var (
 		cloudBck = bck.RemoteBck()
 		sessConf = sessConf{bck: cloudBck}
@@ -104,22 +142,29 @@ func (*s3bp) HeadBucket(_ context.Context, bck *meta.Bck) (cos.StrKVs, int, erro
 		return nil, http.StatusInternalServerError, err
 	}
 	if cmn.Rom.V(5, cos.ModBackend) {
-		nlog.Infoln("[head_bucket]", cloudBck.Name)
+		nlog.Infoln(tag, cloudBck.String(), sessConf.detail())
 	}
+
+	var located bool
 	if sessConf.region == "" {
 		var region string
 		if region, err = _location(svc, cloudBck.Name); err != nil {
-			ecode, errV := awsErrorToAISError(err, cloudBck, "")
+			ecode, errV := awsErrorToAISError(err, cloudBck, "", sessConf.detail())
 			return nil, ecode, errV
 		}
+		located = true
 		if cmn.Rom.V(4, cos.ModBackend) {
-			nlog.Infoln("get-bucket-location", cloudBck.Name, "region", region)
+			nlog.Infoln(tag, cloudBck.Name, "region", region)
 		}
-		svc, err = sessConf.s3client(gotBucketLocation)
+		sessConf.region = region
+		svc, err = sessConf.s3client(tag)
 		debug.AssertNoErr(err)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err // (awsLoadConfig w/ error already normalized)
+		}
 	}
 
-	// NOTE: return a few assorted fields, specifically to fill-in vendor-specific `cmn.ExtraProps`
+	// return a few assorted fields, specifically to fill-in vendor-specific `cmn.ExtraProps`
 	bckProps := make(cos.StrKVs, 4)
 	bckProps[apc.HdrBackendProvider] = apc.AWS
 	bckProps[apc.HdrS3Region] = sessConf.region
@@ -127,27 +172,47 @@ func (*s3bp) HeadBucket(_ context.Context, bck *meta.Bck) (cos.StrKVs, int, erro
 	if bck.Props != nil {
 		bckProps[apc.HdrS3Endpoint] = bck.Props.Extra.AWS.Endpoint
 	}
+
+	// bucket versioning
+	const warnUnknown = "versioning unknown (proceeding without versioning metadata), err:"
 	versioned, errV := _versioning(svc, cloudBck)
 	if errV != nil {
-		ecode, err := awsErrorToAISError(errV, cloudBck, "")
-		return nil, ecode, err
+		ecode, err := awsErrorToAISError(errV, cloudBck, "", sessConf.detail())
+		// proceed anyway when s3.GetBucketVersioning returns "authorization failures" or
+		// "not implemented"; anything else would be unlikely - hence error
+		switch ecode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed,
+			http.StatusNotImplemented /*compatibles*/ :
+			if located {
+				nlog.Warningln(tag, cloudBck.String(), warnUnknown, errV)
+				return bckProps, 0, nil
+			}
+		default:
+			return nil, ecode, err
+		}
+
+		if _, err = _location(svc, cloudBck.Name); err != nil {
+			ecode, err = awsErrorToAISError(err, cloudBck, "", sessConf.detail())
+			return nil, ecode, err
+		}
+		nlog.Warningln(tag, cloudBck.String(), warnUnknown, errV)
+		return bckProps, 0, nil
 	}
 	bckProps[apc.HdrBucketVerEnabled] = strconv.FormatBool(versioned)
 	return bckProps, 0, nil
 }
 
-func _location(svc *s3.Client, bckName string) (region string, err error) {
-	resp, err := svc.GetBucketLocation(context.Background(), &s3.GetBucketLocationInput{
+func _location(svc *s3.Client, bckName string) (string, error) {
+	resp, err := svc.HeadBucket(context.Background(), &s3.HeadBucketInput{
 		Bucket: aws.String(bckName),
 	})
 	if err != nil {
-		return
+		return "", err
 	}
-	region = string(resp.LocationConstraint)
-	if region == "" {
-		region = env.AwsDefaultRegion() // env "AWS_REGION" or "us-east-1" - in that order
+	if resp.BucketRegion != nil && *resp.BucketRegion != "" {
+		return *resp.BucketRegion, nil
 	}
-	return
+	return env.AwsDefaultRegion(), nil // env "AWS_REGION" or "us-east-1" - in that order
 }
 
 func _versioning(svc *s3.Client, bck *cmn.Bck) (enabled bool, errV error) {
@@ -161,162 +226,13 @@ func _versioning(svc *s3.Client, bck *cmn.Bck) (enabled bool, errV error) {
 }
 
 //
-// LIST OBJECTS via INVENTORY
-//
-
-// when successful, returns w/ rlock held and inventory's (lom, lmfh) in the context;
-// otherwise, always unlocks and frees
-func (s3bp *s3bp) GetBucketInv(bck *meta.Bck, ctx *core.LsoInvCtx) (int, error) {
-	debug.Assert(ctx != nil && ctx.Lom == nil)
-	var (
-		cloudBck = bck.RemoteBck()
-		sessConf = sessConf{bck: cloudBck}
-	)
-	svc, err := sessConf.s3client("[get_bucket_inv]")
-	if err != nil {
-		return 0, err
-	}
-
-	// one bucket, one inventory, one statically defined name
-	prefix, objName := aiss3.InvPrefObjname(bck.Bucket(), ctx.Name, ctx.ID)
-	lom := core.AllocLOM(objName)
-	if err = lom.InitBck(bck); err != nil {
-		core.FreeLOM(lom)
-		return 0, err
-	}
-	if !lom.TryLock(false) {
-		err = cmn.NewErrBusy(invTag, lom.Cname(), "likely getting updated")
-		core.FreeLOM(lom)
-		return 0, err
-	}
-
-	lsV2resp, csv, manifest, ecode, err := s3bp.initInventory(cloudBck, svc, ctx, prefix)
-	if err != nil {
-		lom.Unlock(false)
-		core.FreeLOM(lom)
-		return ecode, err
-	}
-	ctx.Lom = lom
-	mtime, usable := checkInvLom(csv.mtime, ctx)
-	if usable {
-		if ctx.Lmfh, err = ctx.Lom.Open(); err != nil {
-			lom.Unlock(false)
-			core.FreeLOM(lom)
-			ctx.Lom = nil
-			return 0, _errInv("usable-inv-open", err)
-		}
-
-		return 0, nil // w/ rlock
-	}
-
-	// rlock -> wlock
-
-	lom.Unlock(false)
-	err = cmn.NewErrBusy(invTag, lom.Cname(), "timed out waiting to acquire write access") // prelim
-	sleep, total := time.Second, invBusyTimeout
-	for total >= 0 {
-		if lom.TryLock(true) {
-			err = nil
-			break
-		}
-		time.Sleep(sleep)
-		total -= sleep
-	}
-	if err != nil {
-		core.FreeLOM(lom)
-		ctx.Lom = nil
-		return 0, err // busy
-	}
-
-	// acquired wlock: check for write/write race
-
-	_, _, newMtime, err := ctx.Lom.Fstat(false /*get-atime*/)
-	if err == nil && newMtime.Sub(mtime) > time.Hour {
-		// updated by smbd else
-		// reload the lom and return
-		ctx.Lom.Uncache()
-		_, usable = checkInvLom(newMtime, ctx)
-		debug.Assert(usable)
-
-		// wlock --> rlock must succeed
-		lom.Unlock(true)
-		lom.Lock(false)
-
-		if ctx.Lmfh, err = ctx.Lom.Open(); err != nil {
-			lom.Unlock(false)
-			core.FreeLOM(lom)
-			ctx.Lom = nil
-			return 0, _errInv("reload-inv-open", err)
-		}
-		return 0, nil // ok
-	}
-
-	// still under wlock: cleanup old, read and write as ctx.Lom
-
-	cleanupOldInventory(cloudBck, svc, lsV2resp, csv, manifest)
-
-	err = s3bp.getInventory(cloudBck, ctx, csv)
-
-	// wlock --> rlock
-
-	lom.Unlock(true)
-
-	if err != nil {
-		core.FreeLOM(lom)
-		ctx.Lom = nil
-		return 0, err
-	}
-
-	lom.Lock(false) // must succeed
-	if ctx.Lmfh, err = ctx.Lom.Open(); err != nil {
-		lom.Unlock(false)
-		core.FreeLOM(lom)
-		ctx.Lom = nil
-		return 0, _errInv("get-inv-open", err)
-	}
-
-	return 0, nil // ok
-}
-
-// using local(ized) .csv
-func (s3bp *s3bp) ListObjectsInv(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes, ctx *core.LsoInvCtx) (err error) {
-	debug.Assert(ctx.Lom != nil && ctx.Lmfh != nil, ctx.Lom, " ", ctx.Lmfh)
-
-	cloudBck := bck.RemoteBck()
-
-	if ctx.SGL == nil {
-		if ctx.EOF {
-			debug.Assert(false) // (unlikely)
-			goto none
-		}
-		ctx.SGL = s3bp.mm.NewSGL(invPageSGL, memsys.DefaultBuf2Size)
-	} else if l := ctx.SGL.Len(); l > 0 && l < invSwapSGL && !ctx.EOF {
-		// swap SGLs
-		sgl := s3bp.mm.NewSGL(invPageSGL, memsys.DefaultBuf2Size)
-		written, err := io.Copy(sgl, ctx.SGL) // buffering not needed - gets executed via sgl WriteTo()
-		debug.AssertNoErr(err)
-		debug.Assert(written == l && sgl.Len() == l, written, " vs ", l, " vs ", sgl.Len())
-		ctx.SGL.Free()
-		ctx.SGL = sgl
-	}
-	err = s3bp.listInventory(cloudBck, ctx, msg, lst)
-
-	if err == nil || err == io.EOF {
-		return nil
-	}
-none:
-	lst.Entries = lst.Entries[:0]
-	return err
-}
-
-//
 // LIST OBJECTS
 //
 
 // NOTE: obtaining versioning info is extremely slow - to avoid timeouts, imposing a hard limit on the page size
 const versionedPageSize = 20
 
-func (*s3bp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode int, _ error) {
+func (*s3bp) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode int, _ error) {
 	const tag = "list_objects"
 	var (
 		h          = cmn.BackendHelpers.Amazon
@@ -324,6 +240,8 @@ func (*s3bp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode
 		sessConf   = sessConf{bck: cloudBck}
 		versioning bool
 	)
+	lst.ContinuationToken = ""
+
 	svc, err := sessConf.s3client(tag)
 	if err != nil {
 		return 0, err
@@ -341,6 +259,8 @@ func (*s3bp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode
 	}
 	if msg.ContinuationToken != "" {
 		params.ContinuationToken = aws.String(msg.ContinuationToken)
+	} else if msg.StartAfter != "" {
+		params.StartAfter = aws.String(msg.StartAfter) // first page only
 	}
 
 	if bck.Props != nil && bck.Props.Versioning.Enabled {
@@ -358,12 +278,12 @@ func (*s3bp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode
 	}
 	params.MaxKeys = aws.Int32(int32(msg.PageSize))
 
-	resp, err := svc.ListObjectsV2(context.Background(), params)
+	resp, err := svc.ListObjectsV2(ctx, params, awsCallOpts(ctx)...)
 	if err != nil {
 		if cmn.Rom.V(4, cos.ModBackend) {
 			nlog.Infoln(tag, cloudBck.Name, err)
 		}
-		ecode, err = awsErrorToAISError(err, cloudBck, "")
+		ecode, err = awsErrorToAISError(err, cloudBck, "", sessConf.detail())
 		return ecode, err
 	}
 
@@ -421,9 +341,9 @@ func (*s3bp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode
 	)
 	for _, en := range lst.Entries {
 		verParams.Prefix = aws.String(en.Name)
-		verResp, err := svc.ListObjectVersions(context.Background(), verParams)
+		verResp, err := svc.ListObjectVersions(ctx, verParams, awsCallOpts(ctx)...)
 		if err != nil {
-			return awsErrorToAISError(err, cloudBck, "")
+			return awsErrorToAISError(err, cloudBck, "", sessConf.detail())
 		}
 		for i := range verResp.Versions {
 			vers := &verResp.Versions[i]
@@ -432,7 +352,7 @@ func (*s3bp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (ecode
 			}
 			if key := *(vers.Key); key == en.Name {
 				v, ok := h.EncodeVersion(vers.VersionId)
-				debug.Assert(ok, en.Name+": "+*(vers.VersionId))
+				debug.Func(func() { debug.Assert(ok, en.Name+": "+*(vers.VersionId)) })
 				en.Version = v
 				num++
 			}
@@ -453,6 +373,7 @@ func (*s3bp) ListBuckets(cmn.QueryBcks) (bcks cmn.Bcks, ecode int, _ error) {
 		sessConf sessConf
 		result   *s3.ListBucketsOutput
 	)
+	sessConf.region = env.AwsDefaultRegion()
 	svc, err := sessConf.s3client("")
 	if err != nil {
 		ecode, err = awsErrorToAISError(err, &cmn.Bck{Provider: apc.AWS}, "")
@@ -481,7 +402,7 @@ func (*s3bp) ListBuckets(cmn.QueryBcks) (bcks cmn.Bcks, ecode int, _ error) {
 // HEAD OBJECT
 //
 
-func (*s3bp) HeadObj(_ context.Context, lom *core.LOM, oreq *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
+func (*s3bp) HeadObj(ctx context.Context, lom *core.LOM, oreq *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
 	const tag = "[head_object]"
 	var (
 		svc        *s3.Client
@@ -492,11 +413,13 @@ func (*s3bp) HeadObj(_ context.Context, lom *core.LOM, oreq *http.Request) (oa *
 	)
 
 	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		q := oreq.URL.Query() // TODO: optimize-out
-		pts := aiss3.NewPresignedReq(oreq, lom, nil, q)
+		pts, ecode, err := newPresignedReq(oreq, lom, nil)
+		if err != nil {
+			return nil, ecode, err
+		}
 		resp, err := pts.DoHead(core.T.DataClient())
 		if err != nil {
-			return nil, resp.StatusCode, err
+			return nil, _awsPresignedStatus(resp), err
 		}
 		if resp != nil {
 			oa = resp.ObjAttrs()
@@ -508,12 +431,13 @@ func (*s3bp) HeadObj(_ context.Context, lom *core.LOM, oreq *http.Request) (oa *
 	if err != nil {
 		return nil, 0, err
 	}
+	// (ctx: for call options only)
 	headOutput, err = svc.HeadObject(context.Background(), &s3.HeadObjectInput{
 		Bucket: aws.String(cloudBck.Name),
 		Key:    aws.String(lom.ObjName),
-	})
+	}, awsCallOpts(ctx)...)
 	if err != nil {
-		ecode, err = awsErrorToAISError(err, cloudBck, lom.ObjName)
+		ecode, err = awsErrorToAISError(err, cloudBck, lom.ObjName, sessConf.detail())
 		return nil, ecode, err
 	}
 
@@ -522,7 +446,7 @@ func (*s3bp) HeadObj(_ context.Context, lom *core.LOM, oreq *http.Request) (oa *
 	oa.SetCustomKey(cmn.SourceObjMD, apc.AWS)
 	oa.Size = *headOutput.ContentLength
 	if v, ok := h.EncodeVersion(headOutput.VersionId); ok {
-		lom.SetCustomKey(cmn.VersionObjMD, v)
+		oa.SetCustomKey(cmn.VersionObjMD, v)
 		oa.SetVersion(v)
 	}
 	if v, ok := h.EncodeETag(headOutput.ETag); ok {
@@ -538,12 +462,11 @@ func (*s3bp) HeadObj(_ context.Context, lom *core.LOM, oreq *http.Request) (oa *
 			oa.SetCksum(cksumType, cksumValue)
 		}
 	}
-
-	// unlike other custom attrs, "Content-Type" is not getting stored w/ LOM
-	// - only shown via list-objects and HEAD when not present
-	if v := headOutput.ContentType; v != nil {
-		oa.SetCustomKey(cos.HdrContentType, *v)
+	for k, v := range h.EncodeMetadata(headOutput.Metadata) {
+		oa.SetCustomKey(k, v)
 	}
+
+	oa.SetContentType(aws.ToString(headOutput.ContentType))
 	if v := headOutput.LastModified; v != nil {
 		mtime := *(headOutput.LastModified)
 		if oa.Atime == 0 {
@@ -567,11 +490,13 @@ func (s3bp *s3bp) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, oreq *
 	var res core.GetReaderResult
 
 	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		q := oreq.URL.Query() // TODO: optimize-out
-		pts := aiss3.NewPresignedReq(oreq, lom, nil, q)
+		pts, ecode, err := newPresignedReq(oreq, lom, nil)
+		if err != nil {
+			return ecode, err
+		}
 		resp, err := pts.DoReader(core.T.DataClient())
 		if err != nil {
-			res = core.GetReaderResult{Err: err, ErrCode: resp.StatusCode}
+			res = core.GetReaderResult{Err: err, ErrCode: _awsPresignedStatus(resp)}
 			goto finalize
 		}
 		if resp != nil {
@@ -590,7 +515,7 @@ finalize:
 	if res.Err != nil {
 		return res.ErrCode, res.Err
 	}
-	params := allocPutParams(res, owt)
+	params := allocPutParams(&res, owt)
 	err := s3bp.t.PutObject(lom, params)
 	core.FreePutParams(params)
 	if cmn.Rom.V(5, cos.ModBackend) {
@@ -599,7 +524,10 @@ finalize:
 	return 0, err
 }
 
-func (*s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64) (res core.GetReaderResult) {
+func (s3bp *s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64, pin ...*core.ObjPin) (res core.GetReaderResult) {
+	dl, ctx := newRdl(ctx, &s3bp.base, lom.Bck()) // read deadline (see rdl.go)
+	defer dl.fini(&res)
+
 	var (
 		obj      *s3.GetObjectOutput
 		cloudBck = lom.Bck().RemoteBck()
@@ -617,24 +545,36 @@ func (*s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int
 	if length > 0 {
 		rng := cmn.MakeRangeHdr(offset, length)
 		input.Range = aws.String(rng)
-		obj, err = svc.GetObject(ctx, &input)
+		// prefer If-Match: VersionId requires s3:GetObjectVersion (and S3-compatible stores may not support it)
+		if p := core.RangePin(pin); p != nil {
+			if p.ETag != "" {
+				input.IfMatch = aws.String(cmn.QuoteETag(p.ETag))
+			} else if p.Version != "" {
+				input.VersionId = aws.String(p.Version)
+			}
+		}
+		obj, err = svc.GetObject(ctx, &input, awsCallOpts(ctx)...)
 		if err != nil {
-			res.ErrCode, res.Err = awsErrorToAISError(err, cloudBck, lom.ObjName)
-			if res.ErrCode == http.StatusRequestedRangeNotSatisfiable {
-				res.Err = cmn.NewErrRangeNotSatisfiable(res.Err, nil, 0)
+			res.ErrCode, res.Err = awsErrorToAISError(err, cloudBck, lom.ObjName, sessConf.detail())
+			switch res.ErrCode {
+			case http.StatusRequestedRangeNotSatisfiable:
+				res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, 0)
+			case http.StatusPreconditionFailed:
+				res.Err = cos.NewErrPreconditionFailed(res.Err)
 			}
 			return res
 		}
 	} else {
-		obj, err = svc.GetObject(ctx, &input)
+		obj, err = svc.GetObject(ctx, &input, awsCallOpts(ctx)...)
 		if err != nil {
-			res.ErrCode, res.Err = awsErrorToAISError(err, cloudBck, lom.ObjName)
+			res.ErrCode, res.Err = awsErrorToAISError(err, cloudBck, lom.ObjName, sessConf.detail())
 			return res
 		}
 		// custom metadata
 		lom.SetCustomKey(cmn.SourceObjMD, apc.AWS)
 
 		res.ExpCksum = _getCustom(lom, obj)
+		res.Pin.Init(apc.AWS, lom.ObjAttrs())
 
 		md := obj.Metadata
 		if cksumType, ok := md[cos.S3MetadataChecksumType]; ok {
@@ -667,6 +607,7 @@ func _getCustom(lom *core.LOM, obj *s3.GetObjectOutput) (md5 *cos.Cksum) {
 	for k, v := range h.EncodeMetadata(obj.Metadata) {
 		lom.SetCustomKey(k, v)
 	}
+	lom.ObjAttrs().SetContentType(aws.ToString(obj.ContentType))
 	mtime := *(obj.LastModified)
 
 	// double down
@@ -680,37 +621,61 @@ func _getCustom(lom *core.LOM, obj *s3.GetObjectOutput) (md5 *cos.Cksum) {
 // PUT OBJECT
 //
 
-func (*s3bp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, oreq *http.Request) (ecode int, err error) {
+func (*s3bp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, oreq *http.Request) (int, error) {
+	var out *s3manager.UploadOutput
+	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
+		o, ecode, err := putPresigned(oreq, lom, r)
+		if err != nil {
+			return ecode, err
+		}
+		out = o // nil: fall through to regular upload
+	}
+	if out == nil {
+		o, ecode, err := putUpload(ctx, r, lom, oreq)
+		if err != nil {
+			return ecode, err
+		}
+		out = o
+	}
+	putSetCustom(lom, oreq, out)
+	return 0, nil
+}
+
+func putPresigned(oreq *http.Request, lom *core.LOM, r io.ReadCloser) (*s3manager.UploadOutput, int, error) {
+	pts, ecode, err := newPresignedReq(oreq, lom, r)
+	if err != nil {
+		cos.Close(r)
+		return nil, ecode, err
+	}
+	resp, err := pts.Do(core.T.DataClient())
+	if err != nil {
+		return nil, _awsPresignedStatus(resp), err
+	}
+	if resp == nil {
+		return nil, 0, nil
+	}
+	return &s3manager.UploadOutput{
+		VersionID: aws.String(resp.Header.Get(cos.S3VersionHeader)),
+		ETag:      aws.String(resp.Header.Get(cos.HdrETag)),
+	}, 0, nil
+}
+
+func putUpload(ctx context.Context, r io.ReadCloser, lom *core.LOM, oreq *http.Request) (*s3manager.UploadOutput, int, error) {
 	const tag = "[put_object]"
 	var (
-		svc                   *s3.Client
-		uploader              *s3manager.Uploader
-		uploadOutput          *s3manager.UploadOutput
-		h                     = cmn.BackendHelpers.Amazon
 		cksumType, cksumValue = lom.Checksum().Get()
 		cloudBck              = lom.Bck().RemoteBck()
 		sessConf              = sessConf{bck: cloudBck}
 		md                    = make(map[string]string, 2)
 	)
-	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		q := oreq.URL.Query() // TODO: optimize-out
-		pts := aiss3.NewPresignedReq(oreq, lom, r, q)
-		resp, err := pts.Do(core.T.DataClient())
-		if err != nil {
-			return resp.StatusCode, err
-		}
-		if resp != nil {
-			uploadOutput = &s3manager.UploadOutput{
-				VersionID: aws.String(resp.Header.Get(cos.S3VersionHeader)),
-				ETag:      aws.String(resp.Header.Get(cos.HdrETag)),
-			}
-			goto setmd
-		}
-	}
-
-	svc, err = sessConf.s3client(tag)
+	svc, err := sessConf.s3client(tag)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
+	}
+	match, none, ecode, err := awsWriteConditions(oreq)
+	if err != nil {
+		cos.Close(r)
+		return nil, ecode, err
 	}
 
 	md[cos.S3MetadataChecksumType] = cksumType
@@ -720,8 +685,8 @@ func (*s3bp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, oreq *h
 		maps.Copy(md, dm)
 	}
 
-	uploader = s3manager.NewUploader(svc)
-
+	uploader := s3manager.NewUploader(svc)
+	uploader.ClientOptions = append(uploader.ClientOptions, awsCallOpts(ctx)...) // all parts
 	switch partSize := int64(lom.Bprops().Extra.AWS.MultiPartSize); partSize {
 	case -1:
 		uploader.PartSize = lom.Lsize() + 1 // forces single-part upload
@@ -731,28 +696,37 @@ func (*s3bp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, oreq *h
 		uploader.PartSize = partSize
 	}
 
-	uploadOutput, err = uploader.Upload(ctx, &s3.PutObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:   aws.String(cloudBck.Name),
 		Key:      aws.String(lom.ObjName),
 		Body:     r,
 		Metadata: md,
-	})
-	cos.Close(r)
-
-	if err != nil {
-		return awsErrorToAISError(err, cloudBck, lom.ObjName)
 	}
+	// the uploader copies conditions to CompleteMultipartUpload
+	input.IfMatch, input.IfNoneMatch = match, none
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		input.ContentType = aws.String(v)
+	}
+	out, err := uploader.Upload(ctx, input)
+	cos.Close(r)
+	if err != nil {
+		ecode, e := awsWriteError(err, cloudBck, lom.ObjName, input.IfMatch != nil || input.IfNoneMatch != nil, sessConf.detail())
+		return nil, ecode, e
+	}
+	return out, 0, nil
+}
 
-setmd:
-	// compare with _getCustom() above
-	if v, ok := h.EncodeVersion(uploadOutput.VersionID); ok {
+// compare with _getCustom() above
+func putSetCustom(lom *core.LOM, oreq *http.Request, out *s3manager.UploadOutput) {
+	h := cmn.BackendHelpers.Amazon
+	if v, ok := h.EncodeVersion(out.VersionID); ok {
 		lom.SetCustomKey(cmn.VersionObjMD, v)
 		lom.SetVersion(v)
 	}
-	if v, ok := h.EncodeETag(uploadOutput.ETag); ok {
+	if v, ok := h.EncodeETag(out.ETag); ok {
 		lom.SetCustomKey(cmn.ETag, v)
 	}
-	if v, ok := h.EncodeCksum(uploadOutput.ETag); ok {
+	if v, ok := h.EncodeCksum(out.ETag); ok {
 		lom.SetCustomKey(cmn.MD5ObjMD, v)
 	}
 	if oreq != nil {
@@ -763,9 +737,8 @@ setmd:
 		}
 	}
 	if cmn.Rom.V(5, cos.ModBackend) {
-		nlog.Infoln(tag, lom.String())
+		nlog.Infoln("[put_object]", lom.String())
 	}
-	return 0, nil
 }
 
 //
@@ -791,9 +764,9 @@ func (*s3bp) DeleteObj(ctx context.Context, lom *core.LOM) (ecode int, err error
 	_, err = svc.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(cloudBck.Name),
 		Key:    aws.String(lom.ObjName),
-	})
+	}, awsCallOpts(ctx)...)
 	if err != nil {
-		ecode, err = awsErrorToAISError(err, cloudBck, lom.ObjName)
+		ecode, err = awsErrorToAISError(err, cloudBck, lom.ObjName, sessConf.detail())
 		return
 	}
 	if cmn.Rom.V(5, cos.ModBackend) {
@@ -806,30 +779,45 @@ func (*s3bp) DeleteObj(ctx context.Context, lom *core.LOM) (ecode int, err error
 // static helpers
 //
 
+func newPresignedReq(oreq *http.Request, lom *core.LOM, body io.ReadCloser) (*aiss3.PresignedReq, int, error) {
+	svc, err := getS3Svc(lom.Bck().RemoteBck(), "")
+	if err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	pts, err := aiss3.NewPresignedReq(oreq, lom, body, oreq.URL.Query(), svc.Options().Region)
+	if err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	return pts, 0, nil
+}
+
+// return bucket-configured endpoint, if any, or the default (see env.AWSEndpoint)
+func awsEndpoint(bck *cmn.Bck) string {
+	if bck != nil && bck.Props != nil && bck.Props.Extra.AWS.Endpoint != "" {
+		return bck.Props.Extra.AWS.Endpoint
+	}
+	return s3Endpoint
+}
+
 // s3client creates or loads an existing S3 client for each triplet of profile/region/endpoint.
 // Note that each property is configurable per-bucket.
 // From S3 SDK:
 // "S3 methods are safe to use concurrently. It is not safe to modify mutate
 // any of the struct's properties though."
-// TODO: use config.Net.HTTP.IdleConnTimeout and friends (https://aws.github.io/aws-sdk-go-v2/docs/configuring-sdk/custom-http)
-func (sessConf *sessConf) s3client(tag string) (*s3.Client, error) {
-	var (
-		endpoint = s3Endpoint
-		profile  = awsProfile
-	)
-	if sessConf.bck != nil && sessConf.bck.Props != nil {
-		if sessConf.region == "" {
-			sessConf.region = sessConf.bck.Props.Extra.AWS.CloudRegion
+func (sc *sessConf) s3client(tag string) (*s3.Client, error) {
+	sc.endpoint = awsEndpoint(sc.bck)
+	sc.profile = awsProfile
+
+	if sc.bck != nil && sc.bck.Props != nil {
+		if sc.region == "" {
+			sc.region = sc.bck.Props.Extra.AWS.CloudRegion
 		}
-		if sessConf.bck.Props.Extra.AWS.Endpoint != "" {
-			endpoint = sessConf.bck.Props.Extra.AWS.Endpoint
-		}
-		if sessConf.bck.Props.Extra.AWS.Profile != "" {
-			profile = sessConf.bck.Props.Extra.AWS.Profile
+		if sc.bck.Props.Extra.AWS.Profile != "" {
+			sc.profile = sc.bck.Props.Extra.AWS.Profile
 		}
 	}
 
-	cid := _cid(profile, sessConf.region, endpoint)
+	cid := sc._cid()
 	asvc, loaded := clients.Load(cid)
 	if loaded {
 		svc, ok := asvc.(*s3.Client)
@@ -838,21 +826,22 @@ func (sessConf *sessConf) s3client(tag string) (*s3.Client, error) {
 	}
 
 	// slow path
-	cfg, err := loadConfig(endpoint, profile)
+	cfg, err := sc.awsLoadConfig()
 	if err != nil {
 		// normalize s3 error
-		_, errV := awsErrorToAISError(err, sessConf.bck, "")
+		_, errV := awsErrorToAISError(err, sc.bck, "", sc.detail())
 		return nil, errV
 	}
 
-	svc := s3.NewFromConfig(cfg, sessConf.options)
+	// a negative limit leaves SDK retries unbounded
+	if limit := cfg.RetryMaxAttempts; limit < 0 {
+		return nil, fmt.Errorf("invalid AWS retry attempt limit %d (AWS_MAX_ATTEMPTS or profile max_attempts)", limit)
+	}
+	svc := s3.NewFromConfig(cfg, sc.options)
 
-	// NOTE:
-	// - gotBucketLocation special case
-	// - otherwise, not caching s3 client for an unknown or missing region
-	if sessConf.region == "" && tag != gotBucketLocation {
+	if sc.region == "" {
 		if tag != "" && cmn.Rom.V(4, cos.ModBackend) {
-			nlog.Warningln(tag, "no region for bucket", sessConf.bck.Cname(""))
+			nlog.Warningln(tag, "no region for bucket", sc.bck.Cname(""))
 		}
 		return svc, nil
 	}
@@ -865,13 +854,19 @@ func (sessConf *sessConf) s3client(tag string) (*s3.Client, error) {
 	return svc, nil
 }
 
-func (sessConf *sessConf) options(options *s3.Options) {
-	if sessConf.region != "" {
-		options.Region = sessConf.region
-	} else {
-		sessConf.region = options.Region
+func (sc *sessConf) options(options *s3.Options) {
+	switch {
+	case sc.region != "":
+		// 1. Set in sc (from bucket props or HEAD)
+		options.Region = sc.region
+	case options.Region != "":
+		// 2. AWS config file (parsed by SDK into options)
+		sc.region = options.Region
+	default:
+		// 3. SDK uses "AWS_REGION" environment or global default
+		// (note ListBuckets() special case)
 	}
-	if bck := sessConf.bck; bck != nil {
+	if bck := sc.bck; bck != nil {
 		if bck.Props != nil {
 			options.UsePathStyle = bck.Props.Features.IsSet(feat.S3UsePathStyle)
 		} else {
@@ -881,52 +876,90 @@ func (sessConf *sessConf) options(options *s3.Options) {
 	options.DisableLogOutputChecksumValidationSkipped = true
 }
 
-func _cid(profile, region, endpoint string) string {
+func (sc *sessConf) _cid() string {
 	var (
-		sb strings.Builder
-		l  = len(profile) + 1 + len(region) + 1 + len(endpoint)
+		sb cos.SB
+		l  = len(sc.profile) + 1 + len(sc.region) + 1 + len(sc.endpoint)
 	)
-	sb.Grow(l)
-	if profile != "" {
-		sb.WriteString(profile)
+	sb.Init(l)
+	if sc.profile != "" {
+		sb.WriteString(sc.profile)
 	}
-	sb.WriteByte('#')
-	if region != "" {
-		sb.WriteString(region)
+	sb.WriteUint8('#')
+	if sc.region != "" {
+		sb.WriteString(sc.region)
 	}
-	sb.WriteByte('#')
-	if endpoint != "" {
-		sb.WriteString(endpoint)
+	sb.WriteUint8('#')
+	if sc.endpoint != "" {
+		sb.WriteString(sc.endpoint)
 	}
 	return sb.String()
 }
 
-// loadConfig create config using default creds from ~/.aws/credentials and environment variables.
-func loadConfig(endpoint, profile string) (aws.Config, error) {
-	// Disable SDK rate limiting to rely on configured backend.rate_limit
-	retryConfig := retry.NewStandard(func(o *retry.StandardOptions) {
-		o.RateLimiter = ratelimit.None
-	})
+// awsLoadConfig create config using default creds from ~/.aws/credentials and environment variables.
+func (sc *sessConf) awsLoadConfig() (aws.Config, error) {
 	confFiles, credFiles := getS3ConfFiles()
-	nlog.Infoln("Loading config for profile:", profile, "config files:", confFiles, "credential files:", credFiles)
-	// NOTE: The AWS SDK for Go v2, uses lower case header maps by default.
+	nlog.Infoln("Loading config for profile:", sc.profile, "config files:", confFiles, "credential files:", credFiles)
+
+	// honor configured BackendIdleConnTimeout
+	// (GET read deadline: see rdl.go; other transport limits remain cmn.NewClient defaults)
+	cargs := cmn.TransportArgs{
+		IdleConnTimeout: cmn.GCO.Get().Net.HTTP.BackendIdleConnTimeout.D(),
+	}
+	client := cmn.NewClient(cargs)
 	cfg, err := config.LoadDefaultConfig(
 		context.Background(),
-		config.WithHTTPClient(tracing.NewTraceableClient(cmn.NewClient(cmn.TransportArgs{}))),
+		config.WithHTTPClient(tracing.NewTraceableClient(client)),
 		config.WithSharedConfigFiles(confFiles),
 		config.WithSharedCredentialsFiles(credFiles),
-		config.WithSharedConfigProfile(profile),
-		config.WithRetryer(func() aws.Retryer {
-			return retryConfig
-		}),
+		config.WithSharedConfigProfile(sc.profile),
 	)
 	if err != nil {
 		return cfg, err
 	}
-	if endpoint != "" {
-		cfg.BaseEndpoint = aws.String(endpoint)
+	// not using config.WithRetryer: it disables AWS_MAX_ATTEMPTS and profile's max_attempts
+	// (when defined, cfg.RetryMaxAttempts takes precedence over sdkRetryDflt)
+	cfg.Retryer = sdkRetryDflt.s3
+	if sc.endpoint != "" {
+		cfg.BaseEndpoint = aws.String(sc.endpoint)
+	}
+
+	// SSRF: bucket props are user-supplied, so a per-bucket endpoint must not reach
+	// loopback or link-local.
+	if sc.endpoint != "" && sc.endpoint != s3Endpoint {
+		cargs.Egress = cmn.EgressAllowPrivate
+		cfg.HTTPClient = tracing.NewTraceableClient(cmn.NewClient(cargs))
 	}
 	return cfg, nil
+}
+
+//
+// sdkRetry => S3 retryer
+//
+
+type s3NoBackoff struct{}
+
+func (s3NoBackoff) BackoffDelay(int, error) (time.Duration, error) { return 0, nil }
+
+func (sr *sdkRetry) s3() aws.Retryer { return retry.NewStandard(sr.s3std) }
+
+// no SDK rate limiting: rely on configured backend.rate_limit
+func (sr *sdkRetry) s3std(o *retry.StandardOptions) {
+	o.MaxAttempts = sr.maxAttempts
+	o.RateLimiter = ratelimit.None
+	o.Retryables = append([]retry.IsErrorRetryable{retry.IsErrorRetryableFunc(noRetryBlockedEgress)}, o.Retryables...)
+	if sr.noBackoff {
+		o.Backoff = s3NoBackoff{}
+	}
+}
+
+func noRetryOpt(o *s3.Options) { o.Retryer = s3NoRetry }
+
+func noRetryBlockedEgress(err error) aws.Ternary {
+	if errors.Is(err, cmn.ErrBlockedEgress) {
+		return aws.FalseTernary
+	}
+	return aws.UnknownTernary
 }
 
 func getS3ConfFiles() (confFiles, credFiles []string) {
@@ -960,8 +993,39 @@ func getS3ConfFiles() (confFiles, credFiles []string) {
 	return
 }
 
+func (sc *sessConf) detail() string {
+	if sc.profile == "" && sc.region == "" && sc.endpoint == "" {
+		return ""
+	}
+
+	var sb cos.SB
+	sb.Init(len(sc.profile) + len(sc.region) + len(sc.endpoint) + 48)
+
+	sep := ""
+	add := func(name, value string) {
+		if value == "" {
+			return
+		}
+		sb.WriteString(sep)
+		sb.WriteString(name)
+		sb.WriteUint8('=')
+		sb.WriteString(strconv.Quote(value))
+		sep = ", "
+	}
+
+	add("profile", sc.profile)
+	add("region", sc.region)
+	add("endpoint", sc.endpoint)
+	return sb.String()
+}
+
 // For reference see https://github.com/aws/aws-sdk-go-v2/issues/1110#issuecomment-1054643716.
-func awsErrorToAISError(awsError error, bck *cmn.Bck, objName string) (int, error) {
+func awsErrorToAISError(awsError error, bck *cmn.Bck, objName string, details ...string) (int, error) {
+	var detail string
+	if len(details) != 0 {
+		detail = details[0]
+	}
+
 	if cmn.Rom.V(5, cos.ModBackend) {
 		nlog.InfoDepth(1, "begin "+aiss3.ErrPrefix+" =========================")
 		nlog.InfoDepth(1, awsError)
@@ -970,38 +1034,41 @@ func awsErrorToAISError(awsError error, bck *cmn.Bck, objName string) (int, erro
 
 	var reqErr smithy.APIError
 	if !errors.As(awsError, &reqErr) {
-		return http.StatusInternalServerError, _awsErr(awsError, "")
+		return http.StatusInternalServerError, _awsErr(awsError, "", detail)
 	}
 
 	code := reqErr.ErrorCode()
 	switch reqErr.(type) {
 	case *types.NoSuchBucket:
-		return http.StatusNotFound, cmn.NewErrRemBckNotFound(bck)
+		return http.StatusNotFound, cmn.NewErrRemBckNotFound(bck, detail)
 	case *types.NoSuchKey:
-		e := fmt.Errorf("%s[%s: %s]", aiss3.ErrPrefix, reqErr.ErrorCode(), bck.Cname(objName))
+		e := fmt.Errorf("%s[%s: %s]", aiss3.ErrPrefix, code, bck.Cname(objName))
 		return http.StatusNotFound, e
 	default:
 		var rspErr *awshttp.ResponseError
 		if !errors.As(awsError, &rspErr) {
-			return http.StatusBadRequest, _awsErr(awsError, code)
+			return http.StatusBadRequest, _awsErr(awsError, code, detail)
 		}
+
 		// handle assorted status codes
 		switch status := rspErr.HTTPStatusCode(); status {
 		case http.StatusMovedPermanently:
-			// [BUG] when bucket does not exist or isn't accessible AWS may return
-			// 301 ("MovedPermanently") with code == "PermanentRedirect" which is 308
-			err := cmn.NewErrRemBckNotFound(bck)
-			err.Set(" (PermanentRedirect)")
+			// NOTE:
+			// - when bucket does not exist OR is not accessible AWS may return 301
+			//   ("MovedPermanently") with code == "PermanentRedirect" (which is 308)
+			// - cmn.NewErrRemBckNotFound() carries a fixed brief message; add some context
+			err := cmn.NewErrRemBckNotFound(bck, detail)
+			err.CannotCreate()
 			return http.StatusNotFound, err
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 			if code == "" {
-				debug.Assert(false, "empty error code in ", awsError.Error()) // (unlikely)
+				debug.Func(func() { debug.Assert(false, "empty error code in ", awsError.Error()) }) // (unlikely)
 				code = strconv.Itoa(status)
 			}
 			e := fmt.Errorf("%s[%s: %s]", aiss3.ErrPrefix, code, bck.Cname(objName))
 			return status, cmn.NewErrTooManyRequests(e, status)
 		default:
-			return status, _awsErr(awsError, code)
+			return backendErrStatus(status), _awsErr(awsError, code, detail)
 		}
 	}
 }
@@ -1010,10 +1077,10 @@ func awsErrorToAISError(awsError error, bck *cmn.Bck, objName string) (int, erro
 // See also:
 // * ais/s3/err.go WriteErr() that (NOTE) relies on the formatting below
 // * aws-sdk-go/aws/awserr/types.go
-func _awsErr(awsError error, code string) error {
+func _awsErr(awsError error, code, detail string) error {
 	var (
-		msg        = awsError.Error()
 		origErrMsg = awsError.Error()
+		msg        = origErrMsg
 	)
 	// Strip extra information
 	if idx := strings.Index(msg, "\n\t"); idx > 0 {
@@ -1029,5 +1096,17 @@ func _awsErr(awsError error, code string) error {
 			msg = msg[i:]
 		}
 	}
-	return errors.New(aiss3.ErrPrefix + "[" + strings.TrimSuffix(msg, ".") + "]")
+
+	msg = strings.TrimSuffix(msg, ".")
+	if detail != "" {
+		msg += " (" + detail + ")"
+	}
+	return errors.New(aiss3.ErrPrefix + "[" + msg + "]")
+}
+
+func _awsPresignedStatus(resp *aiss3.PresignedResp) int {
+	if resp == nil {
+		return 0
+	}
+	return backendErrStatus(resp.StatusCode)
 }

@@ -1,7 +1,8 @@
 // Package memsys provides memory management and slab/SGL allocation with io.Reader and io.Writer interfaces
 // on top of scatter-gather lists of reusable buffers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package memsys
 
@@ -12,7 +13,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
-	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/sys"
 )
 
@@ -63,11 +63,11 @@ func (r *MMSA) hkcb(now int64) time.Duration {
 	// memory is enough: update idle times and free idle slabs, unless out of cpu
 	if p == PressureLow {
 		var (
-			load     = sys.MaxLoad()
-			highLoad = sys.HighLoadWM()
+			load, isExtreme = sys.CPU(true /*periodic*/)
+			highLoad        = sys.HighLoadWM()
 		)
 		// too busy and not too "pressured"
-		if load >= float64(highLoad) {
+		if isExtreme || load >= highLoad {
 			return r.hkIval(p, now)
 		}
 		r.refreshStats(now)
@@ -110,16 +110,20 @@ func (r *MMSA) hkcb(now int64) time.Duration {
 	return r.hkIval(p, now)
 }
 
-func (r *MMSA) hkIval(pressure int, now int64) (d time.Duration) {
+// return housekeeping interval for a given memory pressure (sans jitter)
+func (r *MMSA) HKIval(pressure int) time.Duration {
 	switch pressure {
 	case PressureLow:
-		d = r.TimeIval * 2
+		return r.TimeIval << 1
 	case PressureModerate:
-		d = r.TimeIval
+		return r.TimeIval
 	default:
-		d = r.TimeIval / 2
+		return r.TimeIval >> 1 // TODO: differentiate between high and critical(?)
 	}
-	return hk.Jitter(d, now)
+}
+
+func (r *MMSA) hkIval(pressure int, now int64) time.Duration {
+	return cos.Jitter(r.HKIval(pressure), now)
 }
 
 // refresh and clone internal hits/idle stats
@@ -145,7 +149,7 @@ func (r *MMSA) freeIdle() (total int64) {
 			freed int64
 			idle  = r.idleDur[i]
 		)
-		debug.Assert(s.ringIdx() == i)
+		debug.AssertFunc(func() bool { return s.ringIdx() == i })
 		switch {
 		case idle > freeIdleZero:
 			freed = s.cleanup()

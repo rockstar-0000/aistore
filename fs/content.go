@@ -1,6 +1,7 @@
 // Package fs provides mountpath and FQN abstractions and methods to resolve/map stored content
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs
 
@@ -124,7 +125,7 @@ func (csm *contentSpecMgr) _reg(cttype string, cr contentRes) {
 		panic(fmt.Errorf("%s: %s %q must have length %d", csmtag, cttag, cttype, contentTypeLen))
 	}
 	if _, ok := csm.m[cttype]; ok {
-		debug.AssertNoErr(fmt.Errorf("%s: %s %q is already registered", csmtag, cttag, cttype))
+		debug.Func(func() { debug.AssertNoErr(fmt.Errorf("%s: %s %q is already registered", csmtag, cttag, cttype)) })
 	}
 	csm.m[cttype] = cr
 }
@@ -144,12 +145,17 @@ func (csm *contentSpecMgr) Gen(objName, cttype string, bck *cmn.Bck, mi *Mountpa
 	// See also: core/lom for "fntl"/"Fntl"
 	var oname = objName
 	if IsFntl(objName) {
-		oname = ShortenFntl(objName)
+		// the main replica, its EC metafile, and slices share a basename
+		if cttype == ObjCT || cttype == ECMetaCT || cttype == ECSliceCT {
+			oname = mi.MakePathFQN(bck, ObjCT, objName)
+		}
+		oname = ShortenFntl(oname)
 	}
 
-	// new (and unique) base
 	ubase := cr.makeUbase(oname, extras...)
-	debug.Assertf(!IsFntl(ubase), "ubase too long [%q (%q, %q) %v]", cttype, oname, objName, extras) // (unlikely)
+	if IsFntl(ubase) {
+		ubase = ShortenFntl(ubase)
+	}
 
 	return mi.MakePathFQN(bck, cttype, ubase)
 }
@@ -172,17 +178,24 @@ func (*objCR) parseUbase(base string) ContentInfo {
 	return ContentInfo{Base: base, Ok: true}
 }
 
+// `extras[0]` is the work prefix (WorkfilePut, WorkfileAppend, ...)
+// `extras[1]`, when present, is the tie-breaker to reuse (see cos.GenTie)
 func (*workCR) makeUbase(base string, extras ...string) string {
-	debug.Assert(len(extras) == 1, extras)
-	debug.Assert(extras[0] != "", "work prefix cannot be empty")
+	debug.Assert(len(extras) == 1 || len(extras) == 2, extras)
+	debug.AssertFunc(func() bool { return extras[0] != "" }, "work prefix cannot be empty")
 	var (
 		dir, fname = filepath.Split(base)
-		tieBreaker = cos.GenTie()
+		tie        string
 	)
-	debug.Assert(len(extras) > 0)
+	if len(extras) == 2 {
+		debug.AssertFunc(func() bool { return cos.ValidTie(extras[1]) }, extras[1])
+		tie = extras[1]
+	} else {
+		tie = cos.GenTie()
+	}
 	fname = extras[0] + ssepa + fname
 	base = filepath.Join(dir, fname)
-	return base + ssepa + tieBreaker + ssepa + spid
+	return base + ssepa + tie + ssepa + spid
 }
 
 func (*workCR) parseUbase(base string) (ci ContentInfo) {
@@ -228,8 +241,8 @@ func (*workCR) parseUbase(base string) (ci ContentInfo) {
 
 func (*objChunkCR) makeUbase(base string, extras ...string) string {
 	debug.Assert(len(extras) == 2, "expecting uploadID and chunk number, got: ", extras)
-	debug.Assert(cos.ValidateManifestID(extras[0]) == nil, "uploadID must be valid")
-	debug.Assert(extras[1] != "", "chunk number must be non-empty")
+	debug.AssertFunc(func() bool { return cos.ValidateManifestID(extras[0]) == nil }, "uploadID must be valid")
+	debug.AssertFunc(func() bool { return extras[1] != "" }, "chunk number must be non-empty")
 	return base + ssepa + extras[0] + ssepa + extras[1]
 }
 
@@ -262,7 +275,7 @@ func (*chunkMetaCR) makeUbase(base string, extras ...string) string {
 		return base // completed
 	}
 	debug.Assert(len(extras) == 1, extras)
-	debug.Assert(cos.ValidateManifestID(extras[0]) == nil, "uploadID must be valid")
+	debug.AssertFunc(func() bool { return cos.ValidateManifestID(extras[0]) == nil }, "uploadID must be valid")
 	return base + ssepa + extras[0] // partial (with uploadID)
 }
 

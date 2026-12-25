@@ -1,7 +1,9 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 # pylint: disable=too-many-lines
+import base64
 import tarfile
 import unittest
 from io import BytesIO
@@ -15,9 +17,12 @@ from urllib3.util.retry import Retry
 from aistore.sdk.batch.batch import Batch
 from aistore.sdk.batch.extractor.archive_stream_extractor import ArchiveStreamExtractor
 from aistore.sdk.batch.multipart.multipart_decoder import MultipartDecoder
-from aistore.sdk.batch.types import MossOut, MossResp
+from aistore.sdk.batch.types import MossIn, MossOut, MossResp
 from aistore.sdk.bucket import Bucket
-from aistore.sdk.errors import AISError
+from aistore.sdk.provider import Provider
+from aistore.sdk.const import QPARAM_COLOC
+from aistore.sdk.enums import Colocation
+from aistore.sdk.errors import AISError, ErrBckNotFound
 from aistore.sdk.obj.object import Object
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.retry_config import NETWORK_RETRY_EXCEPTIONS, RetryConfig
@@ -38,7 +43,7 @@ class TestBatch(unittest.TestCase):
         # Setup mock bucket
         self.mock_bucket = Mock(spec=Bucket)
         self.mock_bucket.name = "test-bucket"
-        self.mock_bucket.provider.value = "ais"
+        self.mock_bucket.provider = Provider.AIS
 
     def test_batch_init_empty(self):
         """Test Batch initialization with no objects."""
@@ -127,7 +132,6 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(batch.request.moss_in[0].obj_name, "shard.tar")
         self.assertEqual(batch.request.moss_in[0].archpath, "images/photo.jpg")
 
-    @unittest.skip("Not Implemented")
     def test_batch_add_with_byte_range(self):
         """Test adding object with byte range."""
         batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
@@ -139,16 +143,64 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(moss_in.start, 1024)
         self.assertEqual(moss_in.length, 2048)
 
-    def test_batch_add_with_opaque(self):
-        """Test adding object with opaque user data."""
+    def test_batch_add_with_byte_range_from_start(self):
+        """Test adding object with a leading byte range (start=0)."""
         batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
-        batch.add("tracked.txt", opaque=b"user-id-123")
+        batch.add("large.bin", start=0, length=512)
 
-        self.assertEqual(len(batch), 1)
         moss_in = batch.request.moss_in[0]
-        self.assertEqual(moss_in.obj_name, "tracked.txt")
-        # Opaque should be base64 encoded
-        self.assertIsNotNone(moss_in.opaque)
+        # start=0 is the default offset, so it is left unset (omitted from the wire
+        # payload, mirroring Go's omitempty), while length is carried through.
+        self.assertIsNone(moss_in.start)
+        self.assertEqual(moss_in.length, 512)
+        moss_in_dict = moss_in.dict()
+        self.assertNotIn("start", moss_in_dict)
+        self.assertEqual(moss_in_dict["length"], 512)
+
+    def test_batch_add_byte_range_with_archpath(self):
+        """Test adding a byte range scoped to an extracted archived file."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        batch.add("shard.tar", archpath="data/file.bin", start=10, length=20)
+
+        moss_in = batch.request.moss_in[0]
+        self.assertEqual(moss_in.archpath, "data/file.bin")
+        self.assertEqual(moss_in.start, 10)
+        self.assertEqual(moss_in.length, 20)
+
+    def test_batch_add_byte_range_serialization(self):
+        """Test that start/length are serialized with the expected aliases."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        batch.add("large.bin", start=1024, length=2048)
+
+        moss_in_dict = batch.request.moss_in[0].dict()
+        self.assertEqual(moss_in_dict["start"], 1024)
+        self.assertEqual(moss_in_dict["length"], 2048)
+
+    def test_batch_add_negative_start_raises_error(self):
+        """Test that a negative start offset raises ValueError."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        with self.assertRaises(ValueError) as context:
+            batch.add("large.bin", start=-1, length=10)
+        self.assertIn("start=-1", str(context.exception))
+
+    def test_batch_add_negative_length_raises_error(self):
+        """Test that a negative length raises ValueError."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        with self.assertRaises(ValueError) as context:
+            batch.add("large.bin", start=0, length=-10)
+        self.assertIn("length=-10", str(context.exception))
+
+    def test_batch_add_with_opaque(self):
+        """Encode tracking bytes as standard Base64 in the request JSON."""
+        for opaque, encoded in (
+            (b"user-id-123", "dXNlci1pZC0xMjM="),
+            (b"\xfb\xff", "+/8="),
+            (None, None),
+        ):
+            with self.subTest(opaque=opaque):
+                batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+                batch.add("tracked.txt", opaque=opaque)
+                self.assertEqual(batch.request.dict()["in"][0].get("opaque"), encoded)
 
     def test_batch_add_chaining(self):
         """Test method chaining with add()."""
@@ -156,6 +208,103 @@ class TestBatch(unittest.TestCase):
         batch.add("file1.txt").add("file2.txt").add("file3.txt")
 
         self.assertEqual(len(batch), 3)
+
+    def test_batch_add_with_bck_provider_override(self):
+        """Test that add() accepts a per-call bck/provider for string object
+        names, so callers with heterogeneous buckets don't need to build an
+        Object/BucketDetails wrapper (bucket.object(obj_name)) per call."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        batch.add("other.txt", bck="other-bucket", provider="s3")
+
+        self.assertEqual(len(batch), 1)
+        moss_in = batch.request.moss_in[0]
+        self.assertEqual(moss_in.obj_name, "other.txt")
+        self.assertEqual(moss_in.bck, "other-bucket")
+        self.assertEqual(moss_in.provider, "s3")
+        # The default bucket must be untouched.
+        self.assertEqual(self.mock_bucket.name, "test-bucket")
+
+    def test_batch_add_with_bck_provider_no_default_bucket(self):
+        """Test that bck/provider works even without a default bucket set."""
+        batch = Batch(self.mock_request_client)
+        batch.add("other.txt", bck="other-bucket", provider="s3")
+
+        moss_in = batch.request.moss_in[0]
+        self.assertEqual(moss_in.bck, "other-bucket")
+        self.assertEqual(moss_in.provider, "s3")
+
+    def test_batch_add_provider_without_bck_raises_error(self):
+        """Test that provider alone (without bck) raises ValueError, rather than
+        silently falling back to the default bucket's name with the override's
+        provider (a mismatched bucket/provider pair)."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        with self.assertRaises(ValueError) as context:
+            batch.add("file.txt", provider="s3")
+        self.assertIn("bck and provider must be set together", str(context.exception))
+
+    def test_batch_add_bck_without_provider_raises_error(self):
+        """Test that bck alone (without provider) raises ValueError, rather than
+        silently producing a MossIn with bck set but provider=None (which would
+        drop the default bucket's provider instead of inheriting or requiring it)."""
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        with self.assertRaises(ValueError) as context:
+            batch.add("file.txt", bck="other-bucket")
+        self.assertIn("bck and provider must be set together", str(context.exception))
+
+    def test_batch_add_bck_with_object_raises_error(self):
+        """Test that combining bck/provider with an Object instance raises."""
+        mock_obj = Mock(spec=Object)
+        mock_obj.name = "test.txt"
+        mock_obj.bucket_name = "test-bucket"
+        mock_obj.bucket_provider.value = "ais"
+
+        batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+        with self.assertRaises(ValueError) as context:
+            batch.add(mock_obj, bck="other-bucket", provider="s3")
+        self.assertIn("cannot be combined with an Object", str(context.exception))
+
+    def test_batch_add_moss_in_matches_validating_constructor(self):
+        """Guard that add() produces the same MossIn as constructing it directly,
+        for every parameter combination add() supports (including the bck/provider
+        override), so behavior stays consistent as the method evolves."""
+        cases = [
+            {"obj": "file.txt"},
+            {"obj": "shard.tar", "archpath": "images/photo.jpg"},
+            {"obj": "large.bin", "start": 1024, "length": 2048},
+            {"obj": "large.bin", "start": 0, "length": 512},
+            {"obj": "large.bin", "start": 1024, "length": -1},
+            {"obj": "tracked.txt", "opaque": b"user-id-123"},
+            {"obj": "other.txt", "bck": "other-bucket", "provider": "s3"},
+            {
+                "obj": "shard.tar",
+                "archpath": "data/file.bin",
+                "start": 10,
+                "length": 20,
+                "opaque": b"tag",
+            },
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                batch = Batch(self.mock_request_client, bucket=self.mock_bucket)
+                batch.add(**kwargs)
+                constructed = batch.request.moss_in[0]
+
+                opaque = kwargs.get("opaque")
+                default_provider = self.mock_bucket.provider.value
+                expected = MossIn(
+                    obj_name=kwargs["obj"],
+                    bck=kwargs.get("bck") or self.mock_bucket.name,
+                    provider=kwargs.get("provider") or default_provider,
+                    opaque=(
+                        base64.b64encode(opaque).decode("utf-8") if opaque else None
+                    ),
+                    archpath=kwargs.get("archpath") or None,
+                    start=kwargs.get("start") or None,
+                    length=kwargs.get("length") or None,
+                )
+
+                self.assertEqual(constructed.model_dump(), expected.model_dump())
+                self.assertEqual(constructed.dict(), expected.dict())
 
     def test_batch_init_with_options(self):
         """Test Batch initialization with various options."""
@@ -181,13 +330,12 @@ class TestBatch(unittest.TestCase):
             list(batch.get())
         self.assertIn("No objects added to batch", str(context.exception))
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_get_batch_streaming(self, mock_extractor_manager_cls):
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_get_batch_streaming(self, mock_get_extractor):
         """Test Batch get() in streaming mode."""
         # Setup extractor manager mock before creating batch
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -226,16 +374,75 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(result[1][0].obj_name, "file2.txt")
         self.assertEqual(result[1][1], b"content2")
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
+    def test_get_batch_tar_buffer_size(self):
+        """Forward the per-call TAR buffer size while preserving batch clearing."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file1.txt"],
+            bucket=self.mock_bucket,
+        )
+        request_snapshot = batch.request.model_copy()
+        response = self.mock_request_client.request.return_value
+
+        entry = (Mock(spec=MossOut), b"content")
+        with patch.object(
+            batch.extractor, "extract", return_value=iter((entry,))
+        ) as extract:
+            result = batch.get(tar_buffer_size=128 * 1024)
+
+            self.assertEqual(list(result), [entry])
+            extract.assert_called_once_with(
+                response,
+                response.raw,
+                request_snapshot,
+                None,
+                buffer_size=128 * 1024,
+            )
+        self.mock_request_client.request.assert_called_once()
+        self.assertEqual(len(batch), 0)
+
+    def test_get_batch_invalid_tar_buffer_size(self):
+        """Reject invalid sizes before sending a request or clearing the batch."""
+        for size in (0, -1, 1.5, "65536", True, False):
+            with self.subTest(tar_buffer_size=size):
+                batch = Batch(
+                    self.mock_request_client,
+                    objects=["file1.txt"],
+                    bucket=self.mock_bucket,
+                )
+                request_snapshot = batch.request.model_copy()
+
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    batch.get(tar_buffer_size=size)
+
+                self.mock_request_client.request.assert_not_called()
+                self.assertEqual(batch.request, request_snapshot)
+
+    def test_get_batch_tar_buffer_size_unsupported_mode(self):
+        """Reject buffer overrides when TAR extraction will not run."""
+        for output_format, raw in ((".zip", False), (".tar", True), (".zip", True)):
+            with self.subTest(output_format=output_format, raw=raw):
+                batch = Batch(
+                    self.mock_request_client,
+                    objects=["file1.txt"],
+                    bucket=self.mock_bucket,
+                    output_format=output_format,
+                )
+                request_snapshot = batch.request.model_copy()
+
+                with self.assertRaisesRegex(ValueError, "requires TAR extraction"):
+                    batch.get(raw=raw, tar_buffer_size=64 * 1024)
+
+                self.mock_request_client.request.assert_not_called()
+                self.assertEqual(batch.request, request_snapshot)
+
+    @patch("aistore.sdk.batch.batch.get_extractor")
     @patch("aistore.sdk.batch.batch.MultipartDecoder")
-    def test_get_batch_non_streaming(
-        self, mock_decoder_class, mock_extractor_manager_cls
-    ):
+    def test_get_batch_non_streaming(self, mock_decoder_class, mock_get_extractor):
         """Test Batch get() in non-streaming mode."""
         # Setup extractor manager mock before creating batch
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -333,13 +540,12 @@ class TestBatch(unittest.TestCase):
             )
         self.assertIn("Unsupported object type", str(context.exception))
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_moss_out_with_error_message(self, mock_extractor_manager_cls):
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_moss_out_with_error_message(self, mock_get_extractor):
         """Test handling of MossOut with error message."""
         # Setup extractor manager mock before creating batch
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -395,7 +601,6 @@ class TestBatch(unittest.TestCase):
             self.assertEqual(len(result), 1)
             self.assertEqual(result[0][0].err_msg, "object not found")
 
-    @unittest.skip("Not Implemented")
     def test_batch_with_mixed_parameters(self):
         """Test Batch with objects having different parameters."""
         batch = Batch(
@@ -438,7 +643,8 @@ class TestBatch(unittest.TestCase):
 
         self.assertEqual(batch.request.moss_in[4].obj_name, "complex.tar")
         self.assertEqual(batch.request.moss_in[4].archpath, "nested/data.txt")
-        self.assertEqual(batch.request.moss_in[4].start, 0)
+        # start=0 is the default offset and is left unset (omitted on the wire)
+        self.assertIsNone(batch.request.moss_in[4].start)
         self.assertEqual(batch.request.moss_in[4].length, 512)
 
     def test_batch_with_different_output_formats(self):
@@ -504,16 +710,13 @@ class TestBatch(unittest.TestCase):
         batch.add("file3.txt")
         self.assertEqual(len(batch), 3)
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
+    @patch("aistore.sdk.batch.batch.get_extractor")
     @patch("aistore.sdk.batch.batch.MultipartDecoder")
-    def test_batch_decode_as_stream(
-        self, mock_decoder_class, mock_extractor_manager_cls
-    ):
+    def test_batch_decode_as_stream(self, mock_decoder_class, mock_get_extractor):
         """Test Batch get() with decode_as_stream=True."""
         # Setup extractor manager mock before creating batch
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -893,13 +1096,12 @@ class TestBatch(unittest.TestCase):
         # Only objects should be cleared
         self.assertEqual(len(batch), 0)
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_get_with_clear_batch_false(self, mock_extractor_manager_cls):
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_get_with_clear_batch_false(self, mock_get_extractor):
         """Test that get(clear_batch=False) preserves batch objects."""
         # Setup extractor manager mock
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -943,15 +1145,42 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(batch.request.moss_in[0].obj_name, "file1.txt")
         self.assertEqual(batch.request.moss_in[1].obj_name, "file2.txt")
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_get_clear_batch_false_allows_accumulation(
-        self, mock_extractor_manager_cls
+    @patch("aistore.sdk.batch.batch.MultipartDecoder")
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_pending_result_keeps_request_metadata(
+        self, mock_get_extractor, mock_decoder
     ):
+        """Pending results survive reordering and a later clearing get()."""
+        mock_get_extractor.return_value.extract.side_effect = (
+            lambda _response, _stream, request, _metadata: (
+                request.moss_in[i].obj_name for i in range(2)
+            )
+        )
+        mock_decoder.return_value.encoding = "utf-8"
+        mock_decoder.return_value.decode.side_effect = lambda _response: iter(
+            [({}, b"{}"), ({}, b"")]
+        )
+        for streaming in (True, False):
+            with self.subTest(streaming=streaming):
+                batch = Batch(
+                    self.mock_request_client,
+                    ["first", "second"],
+                    self.mock_bucket,
+                    streaming_get=streaming,
+                )
+                pending = batch.get(clear_batch=False)
+                batch.requests_list.reverse()
+                clearing = batch.get()
+                batch.add("third")
+                self.assertEqual(list(pending), ["first", "second"])
+                self.assertEqual(list(clearing), ["second", "first"])
+
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_get_clear_batch_false_allows_accumulation(self, mock_get_extractor):
         """Test that clear_batch=False allows adding more objects after get()."""
         # Setup extractor manager mock
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -985,13 +1214,12 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(batch.request.moss_in[0].obj_name, "file1.txt")
         self.assertEqual(batch.request.moss_in[1].obj_name, "file2.txt")
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_batch_reset_after_get(self, mock_extractor_manager_cls):
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_batch_reset_after_get(self, mock_get_extractor):
         """Test that batch request is reset after get() execution."""
         # Setup extractor manager mock before creating batch
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -1031,13 +1259,12 @@ class TestBatch(unittest.TestCase):
             len(batch.request.moss_in), 0, "moss_in list should be cleared after get()"
         )
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_batch_reuse_after_get(self, mock_extractor_manager_cls):
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_batch_reuse_after_get(self, mock_get_extractor):
         """Test that batch can be reused after get() is executed."""
         # Setup extractor manager mock before creating batch
-        mock_extractor_manager = mock_extractor_manager_cls.return_value
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_manager.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -1151,10 +1378,9 @@ class TestBatch(unittest.TestCase):
             response=mock_response_429
         )
 
-        # Always return 429
-        custom_request_client._make_session_request = Mock(
-            return_value=mock_response_429
-        )
+        # Always return 429 from the underlying session (the RequestExecutor
+        # owned by `custom_request_client` calls into this same session).
+        mock_session_manager.session.request = Mock(return_value=mock_response_429)
 
         # Should raise AISError after exhausting retries
         with self.assertRaises(AISError) as context:
@@ -1163,11 +1389,11 @@ class TestBatch(unittest.TestCase):
         # Verify error message contains 429
         self.assertIn("429", str(context.exception))
 
-    @patch("aistore.sdk.batch.batch.ExtractorManager")
-    def test_batch_429_with_multiple_requests(self, mock_extractor_mgr):
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_batch_429_with_multiple_requests(self, mock_get_extractor):
         """Test that 429 handling works correctly across multiple batch requests."""
         mock_extractor = Mock(spec=ArchiveStreamExtractor)
-        mock_extractor_mgr.return_value.get_extractor.return_value = mock_extractor
+        mock_get_extractor.return_value = mock_extractor
 
         batch = Batch(
             self.mock_request_client,
@@ -1233,6 +1459,230 @@ class TestBatch(unittest.TestCase):
         self.assertEqual(self.mock_request_client.request.call_count, 2)
         self.assertEqual(len(result2), 1)
         self.assertEqual(result2[0][0].obj_name, "file2.txt")
+
+    def test_get_batch_bucket_not_found_raises_error(self):
+        """Test that a nonexistent bucket surfaces as ErrBckNotFound (a
+        subclass of AISError) from get(). Neither Batch.add() nor __init__
+        validate that a bucket actually exists - bck/provider are just
+        strings until the request is sent - so this only surfaces once the
+        server responds to the real GetBatch request; get() doesn't catch or
+        reinterpret it, it just propagates like any other AISError."""
+        batch = Batch(
+            self.mock_request_client, objects=["file.txt"], bucket=self.mock_bucket
+        )
+
+        self.mock_request_client.request.side_effect = ErrBckNotFound(
+            status_code=404,
+            message='bucket "test-bucket" does not exist',
+            req_url="http://localhost:8080/v1/gb/test-bucket",
+            req=Mock(),
+        )
+
+        with self.assertRaises(AISError) as context:
+            list(batch.get())
+
+        self.assertIsInstance(context.exception, ErrBckNotFound)
+        self.assertIn("does not exist", str(context.exception))
+
+    # ===========================================
+    # Colocation Tests
+    # ===========================================
+
+    def test_batch_init_default_colocation(self):
+        """Test Batch initialization with default colocation (Colocation.NONE)."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+        )
+
+        # Default colocation (Colocation.NONE) results in None in MossReq
+        self.assertIsNone(batch.request.colocation)
+
+    def test_batch_init_with_colocation_none(self):
+        """Test Batch initialization with explicit Colocation.NONE."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.NONE,
+        )
+
+        # Colocation.NONE results in None (not serialized to server)
+        self.assertIsNone(batch.request.colocation)
+
+    def test_batch_init_with_colocation_target_aware(self):
+        """Test Batch initialization with Colocation.TARGET_AWARE."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.TARGET_AWARE,
+        )
+
+        self.assertEqual(batch.request.colocation, Colocation.TARGET_AWARE)
+
+    def test_batch_init_with_colocation_target_and_shard_aware(self):
+        """TARGET_AND_SHARD_AWARE raises NotImplementedError (not yet on server side)."""
+        with self.assertRaises(NotImplementedError):
+            Batch(
+                self.mock_request_client,
+                objects=["file.txt"],
+                bucket=self.mock_bucket,
+                colocation=Colocation.TARGET_AND_SHARD_AWARE,
+            )
+
+    def test_batch_init_with_invalid_colocation_raises_error(self):
+        """Test Batch initialization with invalid colocation value raises ValueError."""
+        with self.assertRaises(ValueError) as context:
+            Batch(
+                self.mock_request_client,
+                objects=["file.txt"],
+                bucket=self.mock_bucket,
+                colocation=4,  # Invalid value
+            )
+
+        self.assertIn("Invalid colocation value: 4", str(context.exception))
+
+    def test_batch_init_with_negative_colocation_raises_error(self):
+        """Test Batch initialization with negative colocation value raises ValueError."""
+        with self.assertRaises(ValueError) as context:
+            Batch(
+                self.mock_request_client,
+                objects=["file.txt"],
+                bucket=self.mock_bucket,
+                colocation=-1,  # Invalid negative value
+            )
+
+        self.assertIn("Invalid colocation value: -1", str(context.exception))
+
+    def test_moss_req_colocation_serialization(self):
+        """Test MossReq colocation field serialization."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.TARGET_AWARE,
+        )
+
+        req_dict = batch.request.dict()
+
+        # Should have 'coloc' alias in serialized dict
+        self.assertIn("coloc", req_dict)
+        self.assertEqual(req_dict["coloc"], Colocation.TARGET_AWARE)
+
+    def test_moss_req_colocation_not_serialized_when_none(self):
+        """Test MossReq colocation field is not serialized when None."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.NONE,
+        )
+
+        req_dict = batch.request.dict()
+
+        # Should NOT have 'coloc' in serialized dict when colocation is None
+        self.assertNotIn("coloc", req_dict)
+
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_get_batch_with_colocation_query_param(self, mock_get_extractor):
+        """Test that colocation is passed as query parameter when > Colocation.NONE."""
+        # Setup extractor manager mock
+        mock_extractor = Mock(spec=ArchiveStreamExtractor)
+        mock_get_extractor.return_value = mock_extractor
+
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.TARGET_AWARE,
+            streaming_get=True,
+        )
+
+        mock_response = Mock()
+        mock_response.raw = BytesIO(self._create_test_tar())
+        self.mock_request_client.request.return_value = mock_response
+
+        mock_extractor.extract.return_value = iter(
+            [
+                (
+                    MossOut(obj_name="file.txt", bucket="test-bucket", provider="ais"),
+                    b"content",
+                ),
+            ]
+        )
+
+        list(batch.get())
+
+        # Verify request was called with coloc query param
+        call_args = self.mock_request_client.request.call_args
+        params = call_args.kwargs.get("params", {})
+
+        self.assertIn(QPARAM_COLOC, params)
+        self.assertEqual(params[QPARAM_COLOC], str(Colocation.TARGET_AWARE.value))
+
+    def test_get_batch_with_colocation_target_and_shard_aware_query_param(self):
+        """TARGET_AND_SHARD_AWARE raises NotImplementedError before any request is made."""
+        with self.assertRaises(NotImplementedError):
+            Batch(
+                self.mock_request_client,
+                objects=["file.txt"],
+                bucket=self.mock_bucket,
+                colocation=Colocation.TARGET_AND_SHARD_AWARE,
+                streaming_get=True,
+            )
+
+    @patch("aistore.sdk.batch.batch.get_extractor")
+    def test_get_batch_without_colocation_no_query_param(self, mock_get_extractor):
+        """Test that coloc query param is NOT set when colocation is Colocation.NONE."""
+        # Setup extractor manager mock
+        mock_extractor = Mock(spec=ArchiveStreamExtractor)
+        mock_get_extractor.return_value = mock_extractor
+
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.NONE,
+            streaming_get=True,
+        )
+
+        mock_response = Mock()
+        mock_response.raw = BytesIO(self._create_test_tar())
+        self.mock_request_client.request.return_value = mock_response
+
+        mock_extractor.extract.return_value = iter(
+            [
+                (
+                    MossOut(obj_name="file.txt", bucket="test-bucket", provider="ais"),
+                    b"content",
+                ),
+            ]
+        )
+
+        list(batch.get())
+
+        # Verify request was called WITHOUT coloc query param
+        call_args = self.mock_request_client.request.call_args
+        params = call_args.kwargs.get("params", {})
+
+        self.assertNotIn(QPARAM_COLOC, params)
+
+    def test_clear_preserves_colocation(self):
+        """Test that clear() preserves colocation setting."""
+        batch = Batch(
+            self.mock_request_client,
+            objects=["file.txt"],
+            bucket=self.mock_bucket,
+            colocation=Colocation.TARGET_AWARE,
+        )
+
+        self.assertEqual(batch.request.colocation, Colocation.TARGET_AWARE)
+
+        batch.clear()
+
+        self.assertEqual(batch.request.colocation, Colocation.TARGET_AWARE)
 
     @staticmethod
     def _create_test_tar() -> bytes:

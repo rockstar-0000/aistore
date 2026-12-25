@@ -8,13 +8,14 @@ The list of supported jobs can be viewed via the CLI `show` command and currentl
 $ ais show job --help
 
 NAME:
-   show  Show running and/or finished jobs:
-         archive        blob-download  cleanup       copy-bucket    copy-objects      delete-objects
-         download       dsort          ec-bucket     ec-get         ec-put            ec-resp
-         elect-primary  etl-bucket     etl-inline    etl-objects    evict-objects     evict-remote-bucket
-         get-batch      list           lru-eviction  mirror         prefetch-objects  promote-files
-         put-copies     rebalance      rechunk       rename-bucket  resilver          summary
-         warm-up-metadata
+   ais show job - Show running and/or finished jobs:
+     archive             blob-download  cleanup       copy-bucket    copy-objects      create-inventory
+     delete-objects      download       ec-bucket     ec-get         ec-put            ec-resp
+     elect-primary       etl-bucket     etl-inline    etl-objects    evict-objects     evict-remote-bucket
+     get-batch           list           lru-eviction  mirror         prefetch-objects  promote-files
+     put-copies          rebalance      rechunk       rename-bucket  resilver          shard-index
+     shard-index-demand  shard-summary  summary       warm-up-metadata
+...
 ```
 
 Terminology-wise, in the code we mostly call it _xaction_ by the name of the corresponding software abstraction. But elsewhere, it is simply a _job_ - the two terms are interchangeable.
@@ -33,10 +34,10 @@ $ ais job
 start   stop    wait    rm      show
 
 $ ais start <TAB-TAB>
-
-prefetch           dsort              rebalance          mirror             warm-up-metadata
-blob-download      lru                resilver           ec-encode          copy-bck
-download           etl                cleanup            rechunk            move-bck
+blob-download		ec-encode		move-bck		resilver
+cleanup			etl			prefetch		shard-index
+copy-bck		lru			rebalance		warm-up-metadata
+download		mirror			rechunk
 ```
 
 > Note that `ais start` is an [alias](/docs/cli/alias.md) for the `ais job start` command - both (versions) can be used interchangeably.
@@ -47,23 +48,22 @@ Not all supported jobs can be started via `ais start` or by the corresponding Go
 
 > See e.g., `ais cp --help`
 
-Complete and most recently updated list of supported jobs can be found in this [table of job descriptors](https://github.com/NVIDIA/aistore/blob/main/xact/api.go#L111-L116).
+Complete and most recently updated list of supported jobs can be found in this [table of job descriptors](https://github.com/NVIDIA/aistore/blob/main/xact/api_table.go).
 
 Last (but not the least) is - time. Job execution may take many seconds, sometimes minutes or hours.
 
-Examples include erasure coding or n-way mirroring a dataset, resharding and reshuffling a dataset and more.
+Examples include erasure coding, n-way mirroring, and copying or transforming a dataset.
 
-Global rebalance gets (automatically) triggered by any membership changes (nodes joining, leaving, powercycling, etc.) that can be further visualized via `ais show rebalance` CLI.
+[Global rebalance](/docs/rebalance.md) gets automatically triggered by any membership changes (nodes joining, leaving, powercycling, etc.) that can be further visualized via `ais show rebalance` CLI.
 
 Another example would be _primary election_. AIS proxies provide access points ("endpoints") for the frontend API. At any point in time there is a single **primary** proxy that also controls versioning and distribution of the current cluster map. When and if the primary fails, another proxy is majority-elected to perform the (primary) role.
 
-This (election by simple majority) is also a _job_ that cannot be started via `ais start` or the corresponding API. Similar to global rebalance, it is _event-driven_. Similar to rebalance, there's a separate dedicated API to run it administratively.
+This (election by simple majority) is also a _job_ that cannot be started via `ais start` or the corresponding API. Similar to [global rebalance](/docs/rebalance.md), it is _event-driven_. Similar to rebalance, there's a separate dedicated API to run it administratively.
 
 > Rebalance and a few other AIS jobs have their own CLI extensions. Generally, though, you can always monitor *xactions* via `ais show job xaction` command that also supports verbose mode and other options.
 
 AIS subsystems integrate subsystem-specific stats - e.g.:
 
-* [dSort](/docs/dsort.md)
 * [Downloader](/docs/downloader.md)
 * [ETL](/docs/etl.md)
 

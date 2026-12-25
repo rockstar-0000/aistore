@@ -1,11 +1,12 @@
 // Package load provides 5-dimensional node-pressure readings and per-dimension grading.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package load
 
 import (
-	"strings"
+	"runtime"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -72,9 +73,39 @@ func (a *Advice) ShouldCheck(n int64) bool {
 	return n&a.Batch == a.Batch
 }
 
-// recompute throttling recommendation; note:
-// disk requires config and, optionally, mountpath
+// throttle the caller once per batch:
+// - refresh the recommendation (a.k.a. load advice)
+// - sleep if advised and return true
+// - otherwise, optionally yield (runtime.Gosched) and return false
+func (a *Advice) Throttle(n int64, yield ...bool) bool {
+	if !a.ShouldCheck(n) {
+		return false
+	}
+	a.Refresh()
+	if a.Sleep > 0 {
+		time.Sleep(a.Sleep)
+		return true
+	}
+	if len(yield) > 0 && yield[0] {
+		runtime.Gosched()
+	}
+	return false
+}
+
+// - refresh, and:
+// - critical memory pressure also triggers free-to-OS
+// - disk requires config and, optionally, mountpath
 func (a *Advice) Refresh() {
+	a.refresh(true /*allowFreeToOS*/)
+}
+
+// same as above, except: not allowing free-to-OS
+// (for callers that must release owned memory first)
+func (a *Advice) RefreshNoGC() {
+	a.refresh(false /*allowFreeToOS*/)
+}
+
+func (a *Advice) refresh(allowFreeToOS bool) {
 	var (
 		mi  *fs.Mountpath
 		cfg *cmn.DiskConf
@@ -82,7 +113,7 @@ func (a *Advice) Refresh() {
 	if a.flags&FlDsk != 0 {
 		mi, cfg = a.extra.Mi, a.extra.Cfg
 	}
-	a.loads = refresh(a.flags, mi, cfg)
+	a.loads = refresh(a.flags, mi, cfg, allowFreeToOS)
 
 	// reset optimistically
 	a.Sleep = 0
@@ -102,17 +133,17 @@ func (a *Advice) Refresh() {
 		a.Batch = smallBatch
 	}
 
-	// 2) goroutines and CPU
+	// 2) scheduler latency and CPU
 	switch {
-	case gorOf(a.loads) == Critical && cpuOf(a.loads) == Critical:
+	case schOf(a.loads) == Critical && cpuOf(a.loads) == Critical:
 		a.Sleep = cos.Ternary(a.Sleep >= sleep10ms, max(sleep100ms, a.Sleep), sleep10ms)
 		a.Batch = min(a.Batch, minBatch)
 		a.Load = Critical
-	case gorOf(a.loads) == Critical || cpuOf(a.loads) == Critical:
+	case schOf(a.loads) == Critical || cpuOf(a.loads) == Critical:
 		a.Sleep = cos.Ternary(a.Sleep >= sleep1ms, max(sleep10ms, a.Sleep), sleep1ms)
 		a.Batch = min(a.Batch, smallBatch)
 		a.Load = Critical
-	case gorOf(a.loads) == High || cpuOf(a.loads) == High:
+	case schOf(a.loads) == High || cpuOf(a.loads) == High:
 		a.Sleep = max(a.Sleep, sleep1ms)
 		a.Batch = min(a.Batch, smallBatch)
 		a.Load = max(a.Load, High)
@@ -155,8 +186,8 @@ func (a *Advice) DskLoad() Load { return dskOf(a.loads) }
 //
 
 func (a *Advice) String() string {
-	var sb strings.Builder
-	sb.Grow(92)
+	var sb cos.SB
+	sb.Init(92)
 
 	sb.WriteString("load=")
 	sb.WriteString(Text[a.Load])
@@ -173,7 +204,7 @@ func (a *Advice) String() string {
 		{"mem", get(memShift)},
 		{"cpu", get(cpuShift)},
 		{"dsk", get(dskShift)},
-		{"gor", get(gorShift)},
+		{"sch", get(schShift)},
 		{"fdt", get(fdtShift)},
 	}
 	first := true
@@ -185,14 +216,14 @@ func (a *Advice) String() string {
 			sb.WriteString(" [")
 			first = false
 		} else {
-			sb.WriteByte(' ')
+			sb.WriteUint8(' ')
 		}
 		sb.WriteString(d.name)
-		sb.WriteByte('=')
+		sb.WriteUint8('=')
 		sb.WriteString(Text[d.l])
 	}
 	if !first {
-		sb.WriteByte(']')
+		sb.WriteUint8(']')
 	}
 	return sb.String()
 }

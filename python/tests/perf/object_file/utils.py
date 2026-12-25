@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import logging
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import List, Tuple
 from kubernetes import client as k8s_client, watch as k8s_watch
 from aistore.sdk.bucket import Bucket
+from aistore.sdk.obj.obj_file import stream as obj_file_stream
 from aistore.sdk.obj.object import Object
 from aistore.sdk.obj.object_reader import ObjectReader
 
@@ -47,18 +49,35 @@ def create_and_put_objects(bucket: Bucket, obj_size: int, num_objects: int) -> N
         create_and_put_object(obj, obj_size)
 
 
+class ResumeCounter(logging.Handler):
+    """Counts the resume warnings that ResumableStream logs."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.count = 0
+
+    def emit(self, record):
+        if record.getMessage().startswith("Resuming"):
+            self.count += 1
+
+
 def obj_file_reader_read(
     object_reader: ObjectReader, read_size: int, max_resume: int
 ) -> Tuple[bytes, int]:
     """Reads via ObjectFileReader instantiated from provided ObjectReader. Returns the downloaded data and total number of resumes."""
-    result = bytearray()
-    with object_reader.as_file(max_resume=max_resume) as obj_file:
-        while True:
-            data = obj_file.read(read_size)
-            if not data:
-                break
-            result.extend(data)
-    return bytes(result), obj_file._resume_total
+    counter = ResumeCounter()
+    obj_file_stream.logger.addHandler(counter)
+    try:
+        result = bytearray()
+        with object_reader.as_file(max_resume=max_resume) as obj_file:
+            while True:
+                data = obj_file.read(read_size)
+                if not data:
+                    break
+                result.extend(data)
+    finally:
+        obj_file_stream.logger.removeHandler(counter)
+    return bytes(result), counter.count
 
 
 def clear_directory(path: Path):

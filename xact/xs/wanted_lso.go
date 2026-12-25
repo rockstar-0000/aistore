@@ -1,11 +1,14 @@
 // Package xs contains most of the supported eXtended actions (xactions) with some
 // exceptions that include certain storage services (mirror, EC) and extensions (downloader, lru).
 /*
- * Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
+	"time"
+
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -13,21 +16,9 @@ import (
 	"github.com/NVIDIA/aistore/core"
 )
 
-// `apc.LsoMsg` flags
-
-var (
-	allmap map[string]cos.BitFlags
-)
-
-func init() {
-	allmap = make(map[string]cos.BitFlags, len(apc.GetPropsAll))
-	for i, n := range apc.GetPropsAll {
-		allmap[n] = cos.BitFlags(1) << i
-	}
-}
-
 func wanted(msg *apc.LsoMsg) (flags cos.BitFlags) {
-	for prop, fl := range allmap {
+	debug.Assert(len(allLsoFlags) == len(apc.GetPropsAll)) // (the map is statically initialized - see Tinit)
+	for prop, fl := range allLsoFlags {
 		if msg.WantProp(prop) {
 			flags = flags.Set(fl)
 		}
@@ -38,8 +29,9 @@ func wanted(msg *apc.LsoMsg) (flags cos.BitFlags) {
 func (wi *walkInfo) setWanted(en *cmn.LsoEnt, lom *core.LOM) {
 	var (
 		checkVchanged = wi.msg.IsFlagSet(apc.LsDiff)
+		s3Props       bool
 	)
-	for name, fl := range allmap {
+	for name, fl := range allLsoFlags {
 		if !wi.wanted.IsSet(fl) {
 			continue
 		}
@@ -72,49 +64,12 @@ func (wi *walkInfo) setWanted(en *cmn.LsoEnt, lom *core.LOM) {
 			// TODO at the risk of significant slow-down
 
 		case apc.GetPropsCustom:
-			// en.Custom is set via one of the two alternative flows:
-			// - checkRemoteMD => HEAD(obj)
-			// - backend.List* api call
-			var md cos.StrKVs
-			if en.Custom == "" {
-				if md = lom.GetCustomMD(); len(md) > 0 {
+			s3Props = wi.msg.IsFlagSet(apc.LsIsS3)
+			if (!s3Props || checkVchanged) && en.Custom == "" {
+				if md := lom.GetCustomMD(); len(md) > 0 {
 					en.Custom = cmn.CustomMD2S(md)
 					checkVchanged = false
 				}
-			}
-
-			if !wi.msg.IsFlagSet(apc.LsIsS3) {
-				break
-			}
-
-			// NOTE:
-			// For S3 list-objects, AIS does NOT issue per-object mtime/stat syscalls.
-			// This is a deliberate scalability choice. List responses use best-effort
-			// metadata only. S3 clients requiring exact values can use HEAD(object) API.
-			// A future feature flag may relax this, but the default favors performance.
-
-			var added bool
-			if md == nil {
-				md = make(cos.StrKVs, 4)
-				if en.Custom != "" {
-					cmn.S2CustomMD(md, en.Custom, en.Version)
-				}
-			}
-			if _, ok := md[cmn.ETag]; !ok {
-				if s := lom.ETag(false /*allow to generate*/); s != "" {
-					md[cmn.ETag] = s
-					added = true
-				}
-			}
-			if _, ok := md[cmn.LsoLastModified]; !ok {
-				// best-effort; may fall back to atime
-				if s := lom.LastModifiedLso(); s != "" {
-					md[cmn.LsoLastModified] = s
-					added = true
-				}
-			}
-			if added {
-				en.Custom = cmn.CustomMD2S(md)
 			}
 		default:
 			debug.Assert(false, name)
@@ -133,4 +88,31 @@ func (wi *walkInfo) setWanted(en *cmn.LsoEnt, lom *core.LOM) {
 			clear(wi.custom)
 		}
 	}
+	if s3Props {
+		setS3Props(en, lom)
+	}
+}
+
+// backend-returned attrs take precedence;
+// for S3 list-objects, use best-effort metadata (to avoid a stat per object),
+// clients that need the object's mtime can use HEAD(object).
+func setS3Props(en *cmn.LsoEnt, lom *core.LOM) {
+	var etag, modified string
+	if en.Custom == "" {
+		etag, _ = lom.GetCustomKey(cmn.ETag)
+		modified, _ = lom.GetCustomKey(cmn.LsoLastModified)
+	} else {
+		etag, modified = en.S3Props()
+	}
+	if en.Custom != "" && etag != "" && modified != "" {
+		return
+	}
+	var mtime time.Time
+	if modified == "" {
+		modified, mtime = lom.LastModifiedLso()
+	}
+	if etag == "" {
+		etag = lom.ETag(mtime, false /*allow syscall*/)
+	}
+	en.Custom = cmn.CustomProps2S(cmn.ETag, etag, cmn.LsoLastModified, modified)
 }

@@ -1,6 +1,7 @@
 // Package prob implements fully features dynamic probabilistic filter.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package prob_test
 
@@ -45,6 +46,9 @@ var _ = Describe("Filter", func() {
 	filter := prob.NewDefaultFilter()
 
 	BeforeEach(func() {
+		if testing.Short() {
+			Skip("skipping prob_test in short mode")
+		}
 		filter.Reset()
 	})
 

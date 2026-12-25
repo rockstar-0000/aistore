@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -17,6 +18,7 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/tlog"
 	"github.com/NVIDIA/aistore/tools/trand"
@@ -40,10 +42,15 @@ func TestMain(m *testing.M) {
 	var (
 		primaryURL string
 		err        error
-		exists     bool
+		createBck  bool
 	)
 
 	initTestEnv()
+	contTag := sys.Init(false)
+	if contTag != "" {
+		fmt.Println("TestMain/integration: running in container [", contTag, "]")
+	}
+
 	if cliBck, err = setBucket(); err == nil {
 		primaryURL, err = waitForCluster()
 	}
@@ -58,13 +65,17 @@ func TestMain(m *testing.M) {
 	}
 
 	if !cliBck.IsAIS() {
-		exists, err = tools.BucketExists(nil, tools.GetPrimaryURL(), cliBck)
-		if err == nil && !exists {
+		var exists bool
+		exists, err = tools.BucketExists(nil, primaryURL, cliBck)
+		switch {
+		case cliBck.IsRemoteAIS() && cmn.IsErrHTTPNotFound(err):
+			createBck = true
+		case err != nil:
+			goto fail
+		case !exists:
 			s := "%q not found \n(hint: "
 			s += "check whether %q exists and make sure to build aisnode executable with the corresponding build tag)"
 			err = fmt.Errorf(s, cliBck, cliBck)
-		}
-		if err != nil {
 			goto fail
 		}
 	}
@@ -74,11 +85,25 @@ func TestMain(m *testing.M) {
 		goto fail
 	}
 
-	if err := setSignHMAC(); err != nil {
+	if err := setReqAuth(); err != nil {
 		goto fail
 	}
 
+	if createBck {
+		err = api.CreateBucket(tools.BaseAPIParams(primaryURL), cliBck, nil)
+		if err != nil {
+			goto fail
+		}
+	}
+
 	m.Run()
+
+	if createBck {
+		err = api.DestroyBucket(tools.BaseAPIParams(tools.GetPrimaryURL()), cliBck)
+		if err != nil && !cmn.IsErrHTTPNotFound(err) {
+			goto fail
+		}
+	}
 	return
 
 fail:
@@ -171,8 +196,8 @@ func setIOCtxChunksConf() (*ioCtxChunksConf, error) {
 	}, nil
 }
 
-func setSignHMAC() error {
-	s := os.Getenv(env.TestSignHMAC)
+func setReqAuth() error {
+	s := os.Getenv(env.TestReqAuth)
 	if s == "" {
 		return nil
 	}
@@ -182,5 +207,5 @@ func setSignHMAC() error {
 	}
 	proxyURL := tools.GetPrimaryURL()
 	bp := tools.BaseAPIParams(proxyURL)
-	return api.SetClusterConfig(bp, cos.StrKVs{"auth.cluster_key.enabled": "true"}, false /*transient*/)
+	return api.SetClusterConfig(bp, cos.StrKVs{"auth.intra_cluster.request_auth": "true"}, false /*transient*/)
 }

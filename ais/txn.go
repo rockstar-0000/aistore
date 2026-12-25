@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -26,10 +27,10 @@ import (
 
 // GC
 const (
-	gcTxnsNumKeep    = 16
-	gcTxnsTimeotMult = 10
+	gcTxnsNumKeep     = 16 // in-flight txns above 4x this count tighten the GC sweep cadence
+	gcTxnsTimeoutMult = 10 // commit -> done deadline = N * max_host_busy
 
-	TxnTimeoutMult = 2
+	txnTimeoutMult = 2 // begin -> start-commit deadline (and warn/slack) = N * max_host_busy
 )
 
 type (
@@ -37,6 +38,8 @@ type (
 		// accessors
 		uuid() string
 		started(phase string, tm ...time.Time) time.Time
+		// max duration of the begin -> start-commit (2PC) window before the GC reclaims the txn
+		beginTimeout(config *cmn.Config) time.Duration
 		isDone() (done bool, err error)
 		set(nlps []core.NLP)
 		// triggers
@@ -136,6 +139,11 @@ type (
 		totalN int
 		fshare bool
 	}
+	txnCreateNBI struct {
+		msg  *apc.CreateNBIMsg
+		xinv *xs.XactNBI
+		txnBckBase
+	}
 	txnETLInit struct {
 		msg etl.InitMsg
 		txnBase
@@ -152,7 +160,9 @@ var (
 	_ txn = (*txnTCB)(nil)
 	_ txn = (*txnTCObjs)(nil)
 	_ txn = (*txnECEncode)(nil)
+	_ txn = (*txnArchMultiObj)(nil)
 	_ txn = (*txnPromote)(nil)
+	_ txn = (*txnCreateNBI)(nil)
 	_ txn = (*txnETLInit)(nil)
 )
 
@@ -340,9 +350,13 @@ func (txns *txns) _wait(txn txn, timeoutNetw, timeoutHost time.Duration) (err er
 
 // GC orphaned txns
 func (txns *txns) housekeep(int64) (d time.Duration) {
+	type orphanTxn struct {
+		txn txn
+		err error
+	}
 	var (
-		errs    []error
-		orphans []txn
+		warns   []error
+		orphans []orphanTxn
 		config  = cmn.GCO.Get()
 	)
 	d = hk.DelOldIval
@@ -356,55 +370,58 @@ func (txns *txns) housekeep(int64) (d time.Duration) {
 		d >>= 2
 	}
 	now := time.Now()
-	for _, txn := range txns.m {
+	for uuid, txn := range txns.m {
 		err, warn := checkTimeout(txn, now, config)
 		if err != nil {
-			errs = append(errs, err)
-			txn.abort(err)
-			delete(txns.m, txn.uuid())
-			orphans = append(orphans, txn)
+			delete(txns.m, uuid)
+			orphans = append(orphans, orphanTxn{txn, err})
 		} else if warn != nil {
-			errs = append(errs, warn)
+			warns = append(warns, warn)
 		}
 	}
-	txns.mtx.Unlock()
-
-	if len(orphans) > 0 || len(errs) > 0 {
-		go txns.cleanup(orphans, errs)
-	}
-	return d
-}
-
-func (txns *txns) cleanup(orphans []txn, errs []error) {
 	if len(orphans) > 0 {
 		txns.rendezvous.mtx.Lock()
-		for _, txn := range orphans {
-			delete(txns.rendezvous.m, txn.uuid())
+		for _, o := range orphans {
+			delete(txns.rendezvous.m, o.txn.uuid())
 		}
 		txns.rendezvous.mtx.Unlock()
 	}
-	for _, e := range errs {
-		nlog.Errorln(e)
+	txns.mtx.Unlock()
+
+	if len(orphans) > 0 || len(warns) > 0 {
+		// abort may wait for a data mover to quiesce
+		go func() {
+			for _, warn := range warns {
+				nlog.Warningln(warn)
+			}
+			for _, o := range orphans {
+				o.txn.abort(o.err)
+			}
+		}()
 	}
+	return d
 }
 
 func checkTimeout(txn txn, now time.Time, config *cmn.Config) (err, warn error) {
 	elapsed := now.Sub(txn.started(apc.Begin2PC))
 	if commitTimestamp := txn.started(apc.Commit2PC); !commitTimestamp.IsZero() {
 		elapsed = now.Sub(commitTimestamp)
-		if elapsed > gcTxnsTimeotMult*config.Timeout.MaxHostBusy.D() {
+		if elapsed > gcTxnsTimeoutMult*config.Timeout.MaxHostBusy.D() {
 			err = fmt.Errorf("gc %s: [commit - done] timeout", txn)
-		} else if elapsed >= TxnTimeoutMult*config.Timeout.MaxHostBusy.D() {
+		} else if elapsed >= txnTimeoutMult*config.Timeout.MaxHostBusy.D() {
 			err = fmt.Errorf("gc %s: commit is taking too long", txn)
 		}
 	} else {
-		if elapsed > TxnTimeoutMult*config.Timeout.MaxHostBusy.D() {
+		deadline := txn.beginTimeout(config)
+		switch {
+		case elapsed > deadline:
 			err = fmt.Errorf("gc %s: [begin - start-commit] timeout", txn)
-		} else if elapsed >= TxnTimeoutMult*cmn.Rom.MaxKeepalive() {
+		case elapsed >= deadline-txnTimeoutMult*cmn.Rom.MaxKeepalive():
+			// warn only as we approach the (per-txn) deadline
 			warn = fmt.Errorf("gc %s: commit message is taking too long", txn)
 		}
 	}
-	return
+	return err, warn
 }
 
 /////////////
@@ -428,7 +445,12 @@ func (txn *txnBase) started(phase string, tm ...time.Time) (ts time.Time) {
 	default:
 		debug.Assert(false)
 	}
-	return
+	return ts
+}
+
+// default: the begin -> start-commit window is bounded by max_host_busy
+func (*txnBase) beginTimeout(config *cmn.Config) time.Duration {
+	return txnTimeoutMult * config.Timeout.MaxHostBusy.D()
 }
 
 func (txn *txnBase) isDone() (done bool, err error) {
@@ -475,7 +497,7 @@ func (txn *txnBckBase) unlock() {
 
 func (txn *txnBckBase) abort(err error) {
 	txn.unlock()
-	nlog.Infoln(txn.String(), "aborted:", err)
+	nlog.WarningDepth(1, txn.String(), "aborted:", err)
 }
 
 func (txn *txnBckBase) String() string {
@@ -597,7 +619,7 @@ func newTxnTCObjs(c *txnSrv, bckFrom *meta.Bck, xtco *xs.XactTCO, msg *cmn.TCOMs
 
 func (txn *txnTCObjs) abort(err error) {
 	txn.unlock()
-	txn.xtco.TxnAbort(err)
+	txn.xtco.TxnAbort(txn.msg.TxnUUID, err)
 }
 
 func (txn *txnTCObjs) String() string {
@@ -629,7 +651,7 @@ func newTxnArchMultiObj(c *txnSrv, bckFrom *meta.Bck, xarch *xs.XactArch, msg *c
 
 func (txn *txnArchMultiObj) abort(err error) {
 	txn.unlock()
-	txn.xarch.TxnAbort(err)
+	txn.xarch.TxnAbort(txn.msg.TxnUUID, err)
 }
 
 func (txn *txnArchMultiObj) String() string {
@@ -653,6 +675,17 @@ func (txn *txnPromote) String() (s string) {
 	return fmt.Sprintf("%s-src(%s)-N(%d)-fshare(%t)", txn.txnBckBase.String(), txn.dirFQN, txn.totalN, txn.fshare)
 }
 
+//////////////////
+// txnCreateNBI //
+//////////////////
+
+func newTxnCreateNBI(c *txnSrv, msg *apc.CreateNBIMsg, xinv *xs.XactNBI) (txn *txnCreateNBI) {
+	txn = &txnCreateNBI{msg: msg, xinv: xinv}
+	txn.init(c.bck)
+	txn.fillFromCtx(c)
+	return
+}
+
 ////////////////
 // txnETLInit //
 ////////////////
@@ -666,6 +699,17 @@ func newTxnETLInit(c *txnSrv, msg etl.InitMsg) (txn *txnETLInit) {
 func (txn *txnETLInit) abort(err error) {
 	nlog.Infof("transaction %s aborted for %s, err: %v\n", txn.String(), txn.msg.Cname(), err)
 	etl.StopByXid(txn.uuid(), err) // only stop the ETL created from this transaction
+}
+
+// ETL init's begin phase creates the K8s pod and blocks on its readiness, which is
+// bounded by the user-specified init_timeout (not max_host_busy). Allow init_timeout
+// plus the usual slack so the GC won't reclaim an init still making progress.
+func (txn *txnETLInit) beginTimeout(config *cmn.Config) time.Duration {
+	initTimeout, _ := txn.msg.Timeouts()
+	if initTimeout.D() <= 0 {
+		return txn.txnBase.beginTimeout(config)
+	}
+	return initTimeout.D() + txnTimeoutMult*config.Timeout.MaxHostBusy.D()
 }
 
 func (txn *txnETLInit) String() string { return txn.msg.String() }

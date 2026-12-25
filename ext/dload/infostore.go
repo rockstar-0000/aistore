@@ -1,6 +1,7 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
@@ -72,6 +73,14 @@ func (is *infoStore) setJob(job jobif) (njob *dljob) {
 	return
 }
 
+// discardJob rolls back a rejected handoff. The dispatcher never received the
+// job, so it cannot have created task or error records in the database.
+func (is *infoStore) discardJob(id string) {
+	is.Lock()
+	delete(is.dljobs, id)
+	is.Unlock()
+}
+
 func (is *infoStore) incFinished(id string) {
 	dljob, err := is.getJob(id)
 	debug.AssertNoErr(err)
@@ -123,6 +132,13 @@ func (is *infoStore) setAborted(id string) {
 }
 
 func (is *infoStore) delJob(id string) {
+	is.Lock()
+	is._delJob(id)
+	is.Unlock()
+}
+
+// called with is.Lock held
+func (is *infoStore) _delJob(id string) {
 	delete(is.dljobs, id)
 	is.downloaderDB.delete(id)
 }
@@ -135,8 +151,8 @@ func (is *infoStore) housekeep(int64) time.Duration {
 		if now.IsZero() {
 			now = time.Now()
 		}
-		if now.Sub(dljob.finishedTime.Load()) > interval {
-			is.delJob(id)
+		if finished := dljob.finishedTime.Load(); !_isRunning(finished) && now.Sub(finished) > interval {
+			is._delJob(id)
 		}
 	}
 	is.Unlock()
@@ -147,7 +163,7 @@ func (is *infoStore) housekeep(int64) time.Duration {
 func (is *infoStore) checkExists(req *request) (dljob *dljob, err error) {
 	dljob, err = is.getJob(req.id)
 	if err != nil {
-		debug.Assert(errors.Is(err, errJobNotFound))
+		debug.AssertFunc(func() bool { return errors.Is(err, errJobNotFound) })
 		err = cos.NewErrNotFound(core.T, "download job "+req.id)
 		req.errRsp(err, http.StatusNotFound)
 	}

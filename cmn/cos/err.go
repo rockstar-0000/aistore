@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -8,13 +9,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	iofs "io/fs"
+	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	ratomic "sync/atomic"
@@ -44,30 +47,57 @@ type (
 )
 
 type (
-	errInvalidObjName struct {
-		name string
-	}
-	errInvalidPrefix struct {
-		tag    string
-		prefix string
-	}
-	errInvalidArchpath struct {
+	errInvalidPath struct {
+		what string
 		path string
+		emsg string
 	}
 )
 
+type (
+	ErrRangeNotSatisfiable struct {
+		err    error    // original (backend reported) error
+		ranges []string // RFC 7233
+		size   int64    // [0, size)
+	}
+	ErrPreconditionFailed struct {
+		err error // original (backend reported) error
+	}
+)
+
+var ErrRetriableSoft = errors.New("retriable soft error")
 var errBufferUnderrun = errors.New("buffer underrun")
 
-// ErrNotFound
+// ErrNotFound and IsNotExist ==========================================================
+
+// * ErrNotFound is AIStore generic "missing entity" error.
+// * IsNotExist(err) is a broad predicate that _additionally_ includes OS-level absence (os.IsNotExist).
+//
+// Usage:
+// - Use ErrNotFound when the *category* is "not present" but the missing thing is not one of the
+//   strongly-typed AIS errors (bucket/object/etc.), or when the caller wants a uniform "missing"
+//   signal across subsystems (xactions, ETL metadata, internal registries).
+// - ErrNotFound is intentionally generic: its message is expected to read naturally as
+//   "<prefix or parent or context>: <what> does not exist".
+//
+// When NOT to use ErrNotFound:
+// - Do not use it when a typed AIS error exists. Those errors have stable tcode/status
+//   mapping, client expectations, and specialized context, e.g.:
+//   * cmn.ErrBckNotFound / cmn.ErrRemoteBckNotFound
+// - Do not double-wrap an existing typed "not found" into another ErrNotFound.
 
 // note: where == nil is fine
 func NewErrNotFound(where fmt.Stringer, what string) *ErrNotFound {
 	return &ErrNotFound{where: where, what: what}
 }
 
+func NewErrNotFoundFmt(where fmt.Stringer, format string, a ...any) *ErrNotFound {
+	return &ErrNotFound{where: where, what: fmt.Sprintf(format, a...)}
+}
+
 func (e *ErrNotFound) Error() string {
 	s := e.what
-	if !strings.Contains(s, "not exist") && !strings.Contains(s, "not found") {
+	if !strings.Contains(s, "does not exist") && !strings.Contains(s, "not found") {
 		s += " does not exist"
 	}
 	if e.where == nil {
@@ -76,15 +106,12 @@ func (e *ErrNotFound) Error() string {
 	return e.where.String() + ": " + s
 }
 
-// TODO -- FIXME: deprecated and must be eventually absorbed into IsNotExist() below
-func IsErrNotFound(err error) bool {
-	if _, ok := err.(*ErrNotFound); ok {
-		return true
-	}
-	return err != nil && strings.Contains(err.Error(), "does not exist")
+func (*ErrNotFound) Is(target error) bool {
+	return target == fs.ErrNotExist || target == os.ErrNotExist
 }
 
-// non-existence checker that must be used instead of the one above;
+// non-existence checker that must be consistently used to indicate
+// (not-found / not-exists) errors of any kind
 // includes:
 // - 404 when/if provided
 // - cos.ErrNotFound
@@ -94,7 +121,25 @@ func IsNotExist(err error, ecode ...int) bool {
 	if len(ecode) > 0 && ecode[0] == http.StatusNotFound {
 		return true
 	}
-	return IsErrNotFound(err) || errors.Is(err, iofs.ErrNotExist) || errors.Is(err, syscall.ENOENT)
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT)
+}
+
+// client-side non-existence helper
+func ClientNotExist(err error, what string) error {
+	if err == nil {
+		return nil
+	}
+	// PathError already contains the path; don’t repeat it
+	if _, ok := errors.AsType[*fs.PathError](err); ok && (os.IsNotExist(err) || errors.Is(err, syscall.ENOENT)) {
+		return NewErrNotFound(nil, what)
+	}
+	return err
+}
+
+// ErrRetriableSoft
+
+func NewRetriableSoftFromStatus(status int) error {
+	return fmt.Errorf("%d %s: %w", status, http.StatusText(status), ErrRetriableSoft)
 }
 
 // ErrAlreadyExists
@@ -129,6 +174,7 @@ func NewErrs(maxErrs ...int) Errs {
 
 func (e *Errs) Add(err error) {
 	debug.Assert(err != nil)
+	debug.Assert(e.cap > 0, "use cos.NewErrs")
 	e.mu.Lock()
 	// first, check for duplication
 	for _, added := range e.errs {
@@ -185,15 +231,15 @@ func (e *Errs) Unwrap() []error {
 //
 
 func IsPathErr(err error) bool {
-	var pathErr *iofs.PathError
-	return errors.As(err, &pathErr)
+	_, ok := errors.AsType[*fs.PathError](err)
+	return ok
 }
 
 // "file name too long" errno 0x24 (36); either one of the two possible reasons:
 // - len(pathname) > PATH_MAX = 4096
 // - len(basename) > 255
 func IsErrFntl(err error) bool {
-	return strings.Contains(err.Error(), "too long") && errors.Is(err, syscall.ENAMETOOLONG)
+	return errors.Is(err, syscall.ENAMETOOLONG)
 }
 
 // likely out of socket descriptors
@@ -208,8 +254,7 @@ func IsErrConnectionNotAvail(err error) (yes bool) {
 // network-level (spurious or intermittent) timeout - always retriable
 // (compare w/ IsErrClientTimeout)
 func IsErrNetTimeoutConn(err error) bool {
-	var nerr net.Error
-	if errors.As(err, &nerr) && nerr.Timeout() {
+	if nerr, ok := errors.AsType[net.Error](err); ok && nerr.Timeout() {
 		return true
 	}
 	return errors.Is(err, syscall.ETIMEDOUT)
@@ -229,21 +274,31 @@ func IsErrRetriableConn(err error) (yes bool) {
 }
 
 // true when an HTTP response write failed
-// because the peer went away (client canceled/closed/reset)
+// because the client canceled, closed, or reset the connection
 func IsClientGone(err error) bool {
-	if errors.Is(err, syscall.EPIPE) ||
+	return errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) {
-		return true
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, context.Canceled) ||
+		isKtlsAbort(err)
+}
+
+// kTLS: aborted TX (sk_err = EBADMSG), typically when the peer resets mid-transmit
+// - socket-side only: EBADMSG within net.OpError
+// - excluding reader (local file) errors that TCPConn.ReadFrom wraps as well (copy fallback)
+func isKtlsAbort(err error) bool {
+	opErr, ok := errors.AsType[*net.OpError](err)
+	if !ok || !errors.Is(opErr, syscall.EBADMSG) {
+		return false
 	}
-	return errors.Is(err, context.Canceled)
+	_, local := errors.AsType[*fs.PathError](opErr)
+	return !local
 }
 
 // request/HTTP client timeout
 func IsErrClientTimeout(err error) bool {
 	// url.Error with Timeout()
-	var uerr *url.Error
-	if errors.As(err, &uerr) && uerr.Timeout() {
+	if uerr, ok := errors.AsType[*url.Error](err); ok && uerr.Timeout() {
 		return true
 	}
 	// context deadline exceeded
@@ -258,13 +313,23 @@ func IsErrClientTimeout(err error) bool {
 // misc. Is* helpers
 //
 
+func IsAnyEOF(err error) bool {
+	return err == io.EOF || err == io.ErrUnexpectedEOF ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// graceful
+func IsOkEOF(err error) bool {
+	return err == io.EOF || errors.Is(err, io.EOF)
+}
+
 func IsErrOOS(err error) bool {
 	return errors.Is(err, syscall.ENOSPC)
 }
 
 func IsErrDNSLookup(err error) bool {
-	var wrapped *net.DNSError
-	return errors.As(err, &wrapped)
+	_, ok := errors.AsType[*net.DNSError](err)
+	return ok
 }
 
 func IsUnreachable(err error, status int) bool {
@@ -330,7 +395,7 @@ func checkMvErr(err error, dst string) error {
 }
 
 func IsErrMv(err error) bool {
-	_, ok := err.(*ErrMv)
+	_, ok := errors.AsType[*ErrMv](err)
 	return ok
 }
 
@@ -346,59 +411,143 @@ func (e *ErrMv) Error() string {
 	return "destination exists and is a virtual directory"
 }
 
-// errInvalidObjName, errInvalidPrefix
+// errInvalidPath
 
-const (
-	inv1 = "../"
-	inv2 = "~/"
-)
+func (e *errInvalidPath) Error() string {
+	if e.emsg == "" {
+		return fmt.Sprintf("invalid %s %q", e.what, e.path)
+	}
+	return fmt.Sprintf("%s: invalid %s %q", e.emsg, e.what, e.path)
+}
 
+//
+// common validation helpers: (object name | prefix | archpath)
+//
+
+// object name; do not allow empty name
 func ValidateOname(name string) error {
 	if name == "" {
-		return &errInvalidObjName{name}
+		return &errInvalidPath{what: "object name", path: name}
 	}
-	return ValidOname(name)
+	return ValidateWname(name)
 }
 
-func ValidOname(name string) error {
-	if IsLastB(name, filepath.Separator) {
-		return &errInvalidObjName{name}
-	}
-	if strings.IndexByte(name, inv1[0]) < 0 && strings.IndexByte(name, inv2[0]) < 0 { // most of the time
-		return nil
-	}
-	if strings.Contains(name, inv1) || strings.Contains(name, inv2) {
-		return &errInvalidObjName{name}
-	}
-	return nil
+// object name; allow empty names
+func ValidateWname(name string) error {
+	return _validateNoTrail("object name", name)
 }
 
-func (e *errInvalidObjName) Error() string {
-	return fmt.Sprintf("invalid object name %q", e.name)
+// object name or virtual dir/prefix; allow trailing separator
+// - e.g. HEAD(object) may probe a virtual directory prefix
+func ValidateRname(name string) error {
+	return _validatePath("object name", name, "")
 }
 
-func ValidatePrefix(tag, prefix string) error {
+// same as ValidateRname (above) but with the trailing separator disallowed
+func _validateNoTrail(what, path string) error {
+	if IsLastB(path, filepath.Separator) {
+		return &errInvalidPath{what: what, path: path}
+	}
+	return _validatePath(what, path, "")
+}
+
+// common least-denominator for all path validators: reject "." and ".." path components
+// and a leading "~/";
+// ultimately, prevent illegal mountpath traversal
+func _validatePath(what, path, emsg string) error {
+	if strings.HasPrefix(path, "~/") {
+		return &errInvalidPath{what: what, path: path, emsg: emsg}
+	}
+
+	var off int
+	for {
+		i := strings.IndexByte(path[off:], '.')
+		if i < 0 {
+			return nil
+		}
+		i += off
+		if i == 0 || path[i-1] == '/' {
+			rest := path[i+1:]
+			if rest == "" || rest[0] == '/' {
+				return &errInvalidPath{what: what, path: path, emsg: emsg}
+			}
+			if rest[0] == '.' && (len(rest) == 1 || rest[1] == '/') {
+				return &errInvalidPath{what: what, path: path, emsg: emsg}
+			}
+		}
+		off = i + 1
+	}
+}
+
+// e.g. usage: cos.ValidatePrefix("bad list-objects request", lsmsg.Prefix)
+func ValidatePrefix(emsg, prefix string) error {
 	if prefix == "" {
 		return nil
 	}
-	if strings.IndexByte(prefix, inv1[0]) < 0 && strings.IndexByte(prefix, inv2[0]) < 0 { // ditto
-		return nil
-	}
-	if strings.Contains(prefix, inv1) || strings.Contains(prefix, inv2) {
-		return &errInvalidPrefix{tag, prefix}
-	}
-	return nil
-}
-
-func (e *errInvalidPrefix) Error() string {
-	return fmt.Sprintf("%s: invalid prefix %q", e.tag, e.prefix)
+	return _validatePath("prefix", prefix, emsg)
 }
 
 func ValidateArchpath(path string) error {
-	if ValidOname(path) != nil {
-		return &errInvalidArchpath{path}
-	}
-	return nil
+	return _validateNoTrail("archpath", path)
 }
 
-func (e *errInvalidArchpath) Error() string { return "invalid archpath \"" + e.path + "\"" }
+// ErrRangeNotSatisfiable
+// http.StatusRequestedRangeNotSatisfiable = 416 // RFC 9110, 15.5.17
+
+func NewErrRangeNotSatisfiable(err error, ranges []string, size int64) *ErrRangeNotSatisfiable {
+	if IsTypedNil(err) {
+		err = nil
+	}
+	return &ErrRangeNotSatisfiable{err, ranges, size}
+}
+
+func (e *ErrRangeNotSatisfiable) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	s := fmt.Sprintf("not satisfiable range%s %v", Plural(len(e.ranges)), e.ranges)
+	if e.size < 0 {
+		debug.Assert(e.size == ContentLengthUnknown)
+		return s
+	}
+	return "size=" + strconv.FormatInt(e.size, 10) + ": " + s
+}
+
+func IsErrRangeNotSatisfiable(err error) bool {
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrRangeNotSatisfiable); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrRangeNotSatisfiable](err)
+	return ok
+}
+
+// ErrPreconditionFailed
+// http.StatusPreconditionFailed = 412 // RFC 9110, 15.5.13
+
+// (callers add the object name)
+func NewErrPreconditionFailed(err error) *ErrPreconditionFailed {
+	if IsTypedNil(err) {
+		err = nil
+	}
+	return &ErrPreconditionFailed{err}
+}
+
+func (e *ErrPreconditionFailed) Error() string {
+	const s = "remote object changed (precondition failed)"
+	if e.err != nil {
+		return s + ": " + e.err.Error()
+	}
+	return s
+}
+
+func (e *ErrPreconditionFailed) Unwrap() error { return e.err }
+
+func IsErrPreconditionFailed(err error) bool {
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrPreconditionFailed); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrPreconditionFailed](err)
+	return ok
+}

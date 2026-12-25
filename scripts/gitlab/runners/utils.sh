@@ -71,6 +71,13 @@ EOF
   echo "inotify limits configured successfully"
 }
 
+load_tls_module() {
+  echo "Loading kernel TLS module..."
+  echo tls > /etc/modules-load.d/tls.conf
+  modprobe tls
+  echo "Kernel TLS module loaded"
+}
+
 setup_registry() {
   if [[ -n "$DATA_ROOT" ]]; then
     REGISTRY_DIR="$DATA_ROOT/registry"
@@ -79,10 +86,10 @@ setup_registry() {
   fi
 
   echo "Setting up pull-through registry cache"
-  sudo mkdir -p "$REGISTRY_DIR" /etc/containers/registries.d
+  sudo mkdir -p "$REGISTRY_DIR" /etc/containers/registries.conf.d
   sudo chown 1000:1000 "$REGISTRY_DIR"
 
-  sudo tee /etc/containers/registries.d/registries.conf <<EOF
+  sudo tee /etc/containers/registries.conf.d/registries.conf <<EOF
 unqualified-search-registries = ["docker.io"]
 
 [[registry]]
@@ -90,18 +97,35 @@ prefix   = "docker.io"
 location = "docker.io"
 
   [[registry.mirror]]
-  location = "host.docker.internal:$REGISTRY_PORT"
+  location = "registry-proxy:$REGISTRY_PORT"
   insecure = true
 EOF
 
-  docker run -d --name registry-proxy --restart=always -p $REGISTRY_PORT:5000 \
-    -v "$REGISTRY_DIR:/var/lib/registry" \
-    -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io \
+  DOCKER_RUN_CMD=(
+    docker run -d --name registry-proxy --restart=always -p 127.0.0.1:"$REGISTRY_PORT":5000
+    --network ci-net
+    -v "$REGISTRY_DIR:/var/lib/registry"
+    -e REGISTRY_PROXY_REMOTEURL=https://registry-1.docker.io
+    -e "REGISTRY_PROXY_USERNAME=$REGISTRY_USERNAME"
+    -e "REGISTRY_PROXY_PASSWORD=$REGISTRY_PASSWORD"
     registry:2
+  )
+  "${DOCKER_RUN_CMD[@]}"
 
   echo "Registry setup completed successfully!"
   echo "- Pull-through registry cache running on port $REGISTRY_PORT"
   echo "- Registry cache storage: $REGISTRY_DIR"
-  echo "- Registry configuration: /etc/containers/registries.d/registries.conf"
+  echo "- Registry configuration: /etc/containers/registries.conf.d/registries.conf"
+  echo "- Registry credentials configured for user: $REGISTRY_USERNAME"
+}
+
+configure_registry_mirror() {
+  local config=/etc/docker/daemon.json
+  echo "Configuring Docker registry mirror: http://127.0.0.1:$REGISTRY_PORT"
+  mkdir -p /etc/docker
+  [[ -s "$config" ]] || echo '{}' > "$config"
+  jq --arg mirror "http://127.0.0.1:$REGISTRY_PORT" '."registry-mirrors" = [$mirror]' "$config" > "$config.tmp"
+  mv "$config.tmp" "$config"
+  systemctl restart docker
 }
 

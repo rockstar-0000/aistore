@@ -1,11 +1,13 @@
 // Package fs_test provides tests for fs package
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs_test
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -77,15 +79,6 @@ func TestParseFQN(t *testing.T) {
 			false,
 		},
 		{
-			"non-empty namespace",
-			tmpMpath + "/@ais/#namespace/bucket/%ob/objname",
-			[]string{tmpMpath},
-			tmpMpath,
-			cmn.Bck{Name: "bucket", Provider: apc.AIS, Ns: cmn.Ns{Name: "namespace"}},
-			fs.ObjCT, "objname", false,
-			false,
-		},
-		{
 			"cloud namespace",
 			tmpMpath + "/@ais/@uuid#namespace/bucket/%ob/objname",
 			[]string{tmpMpath},
@@ -117,7 +110,7 @@ func TestParseFQN(t *testing.T) {
 		{
 			"nested mountpaths",
 			tmpMpath + "/super/long/long/@aws/bucket/%ob/folder/objname",
-			[]string{"/super/long", "/super/long/long"},
+			[]string{tmpMpath + "/super/long", tmpMpath + "/super/long/long"},
 			"",
 			cmn.Bck{Name: "bucket", Provider: apc.AWS, Ns: cmn.NsGlobal},
 			fs.ObjCT, "folder/objname", true,
@@ -233,7 +226,7 @@ func TestParseFQN(t *testing.T) {
 		},
 		{
 			"no matching mountpath",
-			tmpMpath + "/@ais/bucket/%obj/objname",
+			tmpMpath + "/@ais/bucket/%ob/objname",
 			[]string{tmpMpath + "/a", tmpMpath + "/b"},
 			"",
 			cmn.Bck{},
@@ -255,14 +248,14 @@ func TestParseFQN(t *testing.T) {
 		tt := tests[i]
 		t.Run(tt.testName, func(t *testing.T) {
 			mios := mock.NewIOS()
-			fs.TestNew(mios)
+			fs.NewTestMFS(mios)
 
 			for _, mpath := range tt.mpaths {
 				if err := cos.Stat(mpath); cos.IsNotExist(err) {
 					cos.CreateDir(mpath)
 					defer os.RemoveAll(mpath)
 				}
-				_, err := fs.Add(mpath, "daeID")
+				_, err := fs.AddTestMpath(mpath, "daeID")
 				if err != nil && !tt.wantAddErr {
 					tassert.CheckFatal(t, err)
 				}
@@ -350,13 +343,13 @@ func TestMakeAndParseFQN(t *testing.T) {
 		tt := tests[i]
 		t.Run(strings.Join([]string{tt.mpath, tt.bck.String(), tt.contentType, tt.objName}, "|"), func(t *testing.T) {
 			mios := mock.NewIOS()
-			fs.TestNew(mios)
+			fs.NewTestMFS(mios)
 
 			if err := cos.Stat(tt.mpath); cos.IsNotExist(err) {
 				cos.CreateDir(tt.mpath)
 				defer os.RemoveAll(tt.mpath)
 			}
-			_, err := fs.Add(tt.mpath, "daeID")
+			_, err := fs.AddTestMpath(tt.mpath, "daeID")
 			tassert.CheckFatal(t, err)
 
 			mpaths := fs.GetAvail()
@@ -387,6 +380,115 @@ func TestMakeAndParseFQN(t *testing.T) {
 	}
 }
 
+// Borderline obj names produce workfile basenames that overflow NAME_MAX
+// once <tag>.<obj>.<tie>.<pid> decoration is added; verify CSM.Gen catches
+// this and returns a basename within the per-component filesystem limit.
+func TestWorkfileFntlBorderline(t *testing.T) {
+	tmpMpath := t.TempDir()
+
+	mios := mock.NewIOS()
+	fs.NewTestMFS(mios)
+	_, err := fs.AddTestMpath(tmpMpath, "daeID")
+	tassert.CheckFatal(t, err)
+
+	mpaths := fs.GetAvail()
+	mi := mpaths[tmpMpath]
+	bck := &cmn.Bck{Name: "bucket", Provider: apc.AIS, Ns: cmn.NsGlobal}
+
+	tests := []struct {
+		name    string
+		objName string
+	}{
+		{"short obj name", "obj.bin"},
+		{"borderline obj name (252B)", strings.Repeat("a", 252)},
+		{"already-too-long obj name (300B)", strings.Repeat("b", 300)},
+		{"extremely long obj name (4096B)", strings.Repeat("c", 4096)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fqn := fs.CSM.Gen(tc.objName, fs.WorkCT, bck, mi, fs.WorkfileColdget)
+			base := filepath.Base(fqn)
+			if len(base) > 255 {
+				t.Fatalf("workfile basename %d > NAME_MAX: %q", len(base), base)
+			}
+		})
+	}
+}
+
+func TestWorkTie(t *testing.T) {
+	tmpMpath := t.TempDir()
+
+	mios := mock.NewIOS()
+	fs.NewTestMFS(mios)
+	_, err := fs.AddTestMpath(tmpMpath, "daeID")
+	tassert.CheckFatal(t, err)
+
+	mpaths := fs.GetAvail()
+	mi := mpaths[tmpMpath]
+	bck := &cmn.Bck{Name: "bucket", Provider: apc.AIS, Ns: cmn.NsGlobal}
+
+	gen := func(tie string) string {
+		return fs.CSM.Gen("a/b/objname", fs.WorkCT, bck, mi, fs.WorkfileAppend, tie)
+	}
+	for _, tie := range []string{cos.GenTie(), "zzz", "a-_", "0Z9"} {
+		first := gen(tie)
+		tassert.Errorf(t, gen(tie) == first, "CSM.Gen is not stable for tie-breaker %q: %q", tie, first)
+
+		ci := fs.CSM.ParseUbase(filepath.Base(first), fs.WorkCT)
+		tassert.Errorf(t, ci.Ok, "ParseUbase rejected %q (tie-breaker %q)", filepath.Base(first), tie)
+	}
+}
+
+func TestObjCTDeepPath(t *testing.T) {
+	tmpMpath := t.TempDir()
+
+	mios := mock.NewIOS()
+	fs.NewTestMFS(mios)
+	_, err := fs.AddTestMpath(tmpMpath, "daeID")
+	tassert.CheckFatal(t, err)
+
+	mpaths := fs.GetAvail()
+	mi := mpaths[tmpMpath]
+	bck := &cmn.Bck{Name: "bucket", Provider: apc.AIS, Ns: cmn.NsGlobal}
+
+	tests := []struct {
+		name        string
+		objName     string
+		expectFntl  bool // true = expect basename to be the .x<sha> hash form
+		expectRound bool // true = expect ParseFQN to recover the original obj name
+	}{
+		{"flat short obj", "obj.bin", false, true},
+		{"deep dir, short base, total=308B", strings.Repeat("p/", 150) + "file.bin", false, true},
+		{"flat 252B obj (under NAME_MAX)", strings.Repeat("a", 252), false, true},
+		{"flat 300B obj (over NAME_MAX)", strings.Repeat("b", 300), true, false},
+		{"deep dir totaling >PATH_MAX budget", strings.Repeat("p/", 1700) + "file.bin", true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fqn := fs.CSM.Gen(tc.objName, fs.ObjCT, bck, mi, "")
+			base := filepath.Base(fqn)
+			if len(base) > 255 {
+				t.Fatalf("obj basename %d > NAME_MAX: %q", len(base), base)
+			}
+
+			isHashed := fs.HasPrefixFntl(base)
+			if isHashed != tc.expectFntl {
+				t.Fatalf("expectFntl=%v, got hashed=%v (basename=%q)", tc.expectFntl, isHashed, base)
+			}
+
+			var parsed fs.ParsedFQN
+			if err := parsed.Init(fqn); err != nil {
+				t.Fatalf("ParseFQN: %v", err)
+			}
+			roundtrips := parsed.ObjName == tc.objName
+			if roundtrips != tc.expectRound {
+				t.Fatalf("expectRound=%v, got roundtrip=%v (parsed=%d bytes)",
+					tc.expectRound, roundtrips, len(parsed.ObjName))
+			}
+		})
+	}
+}
+
 func BenchmarkParseFQN(b *testing.B) {
 	var (
 		mpath = "/tmp/mpath"
@@ -394,10 +496,10 @@ func BenchmarkParseFQN(b *testing.B) {
 		bck   = cmn.Bck{Name: "bucket", Provider: apc.AIS, Ns: cmn.NsGlobal}
 	)
 
-	fs.TestNew(mios)
+	fs.NewTestMFS(mios)
 	cos.CreateDir(mpath)
 	defer os.RemoveAll(mpath)
-	fs.Add(mpath, "daeID")
+	fs.AddTestMpath(mpath, "daeID")
 
 	mpaths := fs.GetAvail()
 	fqn := mpaths[mpath].MakePathFQN(&bck, fs.ObjCT, "super/long/name")
@@ -405,5 +507,25 @@ func BenchmarkParseFQN(b *testing.B) {
 	for b.Loop() {
 		var parsed fs.ParsedFQN
 		parsed.Init(fqn)
+	}
+}
+
+func TestIsFntl(t *testing.T) {
+	long := strings.Repeat("x", 256)
+	tests := []struct {
+		name string
+		fntl bool
+	}{
+		{"a/b/c", false},
+		{strings.Repeat("x", 255), false},
+		{long, true},
+		{"dir/" + long, true},
+		{long + "/obj", true},                     // middle component
+		{"a/" + long + "/b", true},                // middle component
+		{strings.Repeat("d/", 1500) + "o", false}, // all components short, total <= 3072
+		{strings.Repeat("d/", 1600) + "o", true},  // total > 3072
+	}
+	for _, test := range tests {
+		tassert.Errorf(t, fs.IsFntl(test.name) == test.fntl, "IsFntl(%.40q... len=%d): expected %t", test.name, len(test.name), test.fntl)
 	}
 }

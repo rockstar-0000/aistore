@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -21,34 +22,6 @@ import (
 )
 
 type (
-	// Ns (or Namespace) adds additional layer for scoping the data under
-	// the same provider. It allows to have same dataset and bucket names
-	// under different namespaces what allows for easy data manipulation without
-	// affecting data in different namespaces.
-	Ns struct {
-		// UUID of other remote AIS cluster (for now only used for AIS). Note
-		// that we can have different namespaces which refer to same UUID (cluster).
-		// This means that in a sense UUID is a parent of the actual namespace.
-		UUID string `json:"uuid" yaml:"uuid"`
-		// Name uniquely identifies a namespace under the same UUID (which may
-		// be empty) and is used in building FQN for the objects.
-		Name string `json:"name" yaml:"name"`
-	}
-
-	Bck struct {
-		Props    *Bprops `json:"-"`
-		Name     string  `json:"name" yaml:"name"`
-		Provider string  `json:"provider" yaml:"provider"` // NOTE: see api/apc/provider.go for supported enum
-		Ns       Ns      `json:"namespace" yaml:"namespace" list:"omitempty"`
-	}
-
-	// Represents the AIS bucket, object and URL associated with a HTTP resource
-	HTTPBckObj struct {
-		Bck        Bck
-		ObjName    string
-		OrigURLBck string // HTTP URL of the bucket (object name excluded)
-	}
-
 	QueryBcks Bck
 
 	Bcks []Bck
@@ -132,27 +105,27 @@ func (n Ns) String() string {
 		return ""
 	}
 
-	var sb strings.Builder
-	sb.Grow(n.Len() + 1)
+	var sb cos.SB
+	sb.Init(n.Len() + 1)
 	n._str(&sb)
 
 	return sb.String()
 }
 
-func (n Ns) _str(sb *strings.Builder) {
+func (n Ns) _str(sb *cos.SB) {
 	if n.IsGlobal() {
 		return
 	}
 	if n.IsAnyRemote() {
-		sb.WriteByte(apc.NsUUIDPrefix)
+		sb.WriteUint8(apc.NsUUIDPrefix)
 		return
 	}
 	if n.UUID != "" {
-		sb.WriteByte(apc.NsUUIDPrefix)
+		sb.WriteUint8(apc.NsUUIDPrefix)
 		sb.WriteString(n.UUID)
 	}
 	if n.Name != "" {
-		sb.WriteByte(apc.NsNamePrefix)
+		sb.WriteUint8(apc.NsNamePrefix)
 		sb.WriteString(n.Name)
 	}
 }
@@ -221,13 +194,13 @@ func (b *Bck) Equal(other *Bck) bool {
 }
 
 func (b *Bck) String() string {
-	var sb strings.Builder
-	sb.Grow(64)
+	var sb cos.SB
+	sb.Init(64)
 	b.Str(&sb)
 	return sb.String()
 }
 
-func (b *Bck) Str(sb *strings.Builder) {
+func (b *Bck) Str(sb *cos.SB) {
 	if b.Ns.IsGlobal() {
 		if b.Provider == "" {
 			sb.WriteString(b.Name)
@@ -240,7 +213,7 @@ func (b *Bck) Str(sb *strings.Builder) {
 		sb.WriteString(apc.ToScheme(b.Provider))
 		sb.WriteString(apc.BckProviderSeparator)
 		b.Ns._str(sb)
-		sb.WriteByte('/')
+		sb.WriteUint8('/')
 		sb.WriteString(b.Name)
 	}
 	if back := b.Backend(); back != nil {
@@ -309,16 +282,19 @@ func (b *Bck) ValidateName() error {
 	if b.Name == "" {
 		return errors.New("bucket name is missing")
 	}
-	if b.Name == "." {
-		return fmt.Errorf(fmtErrBckName, b.Name)
+	if b.Name[0] == '.' {
+		if b.IsSystem() {
+			return nil
+		}
+		return fmt.Errorf("reserved bucket name %q (unknown system bucket)", b.Name)
 	}
 	return cos.CheckAlphaPlus(b.Name, "bucket name")
 }
 
 // canonical name, with or without object
 func (b *Bck) Cname(objname string) (s string) {
-	var sb strings.Builder
-	sb.Grow(len(b.Name) + len(objname) + b.Ns.Len() + 16)
+	var sb cos.SB
+	sb.Init(len(b.Name) + len(objname) + b.Ns.Len() + 16)
 
 	sb.WriteString(apc.ToScheme(b.Provider))
 	sb.WriteString(apc.BckProviderSeparator)
@@ -327,13 +303,13 @@ func (b *Bck) Cname(objname string) (s string) {
 		sb.WriteString(b.Name)
 	} else {
 		b.Ns._str(&sb)
-		sb.WriteByte('/')
+		sb.WriteUint8('/')
 		sb.WriteString(b.Name)
 	}
 	if objname == "" {
 		return sb.String()
 	}
-	sb.WriteByte(filepath.Separator)
+	sb.WriteUint8(filepath.Separator)
 	sb.WriteString(objname)
 	return sb.String()
 }
@@ -352,12 +328,19 @@ func (b *Bck) LenUnameGlob(objName string) int {
 // Bck and optional objName => unique name (uname); note:
 // - use ParseUname below to translate back
 // - compare with HashUname
-func (b *Bck) MakeUname(objName string) []byte {
+// - use extraCap to append objnames to the same bucket's uname
+
+const unameExtraCap = 256
+
+func (b *Bck) MakeUname(objName string, withExtraCap ...bool) []byte {
 	var (
 		nsUname = b.Ns.Uname()
 		l       = len(b.Provider) + 1 + len(nsUname) + 1 + len(b.Name) + 1 + len(objName) // compare with the above
-		buf     = make([]byte, 0, l)
 	)
+	if len(withExtraCap) > 0 && withExtraCap[0] {
+		l += unameExtraCap
+	}
+	buf := make([]byte, 0, l)
 	return b.ubuf(buf, nsUname, objName)
 }
 
@@ -419,7 +402,6 @@ func (b *Bck) IsAIS() bool {
 }
 
 func (b *Bck) IsRemoteAIS() bool { return b.Provider == apc.AIS && b.Ns.IsRemote() }
-func (b *Bck) IsHT() bool        { return b.Provider == apc.HT }
 
 func (b *Bck) IsRemote() bool {
 	return apc.IsRemoteProvider(b.Provider) || b.IsRemoteAIS() || b.Backend() != nil
@@ -428,10 +410,6 @@ func (b *Bck) IsRemote() bool {
 //
 // NOTE: for more Is* accessors (e.g. IsRemoteS3), see also: core/meta/bck.go
 //
-
-func (b *Bck) IsBuiltTagged() bool {
-	return b.IsCloud() || b.Provider == apc.HT
-}
 
 func (b *Bck) IsCloud() bool {
 	if apc.IsCloudProvider(b.Provider) {
@@ -513,9 +491,9 @@ func (qbck QueryBcks) String() string {
 			return apc.ToScheme(p) + apc.BckProviderSeparator
 		}
 		var (
-			sb strings.Builder
+			sb cos.SB
 		)
-		sb.Grow(qbck.Ns.Len() + 8)
+		sb.Init(qbck.Ns.Len() + 8)
 		sb.WriteString(apc.ToScheme(p))
 		sb.WriteString(apc.BckProviderSeparator)
 		qbck.Ns._str(&sb)
@@ -526,7 +504,6 @@ func (qbck QueryBcks) String() string {
 }
 
 func (qbck *QueryBcks) IsAIS() bool       { b := (*Bck)(qbck); return b.IsAIS() }
-func (qbck *QueryBcks) IsHT() bool        { b := (*Bck)(qbck); return b.IsHT() }
 func (qbck *QueryBcks) IsRemoteAIS() bool { b := (*Bck)(qbck); return b.IsRemoteAIS() }
 func (qbck *QueryBcks) IsCloud() bool     { return apc.IsCloudProvider(qbck.Provider) }
 
@@ -624,27 +601,16 @@ func (bcks Bcks) Equal(other Bcks) bool {
 	return true
 }
 
-////////////////
-// HTTPBckObj //
-////////////////
+//
+// system buckets -----------------------------------------------
+//
 
-func NewHTTPObj(u *url.URL) *HTTPBckObj {
-	hbo := &HTTPBckObj{
-		Bck: Bck{
-			Provider: apc.HT,
-			Ns:       NsGlobal,
-		},
-	}
-	hbo.OrigURLBck, hbo.ObjName = filepath.Split(u.Path)
-	hbo.OrigURLBck = u.Scheme + apc.BckProviderSeparator + u.Host + hbo.OrigURLBck
-	hbo.Bck.Name = OrigURLBck2Name(hbo.OrigURLBck)
-	return hbo
-}
+const (
+	sysPrefix   = ".sys-"
+	SysNBI      = sysPrefix + "inventory"
+	SysShardIdx = sysPrefix + "shardidx"
+)
 
-func NewHTTPObjPath(rawURL string) (*HTTPBckObj, error) {
-	urlObj, err := url.ParseRequestURI(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	return NewHTTPObj(urlObj), nil
+func (b *Bck) IsSystem() bool {
+	return b.Name == SysNBI || b.Name == SysShardIdx
 }

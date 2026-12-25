@@ -1,6 +1,7 @@
 // Package authn provides AuthN API over HTTP(S)
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package authn
 
@@ -39,6 +40,10 @@ type (
 		Token string `json:"token"`
 	}
 
+	PubKeyMsg struct {
+		PublicKey string `json:"public_key"`
+	}
+
 	LoginMsg struct {
 		ExpiresIn *time.Duration `json:"expires_in"`
 		Password  string         `json:"password"`
@@ -65,7 +70,7 @@ type (
 // i.e. the user has full access to everything.
 func (u *User) IsAdmin() bool {
 	for _, r := range u.Roles {
-		if r.Name == AdminRole {
+		if r != nil && r.Name == AdminRole {
 			return true
 		}
 	}

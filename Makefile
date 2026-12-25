@@ -6,6 +6,8 @@ DEPLOY_DIR = ./deploy/dev/local
 SCRIPTS_DIR = ./scripts
 BUILD_DIR = ./cmd
 BUILD_SRC = $(BUILD_DIR)/aisnode/main.go
+GOPATH ?= $(shell go env GOPATH)
+GOBIN ?= $(shell go env GOBIN)
 
 ifeq ($(shell go env GOOS),linux)
 ifeq ($(strip $(GORACE)),)
@@ -17,21 +19,23 @@ AISTORE_PATH = $(shell git rev-parse --show-toplevel)
 
 CLI_VERSION := $(shell ais version 2>/dev/null)
 
+## NOTE: keep in sync with deploy/ci/fedora.dockerfile
+RUFF_VERSION ?= 0.16.8
+
 # Do not print enter/leave directory when doing 'make -C DIR <target>'
 MAKEFLAGS += --no-print-directory
 
 # Uncomment to cross-compile aisnode and cli, respectively:
-# CROSS_COMPILE = docker run --rm -v $(AISTORE_PATH):/go/src/n -w /go/src/n golang:1.25
-# CROSS_COMPILE_CLI = docker run -e $(CGO_DISABLE) --rm -v $(AISTORE_PATH)/cmd/cli:/go/src/n -w /go/src/n golang:1.25
+# CROSS_COMPILE = docker run --rm -v $(AISTORE_PATH):/go/src/n -w /go/src/n golang:1.27
+# CROSS_COMPILE_CLI = docker run -e $(CGO_DISABLE) --rm -v $(AISTORE_PATH)/cmd/cli:/go/src/n -w /go/src/n golang:1.27
 
-# Build version, flags, and tags
-VERSION = $(shell git rev-parse --short HEAD)
+#
+# Build: version, flags, destination, and tags
+#
+VERSION ?= $(shell git rev-parse --short HEAD)
 BUILD = $(shell date +%FT%T%z)
 BUILD_FLAGS += $(if $(strip $(GORACE)),-race,)
-BUILD_DEST = $(GOPATH)/bin
-ifdef GOBIN
-	BUILD_DEST = $(GOBIN)
-endif
+BUILD_DEST = $(if $(GOBIN),$(GOBIN),$(GOPATH)/bin)
 ifdef TAGS
 	BUILD_TAGS = $(AIS_BACKEND_PROVIDERS) $(TAGS)
 else
@@ -69,7 +73,7 @@ endif
 #    Example: Find races and log reports to `/tmp/race/report`.
 #    $ GORACE='log_path=/tmp/race/report' make deploy
 #    or
-#    $ GORACE='log_path=/tmp/race' MODE=debug make test-aisloader
+#    $ GORACE='log_path=/tmp/race' make aisloader && GORACE='log_path=/tmp/race' DURATION=2m make test-aisloader
 #
 # 2. Go Compiler Flags (gcflags):
 #    Pass flags directly to the Go compiler.
@@ -98,8 +102,10 @@ endif
 BUILD_TAGS += mono
 
 # Colors
+red = $(shell { tput setaf 1 || tput AF 1; } 2>/dev/null)
 cyan = $(shell { tput setaf 6 || tput AF 6; } 2>/dev/null)
 term-reset = $(shell { tput sgr0 || tput me; } 2>/dev/null)
+$(call make-lazy,red)
 $(call make-lazy,cyan)
 $(call make-lazy,term-reset)
 
@@ -138,11 +144,6 @@ endif
 cli-autocompletions: ## Add CLI autocompletions
 	@echo "Adding CLI autocomplete..."
 	@./$(BUILD_DIR)/cli/autocomplete/install.sh
-
-ishard: ## Build ishard CLI binary
-	@echo "Building ishard..."
-	@cd $(BUILD_DIR)/ishard && go build -o $(BUILD_DEST)/ishard *.go
-	@echo "done."
 
 authn: build-authn         ## Build AuthN
 aisloader: build-aisloader ## Build aisloader
@@ -208,7 +209,6 @@ clean: ## Remove all AIS related files and binaries
 
 mod-all: mod-clean mod-tidy
 	@echo "CLI ..." && cd cmd/cli && $(MAKE) mod-tidy
-	@echo "ishard ..." && cd cmd/ishard && $(MAKE) mod-tidy
 
 # cleanup go-mod cache
 mod-clean:
@@ -231,10 +231,15 @@ ifeq ($(FLAGS),)
 endif
 	@./deploy/dev/docker/stop_docker.sh $(FLAGS)
 
+# Independent authN service
+authn-deploy: ## Build and deploy AuthN
+	@./deploy/dev/local/authn_deploy.sh
+
+
 #
 # tests
 #
-.PHONY: test-bench test-aisloader test-envcheck test-short test-long test-run test-docker test
+.PHONY: test-bench test-aisloader test-aisloader-unit test-envcheck test-short test-long test-run test-docker test
 
 # Target for benchmark tests
 test-bench: ## Run benchmarking tests
@@ -257,8 +262,11 @@ test-long: test-envcheck ## Run all integration tests
 	@RE="$(RE)" BUCKET="$(BUCKET)" NUM_CHUNKS="$(NUM_CHUNKS)" TESTS_DIR="$(TESTS_DIR)" AIS_ENDPOINT="$(AIS_ENDPOINT)" $(SHELL) "$(SCRIPTS_DIR)/bootstrap.sh" test-long
 	@cd $(BUILD_DIR)/cli && go test -v -tags=debug ./...
 
-test-aisloader:
-	@./bench/tools/aisloader/test/ci-test.sh $(FLAGS)
+test-aisloader-unit: ## Run aisloader unit tests
+	@go test -count=1 -tags=debug ./bench/tools/aisloader/...
+
+test-aisloader: ## Run aisloader E2E tests against a running cluster
+	@RE="$(or $(RE),^TestAISLoader)" TEST_TAGS="aisloader $(TEST_TAGS)" BUCKET="$(BUCKET)" TESTS_DIR="bench/tools/aisloader/test" AIS_ENDPOINT="$(AIS_ENDPOINT)" $(SHELL) "$(SCRIPTS_DIR)/bootstrap.sh" test-run
 
 test-run: test-envcheck # runs tests matching a specific regex
 ifeq ($(RE),)
@@ -278,19 +286,18 @@ ci: spell-check fmt-check lint test-short ## Run CI related checkers and linters
 ## Removes the previous version of `golangci-lint` and installs the latest (compare with lint-update-ci below)
 lint-update:
 	@rm -f $(GOPATH)/bin/golangci-lint
-	@curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(GOPATH)/bin latest
+	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
 
 ## Install specific `golangci-lint` version (hardcoded)
 ## See also: .github/workflows/lint.yml
 lint-update-ci:
 	@rm -f $(GOPATH)/bin/golangci-lint
-	@curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $(GOPATH)/bin v2.6.2
+	@go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 
 lint:
 	@([[ -x "$(command -v golangci-lint)" ]] && echo "Cannot find golangci-lint, run 'make lint-update' to install" && exit 1) || true
 	@$(SHELL) "$(SCRIPTS_DIR)/bootstrap.sh" lint
 	@$(MAKE) -C $(BUILD_DIR)/cli lint
-	@$(MAKE) -C $(BUILD_DIR)/ishard lint
 
 ## Lint only the go files in the main AIS project included in build tags or .golangci.yml
 lint-scoped:
@@ -306,19 +313,15 @@ lint-cli:
 	@([[ -x "$(command -v golangci-lint)" ]] && echo "Cannot find golangci-lint, run 'make lint-update' to install" && exit 1) || true
 	@$(MAKE) -C $(BUILD_DIR)/cli lint
 
-lint-ishard:
-	@([[ -x "$(command -v golangci-lint)" ]] && echo "Cannot find golangci-lint, run 'make lint-update' to install" && exit 1) || true
-	@$(MAKE) -C $(BUILD_DIR)/ishard lint
-
 install-python-deps:
 	@cd python && make common_deps botocore_deps
 
-fmt-check: install-python-deps ## Check code formatting
-	@pip3 install --upgrade black[jupyter] -q
+fmt-check: ## Check code formatting
+	@pip3 install ruff==$(RUFF_VERSION) -q
 	@$(SHELL) "$(SCRIPTS_DIR)/bootstrap.sh" fmt
 
 fmt-fix: ## Fix code formatting
-	@pip3 install --upgrade black[jupyter] -q
+	@pip3 install ruff==$(RUFF_VERSION) -q
 	@$(SHELL) "$(SCRIPTS_DIR)/bootstrap.sh" fmt --fix
 
 spell-check: ## Run spell checker on the project
@@ -363,67 +366,49 @@ help:
 		"TAGS=\"aws gcp\" make kill deploy <<< $$'7\n2\n'"  "Same as above (see docs/getting_started.md for many more examples)" \
 		"GORACE='log_path=/tmp/race' make deploy" "Deploy cluster with race detector, write reports to /tmp/race.<PID>" \
 		"MODE=debug make deploy" "Deploy cluster with 'aisnode' (AIS target and proxy) executable built with debug symbols and debug asserts enabled" \
+		"AIS_USE_DLV=true make deploy" "(experimental) Deploy cluster with every daemon running headless under Delve (dlv); attach via 'dlv connect 127.0.0.1:<port>', starting at DLV_PORT (default 56268); see deploy/dev/local/debugging.md" \
 		"BUCKET=tmp make test-short" "Run all short tests" \
 		"BUCKET=<existing-cloud-bucket> make test-long" "Run all tests" \
 		"BUCKET=tmp make ci" "Run style, lint, and spell checks, as well as all short tests" \
 		"MEM_PROFILE=/tmp/mem make deploy" "Deploy cluster with memory profiling enabled, write reports to /tmp/mem.<PID> (and make sure to stop gracefully)" \
 		"CPU_PROFILE=/tmp/cpu make deploy" "Build and deploy cluster instrumented for CPU profiling, write reports to /tmp/cpu.<PID>" \
 		"TAGS=nethttp make deploy" "Build 'transport' package with net/http (see transport/README.md) and deploy cluster locally" \
-		"GORACE='log_path=/tmp/race' make aisloader test-aisloader" "Build and test aisloader with race detection" \
-
-.PHONY: restful-api-doc
-
-## Generate RESTful API documentation using swagger
-restful-api-doc: ## Generate OpenAPI/Swagger documentation from code annotations
-	@echo "Generating swagger annotations from code comments..."
-	@GOROOT="" go generate ./...
-	@echo "Installing swag if not present..."
-	@command -v swag >/dev/null 2>&1 || GOOS="" go install github.com/swaggo/swag/cmd/swag@v1.16.4
-	@echo "Generating OpenAPI specification..."
-	@mkdir -p .docs
-	@swag init --generalInfo tools/gendocs/gendocs-temp/annotations.go --output .docs
-	@echo "Injecting model extensions..."
-	@GOROOT="" go run ./tools/gendocs -inject-extensions
-	@echo "Cleaning up generated temp files..."
-	@GOROOT="" go run ./tools/gendocs -cleanup
-	@echo "$(cyan)Documentation generated successfully!$(term-reset)"
-	@echo "$(cyan)Generated files:$(term-reset)"
-	@echo "  .docs/swagger.json  - OpenAPI JSON specification"
-	@echo "  .docs/swagger.yaml  - OpenAPI YAML specification"
-	@echo "  .docs/docs.go       - Go documentation file"
-	@echo ""
-	@echo "$(cyan)To test the documentation:$(term-reset)"
-	@echo "  1. Copy the content of .docs/swagger.json"
-	@echo "  2. Paste it into https://editor.swagger.io/"
-	@echo "  3. View the rendered API documentation"
-
+		"GORACE='log_path=/tmp/race' make aisloader && GORACE='log_path=/tmp/race' DURATION=2m make test-aisloader" "Build and test aisloader with race detection" \
 
 .PHONY: api-docs-website
 
-## Generate API documentation for the website with custom template
-api-docs-website: restful-api-doc ## Generate complete API documentation for Jekyll website
-	@echo "$(cyan)Generating website API documentation...$(term-reset)"
-	@echo "Checking OpenAPI Generator CLI availability..."
+## Generate API documentation: OpenAPI 3.0 spec → Markdown for Jekyll website
+api-docs-website: ## Generate API docs from code annotations
 	@if ! command -v openapi-generator-cli >/dev/null 2>&1; then \
 		echo "$(red)Error: openapi-generator-cli not found in PATH$(term-reset)"; \
-		echo "$(cyan)Please install it using the bash launcher script:$(term-reset)"; \
-		echo "  mkdir -p ~/bin/openapitools"; \
-		echo "  curl https://raw.githubusercontent.com/OpenAPITools/openapi-generator/master/bin/utils/openapi-generator-cli.sh > ~/bin/openapitools/openapi-generator-cli"; \
-		echo "  chmod u+x ~/bin/openapitools/openapi-generator-cli"; \
-		echo "  export PATH=\$$PATH:~/bin/openapitools"; \
+		echo "$(cyan)Install: https://openapi-generator.tech/docs/installation$(term-reset)"; \
 		exit 1; \
 	fi
-	@echo "Generating markdown documentation with custom template..."
-	@openapi-generator-cli generate -i .docs/swagger.yaml -g markdown -o ./docs-generated --template-dir ./markdown-template --skip-validate-spec
-	@echo "Copying generated documentation to website location..."
+	@echo "Generating OpenAPI 3.0 specification..."
+	@GOROOT="" go run ./tools/gendocs
+	@echo "Generating Markdown from spec..."
+	@openapi-generator-cli generate -i .docs/openapi.yaml -g markdown -o ./docs-generated --template-dir ./markdown-template
 	@cp docs-generated/README.md docs/http-api.md
 	@cp -r docs-generated/Apis docs/
 	@cp -r docs-generated/Models docs/
-	@echo "Adding Jekyll front matter..."
 	@./scripts/website-preprocess.sh
-	@echo "$(cyan)Website API documentation generated successfully!$(term-reset)"
-	@echo "$(cyan)Updated files:$(term-reset)"
-	@echo "  docs/http-api.md - Website HTTP API documentation"
-	@echo "  docs-generated/README.md - Generated documentation"
-	@echo ""
-	@echo "$(cyan)The documentation is now ready for the Jekyll website!$(term-reset)"
+	@rm -rf .docs docs-generated
+	@echo "$(cyan)API documentation generated successfully!$(term-reset)"
+
+#
+# Fern documentation
+#
+
+.PHONY: fern-generate fern-check fern-preview fern-build
+
+fern-generate: ## Generate Fern pages from docs/
+	@$(SHELL) $(SCRIPTS_DIR)/fern/generate-pages.sh
+
+fern-check: ## Generate Fern pages and validate Fern config (no publish)
+	@$(SHELL) $(SCRIPTS_DIR)/fern/generate-pages.sh --check
+
+fern-preview: ## Generate Fern pages and start local preview
+	@$(SHELL) $(SCRIPTS_DIR)/fern/generate-pages.sh --preview
+
+fern-build: ## Generate Fern pages and publish to Fern
+	@$(SHELL) $(SCRIPTS_DIR)/fern/generate-pages.sh --build

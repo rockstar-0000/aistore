@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import unittest
 from unittest.mock import Mock
 from typing import Type
@@ -26,7 +30,6 @@ class ResponseHandlerImpl(ResponseHandler):
 
 # pylint: disable=unused-variable
 class TestResponseHandler(unittest.TestCase):
-
     def setUp(self):
         self.resp_handler = ResponseHandlerImpl()
 

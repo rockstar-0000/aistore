@@ -1,21 +1,18 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
-	"time"
-
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/transport"
 	"github.com/NVIDIA/aistore/transport/bundle"
 	"github.com/NVIDIA/aistore/xact"
@@ -25,13 +22,6 @@ import (
 //
 // multi-object on-demand (transactional) xactions - common logic
 //
-
-const (
-	// TODO -- FIXME: derive from config.Timeout
-	waitRegRecv   = 4 * time.Second
-	waitUnregRecv = 2 * waitRegRecv
-	waitUnregMax  = 2 * waitUnregRecv
-)
 
 type (
 	streamingF struct {
@@ -45,7 +35,6 @@ type (
 		config *cmn.Config
 		xact.DemandBase
 		wiCnt atomic.Int32
-		maxWt time.Duration
 	}
 )
 
@@ -57,7 +46,7 @@ func (p *streamingF) Kind() string   { return p.kind }
 func (p *streamingF) Get() core.Xact { return p.xctn }
 
 func (p *streamingF) WhenPrevIsRunning(xprev xreg.Renewable) (xreg.WPR, error) {
-	debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) // xreg.usePrev() must've returned true
+	debug.Func(func() { debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) }) // xreg.usePrev() must've returned true
 	return xreg.WprUse, nil
 }
 
@@ -66,6 +55,15 @@ func (p *streamingF) WhenPrevIsRunning(xprev xreg.Renewable) (xreg.WPR, error) {
 // across all participating targets. The mechanism involves generating so-called "best-effort UUID"
 // independently on (by) all targets and using the latter as both xaction ID and receive endpoint (trname)
 // for target=>target streams.
+
+// TODO: assign the xid, don't derive it (protocol change)
+// - deriving is coordination-free but not race-free
+// - two concurrent requests (same from, to) can arrive via different proxies
+// - targets see them in different order, adopt whichever came first (see xreg.usePrev),
+//   disagree, and the proxy fails the op with ErrBusy
+// - sharing the proxy's ptime only fixes divergence within a single request
+// - compare w/ get-batch (ais/ml.go): designated target mints the xid,
+//   proxy hands it to the rest before anyone registers a transport endpoint
 
 func (p *streamingF) _tag(fromBck, toBck *meta.Bck) (tag []byte) {
 	var (
@@ -87,12 +85,14 @@ func (p *streamingF) _tag(fromBck, toBck *meta.Bck) (tag []byte) {
 	return tag
 }
 
+// TODO: remove
 func (p *streamingF) genBEID(fromBck, toBck *meta.Bck) (string, error) {
 	var (
 		div = uint64(xact.IdleDefault)
 		tag = p._tag(fromBck, toBck)
 	)
-	beid, prev, err := xreg.GenBEID(div, tag)
+	smap := core.T.Sowner().Get()
+	beid, prev, err := xreg.GenBEID(div, smap.Version, tag, p.Args.PTime)
 	if beid != "" {
 		debug.Assert(err == nil && prev == nil)
 		return beid, nil
@@ -103,7 +103,9 @@ func (p *streamingF) genBEID(fromBck, toBck *meta.Bck) (string, error) {
 	return "", err
 }
 
-func (p *streamingF) newDM(trname string, recv transport.RecvObj, smap *meta.Smap, dmxtra bundle.Extra, owt cmn.OWT) error {
+func (p *streamingF) newDM(trname string, recv transport.RecvObj, dmxtra bundle.Extra, owt cmn.OWT) error {
+	smap := dmxtra.Smap
+	debug.Assert(smap != nil)
 	if err := core.InMaintOrDecomm(smap, core.T.Snode(), p.xctn); err != nil {
 		return err
 	}
@@ -113,16 +115,7 @@ func (p *streamingF) newDM(trname string, recv transport.RecvObj, smap *meta.Sma
 
 	p.dm = bundle.NewDM(trname, recv, owt, dmxtra)
 
-	err := p.dm.RegRecv()
-	if err != nil {
-		nlog.Errorln(err)
-		sleep := cos.ProbingFrequency(waitRegRecv)
-		for total := time.Duration(0); err != nil && transport.IsErrDuplicateTrname(err) && total < waitRegRecv; total += sleep {
-			time.Sleep(sleep)
-			err = p.dm.RegRecv()
-		}
-	}
-	if err != nil {
+	if err := p.dm.RegRecv(); err != nil {
 		return err
 	}
 
@@ -152,66 +145,4 @@ func (r *streamingX) TxnAbort(err error) {
 	}
 	r.AddErr(err)
 	r.Base.Finish()
-}
-
-// TODO: dup sentinel.bcast
-func (r *streamingX) sendTerm(uuid string, tsi *meta.Snode, abortErr error) {
-	if r.p.dm == nil { // single target
-		return
-	}
-	o := transport.AllocSend()
-	o.Hdr.SID = core.T.SID()
-	o.Hdr.Opaque = cos.UnsafeB(uuid)
-	if abortErr == nil {
-		o.Hdr.Opcode = transport.OpcDone
-	} else {
-		o.Hdr.Opcode = transport.OpcAbort
-		o.Hdr.ObjName = abortErr.Error()
-	}
-
-	var err error
-	if tsi != nil {
-		err = r.p.dm.Send(o, nil, tsi) // to the responsible target
-	} else {
-		err = r.p.dm.Bcast(o, nil) // to all
-	}
-
-	switch {
-	case abortErr != nil:
-		nlog.WarningDepth(1, r.String(), "aborted [", abortErr, err, "]")
-	case err != nil:
-		nlog.WarningDepth(1, r.String(), err)
-	default:
-		if cmn.Rom.V(4, cos.ModXs) {
-			nlog.Infoln(r.Name(), "done")
-		}
-	}
-}
-
-func (r *streamingX) fin(unreg bool) {
-	if r.DemandBase.IsDone() {
-		// must be aborted
-		r.p.dm.Close(r.Err())
-		r.p.dm.UnregRecv()
-		return
-	}
-	r.DemandBase.Stop()
-	r.p.dm.Close(r.Err())
-	r.Finish()
-	if unreg && r.p.dm != nil {
-		r.maxWt = 0
-		hk.Reg(r.ID()+hk.NameSuffix, r._wurr, waitUnregRecv) // compare w/ lso
-	}
-}
-
-func (r *streamingX) _wurr(int64) time.Duration {
-	if cnt := r.wiCnt.Load(); cnt > 0 {
-		r.maxWt += waitUnregRecv
-		if r.maxWt < waitUnregMax {
-			return waitUnregRecv
-		}
-		nlog.Errorln(r.String(), "unreg timeout", r.maxWt, "count", cnt)
-	}
-	r.p.dm.UnregRecv()
-	return hk.UnregInterval
 }

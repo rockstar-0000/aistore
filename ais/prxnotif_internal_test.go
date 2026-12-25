@@ -1,791 +1,404 @@
-// Package ais provides AIStore's proxy and target nodes.
+// Package ais: internal unit tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
-	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
-	"github.com/NVIDIA/aistore/cmn"
-	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/core/mock"
-	"github.com/NVIDIA/aistore/nl"
+	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/xact"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	jsoniter "github.com/json-iterator/go"
 )
 
-type nopHB struct{}
+func TestNotifPulledStatsPreservesTerminalError(t *testing.T) {
+	cos.InitShortID(0)
+	const errMsg = "xaction failed before terminal notification"
+	xid := cos.GenUUID()
+	tsi := newSnode("t1", apc.Target)
+	xnl := xact.NewXactNL(xid, apc.ActECEncode, &meta.Smap{}, meta.NodeMap{tsi.ID(): tsi})
+	n := newTestNotifs()
+	tassert.CheckFatal(t, n.add(xnl))
 
-func (*nopHB) HeardFrom(string, int64) int64 { return 0 }
-func (*nopHB) TimedOut(string) bool          { return false }
-func (*nopHB) reg(string)                    {}
-func (*nopHB) set(time.Duration) bool        { return false }
+	// a stats refresh can observe completion before the terminal notification
+	snap := &core.Snap{ID: xid, EndTime: time.Now(), Err: errMsg}
+	done := n.reconcilePulledStats(xnl, tsi, snap, true /*finished*/, false /*aborted*/)
+	tassert.Fatalf(t, done, "finished stats did not complete the listener")
+	n.done(xnl)
 
-var _ hbTracker = (*nopHB)(nil)
+	tassert.Errorf(t, xnl.IsFinished(), "listener not finished")
+	tassert.Fatalf(t, xnl.Err() != nil, "terminal error lost")
+	tassert.Errorf(t, xnl.Err().Error() == errMsg, "expected %q, got %v", errMsg, xnl.Err())
+}
 
-var _ = Describe("Notifications xaction test", func() {
-	// NOTE: constants and functions declared inside 'Describe' to avoid cluttering of `ais` namespace.
+func TestNotifPulledStatsPrefersAbortError(t *testing.T) {
+	cos.InitShortID(0)
+	const abortErr = "xaction aborted on target"
+	xid := cos.GenUUID()
+	tsi := newSnode("t1", apc.Target)
+	xnl := xact.NewXactNL(xid, apc.ActECEncode, &meta.Smap{}, meta.NodeMap{tsi.ID(): tsi})
+	n := newTestNotifs()
+
+	snap := &core.Snap{ID: xid, EndTime: time.Now(), AbortedX: true, Err: "earlier xaction error", AbortErr: abortErr}
+	done := n.reconcilePulledStats(xnl, tsi, snap, true /*finished*/, snap.AbortedX)
+	tassert.Errorf(t, done && xnl.IsAborted(), "aborted stats did not abort the listener")
+	tassert.Fatalf(t, xnl.Err() != nil, "abort error lost")
+	tassert.Errorf(t, xnl.Err().Error() == abortErr, "expected %q, got %v", abortErr, xnl.Err())
+}
+
+// peers report the original abort cause
+func TestNotifAbortSameCause(t *testing.T) {
+	cos.InitShortID(0)
 	const (
-		target1ID = "target1"
-		target2ID = "target2"
-		pDaemonID = "primary-id"
+		cause    = "out of space"
+		numPeers = 8
 	)
+	var (
+		aborted = finRep{errMsg: cause, aborted: true}
+		other   = finRep{errMsg: "o1: not found"}
+	)
+	for _, test := range []struct {
+		name      string
+		pull      bool
+		recvFirst bool
+	}{
+		{"push/origin-first", false, false},
+		{"push/recv-first", false, true},
+		{"pull/origin-first", true, false},
+		{"pull/recv-first", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var (
+				origin = newSnode("t0", apc.Target)
+				tother = newSnode("tx", apc.Target)
+				srcs   = meta.NodeMap{origin.ID(): origin, tother.ID(): tother}
+				peers  = make([]*meta.Snode, 0, numPeers)
+			)
+			for i := range numPeers {
+				peer := newSnode("t"+strconv.Itoa(i+1), apc.Target)
+				srcs[peer.ID()] = peer
+				peers = append(peers, peer)
+			}
+			var (
+				xnl = xact.NewXactNL(cos.GenUUID(), apc.ActECEncode, &meta.Smap{}, srcs)
+				n   = newTestNotifs()
+			)
+			notifFin(n, xnl, tother, other, test.pull)
+			if !test.recvFirst {
+				notifFin(n, xnl, origin, aborted, test.pull)
+			}
+			for _, peer := range peers {
+				notifFin(n, xnl, peer, aborted, test.pull)
+			}
+			if test.recvFirst {
+				notifFin(n, xnl, origin, aborted, test.pull)
+			}
 
+			tassert.Fatalf(t, xnl.IsAborted() && xnl.AbortErr() != nil, "listener not aborted")
+			tassert.Errorf(t, xnl.AbortErr().Error() == cause, "expected cause %q, got %v", cause, xnl.AbortErr())
+			tassert.Errorf(t, xnl.ErrCnt() == 2, "expected 2 errors (%q and %q), got %v", other.errMsg, cause, xnl.Err())
+			tassert.Errorf(t, xnl.Err().Error() == cause, "job status: expected cause %q, got %v", cause, xnl.Err())
+
+			args := abortReq(xnl)
+			tassert.Errorf(t, string(args.Body) == cause, "IC abort: expected %q, got %q", cause, args.Body)
+
+			var rcv notifListenMsg // IC ownership transfer
+			tassert.CheckFatal(t, jsoniter.Unmarshal(cos.MustMarshal(newNLMsg(xnl)), &rcv))
+			tassert.Errorf(t, rcv.nl.IsAborted() && rcv.nl.Err() != nil && rcv.nl.Err().Error() == cause,
+				"IC handoff: expected cause %q, got %v", cause, rcv.nl.Err())
+		})
+	}
+}
+
+// IC abort goes to unfinished notifiers only
+func TestNotifAbortActiveNotifiers(t *testing.T) {
+	cos.InitShortID(0)
+
+	p := &proxy{}
+	p.si = newSnode("primary", apc.Proxy)
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
+	p.svs.init()
+	smap := newSmap()
+	smap.Primary = p.si
+	smap.addProxy(p.si)
+	tsis := make([]*meta.Snode, 0, 4)
+	for i := range 4 {
+		tsi := newSnode("t"+strconv.Itoa(i), apc.Target)
+		tsi.ControlNet.Init("http", tsi.ID(), "9080")
+		smap.addTarget(tsi)
+		tsis = append(tsis, tsi)
+	}
+	p.owner.smap = &smapOwner{}
+	p.owner.smap.smap.Store(smap)
+
+	n := newTestNotifs()
+	n.p = p
+	xnl := xact.NewXactNL(cos.GenUUID(), apc.ActCopyBck, &smap.Smap, nil)
+	tassert.CheckFatal(t, n.add(xnl))
+
+	var (
+		mu      sync.Mutex
+		aborted = make(map[string]int, len(tsis)) // (read after bcast returns)
+		apath   = xact.T2TCtrlPath(xnl.Kind(), xnl.UUID(), xact.NoneWID, xact.OpcodeAbortXact)
+	)
+	tr := lsoRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && r.URL.Path == apath {
+			mu.Lock()
+			aborted[r.URL.Hostname()]++
+			mu.Unlock()
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+	})
+	prev := g.client
+	t.Cleanup(func() { g.client = prev })
+	client := &http.Client{Transport: tr, Timeout: time.Minute}
+	g.client.control, g.client.controlLong, g.client.cplane, g.client.maxkalive, g.client.data = client, client, client, client, client
+
+	notifFin(n, xnl, tsis[1], finRep{}, false /*pull*/)
+	notifFin(n, xnl, tsis[0], finRep{errMsg: "out of space", aborted: true}, false /*pull*/)
+
+	want := tsis[2:]
+	tassert.Fatalf(t, xnl.IsAborted() && xnl.IsFinished(), "listener not done (aborted %t)", xnl.IsAborted())
+	tassert.Fatalf(t, len(aborted) == len(want), "expected IC abort to %d targets %v, got %v", len(want), want, aborted)
+	for _, tsi := range want {
+		tassert.Errorf(t, aborted[tsi.ID()] == 1, "expected one IC abort to %s, got %v", tsi, aborted)
+	}
+}
+
+type finRep struct {
+	errMsg  string
+	aborted bool
+}
+
+func notifFin(n *notifs, xnl *xact.NotifXactListener, tsi *meta.Snode, rep finRep, pull bool) {
+	snap := &core.Snap{ID: xnl.UUID(), EndTime: time.Now(), AbortedX: rep.aborted}
+	if rep.aborted {
+		snap.AbortErr = rep.errMsg
+	} else {
+		snap.Err = rep.errMsg
+	}
+	if pull {
+		n.reconcilePulledStats(xnl, tsi, snap, true /*finished*/, rep.aborted)
+		return
+	}
+	n._finished(xnl, tsi, &core.NotifMsg{UUID: xnl.UUID(), ErrMsg: rep.errMsg, AbortedX: rep.aborted, Data: cos.MustMarshal(snap)})
+}
+
+func TestNotifHousekeepUsesWallClock(t *testing.T) {
 	cos.InitShortID(0)
 	xid := cos.GenUUID()
+	tsi := newSnode("t1", apc.Target)
+	xnl := xact.NewXactNL(xid, apc.ActECEncode, &meta.Smap{}, meta.NodeMap{tsi.ID(): tsi})
 
-	// helper functions
+	// Callback stamps the listener with wall-clock time; housekeeping receives mono time
+	oldWall := time.Now().Add(-time.Hour).UnixNano()
+	xnl.Callback(xnl, oldWall)
+	tassert.Fatalf(t, xnl.EndTime() == oldWall, "unexpected listener end time")
+	n := newTestNotifs()
+	n.fin.add(xnl, false /*locked*/)
+	tassert.Fatalf(t, n.fin.l.Load() == 1, "finished listener not registered")
+
+	n.sweep(int64(time.Hour))
+	tassert.Errorf(t, n.fin.l.Load() == 0, "expired listener retained when housekeeping receives mono time")
+}
+
+func newTestNotifs() *notifs {
+	return &notifs{
+		nls: newListeners(),
+		fin: newListeners(),
+	}
+}
+
+func ownershipTblWithEndTime(t *testing.T, want int64) (*notifs, string) {
+	t.Helper()
+	xid := cos.GenUUID()
+	smap := &meta.Smap{}
+	targets := meta.NodeMap{"t1": &meta.Snode{DaeID: "t1"}}
+	sampleNL := xact.NewXactNL(xid, apc.ActECEncode, smap, targets)
+	sampleNL.EndTimeX.Store(want)
+	src := newTestNotifs()
+	if err := src.add(sampleNL); err != nil {
+		t.Fatalf("add listener: %v", err)
+	}
+	return src, xid
+}
+
+// Pull path (syncICBundle): ownership table bytes unmarshaled directly into notifs.
+func TestOwnershipTblPullJSON(t *testing.T) {
+	cos.InitShortID(0)
+
+	const want = int64(1700000000000000000)
+	src, xid := ownershipTblWithEndTime(t, want)
+	data := cos.MustMarshal(src)
+	wireEndTime := `"EndTimeX":{"v":` + strconv.FormatInt(want, 10) + `}`
+	if !bytes.Contains(data, []byte(wireEndTime)) {
+		t.Fatalf("marshaled ownership table missing %s: %s", wireEndTime, data)
+	}
+
+	t.Run("roundTrip", func(t *testing.T) {
+		dst := newTestNotifs()
+		if err := cos.JSON.Unmarshal(data, dst); err != nil {
+			t.Fatalf("unmarshal ownership table: %v", err)
+		}
+		got := dst.entry(xid)
+		if got == nil {
+			t.Fatal("listener missing after unmarshal")
+		}
+		if got.EndTime() != want {
+			t.Fatalf("EndTimeX round-trip: want %d, got %d", want, got.EndTime())
+		}
+	})
+	// Previous versions did not define marshaling for int64 atomics
+	// With no exported fields, EndTimeX always marshaled as {}
+	t.Run("legacyEmptyEndTimeX", func(t *testing.T) {
+		legacy := bytes.Replace(data, []byte(wireEndTime), []byte(`"EndTimeX":{}`), 1)
+		dst := newTestNotifs()
+		if err := cos.JSON.Unmarshal(legacy, dst); err != nil {
+			t.Fatalf("unmarshal legacy ownership table: %v", err)
+		}
+		got := dst.entry(xid)
+		if got == nil {
+			t.Fatal("listener missing after legacy unmarshal")
+		}
+		if got.EndTime() != 0 {
+			t.Fatalf("legacy EndTimeX: want 0, got %d", got.EndTime())
+		}
+	})
+
+	t.Run("bareNumberEndTimeX", func(t *testing.T) {
+		const bare = int64(12345)
+		patched := bytes.Replace(data, []byte(wireEndTime), []byte(`"EndTimeX":12345`), 1)
+		dst := newTestNotifs()
+		if err := cos.JSON.Unmarshal(patched, dst); err != nil {
+			t.Fatalf("unmarshal bare-number ownership table: %v", err)
+		}
+		got := dst.entry(xid)
+		if got == nil {
+			t.Fatal("listener missing after bare-number unmarshal")
+		}
+		if got.EndTime() != bare {
+			t.Fatalf("bare-number EndTimeX: want %d, got %d", bare, got.EndTime())
+		}
+	})
+}
+
+// Push path (sendOwnershipTbl -> handlePost ActMergeOwnershipTbl): notifs embedded in
+// actMsgExt.Value, wire round-trip via jsoniter, then MorphMarshal into notifs.
+func TestOwnershipTblActMergeOwnershipTbl(t *testing.T) {
+	cos.InitShortID(0)
+
+	const want = int64(1700000000000000000)
+	src, xid := ownershipTblWithEndTime(t, want)
+
+	sent := &actMsgExt{
+		ActMsg: apc.ActMsg{
+			Action: apc.ActMergeOwnershipTbl,
+			Value:  src,
+		},
+	}
+	wire := cos.MustMarshal(sent)
+
+	decoded := &actMsgExt{}
+	if err := jsoniter.Unmarshal(wire, decoded); err != nil {
+		t.Fatalf("unmarshal actMsgExt (ReadJSON path): %v", err)
+	}
+	if decoded.Action != apc.ActMergeOwnershipTbl {
+		t.Fatalf("action: want %q, got %q", apc.ActMergeOwnershipTbl, decoded.Action)
+	}
+
+	dst := newTestNotifs()
+	if err := cos.MorphMarshal(decoded.Value, dst); err != nil {
+		t.Fatalf("MorphMarshal ownership table: %v", err)
+	}
+	got := dst.entry(xid)
+	if got == nil {
+		t.Fatal("listener missing after MorphMarshal")
+	}
+	if got.EndTime() != want {
+		t.Fatalf("EndTimeX push path: want %d, got %d", want, got.EndTime())
+	}
+}
+
+// rebalance notifiers in maintenance post-rebalance are done (and may be shut down): count them as finished
+func TestNotifRebPostReb(t *testing.T) {
+	cos.InitShortID(0)
 	var (
-		mockNode = func(id, daeType string) *meta.Snode {
-			server := discoverServerDefaultHandler(1, 1)
-			info := serverTCPAddr(server.URL)
-			return newSnode(id, daeType, info, info, info)
-		}
-
-		getNodeMap = func(ids ...string) (snodes meta.NodeMap) {
-			snodes = make(meta.NodeMap, len(ids))
-			for _, id := range ids {
-				snodes[id] = mockNode(id, apc.Target)
-			}
-			return
-		}
-
-		mockProxyRunner = func(name string) *proxy {
-			tracker := &mock.StatsTracker{}
-			p := &proxy{
-				htrun: htrun{
-					si:     mockNode(name, apc.Proxy),
-					statsT: tracker,
-				},
-			}
-			g.client.data = &http.Client{}
-			g.client.control = &http.Client{}
-
-			palive := newPalive(p, tracker, atomic.NewBool(true))
-			palive.keepalive.hb = &nopHB{}
-			p.keepalive = palive
-			return p
-		}
-
-		testNotifs = func() *notifs {
-			n := &notifs{
-				p:   mockProxyRunner(pDaemonID),
-				nls: newListeners(),
-				fin: newListeners(),
-			}
-			smap := &smapX{Smap: meta.Smap{Version: 1}}
-			n.p.htrun.owner.smap = newSmapOwner(cmn.GCO.Get())
-			n.p.htrun.owner.smap.put(smap)
-			n.p.htrun.startup.cluster = *atomic.NewInt64(1)
-			return n
-		}
-
-		baseXact = func(xid string, counts ...int64) *core.Snap {
-			var (
-				objCount  int64
-				byteCount int64
-			)
-			if len(counts) > 0 {
-				objCount = counts[0]
-			}
-			if len(counts) > 1 {
-				byteCount = counts[1]
-			}
-			return &core.Snap{
-				ID: xid,
-				Stats: core.Stats{
-					Bytes: byteCount,
-					Objs:  objCount,
-				}}
-		}
-
-		finishedXact = func(xid string, counts ...int64) (snap *core.Snap) {
-			snap = baseXact(xid, counts...)
-			snap.EndTime = time.Now()
-			return
-		}
-
-		abortedXact = func(xid string, counts ...int64) (snap *core.Snap) {
-			snap = finishedXact(xid, counts...)
-			snap.AbortedX = true
-			return
-		}
-
-		notifRequest = func(daeID, xid, notifKind string, stats *core.Snap) *http.Request {
-			nm := core.NotifMsg{
-				UUID:     xid,
-				Data:     cos.MustMarshal(stats),
-				AbortedX: stats.AbortedX,
-			}
-			body := bytes.NewBuffer(cos.MustMarshal(nm))
-			req := httptest.NewRequest(http.MethodPost, apc.URLPathNotifs.Join(notifKind), body)
-			req.Header = make(http.Header)
-			req.Header.Add(apc.HdrSenderID, daeID)
-			return req
-		}
-
-		checkRequest = func(n *notifs, req *http.Request, expectedStatus int) []byte {
-			writer := httptest.NewRecorder()
-			n.handler(writer, req)
-			resp := writer.Result()
-			respBody, _ := cos.ReadAllN(resp.Body, resp.ContentLength)
-			resp.Body.Close()
-			Expect(resp.StatusCode).To(BeEquivalentTo(expectedStatus))
-			return respBody
-		}
+		t1, t2, t3 = newSnode("t1", apc.Target), newSnode("t2", apc.Target), newSnode("t3", apc.Target)
+		smap       = newSmap()
 	)
-
-	var (
-		n       *notifs
-		smap    = &smapX{}
-		nl1     nl.Listener
-		targets = getNodeMap(target1ID, target2ID)
-	)
-
-	BeforeEach(func() {
-		n = testNotifs()
-		nl1 = xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-	})
-
-	Describe("handleMsg", func() {
-		It("should add node to finished set on receiving finished stats", func() {
-			Expect(nl1.FinCount()).To(BeEquivalentTo(0))
-			snap := finishedXact(xid)
-			msg := &core.NotifMsg{Data: cos.MustMarshal(snap)}
-			n._finished(nl1, targets[target1ID], msg)
-			Expect(nl1.ActiveNotifiers().Contains(target1ID)).To(BeFalse())
-			Expect(nl1.IsFinished()).To(BeFalse())
-		})
-
-		It("should set error when source sends an error message", func() {
-			Expect(nl1.Err()).To(BeNil())
-			snap := finishedXact(xid)
-			msg := &core.NotifMsg{Data: cos.MustMarshal(snap), ErrMsg: "some error"}
-			n._finished(nl1, targets[target1ID], msg)
-			Expect(msg.ErrMsg).To(BeEquivalentTo(nl1.Err().Error()))
-			Expect(nl1.ActiveNotifiers().Contains(target1ID)).To(BeFalse())
-		})
-
-		It("should finish when all the Notifiers finished", func() {
-			Expect(nl1.FinCount()).To(BeEquivalentTo(0))
-			n.add(nl1)
-			snap := finishedXact(xid)
-			msg := &core.NotifMsg{Data: cos.MustMarshal(snap)}
-			n._finished(nl1, targets[target1ID], msg)
-			n._finished(nl1, targets[target2ID], msg)
-			Expect(nl1.FinCount()).To(BeEquivalentTo(len(targets)))
-			Expect(nl1.IsFinished()).To(BeTrue())
-		})
-
-		It("should be done if xaction Aborted", func() {
-			snap := abortedXact(xid)
-			msg := &core.NotifMsg{Data: cos.MustMarshal(snap), AbortedX: snap.AbortedX}
-			n._finished(nl1, targets[target1ID], msg)
-			Expect(nl1.IsAborted()).To(BeTrue())
-			Expect(nl1.Err()).NotTo(BeNil())
-		})
-
-		It("should update local stats upon progress", func() {
-			var (
-				initObjCount     int64 = 5
-				initByteCount    int64 = 30
-				updatedObjCount  int64 = 10
-				updatedByteCount int64 = 120
-			)
-
-			statsFirst := baseXact(xid, initObjCount, initByteCount)
-			statsProgress := baseXact(xid, updatedObjCount, updatedByteCount)
-
-			// Handle fist set of stats
-			msg := &core.NotifMsg{Data: cos.MustMarshal(statsFirst)}
-			nl1.Lock()
-			n._progress(nl1, targets[target1ID], msg)
-			nl1.Unlock()
-			val, _ := nl1.NodeStats().Load(target1ID)
-			snap, ok := val.(*core.Snap)
-			Expect(ok).To(BeTrue())
-			Expect(snap.Stats.Objs).To(BeEquivalentTo(initObjCount))
-			Expect(snap.Stats.Bytes).To(BeEquivalentTo(initByteCount))
-
-			// Next a Finished notification with stats
-			msg = &core.NotifMsg{Data: cos.MustMarshal(statsProgress)}
-			n._finished(nl1, targets[target1ID], msg)
-			val, _ = nl1.NodeStats().Load(target1ID)
-			snap, ok = val.(*core.Snap)
-			Expect(ok).To(BeTrue())
-			Expect(snap.Stats.Objs).To(BeEquivalentTo(updatedObjCount))
-			Expect(snap.Stats.Bytes).To(BeEquivalentTo(updatedByteCount))
-		})
-	})
-
-	Describe("ListenSmapChanged", func() {
-		It("should mark xaction Aborted when node not in smap", func() {
-			notifiers := getNodeMap(target1ID, target2ID)
-			nl1 = xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, notifiers)
-			n = testNotifs()
-			n.add(nl1)
-
-			// Update smap, remove a target
-			smap := n.p.owner.smap.get()
-			smap.Tmap = getNodeMap(target1ID) // target 2 removed
-			smap.Version++
-			n.p.owner.smap.put(smap)
-
-			n.ListenSmapChanged()
-			Expect(nl1.IsFinished()).To(BeTrue())
-			Expect(nl1.IsAborted()).To(BeTrue())
-		})
-	})
-
-	Describe("handler", func() {
-		It("should mark xaction finished when done", func() {
-			stats := finishedXact(xid)
-			n.add(nl1)
-
-			request := notifRequest(target1ID, xid, apc.Finished, stats)
-			checkRequest(n, request, http.StatusOK)
-
-			// Second target sends progress
-			request = notifRequest(target2ID, xid, apc.Progress, stats)
-			checkRequest(n, request, http.StatusOK)
-
-			// `nl` should not be marked finished on progress notification
-			Expect(nl1.IsFinished()).To(BeFalse())
-
-			// Second target finished
-			request = notifRequest(target2ID, xid, apc.Finished, stats)
-			checkRequest(n, request, http.StatusOK)
-
-			// `nl` should be marked finished
-			Expect(nl1.IsFinished()).To(BeTrue())
-		})
-
-		It("should accept finished notifications after a target aborts", func() {
-			stats := finishedXact(xid)
-			abortStats := abortedXact(xid)
-			n.add(nl1)
-
-			// First target aborts an xaction
-			request := notifRequest(target1ID, xid, apc.Finished, abortStats)
-			checkRequest(n, request, http.StatusOK)
-
-			// `nl` should be marked finished when an xaction aborts
-			Expect(nl1.IsFinished()).To(BeTrue())
-			Expect(nl1.FinCount()).To(BeEquivalentTo(1))
-
-			// Second target sends finished stats
-			request = notifRequest(target2ID, xid, apc.Finished, stats)
-			checkRequest(n, request, http.StatusOK)
-			Expect(nl1.IsFinished()).To(BeTrue())
-			Expect(nl1.FinCount()).To(BeEquivalentTo(2))
-		})
-	})
-
-	Describe("Sharding", func() {
-		It("should distribute listeners across shards based on UUID", func() {
-			n = testNotifs()
-
-			// Create multiple listeners with different UUIDs
-			numListeners := 160
-			listeners := make([]nl.Listener, numListeners)
-			for i := range numListeners {
-				xid := cos.GenUUID()
-				targets := getNodeMap(target1ID)
-				listeners[i] = xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-				n.add(listeners[i])
-			}
-
-			// Verify distribution across shards
-			totalCount := 0
-			shardCounts := make([]int, shimcnt)
-			for i := range shimcnt {
-				shardCounts[i] = len(n.nls.all[i].m)
-				totalCount += shardCounts[i]
-			}
-
-			// Verify all listeners were added
-			Expect(totalCount).To(Equal(numListeners))
-
-			// With random UUIDs, each shard should have *some* listeners
-			// Don't check for perfect distribution, just verify spreading
-			emptyShards := 0
-			for _, count := range shardCounts {
-				if count == 0 {
-					emptyShards++
-				}
-			}
-			// With 160 listeners, expect most shards to have listeners
-			Expect(emptyShards).To(BeNumerically("<", shimcnt/2),
-				"Too many empty shards - distribution may be broken")
-
-		})
-
-		It("should correctly route operations to the right shard", func() {
-			n = testNotifs()
-			xid1 := cos.GenUUID()
-			xid2 := cos.GenUUID()
-
-			targets := getNodeMap(target1ID)
-			nl1 := xact.NewXactNL(xid1, apc.ActECEncode, &smap.Smap, targets)
-			nl2 := xact.NewXactNL(xid2, apc.ActECEncode, &smap.Smap, targets)
-
-			// Add both
-			n.add(nl1)
-			n.add(nl2)
-
-			// Verify they're in correct shards
-			idx1 := n.nls.index(xid1)
-			idx2 := n.nls.index(xid2)
-
-			_, exists1 := n.nls.all[idx1].m[xid1]
-			Expect(exists1).To(BeTrue())
-
-			_, exists2 := n.nls.all[idx2].m[xid2]
-			Expect(exists2).To(BeTrue())
-
-			// Verify entry() returns correct listeners
-			entry1, exists1 := n.nls.entry(xid1)
-			Expect(exists1).To(BeTrue())
-			Expect(entry1.UUID()).To(Equal(xid1))
-
-			entry2, exists2 := n.nls.entry(xid2)
-			Expect(exists2).To(BeTrue())
-			Expect(entry2.UUID()).To(Equal(xid2))
-		})
-
-		It("should handle concurrent operations on different shards", func() {
-			n = testNotifs()
-			numGoroutines := 50
-			opsPerGoroutine := 20
-
-			var wg sync.WaitGroup
-			wg.Add(numGoroutines)
-
-			// in parallel
-			for range numGoroutines {
-				go func() {
-					defer wg.Done()
-					defer GinkgoRecover()
-
-					for range opsPerGoroutine {
-						xid := cos.GenUUID()
-						targets := getNodeMap(target1ID)
-						nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-
-						// add
-						err := n.add(nl)
-						Expect(err).To(BeNil())
-
-						// lookup
-						entry, exists := n.nls.entry(xid)
-						Expect(exists).To(BeTrue())
-						Expect(entry.UUID()).To(Equal(xid))
-
-						// delete
-						ok := n.del(nl, false)
-						Expect(ok).To(BeTrue())
-
-						// verify
-						_, exists = n.nls.entry(xid)
-						Expect(exists).To(BeFalse())
-					}
-				}()
-			}
-
-			wg.Wait()
-
-			// check all cleaned up
-			Expect(n.nls.l.Load()).To(BeEquivalentTo(0))
-			for i := range shimcnt {
-				Expect(len(n.nls.all[i].m)).To(BeZero())
-			}
-		})
-
-		It("should maintain consistency under concurrent read/write", func() {
-			n = testNotifs()
-			numReaders := 10
-			numWriters := 5
-			duration := 100 * time.Millisecond
-
-			// Seed with some listeners
-			seedListeners := make(map[string]nl.Listener, 20)
-			for range 20 {
-				xid := cos.GenUUID()
-				targets := getNodeMap(target1ID)
-				nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-				n.add(nl)
-				seedListeners[xid] = nl
-			}
-
-			var wg sync.WaitGroup
-			stop := make(chan struct{})
-
-			// Launch readers
-			wg.Add(numReaders)
-			for range numReaders {
-				go func() {
-					defer wg.Done()
-					defer GinkgoRecover()
-
-					for {
-						select {
-						case <-stop:
-							return
-						default:
-							// Random read operations
-							for xid := range seedListeners {
-								entry, exists := n.nls.entry(xid)
-								if exists {
-									Expect(entry.UUID()).To(Equal(xid))
-								}
-							}
-						}
-					}
-				}()
-			}
-
-			// writers
-			wg.Add(numWriters)
-			for range numWriters {
-				go func() {
-					defer wg.Done()
-					defer GinkgoRecover()
-
-					for {
-						select {
-						case <-stop:
-							return
-						default:
-							// add new listener
-							xid := cos.GenUUID()
-							targets := getNodeMap(target1ID)
-							nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-							n.add(nl)
-
-							// delete it
-							n.del(nl, false)
-						}
-					}
-				}()
-			}
-
-			// let it run
-			time.Sleep(duration)
-			close(stop)
-			wg.Wait()
-
-			// check
-			for xid := range seedListeners {
-				entry, exists := n.nls.entry(xid)
-				Expect(exists).To(BeTrue())
-				Expect(entry.UUID()).To(Equal(xid))
-			}
-		})
-
-		It("should correctly handle housekeep with sharded locks", func() {
-			n = testNotifs()
-
-			// add some finished listeners with old timestamps
-			numOldListeners := 10
-
-			for range numOldListeners {
-				xid := cos.GenUUID()
-				targets := getNodeMap(target1ID)
-				nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-				// set as old/finished
-				nl.SetStats(target1ID, &core.Snap{
-					ID:      xid,
-					EndTime: time.Now().Add(-24 * time.Hour),
-				})
-				n.fin.add(nl, false)
-			}
-
-			initialCount := n.fin.l.Load()
-			Expect(initialCount).To(BeEquivalentTo(numOldListeners))
-
-			// housekeep (should clean up old entries)
-			n.housekeep(time.Now().UnixNano())
-
-			// verify housekeep
-			finalCount := n.fin.l.Load()
-			Expect(finalCount).To(BeNumerically("<", initialCount), "Housekeep should have cleaned up old listeners")
-		})
-
-	})
-})
-
-//
-// micro-benches ------- TODO: isolate from TestMain() and side effects - see ais/tgtobj_internal_test.go :TODO
-//
-
-type fakeNL struct {
-	id        string
-	owner     string
-	notifiers meta.NodeMap
-}
-
-func newFakeNL(id string) nl.Listener { // helper
-	return &fakeNL{
-		id:        id,
-		notifiers: meta.NodeMap{"t": &meta.Snode{DaeID: "t"}},
+	for _, tsi := range []*meta.Snode{t1, t2, t3} {
+		smap.Tmap[tsi.ID()] = tsi.Clone()
 	}
+	newNL := func(kind string) *xact.NotifXactListener {
+		nl := xact.NewXactNL(cos.GenUUID(), kind, &smap.Smap, meta.NodeMap{t1.ID(): t1, t2.ID(): t2, t3.ID(): t3})
+		return nl.WithCause(apc.ActShutdownNode)
+	}
+
+	// bare maintenance (transition not done): keep waiting
+	smap.Tmap[t3.ID()].Flags = meta.SnodeMaint
+	nl := newNL(apc.ActRebalance)
+	n := newTestNotifs()
+	tassert.CheckFatal(t, n.add(nl))
+	nl.Lock()
+	n.markFinished(nl, t1, nil, false)
+	n.markFinished(nl, t2, nil, false)
+	nl.Unlock()
+	tassert.Fatalf(t, !n.finPostReb(nl, smap), "bare maintenance must not finish the listener")
+	tassert.Fatalf(t, nl.ActiveCount() == 1, "expected t3 still active, got %d", nl.ActiveCount())
+
+	// post-rebalance: finished, not aborted
+	smap.Tmap[t3.ID()].Flags = meta.SnodeMaint | meta.SnodeMaintPostReb
+	tassert.Fatalf(t, n.finPostReb(nl, smap), "post-rebalance notifier must finish the listener")
+	n.done(nl)
+	tassert.Errorf(t, nl.IsFinished() && !nl.IsAborted() && nl.Err() == nil, "expected finished (not aborted, no error): %v", nl.Err())
+	tassert.Errorf(t, n.errRebRunning("test") == nil, "rebalance still running")
+
+	// other kinds: not applicable
+	other := newNL(apc.ActECEncode)
+	tassert.Fatalf(t, !n.finPostReb(other, smap), "non-rebalance listener finished")
 }
 
-func (*fakeNL) Callback(nl.Listener, int64)                               {}
-func (*fakeNL) UnmarshalStats([]byte) (any, bool, bool, error)            { return nil, false, false, nil }
-func (*fakeNL) Lock()                                                     {}
-func (*fakeNL) Unlock()                                                   {}
-func (*fakeNL) RLock()                                                    {}
-func (*fakeNL) RUnlock()                                                  {}
-func (f *fakeNL) Notifiers() meta.NodeMap                                 { return f.notifiers }
-func (*fakeNL) Kind() string                                              { return "bench" }
-func (*fakeNL) Cause() string                                             { return "" }
-func (*fakeNL) Bcks() []*cmn.Bck                                          { return nil }
-func (*fakeNL) AddErr(error)                                              {}
-func (*fakeNL) Err() error                                                { return nil }
-func (*fakeNL) ErrCnt() int                                               { return 0 }
-func (f *fakeNL) UUID() string                                            { return f.id }
-func (*fakeNL) SetAborted()                                               {}
-func (*fakeNL) IsAborted() bool                                           { return false }
-func (*fakeNL) Status() *nl.Status                                        { return nil }
-func (*fakeNL) SetStats(string, any)                                      {}
-func (*fakeNL) NodeStats() *nl.NodeStats                                  { return nil }
-func (*fakeNL) QueryArgs() cmn.HreqArgs                                   { return cmn.HreqArgs{} }
-func (*fakeNL) EndTime() int64                                            { return 0 }
-func (*fakeNL) SetAddedTime()                                             {}
-func (*fakeNL) AddedTime() int64                                          { return 0 }
-func (*fakeNL) IsFinished() bool                                          { return false }
-func (f *fakeNL) Name() string                                            { return f.id }
-func (f *fakeNL) String() string                                          { return f.id }
-func (f *fakeNL) GetOwner() string                                        { return f.owner }
-func (f *fakeNL) SetOwner(s string)                                       { f.owner = s }
-func (*fakeNL) LastUpdated(*meta.Snode) int64                             { return 0 }
-func (*fakeNL) ProgressInterval() time.Duration                           { return 0 }
-func (f *fakeNL) ActiveNotifiers() meta.NodeMap                           { return f.notifiers }
-func (*fakeNL) FinCount() int                                             { return 0 }
-func (f *fakeNL) ActiveCount() int                                        { return len(f.notifiers) }
-func (*fakeNL) HasFinished(*meta.Snode) bool                              { return false }
-func (*fakeNL) MarkFinished(*meta.Snode)                                  {}
-func (*fakeNL) NodesTardy(time.Duration) (nodes meta.NodeMap, tardy bool) { return nil, false }
-
-func BenchmarkShardedAdd(b *testing.B) {
+// late stats and not-found replies must not abort a rebalance after the notifier is retired
+func TestNotifRebPostRebLateReply(t *testing.T) {
 	cos.InitShortID(0)
-	n := &notifs{
-		nls: newListeners(),
-		fin: newListeners(),
+	for _, reply := range []string{"snapshot", "404"} {
+		t.Run(reply, func(t *testing.T) {
+			t1, t2 := newSnode("t1", apc.Target), newSnode("t2", apc.Target)
+			smap := newSmap()
+			smap.Tmap[t1.ID()], smap.Tmap[t2.ID()] = t1.Clone(), t2.Clone()
+			smap.Tmap[t2.ID()].Flags = meta.SnodeMaint | meta.SnodeMaintPostReb
+			nl := xact.NewXactNL(cos.GenUUID(), apc.ActRebalance, &smap.Smap,
+				meta.NodeMap{t1.ID(): t1, t2.ID(): t2})
+			n := newTestNotifs()
+			if n.finPostReb(nl, smap) || nl.ActiveCount() != 1 {
+				t.Fatal("expected only t1 to remain active")
+			}
+			var done bool
+			if reply == "snapshot" {
+				snap := &core.Snap{ID: nl.UUID(), EndTime: time.Now(), AbortedX: true, AbortErr: "late abort"}
+				done = n.reconcilePulledStats(nl, t2, snap, true, true)
+			} else {
+				// bcastGetStats handles a late 404 under the listener lock.
+				nl.Lock()
+				done = n.markFinished(nl, t2, errors.New("late not-found"), true)
+				nl.Unlock()
+			}
+			if done || nl.IsAborted() || nl.Err() != nil {
+				t.Fatalf("retired notifier aborted listener: done=%t, aborted=%t, err=%v", done, nl.IsAborted(), nl.Err())
+			}
+		})
 	}
-	smap := &smapX{}
-	targets := make(meta.NodeMap, 1)
-	targets["target1"] = &meta.Snode{DaeID: "target1"}
-
-	b.ResetTimer()
-	for range b.N {
-		xid := cos.GenUUID()
-		nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-		n.nls.add(nl, false)
-	}
-}
-
-func BenchmarkShardedEntry(b *testing.B) {
-	cos.InitShortID(0)
-	n := &notifs{
-		nls: newListeners(),
-		fin: newListeners(),
-	}
-	smap := &smapX{}
-	targets := make(meta.NodeMap, 1)
-	targets["target1"] = &meta.Snode{DaeID: "target1"}
-
-	// Seed with listeners
-	xids := make([]string, 1000)
-	for i := range xids {
-		xid := cos.GenUUID()
-		xids[i] = xid
-		nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-		n.nls.add(nl, false)
-	}
-
-	b.ResetTimer()
-	for i := range b.N {
-		xid := xids[i%len(xids)]
-		_, _ = n.nls.entry(xid)
-	}
-}
-
-func BenchmarkShardedConcurrentMixed(b *testing.B) {
-	cos.InitShortID(0)
-	n := &notifs{
-		nls: newListeners(),
-		fin: newListeners(),
-	}
-	smap := &smapX{}
-	targets := make(meta.NodeMap, 1)
-	targets["target1"] = &meta.Snode{DaeID: "target1"}
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			xid := cos.GenUUID()
-			nl := xact.NewXactNL(xid, apc.ActECEncode, &smap.Smap, targets)
-
-			// add
-			n.nls.add(nl, false)
-			// lookup
-			_, _ = n.nls.entry(xid)
-			// delete
-			n.nls.del(nl, false)
-		}
-	})
-}
-
-// last byte controls shard (indexer uses last byte & shimask)
-func makeIDs(count, shard int) []string {
-	ids := make([]string, count)
-	base := []byte("benchxxxxxxxxxxxxxxxxxxxxxxxx") // long enough
-	for i := range count {
-		b := make([]byte, len(base))
-		copy(b, base)
-		b[len(b)-1] = byte((i << 4) | (shard & 0x0f))
-		ids[i] = string(b)
-	}
-	return ids
-}
-
-func makeIDsSpread(count int) []string {
-	ids := make([]string, count)
-	base := []byte("benchxxxxxxxxxxxxxxxxxxxxxxxx")
-	for i := range count {
-		b := make([]byte, len(base))
-		copy(b, base)
-		b[len(b)-1] = byte(i) // uniform across 16 shards
-		ids[i] = string(b)
-	}
-	return ids
-}
-
-func BenchmarkShardedAdd_Spread(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	ids := makeIDsSpread(b.N << 2)
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := range b.N {
-		n.nls.add(newFakeNL(ids[i]), false)
-	}
-}
-
-func BenchmarkShardedAddDel_Spread(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	const ring = 1 << 14
-	ids := makeIDsSpread(ring)
-	mask := ring - 1
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := range b.N {
-		id := ids[i&mask]
-		nl := newFakeNL(id)
-		n.nls.add(nl, false)
-		n.nls.del(nl, false)
-	}
-}
-
-func BenchmarkShardedAddDel_HotShard(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	const ring = 1 << 14
-	ids := makeIDs(ring, 7)
-	mask := ring - 1
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := range b.N {
-		id := ids[i&mask]
-		nl := newFakeNL(id)
-		n.nls.add(nl, false)
-		n.nls.del(nl, false)
-	}
-}
-
-func BenchmarkShardedEntry_Spread(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	const num = 4096
-	ids := makeIDsSpread(num)
-	for _, id := range ids {
-		n.nls.add(newFakeNL(id), false)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := range b.N {
-		_, _ = n.nls.entry(ids[i&(num-1)])
-	}
-}
-
-func BenchmarkShardedEntry_HotShard(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	const num = 4096
-	ids := makeIDs(num, 12)
-	for _, id := range ids {
-		n.nls.add(newFakeNL(id), false)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	for i := range b.N {
-		_, _ = n.nls.entry(ids[i&(num-1)])
-	}
-}
-
-func BenchmarkShardedConcurrentMixed_Spread(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	b.RunParallel(func(pb *testing.PB) {
-		const ring = 1 << 12
-		ids := makeIDsSpread(ring)
-		mask := ring - 1
-		i := 0
-		for pb.Next() {
-			id := ids[i&mask]
-			i++
-			nl := newFakeNL(id)
-			n.nls.add(nl, false)
-			_, _ = n.nls.entry(id)
-			n.nls.del(nl, false)
-		}
-	})
-}
-
-func BenchmarkShardedConcurrentMixed_HotShard(b *testing.B) {
-	n := &notifs{nls: newListeners(), fin: newListeners()}
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	b.RunParallel(func(pb *testing.PB) {
-		const ring = 1 << 12
-		ids := makeIDs(ring, 3)
-		mask := ring - 1
-		i := 0
-		for pb.Next() {
-			id := ids[i&mask]
-			i++
-			nl := newFakeNL(id)
-			n.nls.add(nl, false)
-			_, _ = n.nls.entry(id)
-			n.nls.del(nl, false)
-		}
-	})
 }

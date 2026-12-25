@@ -1,6 +1,7 @@
 // Package test provides tests for common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tests_test
 
@@ -40,7 +41,7 @@ func TestMatchRESTItems(t *testing.T) {
 		},
 		{
 			name: "dont_split_after",
-			path: "/some/path/to/url", itemsAfter: 2, splitAfter: true, items: []string{"some", "path"},
+			path: "/some/path/to/url", itemsAfter: 2, splitAfter: false, items: []string{"some", "path"},
 			expectedItems: []string{"to", "url"},
 		},
 		{

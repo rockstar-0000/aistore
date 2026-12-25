@@ -1,11 +1,13 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -19,7 +21,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ext/dload"
-	"github.com/NVIDIA/aistore/ext/dsort"
 	"github.com/NVIDIA/aistore/xact"
 
 	"github.com/urfave/cli"
@@ -43,34 +44,30 @@ var (
 		// access
 		cmn.PropBucketAccessAttrs: apc.SupportedPermissions(),
 		// feature flags
-		clusterFeatures: append(feat.Cluster[:], apc.ResetToken),
+		clusterFeatures: append(feat.Cluster[1:], apc.ResetToken), // bit 0 reserved since v5.1
 		bucketFeatures:  append(feat.Bucket[:], apc.ResetToken),
 		// rest
-		"write_policy.data":                   apc.SupportedWritePolicy[:],
-		"write_policy.md":                     apc.SupportedWritePolicy[:],
-		"ec.compression":                      apc.SupportedCompression[:],
-		"compression.checksum":                apc.SupportedCompression[:],
-		"rebalance.compression":               apc.SupportedCompression[:],
-		"distributed_sort.compression":        apc.SupportedCompression[:],
-		"distributed_sort.duplicated_records": cmn.SupportedReactions,
-		"distributed_sort.ekm_malformed_line": cmn.SupportedReactions,
-		"distributed_sort.ekm_missing_key":    cmn.SupportedReactions,
-		"distributed_sort.missing_shards":     cmn.SupportedReactions,
-		"auth.enabled":                        supportedBool,
-		"checksum.enabl_read_range":           supportedBool,
-		"checksum.validate_cold_get":          supportedBool,
-		"checksum.validate_warm_get":          supportedBool,
-		"checksum.validate_obj_move":          supportedBool,
-		"ec.enabled":                          supportedBool,
-		"fshc.enabled":                        supportedBool,
-		"lru.enabled":                         supportedBool,
-		"mirror.enabled":                      supportedBool,
-		"rebalance.enabled":                   supportedBool,
-		"resilver.enabled":                    supportedBool,
-		"versioning.enabled":                  supportedBool,
-		"replication.on_cold_get":             supportedBool,
-		"replication.on_lru_eviction":         supportedBool,
-		"replication.on_put":                  supportedBool,
+		"write_policy.data":               apc.SupportedWritePolicy[:],
+		"write_policy.md":                 apc.SupportedWritePolicy[:],
+		"ec.compression":                  apc.SupportedCompression[:],
+		"compression.checksum":            apc.SupportedCompression[:],
+		"rebalance.compression":           apc.SupportedCompression[:],
+		"auth.client_auth_required":       supportedBool,
+		"auth.intra_cluster.request_auth": supportedBool,
+		"checksum.enabl_read_range":       supportedBool,
+		"checksum.validate_cold_get":      supportedBool,
+		"checksum.validate_warm_get":      supportedBool,
+		"checksum.validate_obj_move":      supportedBool,
+		"ec.enabled":                      supportedBool,
+		"fshc.enabled":                    supportedBool,
+		"lru.enabled":                     supportedBool,
+		"mirror.enabled":                  supportedBool,
+		"rebalance.enabled":               supportedBool,
+		"resilver.enabled":                supportedBool,
+		"versioning.enabled":              supportedBool,
+		"replication.on_cold_get":         supportedBool,
+		"replication.on_lru_eviction":     supportedBool,
+		"replication.on_put":              supportedBool,
 	}
 )
 
@@ -256,6 +253,45 @@ func suggestTargets(c *cli.Context)  { suggestNode(c, allTargets) }
 func suggestProxies(c *cli.Context)  { suggestNode(c, allProxies) }
 func suggestAllNodes(c *cli.Context) { suggestNode(c, allNodes) }
 
+func placementWeightsCompletions(c *cli.Context) {
+	pairs, err := parseNVPairs(c.Args(), nil)
+	if err != nil {
+		return // name awaiting its weight
+	}
+	assigned := make(map[string]struct{}, len(pairs))
+	for _, pair := range pairs {
+		if pair.Value == "" {
+			return // name awaiting its weight
+		}
+		assigned[meta.N2ID(pair.Name)] = struct{}{}
+	}
+	smap, err := getClusterMap(c)
+	if err != nil {
+		completionErr(c, err)
+		return
+	}
+	if _, set := assigned[placementRest]; !set {
+		fmt.Println(placementRest)
+	}
+	for tid := range smap.Tmap {
+		if _, set := assigned[tid]; !set {
+			fmt.Println(meta.Tname(tid))
+		}
+	}
+}
+
+// suggest targets when completing the '--targets' value; otherwise, buckets
+// (the shell omits the word being completed: the flag is the last one before the completion request)
+func prefetchCompletions(c *cli.Context) {
+	if l := len(os.Args); l > 2 && os.Args[l-2] == flprn(targetsFlag) {
+		suggestTargets(c)
+		return
+	}
+	bucketCompletions(bcmplop{multiple: true})(c)
+}
+
+func suggestAllNodesMulti(c *cli.Context) { suggestNodeMulti(c, allNodes, false /*inMaint*/) }
+
 func suggestNode(c *cli.Context, ty int) {
 	smap, err := getClusterMap(c)
 	if err != nil {
@@ -278,22 +314,42 @@ func suggestNode(c *cli.Context, ty int) {
 }
 
 func suggestNodesInMaint(c *cli.Context) {
+	suggestNodeMulti(c, allNodes, true /*inMaint*/)
+}
+
+func suggestNodeMulti(c *cli.Context, ty int, inMaint bool) {
 	smap, err := getClusterMap(c)
 	if err != nil {
 		completionErr(c, err)
 		return
 	}
-	if _, _, err = getNode(c, argLast(c)); err == nil {
-		return // node already selected
-	}
-	for _, psi := range smap.Pmap {
-		if psi.InMaint() {
-			fmt.Println(meta.Pname(psi.ID()))
+	selected := make(map[string]struct{}, c.NArg())
+	for _, arg := range c.Args() {
+		for _, nodeArg := range splitCsv(arg) {
+			if strings.HasPrefix(nodeArg, meta.TnamePrefix) || strings.HasPrefix(nodeArg, meta.PnamePrefix) {
+				nodeArg = meta.N2ID(nodeArg)
+			}
+			selected[nodeArg] = struct{}{}
 		}
 	}
-	for _, tsi := range smap.Tmap {
-		if tsi.InMaint() {
-			fmt.Println(meta.Tname(tsi.ID()))
+	var prefix string
+	if last := argLast(c); strings.Contains(last, ",") {
+		prefix = last[:strings.LastIndexByte(last, ',')+1]
+	}
+	printNode := func(si *meta.Snode) {
+		if _, ok := selected[si.ID()]; ok || (inMaint && !si.InMaint()) {
+			return
+		}
+		fmt.Println(prefix + si.StringEx())
+	}
+	if ty != allTargets {
+		for _, psi := range smap.Pmap {
+			printNode(psi)
+		}
+	}
+	if ty != allProxies {
+		for _, tsi := range smap.Tmap {
+			printNode(tsi)
 		}
 	}
 }
@@ -301,7 +357,9 @@ func suggestNodesInMaint(c *cli.Context) {
 func showClusterCompletions(c *cli.Context) {
 	switch c.NArg() {
 	case 0:
-		fmt.Println(apc.Proxy, apc.Target, cmdSmap, cmdBMD, cmdConfig, cmdShowStats)
+		for _, name := range []string{apc.Proxy, apc.Target, cmdSmap, cmdBMD, cmdConfig, cmdShowStats, cmdCPU, cmdMemory, cmdPlacement} {
+			fmt.Println(name)
+		}
 	case 1:
 		switch c.Args().Get(0) {
 		case apc.Proxy:
@@ -526,10 +584,20 @@ func bpropsFilterExtra(c *cli.Context, tag string) bool {
 	switch c.Args().Get(0) {
 	case apc.S3Scheme, apc.AWS:
 		return strings.HasPrefix(tag, "extra.aws")
-	case apc.HT:
-		return strings.HasPrefix(tag, "extra.http")
+	case apc.OCIScheme, apc.OCI:
+		return strings.HasPrefix(tag, "extra.oci")
 	}
 	return false
+}
+
+// 'ais bucket props': subcommands and buckets, followed by property names
+func bpropsCmdCompletions(c *cli.Context) {
+	if c.NArg() == 0 {
+		fmt.Println(cmdSetBprops)
+		fmt.Println(cmdResetBprops)
+		fmt.Println(commandShow)
+	}
+	bucketCompletions(bcmplop{additionalCompletions: []cli.BashCompleteFunc{bpropCompletions}})(c)
 }
 
 func bucketAndPropsCompletions(c *cli.Context) {
@@ -598,7 +666,7 @@ func runningJobCompletions(c *cli.Context) {
 	case 0: // 1. NAME
 		if flagIsSet(c, allJobsFlag) {
 			names := xact.ListDisplayNames(false /*only-startable*/)
-			fmt.Println(strings.Join(names, " "))
+			fmt.Println(strings.Join(names, "\n"))
 			return
 		}
 		kindIDs, err := api.GetAllRunningXactions(apiBP, "")
@@ -616,24 +684,12 @@ func runningJobCompletions(c *cli.Context) {
 				already.Set(kind)
 			}
 		}
-		// NOTE: dsort is the only exception - not an xaction
-		list, err := api.ListDsort(apiBP, "", true /*onlyActive*/)
-		if err != nil {
-			completionErr(c, err)
-			return
-		}
-		if len(list) > 0 {
-			fmt.Println(cmdDsort)
-		}
 		return
 	case 1: // ID
 		name := c.Args().Get(0)
 		switch name {
 		case cmdDownload:
 			suggestDownloadID(c, (*dload.Job).JobRunning, 1 /*shift*/)
-			return
-		case cmdDsort:
-			suggestDsortID(c, (*dsort.JobInfo).IsRunning, 1 /*shift*/)
 			return
 		case commandETL:
 			suggestEtlName(c, 1 /*shift*/)
@@ -684,7 +740,7 @@ func rebalanceCompletions(c *cli.Context) {
 }
 
 //
-// Download & dsort
+// Download
 //
 
 func downloadIDFinishedCompletions(c *cli.Context) { suggestDownloadID(c, (*dload.Job).JobFinished, 0) }
@@ -701,20 +757,6 @@ func suggestDownloadID(c *cli.Context, filter func(*dload.Job) bool, shift int) 
 		completionErr(c, err)
 		return
 	}
-	for _, job := range list {
-		if filter(job) {
-			fmt.Println(job.ID)
-		}
-	}
-}
-
-func dsortIDFinishedCompletions(c *cli.Context) { suggestDsortID(c, (*dsort.JobInfo).IsFinished, 0) }
-
-func suggestDsortID(c *cli.Context, filter func(*dsort.JobInfo) bool, shift int) {
-	if c.NArg() > shift {
-		return
-	}
-	list, _ := api.ListDsort(apiBP, "", false /*onlyActive*/)
 	for _, job := range list {
 		if filter(job) {
 			fmt.Println(job.ID)
@@ -815,7 +857,7 @@ func oneClusterCompletions(c *cli.Context) {
 
 func authNConfigPropList() []string {
 	propList := []string{}
-	emptyCfg := authn.ConfigToUpdate{Server: &authn.ServerConfToSet{}}
+	emptyCfg := authn.ConfigToUpdate{Server: &authn.ServerConfToSet{}, Log: &authn.LogConfToSet{}}
 	opts := cmn.IterOpts{OnlyRead: true}
 	cmn.IterFields(emptyCfg, func(tag string, _ cmn.IterField) (error, bool) {
 		propList = append(propList, tag)

@@ -1,14 +1,17 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"runtime"
 	"sync"
+	ratomic "sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn/debug"
@@ -17,7 +20,7 @@ import (
 
 // tunables
 const (
-	dfltRateMinBtwn = 10 * time.Millisecond
+	DfltRateMinBtwn = 10 * time.Millisecond
 
 	DfltRateMinIval = time.Second
 	DfltRateMaxIval = time.Hour
@@ -65,7 +68,8 @@ type (
 			granted int64
 			refill  int64
 		}
-		mu sync.Mutex
+		mu       sync.Mutex
+		lastUsed ratomic.Int64 // housekeeping, independent of token accounting
 	}
 	// usage: adapt to the rate limit from s3, gcp, et al. ("rate shaper")
 	AdaptRateLim struct {
@@ -77,6 +81,7 @@ type (
 			// respectively, (errors, granted, prev. errors, prev. granted) counters
 			nerr, n, perr, pn int
 		}
+		active ratomic.Bool // on-demand: pacing since the first 429/503
 	}
 	// usage: rate limit user GET, PUT, and DELETE requests
 	BurstRateLim struct {
@@ -111,16 +116,17 @@ func (rl *RateLim) init(tag string, maxTokens int, tokenIval time.Duration) erro
 		rl.maxTokens = float64(maxTokens)
 		rl.tokenIval = float64(tokenIval)
 		rl.minBtwn = rl.recompute()
+		rl.Touch()
 	}
 	return nil
 }
 
-// NOTE: not locking (currently used to cleanup where we don't care about millisecond precision)
-func (rl *RateLim) LastUsed() int64 { return max(rl.tsb.granted, rl.tsb.refill) }
+func (rl *RateLim) LastUsed() int64 { return rl.lastUsed.Load() }
+func (rl *RateLim) Touch()          { rl.lastUsed.Store(mono.NanoTime()) }
 
 // recompute minBtwn
 func (rl *RateLim) recompute() time.Duration {
-	return max(time.Duration(rl.tokenIval/rl.maxTokens), dfltRateMinBtwn)
+	return max(time.Duration(rl.tokenIval/rl.maxTokens), DfltRateMinBtwn)
 }
 
 func (rl *RateLim) TryAcquire() bool {
@@ -134,6 +140,7 @@ func (rl *RateLim) TryAcquire() bool {
 // is called under lock
 func (rl *RateLim) acquire() int {
 	now := mono.NanoTime()
+	rl.lastUsed.Store(now)
 	elapsed := time.Duration(now - rl.tsb.granted)
 	if elapsed < rl.minBtwn>>1 {
 		return acquireTooSoon
@@ -173,7 +180,7 @@ func NewAdaptRateLim(maxTokens, retries int, tokenIval time.Duration) (*AdaptRat
 	return arl, arl.RateLim.init(arltag, maxTokens, tokenIval)
 }
 
-func (arl *AdaptRateLim) Acquire() error {
+func (arl *AdaptRateLim) Acquire(ctx context.Context) error {
 	var sleep time.Duration
 	for i := 0; ; i++ {
 		arl.mu.Lock()
@@ -200,7 +207,11 @@ func (arl *AdaptRateLim) Acquire() error {
 		}
 		sleep = ClampDuration(sleep+sleep>>1, arl.minBtwn, arl.minBtwn<<2)
 		arl.mu.Unlock()
-		time.Sleep(sleep)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(sleep):
+		}
 		if i > 0 {
 			// poor-man's jitter
 			runtime.Gosched()
@@ -209,20 +220,26 @@ func (arl *AdaptRateLim) Acquire() error {
 }
 
 // backoff before retrying (429, 503)
-func (arl *AdaptRateLim) OnErr() (sleep time.Duration) {
+func (arl *AdaptRateLim) OnErr(sleep time.Duration) time.Duration {
 	arl.mu.Lock()
 	arl.stats.nerr++
-
+	minBtwn := arl.minBtwn
 	erate := arl._erate()
+	arl.mu.Unlock()
+
+	sleep = max(sleep, minBtwn)
 	switch {
 	case erate > erateHigh:
-		sleep = arl.minBtwn << 3
+		sleep <<= 3
 	case erate > erateMedium:
-		sleep = arl.minBtwn << 2
+		sleep <<= 2
 	default:
-		sleep = arl.minBtwn << 1
+		sleep <<= 1
 	}
-	arl.mu.Unlock()
+	// cap base sleep before jitter at 6s, but never below the token-derived interval
+	maxSleep := max(DfltRateMaxWait/DfltRateMaxRetries, minBtwn)
+	sleep = min(sleep, maxSleep)
+	sleep = max(Jitter(sleep, mono.NanoTime()), minBtwn)
 	time.Sleep(sleep)
 	return sleep
 }
@@ -282,19 +299,36 @@ func (arl *AdaptRateLim) SleepMore(sleep time.Duration) error {
 	return nil
 }
 
-func (arl *AdaptRateLim) RetryAcquire(sleep time.Duration) {
+// on max wait proceed without a token (nil error)
+func (arl *AdaptRateLim) RetryAcquire(ctx context.Context, sleep time.Duration) error {
 	for ; sleep < DfltRateMaxWait; sleep += sleep >> 1 {
-		if arl.Acquire() == nil {
-			return
+		if arl.Acquire(ctx) == nil {
+			return nil
 		}
-		time.Sleep(sleep)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(sleep):
+		}
 	}
+	return nil
 }
 
 func (arl *AdaptRateLim) _str() string {
 	return fmt.Sprintf("%s[tokens=(%d,%f),retries=%d,minBtwn=%v]", arltag,
 		arl.origTokens, arl.maxTokens, arl.retries, arl.minBtwn)
 }
+
+func (arl *AdaptRateLim) NumRetries() int { return arl.retries }
+
+// on-demand mode: start pacing upon the first 429/503 - one way
+// (learned rate recovers via recompute(), and the limiter itself is pruned when idle)
+// TODO: consider deactivating once fully recovered and error-free for a while
+func (arl *AdaptRateLim) Activate() {
+	arl.Touch()
+	arl.active.Store(true)
+}
+func (arl *AdaptRateLim) IsActive() bool { return arl.active.Load() }
 
 //////////////////
 // BurstRateLim //
@@ -317,21 +351,20 @@ func (brl *BurstRateLim) TryAcquire() bool {
 	brl.mu.Lock()
 	defer brl.mu.Unlock()
 
-	reason := brl.RateLim.acquire()
-	switch reason {
+	switch brl.RateLim.acquire() {
 	case acquireOK:
 	case acquireNoTokens:
 		return false
 	case acquireTooSoon:
-		if brl.stats.burstLeft > 0 {
-			// adjust for burstiness and try again
-			brl.recompute(1 - float64(brl.stats.burstLeft)/brl.maxTokens)
-			reason = brl.RateLim.acquire()
-			if reason != acquireOK {
-				return false
-			}
-			brl.stats.burstLeft--
+		if brl.stats.burstLeft <= 0 {
+			return false
 		}
+		// adjust for burstiness and try again
+		brl.recompute(1 - float64(brl.stats.burstLeft)/brl.maxTokens)
+		if brl.RateLim.acquire() != acquireOK {
+			return false
+		}
+		brl.stats.burstLeft--
 	}
 
 	brl.stats.n++
@@ -347,12 +380,24 @@ func (brl *BurstRateLim) recompute(factor float64) {
 	brl.minBtwn = time.Duration(float64(brl.minBtwn) * factor)
 }
 
-// with exponential backoff
-func (brl *BurstRateLim) RetryAcquire(sleep time.Duration) {
+// with exponential backoff (false if aborted while waiting, no token on max wait)
+func (brl *BurstRateLim) RetryAcquire(sleep time.Duration, abortCh <-chan error) bool {
+	var timer *time.Timer
 	for ; sleep < DfltRateMaxWait; sleep += sleep >> 1 {
 		if brl.TryAcquire() {
-			return
+			return true
 		}
-		time.Sleep(sleep)
+		if timer == nil {
+			timer = time.NewTimer(sleep)
+			defer timer.Stop()
+		} else {
+			timer.Reset(sleep)
+		}
+		select {
+		case <-abortCh:
+			return false
+		case <-timer.C:
+		}
 	}
+	return true
 }

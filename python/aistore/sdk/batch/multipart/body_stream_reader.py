@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from io import BufferedIOBase
@@ -28,6 +29,7 @@ class BodyStreamReader(BufferedIOBase):
         # Cache content/iterator for efficient reading
         self._read_iterator = None
         self._cached_content = None
+        self._iterator_exhausted = False
 
     @override
     def read(self, size: int = -1) -> bytes:
@@ -92,7 +94,8 @@ class BodyStreamReader(BufferedIOBase):
             return result
 
         # Return partial content
-        result = bytes(self._cached_content[:size])
+        with memoryview(self._cached_content)[:size] as view:
+            result = view.tobytes()
         # More efficient than slicing assignment
         del self._cached_content[:size]
         return result

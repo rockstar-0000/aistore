@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -14,6 +15,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/load"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
@@ -33,8 +35,38 @@ const (
 )
 
 var (
-	lastTrigOOS atomic.Int64
+	lastTrigOOS  atomic.Int64
+	rmDelRunning atomic.Bool
 )
+
+// above cleanup watermark (and at or below high watermark):
+// remove deleted buckets and objects - compare with full storage cleanup (see OOS)
+// - asynchronously; at most one at a time
+// - skip mountpaths under critical disk load
+func (t *target) rmDeleted() {
+	if !rmDelRunning.CAS(false, true) {
+		return
+	}
+	go t._rmDeleted()
+}
+
+func (t *target) _rmDeleted() {
+	const tag = "cleanup-wm"
+	config := cmn.GCO.Get()
+	for _, mi := range fs.GetAvail() {
+		if !mi.IsAvail() {
+			continue // disabled or detached in the meantime
+		}
+		if load.Dsk(mi, config.Disk) == load.Critical {
+			continue
+		}
+		if err := mi.RemoveDeleted(tag); err != nil {
+			nlog.Warningln(t.String(), tag, mi.String(), err)
+			t.FSHC(err, mi, "")
+		}
+	}
+	rmDelRunning.Store(false)
+}
 
 // triggers by an out-of-space condition or a suspicion of thereof
 
@@ -105,7 +137,7 @@ func (t *target) runLRU(id string, wg *sync.WaitGroup, force bool, bcks ...cmn.B
 	}
 	rns := xreg.RenewLRU(id, ctlmsg)
 	if rns.Err != nil || rns.IsRunning() {
-		debug.Assert(rns.Err == nil || cmn.IsErrXactUsePrev(rns.Err))
+		debug.AssertFunc(func() bool { return rns.Err == nil || cmn.IsErrXactUsePrev(rns.Err) })
 		if wg != nil {
 			wg.Done()
 		}
@@ -137,9 +169,9 @@ func (t *target) runLRU(id string, wg *sync.WaitGroup, force bool, bcks ...cmn.B
 func (t *target) runSpaceCleanup(xargs *xact.ArgsMsg, wg *sync.WaitGroup) fs.CapStatus {
 	var (
 		ctlmsg  string
-		regToIC = xargs.ID != ""
+		regToIC = xargs.ID == ""
 	)
-	if !regToIC {
+	if regToIC {
 		xargs.ID = cos.GenUUID()
 	}
 	if len(xargs.Buckets) > 0 {
@@ -147,7 +179,7 @@ func (t *target) runSpaceCleanup(xargs *xact.ArgsMsg, wg *sync.WaitGroup) fs.Cap
 	}
 	rns := xreg.RenewStoreCleanup(xargs.ID, ctlmsg)
 	if rns.Err != nil || rns.IsRunning() {
-		debug.Assert(rns.Err == nil || cmn.IsErrXactUsePrev(rns.Err))
+		debug.AssertFunc(func() bool { return rns.Err == nil || cmn.IsErrXactUsePrev(rns.Err) })
 		if wg != nil {
 			wg.Done()
 		}
@@ -155,7 +187,7 @@ func (t *target) runSpaceCleanup(xargs *xact.ArgsMsg, wg *sync.WaitGroup) fs.Cap
 	}
 	xcln := rns.Entry.Get()
 	if regToIC && xcln.ID() == xargs.ID {
-		// pre-existing UUID: notify IC members
+		// Target-started cleanup: register this target with IC.
 		regMsg := xactRegMsg{UUID: xargs.ID, Kind: apc.ActStoreCleanup, Srcs: []string{t.SID()}}
 		msg := t.newAmsgActVal(apc.ActRegGlobalXaction, regMsg)
 		t.bcastAsyncIC(msg)

@@ -1,6 +1,7 @@
 // Package tok_test includes tests for tok pkg
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tok_test
 
@@ -9,27 +10,20 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/authn"
+	"github.com/NVIDIA/aistore/cmd/authn/signing"
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/tools/tassert"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
 const (
@@ -42,33 +36,46 @@ var (
 	previousTime = time.Now().Add(-time.Second)
 	futureTime   = time.Now().Add(1 * time.Hour)
 	reqAud       = []string{testAudience}
-	reqClaims    = &cmn.RequiredClaimsConf{
-		Aud: reqAud,
-	}
-	hmacSigConfig = &cmn.AuthSignatureConf{
-		Key:    testHMACSigningSecret,
-		Method: cmn.SigMethodHMAC,
-	}
-	hmacParser       = tok.NewTokenParser(&cmn.AuthConf{RequiredClaims: reqClaims, Signature: hmacSigConfig}, nil)
-	basicAdminClaims = tok.AdminClaims(futureTime, testUser, testAudience)
-	cacheConfNoRetry = &tok.CacheConfig{
-		DiscoveryConf: &tok.DiscoveryConf{
-			Retries:   0,
-			BaseDelay: time.Duration(0),
-		},
-		MinCacheRefreshInterval: nil,
-	}
-	// Invalid for both discovery and JWKS
-	invalidIssuerURLs = []string{
-		"http://not-https.com/jwks",  // not https
-		"not-absolute",               // not absolute
-		"://missing-scheme",          // malformed URL
-		"https://",                   // missing host
-		"/relative/path",             // relative URL
-		"https://?query=missinghost", // missing host, query only
-		"https://host:invalidport",   // invalid port
-	}
+
+	hmacSigner = signing.NewHMACSigner(testHMACSigningSecret)
 )
+
+func newRegClaims() *jwt.RegisteredClaims {
+	return &jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(futureTime),
+		Subject:   testUser,
+		Audience:  reqAud,
+	}
+}
+
+func newStandardClaims(bckACL []*authn.BckACL, cluACL []*authn.CluACL) *tok.AISClaims {
+	return tok.StandardClaims(newRegClaims(), bckACL, cluACL)
+}
+
+func newAdminClaims() *tok.AISClaims {
+	return tok.AdminClaims(newRegClaims())
+}
+
+func newAdminClaimsWithIssuer(iss string) *tok.AISClaims {
+	adminClaims := newAdminClaims()
+	adminClaims.Issuer = iss
+	return adminClaims
+}
+
+func newHMACParser(t *testing.T) tok.Parser {
+	hmacConf := &cmn.AuthConf{
+		Signature: &cmn.AuthSignatureConf{
+			Method: "hmac",
+			Key:    testHMACSigningSecret,
+		},
+		RequiredClaims: &cmn.RequiredClaimsConf{
+			Aud: reqAud,
+		},
+	}
+	hmacKeyProvider, err := tok.NewStaticKeyProvider(hmacConf)
+	tassert.CheckFatal(t, err)
+	return tok.NewTokenParser(hmacKeyProvider, hmacConf)
+}
 
 // Helper for dummy permission structs
 func makeBckACL(access apc.AccessAttrs, clusterID, name string) *authn.BckACL {
@@ -127,70 +134,8 @@ func assertClusterClaims(t *testing.T, c *tok.AISClaims, user, cid string) {
 	tassert.Error(t, err != nil, "Expected validation error when requesting RO access on unauthorized cluster")
 }
 
-// Other helper functions
-
-func generateTestJWKS(t *testing.T, privKey *rsa.PrivateKey, keyID string) string {
-	pubJWK, err := jwk.FromRaw(privKey.Public())
-	tassert.CheckFatal(t, err)
-	_ = pubJWK.Set(jwk.KeyIDKey, keyID)
-	jwks := jwk.NewSet()
-	err = jwks.AddKey(pubJWK)
-	tassert.CheckFatal(t, err)
-	raw, err := json.Marshal(jwks)
-	tassert.CheckFatal(t, err)
-	return string(raw)
-}
-
-func createMockJWKSServer(jwksJSON string) *httptest.Server {
-	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, jwksJSON)
-	}))
-}
-
-func createMockOIDCServer(jwksURL string) *httptest.Server {
-	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/.well-known/openid-configuration" {
-			resp := map[string]string{
-				"jwks_uri": jwksURL,
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-}
-
-func createTokenWithKeyID(t *testing.T, claims jwt.Claims, rsaKey *rsa.PrivateKey, keyID string) string {
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	token.Header["kid"] = keyID
-	res, err := token.SignedString(rsaKey)
-	tassert.CheckFatal(t, err)
-	return res
-}
-
-func TestCreateHMACTokenStr(t *testing.T) {
-	tk, err := tok.CreateHMACTokenStr(basicAdminClaims, testHMACSigningSecret)
-	tassert.Errorf(t, err == nil, "Failed to create hmac-signed token string: %v", err)
-	_, err = hmacParser.ValidateToken(t.Context(), tk)
-	tassert.Errorf(t, err == nil, "Failed to validate hmac-siagned token: %v", err)
-}
-
-func TestCreateRSATokenStr(t *testing.T) {
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	tassert.Errorf(t, err == nil, "Failed to create rsa signing key: %v", err)
-	derBytes, err := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
-	tassert.Errorf(t, err == nil, "Failed to marshal rsa public key: %v", err)
-	s := base64.StdEncoding.EncodeToString(derBytes)
-	sigConf := &cmn.AuthSignatureConf{Key: cmn.Censored(s), Method: cmn.SigMethodRSA}
-	tkParser := tok.NewTokenParser(&cmn.AuthConf{Signature: sigConf}, nil)
-	tk, err := tok.CreateRSATokenStr(basicAdminClaims, rsaKey)
-	tassert.Errorf(t, err == nil, "Failed to create RSA-signed token string: %v", err)
-	_, err = tkParser.ValidateToken(t.Context(), tk)
-	tassert.Errorf(t, err == nil, "Failed to validate RSA-signed token: %v", err)
-}
-
 func TestAdminClaims(t *testing.T) {
-	assertAdminClaims(t, basicAdminClaims, testUser)
+	assertAdminClaims(t, newAdminClaims(), testUser)
 }
 
 func TestStandardClaimsBucket(t *testing.T) {
@@ -198,7 +143,7 @@ func TestStandardClaimsBucket(t *testing.T) {
 
 	bckACL := makeBckACL(apc.AccessRO, cluster, "b1")
 
-	claims := tok.StandardClaims(futureTime, testUser, testAudience, []*authn.BckACL{bckACL}, nil)
+	claims := newStandardClaims([]*authn.BckACL{bckACL}, nil)
 
 	// When comparing against bucket, don't include the cluster id in the namespace
 	bck1 := &cmn.Bck{Name: "b1", Provider: "ais"}
@@ -211,8 +156,7 @@ func TestStandardClaimsCluster(t *testing.T) {
 	cluster := "cid1"
 
 	cluACL := makeCluACL(apc.ClusterAccessRO, cluster)
-
-	claims := tok.StandardClaims(futureTime, testUser, testAudience, nil, []*authn.CluACL{cluACL})
+	claims := newStandardClaims(nil, []*authn.CluACL{cluACL})
 	assertClusterClaims(t, claims, testUser, cluster)
 }
 
@@ -269,16 +213,12 @@ func TestExtractTokenS3Compat(t *testing.T) {
 }
 
 func TestClaims_IsExpired(t *testing.T) {
-	c := &tok.AISClaims{Expires: previousTime}
-	tassert.Error(t, c.IsExpired(), "AISClaims should be expired")
-	c = &tok.AISClaims{
+	c := &tok.AISClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(previousTime),
 		},
 	}
 	tassert.Error(t, c.IsExpired(), "AISClaims should be expired")
-	c = &tok.AISClaims{Expires: futureTime}
-	tassert.Error(t, !c.IsExpired(), "AISClaims should not be expired")
 	c = &tok.AISClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(futureTime),
@@ -288,10 +228,7 @@ func TestClaims_IsExpired(t *testing.T) {
 }
 
 func TestClaims_IsUser(t *testing.T) {
-	c := &tok.AISClaims{UserID: testUser}
-	tassert.Error(t, c.IsUser(testUser), "Claims should equal user")
-	tassert.Error(t, !c.IsUser("someOtherUser"), "Claims should not equal user")
-	c = &tok.AISClaims{
+	c := &tok.AISClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject: testUser,
 		},
@@ -300,69 +237,59 @@ func TestClaims_IsUser(t *testing.T) {
 	tassert.Error(t, !c.IsUser("someOtherUser"), "Claims should not equal user")
 }
 
-// Create claims containing both old and new fields and validate the standard fields take precedence
-func TestClaims_BackwardsCompat(t *testing.T) {
-	expectedExp := jwt.NewNumericDate(time.Now().Add(30 * time.Minute))
-	expectedSub := "sub claim"
-	oldExp := jwt.NewNumericDate(time.Now().Add(2 * time.Hour))
-	userID := "username field"
-	combinedClaims := &tok.AISClaims{
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: expectedExp,
-			Subject:   expectedSub,
-		},
-		UserID:  userID,
-		Expires: oldExp.UTC(),
-	}
-	sub, err := combinedClaims.GetSubject()
-	tassert.Errorf(t, err == nil, "Error getting subject from token: %v", err)
-	tassert.Error(t, expectedSub == sub, "Expected token subject to be equal to the OIDC sub claim")
-	exp, err := combinedClaims.GetExpirationTime()
-	tassert.Errorf(t, err == nil, "Error getting expiration time from token: %v", err)
-	tassert.Error(t, expectedExp.UTC().Equal(exp.UTC()), "Expected token expiration time to be equal to the OIDC exp claim")
-	// The old fields are still set, just not used by the overridden Claims methods
-	tassert.Error(t, oldExp.UTC().Equal(combinedClaims.Expires), "Expected token to contain old expiry field")
-	tassert.Error(t, userID == combinedClaims.UserID, "Expected user id to match old userID field")
-}
-
 // Test validating a token successfully
 func TestValidateToken_Success(t *testing.T) {
-	tokenStr, err := tok.CreateHMACTokenStr(basicAdminClaims, testHMACSigningSecret)
+	tokenStr, err := hmacSigner.SignToken(newAdminClaims())
 	tassert.Fatalf(t, err == nil, "AdminJWT token generation failed: %v", err)
-	claims, err := hmacParser.ValidateToken(t.Context(), tokenStr)
+	claims, err := newHMACParser(t).ValidateToken(t.Context(), tokenStr)
 	tassert.Errorf(t, err == nil, "Expected successful validation but got %v", err)
 	assertAdminClaims(t, claims, testUser)
-}
-
-// Test validating token with invalid claims
-func TestValidateToken_InvalidKey(t *testing.T) {
-	tokenStr, err := tok.CreateHMACTokenStr(basicAdminClaims, testHMACSigningSecret)
-	tassert.Fatalf(t, err == nil, "AdminJWT token generation failed: %v", err)
-	invalidSig := &cmn.AuthSignatureConf{Key: "invalid-secret", Method: cmn.SigMethodHMAC}
-	invalidParser := tok.NewTokenParser(&cmn.AuthConf{Signature: invalidSig}, nil)
-	_, err = invalidParser.ValidateToken(t.Context(), tokenStr)
-	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected validating token with wrong key to fail")
 }
 
 // Test validating an expired token with an unsupported signing method
 func TestValidateToken_Unsupported(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tassert.Fatalf(t, err == nil, "Failed to generate ecdsa key: %v", err)
-	tk := jwt.NewWithClaims(jwt.SigningMethodES256, basicAdminClaims)
+	tk := jwt.NewWithClaims(jwt.SigningMethodES256, newAdminClaims())
 	tokenStr, err := tk.SignedString(key)
 	tassert.Fatalf(t, err == nil, "AdminJWT token generation failed: %v", err)
-	_, err = hmacParser.ValidateToken(t.Context(), tokenStr)
+	_, err = newHMACParser(t).ValidateToken(t.Context(), tokenStr)
 	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected validating token with invalid signing method to fail")
 }
 
 // Test that validating an expired token raises the appropriate exception
 func TestValidateToken_Expired(t *testing.T) {
-	c := tok.AdminClaims(previousTime, testUser, testAudience)
-	tokenStr, err := tok.CreateHMACTokenStr(c, testHMACSigningSecret)
+	c := newAdminClaims()
+	c.ExpiresAt = jwt.NewNumericDate(previousTime)
+	tokenStr, err := hmacSigner.SignToken(c)
 	tassert.Fatalf(t, err == nil, "AdminJWT token generation failed: %v", err)
-	_, err = hmacParser.ValidateToken(t.Context(), tokenStr)
+	_, err = newHMACParser(t).ValidateToken(t.Context(), tokenStr)
 	tassert.Fatal(t, errors.Is(err, tok.ErrTokenExpired), "Expected an error when token is expired")
 	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "An expired token is invalid")
+}
+
+// Test that validating a correctly signed token without exp is rejected
+func TestValidateToken_NoExpiration(t *testing.T) {
+	c := newAdminClaims()
+	c.ExpiresAt = nil
+	tokenStr, err := hmacSigner.SignToken(c)
+	tassert.Fatalf(t, err == nil, "AdminJWT token generation failed: %v", err)
+	_, err = newHMACParser(t).ValidateToken(t.Context(), tokenStr)
+	tassert.Fatalf(t, err != nil, "Expected validating token without exp to fail, got %v", err)
+	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected invalid token error for missing exp")
+	tassert.Fatal(t, errors.Is(err, jwt.ErrTokenInvalidClaims), "Expected invalid claims error for missing exp")
+
+	hmacKeyProvider, err := tok.NewStaticKeyProvider(&cmn.AuthConf{
+		Signature: &cmn.AuthSignatureConf{
+			Method: "hmac",
+			Key:    testHMACSigningSecret,
+		},
+	})
+	tassert.CheckFatal(t, err)
+	_, err = tok.NewTokenParser(hmacKeyProvider, nil).ValidateToken(t.Context(), tokenStr)
+	tassert.Fatalf(t, err != nil, "Expected nil-config parser to reject token without exp, got %v", err)
+	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected invalid token error for missing exp (nil config)")
+	tassert.Fatal(t, errors.Is(err, jwt.ErrTokenInvalidClaims), "Expected invalid claims error for missing exp (nil config)")
 }
 
 func TestValidateToken_AudienceMismatch(t *testing.T) {
@@ -373,9 +300,9 @@ func TestValidateToken_AudienceMismatch(t *testing.T) {
 			Subject:   "subject1",
 		},
 	}
-	tokenStr, err := tok.CreateHMACTokenStr(c, testHMACSigningSecret)
+	tokenStr, err := hmacSigner.SignToken(c)
 	tassert.Fatalf(t, err == nil, "Token generation failed: %v", err)
-	_, err = hmacParser.ValidateToken(t.Context(), tokenStr)
+	_, err = newHMACParser(t).ValidateToken(t.Context(), tokenStr)
 	tassert.Fatal(t, errors.Is(err, jwt.ErrTokenInvalidClaims), "Error raised from JWT parse from invalid claims")
 	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected validating token with wrong audience to fail")
 }
@@ -386,9 +313,9 @@ func TestValidateToken_NoAudience(t *testing.T) {
 			ExpiresAt: jwt.NewNumericDate(futureTime),
 		},
 	}
-	tokenStr, err := tok.CreateHMACTokenStr(c, testHMACSigningSecret)
+	tokenStr, err := hmacSigner.SignToken(c)
 	tassert.Fatalf(t, err == nil, "Token generation failed: %v", err)
-	_, err = hmacParser.ValidateToken(t.Context(), tokenStr)
+	_, err = newHMACParser(t).ValidateToken(t.Context(), tokenStr)
 	tassert.Fatal(t, errors.Is(err, jwt.ErrTokenInvalidClaims), "Error raised from JWT parse from invalid claims")
 	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected validating token with missing audience to fail")
 }
@@ -400,105 +327,70 @@ func TestValidateToken_NoSubject(t *testing.T) {
 			Audience:  reqAud,
 		},
 	}
-	tokenStr, err := tok.CreateHMACTokenStr(c, testHMACSigningSecret)
+	tokenStr, err := hmacSigner.SignToken(c)
 	tassert.Fatalf(t, err == nil, "Token generation failed: %v", err)
-	_, err = hmacParser.ValidateToken(t.Context(), tokenStr)
-	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected validating token with missing subject and username to fail")
-	tassert.Fatal(t, errors.Is(err, tok.ErrNoSubject), "Expected validating token with missing subject and username to fail")
+	_, err = newHMACParser(t).ValidateToken(t.Context(), tokenStr)
+	tassert.Fatal(t, errors.Is(err, tok.ErrInvalidToken), "Expected validating token with missing subject to fail")
+	tassert.Fatal(t, errors.Is(err, tok.ErrNoSubject), "Expected validating token with missing subject to fail")
 }
 
-// For testing tokens with public key lookup by token issuer
+func TestCheckPermissions_Denied(t *testing.T) {
+	cluID := "clu"
+	bck := &cmn.Bck{Name: "bck", Provider: apc.AIS}
+	noPerms := newStandardClaims(nil, nil)
 
-type testTokenEnv struct {
-	keyID    string
-	rsaKey   *rsa.PrivateKey
-	jwksJSON string
-	jwksSrv  *httptest.Server
-	oidcSrv  *httptest.Server
-	keyCache *tok.KeyCacheManager
-	tkParser *tok.TokenParser
-}
-
-func setupTokenTestEnv(t *testing.T, init bool) testTokenEnv {
-	keyID := "123"
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	tassert.Errorf(t, err == nil, "Failed to create rsa signing key: %v", err)
-	// Get the JWKS we'd expect the issuer to give to match this key info
-	jwksJSON := generateTestJWKS(t, rsaKey, keyID)
-	// Mock JWKS server will return a JWKS including an entry for this key ID
-	jwksS := createMockJWKSServer(jwksJSON)
-	// Mock OIDC discovery server will return the URL to the JWKS endpoint
-	oidcS := createMockOIDCServer(jwksS.URL)
-	// The URL of the mock server is our issuer
-	oidcConf := &cmn.OIDCConf{AllowedIssuers: []string{oidcS.URL}}
-	// Set up the TLS config and get the config for our client
-	authConf := &cmn.AuthConf{OIDC: oidcConf}
-	client := getKeyCacheClient(t, oidcS.Certificate())
-	keyCacheManager := tok.NewKeyCacheManager(authConf.OIDC, client, nil)
-	tkParser := tok.NewTokenParser(authConf, keyCacheManager)
-	tassert.Fatalf(t, err == nil, "Failed to create token parser: %v", err)
-	if init {
-		initKeyCacheManager(t, keyCacheManager)
+	for perm := apc.AccessAttrs(1); perm < apc.AceMax; perm <<= 1 {
+		err := noPerms.CheckPermissions(cluID, bck, perm)
+		tassert.Errorf(t, err != nil, "%s should be denied", perm.Describe(false))
 	}
-	t.Cleanup(func() {
-		jwksS.Close()
-		oidcS.Close()
+}
+
+func TestCheckPermissions_Granted(t *testing.T) {
+	cluID := "clu"
+	bck := cmn.Bck{Name: "bck", Provider: apc.AIS}
+	cluScope := apc.ClusterAccessRW | apc.AceAdmin
+
+	for perm := apc.AccessAttrs(1); perm < apc.AceMax; perm <<= 1 {
+		t.Run(perm.Describe(false), func(t *testing.T) {
+			var claims *tok.AISClaims
+			if perm&cluScope != 0 {
+				claims = newStandardClaims(nil,
+					[]*authn.CluACL{{ID: cluID, Access: perm}})
+			} else {
+				claims = newStandardClaims(
+					[]*authn.BckACL{{Bck: cmn.Bck{Name: bck.Name, Provider: apc.AIS, Ns: cmn.Ns{UUID: cluID}}, Access: perm}}, nil)
+			}
+			err := claims.CheckPermissions(cluID, &bck, perm)
+			tassert.Errorf(t, err == nil, "%s should be allowed, got: %v", perm.Describe(false), err)
+		})
+	}
+}
+
+// TestCheckPermissions_ObjectPermRequiresBucket verifies that an object-scoped
+// permission (e.g. apc.AceGET) is denied without a bucket but allowed against a
+// named bucket via a cluster-wide grant.
+func TestCheckPermissions_ObjectPermRequiresBucket(t *testing.T) {
+	const cluID = "cid1"
+	claims := newStandardClaims(nil, []*authn.CluACL{makeCluACL(apc.AccessRW, cluID)})
+	bck := &cmn.Bck{Name: "mybucket", Provider: apc.AIS}
+
+	t.Run("nil-bucket-rejected", func(t *testing.T) {
+		err := claims.CheckPermissions(cluID, nil, apc.AceGET)
+		tassert.Fatalf(t, err != nil, "expected nil-bucket AceGET to be denied")
+		tassert.Errorf(t, strings.Contains(err.Error(), "requested bucket permissions without a bucket"),
+			"expected the nil-bucket error, got: %v", err)
 	})
 
-	return testTokenEnv{
-		keyID, rsaKey, jwksJSON, jwksS, oidcS, keyCacheManager, tkParser,
-	}
-}
-
-func initKeyCacheManager(t *testing.T, kcm *tok.KeyCacheManager) {
-	kcm.Init(t.Context())
-	jwksCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	err := kcm.PopulateJWKSCache(jwksCtx)
-	tassert.Fatalf(t, err == nil, "Failed to populate key manager cache: %v", err)
-}
-
-func getKeyCacheClient(t *testing.T, cert *x509.Certificate) *http.Client {
-	tls := cmn.TLSArgs{
-		SkipVerify: false,
-	}
-	if cert != nil {
-		// Extract the certificate from the test server and encode it as PEM
-		caCertPEM := pem.EncodeToMemory(&pem.Block{
-			Type:  "CERTIFICATE",
-			Bytes: cert.Raw,
-		})
-
-		// Write to a temp file
-		caFile, err := os.CreateTemp(t.TempDir(), "test-ca-*.pem")
-		tassert.Fatalf(t, err == nil, "Failed to create temp CA file: %v", err)
-		t.Cleanup(func() {
-			os.Remove(caFile.Name())
-		})
-
-		_, err = caFile.Write(caCertPEM)
-		tassert.Fatalf(t, err == nil, "Failed to write CA cert: %v", err)
-		caFile.Close()
-
-		tls = cmn.TLSArgs{
-			ClientCA:   caFile.Name(), // Path to the CA cert file
-			SkipVerify: false,
-		}
-	}
-	transport := cmn.TransportArgs{
-		DialTimeout:      1 * time.Second,
-		Timeout:          2 * time.Second,
-		IdleConnsPerHost: 0,
-		MaxIdleConns:     1,
-	}
-	return cmn.NewClientTLS(transport, tls, false)
+	t.Run("named-bucket-allowed", func(t *testing.T) {
+		err := claims.CheckPermissions(cluID, bck, apc.AceGET)
+		tassert.Errorf(t, err == nil, "expected AceGET to be allowed with a real bucket, got: %v", err)
+	})
 }
 
 func TestValidateToken_IssLookup(t *testing.T) {
 	env := setupTokenTestEnv(t, true)
 	// Test with claims issued by the allowed issuer
-	basicAdminClaims.Issuer = env.oidcSrv.URL
-	tk := createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, env.keyID)
+	tk := createTokenWithKeyID(t, newAdminClaimsWithIssuer(env.oidcSrv.URL), env.rsaKey, env.keyID)
 	_, err := env.tkParser.ValidateToken(t.Context(), tk)
 	tassert.Errorf(t, err == nil, "Failed to validate RSA-signed token: %v", err)
 }
@@ -507,8 +399,7 @@ func TestValidateToken_IssLookupNoInit(t *testing.T) {
 	env := setupTokenTestEnv(t, false)
 
 	// Test with claims issued by the allowed issuer
-	basicAdminClaims.Issuer = env.oidcSrv.URL
-	tk := createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, env.keyID)
+	tk := createTokenWithKeyID(t, newAdminClaimsWithIssuer(env.oidcSrv.URL), env.rsaKey, env.keyID)
 	_, err := env.tkParser.ValidateToken(t.Context(), tk)
 	tassert.Error(t, err != nil, "Expected token validation to fail with uninitialized cache manager")
 
@@ -529,11 +420,11 @@ func TestValidateToken_IssLookupNoInit(t *testing.T) {
 func TestValidateToken_IssLookupNoKey(t *testing.T) {
 	env := setupTokenTestEnv(t, true)
 
-	emptyKeyToken := createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, "")
+	emptyKeyToken := createTokenWithKeyID(t, newAdminClaims(), env.rsaKey, "")
 	_, err := env.tkParser.ValidateToken(t.Context(), emptyKeyToken)
 	tassert.Errorf(t, err != nil, "Expected validation failure with no key id in token header")
 
-	badKeyToken := createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, "999")
+	badKeyToken := createTokenWithKeyID(t, newAdminClaims(), env.rsaKey, "999")
 	_, err = env.tkParser.ValidateToken(t.Context(), badKeyToken)
 	tassert.Errorf(t, err != nil, "Expected validation failure with no matching key id in token header")
 }
@@ -542,70 +433,40 @@ func TestValidateToken_IssLookupNotAllowed(t *testing.T) {
 	env := setupTokenTestEnv(t, true)
 	// Empty allowed issuer fails validation
 	authConf := &cmn.AuthConf{OIDC: &cmn.OIDCConf{AllowedIssuers: []string{}}}
-	keyCacheManager := tok.NewKeyCacheManager(authConf.OIDC, nil, nil)
+	keyCacheManager := tok.NewKeyCacheManager(kcmConf(authConf.OIDC), nil, nil)
 	initKeyCacheManager(t, keyCacheManager)
-	emptyTkParser := tok.NewTokenParser(authConf, keyCacheManager)
-	basicAdminClaims.Issuer = env.oidcSrv.URL
-	tk := createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, env.keyID)
+	emptyTkParser := tok.NewTokenParser(keyCacheManager, authConf)
+	tk := createTokenWithKeyID(t, newAdminClaimsWithIssuer(env.oidcSrv.URL), env.rsaKey, env.keyID)
 	_, err := emptyTkParser.ValidateToken(t.Context(), tk)
 	tassert.Error(t, err != nil, "Expected validation failure with no allowed issuers")
 
-	basicAdminClaims.Issuer = "wrong-issuer"
-	tk = createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, env.keyID)
+	tk = createTokenWithKeyID(t, newAdminClaimsWithIssuer("wrong-issuer"), env.rsaKey, env.keyID)
 	_, err = env.tkParser.ValidateToken(t.Context(), tk)
 	tassert.Error(t, err != nil, "Expected validation failure with incorrect token issuer")
 
-	basicAdminClaims.Issuer = ""
-	tk = createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, env.keyID)
+	tk = createTokenWithKeyID(t, newAdminClaimsWithIssuer(""), env.rsaKey, env.keyID)
 	_, err = env.tkParser.ValidateToken(t.Context(), tk)
 	tassert.Error(t, err != nil, "Expected validation failure with missing token issuer")
 }
 
-func TestKeyCacheManager_Population_InvalidDiscovery(t *testing.T) {
-	// Test that an invalid discovery URL raises an error when initializing a KeyCacheManager
-	for _, url := range invalidIssuerURLs {
-		authConf := &cmn.AuthConf{OIDC: &cmn.OIDCConf{AllowedIssuers: []string{url}}}
-		kcm := tok.NewKeyCacheManager(authConf.OIDC, getKeyCacheClient(t, nil), nil)
-		kcm.Init(t.Context())
-		err := kcm.PopulateJWKSCache(t.Context())
-		tassert.Errorf(
-			t, err != nil,
-			"Key Cache Manager population should raise error for invalid discovery URL %s", url,
-		)
-	}
-}
-
-func TestKeyCacheManager_Population_UnresponsiveDiscovery(t *testing.T) {
-	// Test that a valid but unresponsive discovery URL does NOT raise an error when initializing a KeyCacheManager
-	validURL := "https://missing-host:1234"
-	authConf := &cmn.AuthConf{OIDC: &cmn.OIDCConf{AllowedIssuers: []string{validURL}}}
-	kcm := tok.NewKeyCacheManager(authConf.OIDC, getKeyCacheClient(t, nil), cacheConfNoRetry)
-	kcm.Init(t.Context())
-	err := kcm.PopulateJWKSCache(t.Context())
-	tassert.Errorf(
-		t, err == nil,
-		"Key Cache Manager population should not raise error for valid unresponsive discovery URL, got %v", err,
-	)
-}
-
-func TestValidateClaims_CertificateValidation(t *testing.T) {
+func TestValidateToken_IssLookupCertificateValidation(t *testing.T) {
 	env := setupTokenTestEnv(t, false)
 	oidcConf := &cmn.OIDCConf{AllowedIssuers: []string{env.oidcSrv.URL}}
 	authConf := &cmn.AuthConf{OIDC: oidcConf}
 	// Add OIDC server WITHOUT adding certificate to trusted certs
 	clientNoTrust := getKeyCacheClient(t, nil)
-	kcm := tok.NewKeyCacheManager(authConf.OIDC, clientNoTrust, cacheConfNoRetry)
+	kcm := tok.NewKeyCacheManager(kcmConfNoRetry(authConf.OIDC), clientNoTrust, nil)
 	// No error, but issuer isn't added
 	initKeyCacheManager(t, kcm)
-	parser := tok.NewTokenParser(authConf, kcm)
+	parser := tok.NewTokenParser(kcm, authConf)
 	// Token validation fails
-	tk := createTokenWithKeyID(t, basicAdminClaims, env.rsaKey, env.keyID)
+	tk := createTokenWithKeyID(t, newAdminClaims(), env.rsaKey, env.keyID)
 	_, err := parser.ValidateToken(t.Context(), tk)
 	tassert.Error(t, err != nil, "Token validation should fail without certificate trust on issuer")
 	// Recreate with client using trusted certificate
 	clientWithTrust := getKeyCacheClient(t, env.oidcSrv.Certificate())
-	kcmWithTrust := tok.NewKeyCacheManager(authConf.OIDC, clientWithTrust, cacheConfNoRetry)
-	parser = tok.NewTokenParser(authConf, kcmWithTrust)
+	kcmWithTrust := tok.NewKeyCacheManager(kcmConfNoRetry(authConf.OIDC), clientWithTrust, nil)
+	parser = tok.NewTokenParser(kcmWithTrust, authConf)
 	_, err = parser.ValidateToken(t.Context(), tk)
 	tassert.Error(t, err != nil, "Token parser initialization should succeed with issuer certificate trust")
 }

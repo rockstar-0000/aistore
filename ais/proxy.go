@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 
 //go:generate go run ../tools/gendocs/
@@ -17,11 +18,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	ratomic "sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
+	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
 	"github.com/NVIDIA/aistore/cmn/atomic"
@@ -30,69 +33,106 @@ import (
 	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/k8s"
-	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/ext/dsort"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
-
-	jsoniter "github.com/json-iterator/go"
 )
 
 const (
 	lsotag = "list-objects"
+
+	badArchRequest = "bad archive request"
 )
 
 type (
-	ClusterMountpathsRaw struct {
-		Targets cos.JSONRawMsgs `json:"targets"`
-	}
+	nodeRegPool []cluMeta
 
 	// proxy runner
+	primary struct {
+		reg struct {
+			pool     nodeRegPool               // bootstrap (see ais/earlystart)
+			softVers ratomic.Pointer[sync.Map] // node ID => *nodeReport, nil once all run our version
+			mpl      sync.RWMutex
+		}
+
+		wver          atomic.Int64 // startup weights: 0 - not involved, -1 - pending, otherwise reconciled Smap version
+		fastKalive    atomic.Bool  // can accept fast keepalives
+		membershipTxn atomic.Bool  // admin-initiated membership change
+		startingUp    bool         // primary startup (accessed under Smap lock)
+	}
 	proxy struct {
 		ic         ic
 		authn      *authManager
 		metasyncer *metasyncer
-		lstca      lstca
+		lstcoReg   lstcoReg
 		rproxy     reverseProxy
 		ec         ecToggle
-		dm         dmToggle
 
 		htrun // common w/ target
 
 		notifs notifs
-		reg    struct {
-			pool nodeRegPool
-			mu   sync.RWMutex
-		}
-		remais struct {
-			old []*meta.RemAis // to facilitate a2u resolution (and, therefore, offline access)
-			meta.RemAisVec
-			mu sync.RWMutex
-			in atomic.Bool
-		}
-		settingNewPrimary atomic.Bool // primary executing "set new primary" request (state)
-		readyToFastKalive atomic.Bool // primary can accept fast keepalives
+
+		remais remaisCache
+
+		pagecache pgc // list-objects pages: [x-list UUID, target] => pages
+
+		settingNewPrimary atomic.Bool // when executing "set new primary" request (transition)
+
+		// primary-only
+		prim *primary
+	}
+)
+
+type (
+	// action message with its own original payload
+	actMsgRaw struct {
+		msg  *apc.ActMsg
+		body []byte
 	}
 )
 
 // interface guard
-var _ cos.Runner = (*proxy)(nil)
+var (
+	_ cos.Runner = (*proxy)(nil)
+	_ joiner     = (*proxy)(nil)
+)
 
 func (*proxy) Name() string { return apc.Proxy } // as cos.Runner
 
-func (p *proxy) init(config *cmn.Config) {
-	p.initSnode(config)
+func (p *proxy) primary() *primary {
+	debug.Func(func() { debug.Assert(p.prim != nil, p.String()) })
+	return p.prim
+}
 
-	// (a) get node ID from command-line or env var (see envDaemonID())
-	// (b) load existing ID from config file stored under local config `confdir` (compare w/ target)
-	// (c) generate a new one (genDaemonID())
+func (p *proxy) iniPrimaryState() {
+	if p.prim == nil {
+		p.prim = &primary{}
+	}
+	p.prim.reg.softVers.Store(&sync.Map{}) // new term, no observations
+}
+
+func (p *proxy) init(config *cmn.Config) {
+	p.initPhase1(config)
+
+	// (a) get node ID from command-line or env var (see envDaemonID()); outside K8s, must match (b) if exists
+	// (b) outside K8s: load existing ID from the file stored under local config `confdir` (compare w/ target)
+	// (c) K8s: retain legacy MY_NODE-derived ID when local Smap records it
+	// (d) derive node ID from K8s pod identity, when requested (see podDaemonID())
+	// (e) K8s: hash K8s node name
+	// (f) generate a new one (genDaemonID())
 	// - in that sequence
-	p.si.Init(initPID(config), apc.Proxy)
+	// - persist outside K8s only; K8s IDs get recomputed at every startup
+	pid, err := initPID(config)
+	if err != nil {
+		cos.ExitLog(err) // FATAL
+	}
+
+	keyPair := p.newKeyPair(pid, apc.Proxy)
+	p.si.Init(pid, apc.Proxy, keyPair.VerifyingKey)
 
 	memsys.Init(p.SID(), p.SID(), config)
 
@@ -123,57 +163,100 @@ func (p *proxy) init(config *cmn.Config) {
 
 	// shared streams
 	p.ec.init()
-	p.dm.init()
 }
 
-func initPID(config *cmn.Config) string {
-	// 1. ID from env
-	if pid := envDaemonID(apc.Proxy); pid != "" {
-		if err := cos.ValidateDaemonID(pid); err != nil {
-			nlog.Errorln("Daemon ID loaded from env is invalid:", err)
+// select a proxy ID and persist it outside K8s
+func initPID(config *cmn.Config) (string, error) {
+	var (
+		pid    = envDaemonID(apc.Proxy)
+		src    string
+		loaded string
+	)
+	// K8s proxies have no pod <=> node affinity
+	if !k8s.IsK8s() {
+		var err error
+		if loaded, err = readProxyID(config); err != nil {
+			return "", err
 		}
-		nlog.Infoln("Initialized", meta.Pname(pid), "from env")
-		return pid
 	}
-
-	// 2. ID from Kubernetes Node name.
-	if k8s.IsK8s() {
-		pid := cos.HashK8sProxyID(k8s.NodeName)
-		nlog.Infoln("Initialized", meta.Pname(pid), "from K8s node nam", k8s.NodeName)
-		return pid
+	if pid != "" {
+		if err := cos.ValidateDaemonID(pid); err != nil {
+			return "", fmt.Errorf("invalid proxy ID from command-line or env: %w", err)
+		}
+		if loaded != "" && loaded != pid {
+			return "", fmt.Errorf("proxy ID mismatch: %q (command-line or env) vs %q (%s)", pid, loaded, fname.ProxyID)
+		}
+		src = "command-line or env"
+	} else {
+		if loaded != "" {
+			nlog.Infof("Initialized %s from file %q", meta.Pname(loaded), fname.ProxyID)
+			return loaded, nil
+		}
+		if pid = _loadPre53PID(config); pid != "" {
+			src = "legacy K8s ID recorded in Smap"
+		} else if pid = podDaemonID(apc.Proxy); pid != "" {
+			src = "K8s pod identity"
+		} else if k8s.IsK8s() {
+			pid = cos.HashK8sProxyID(k8s.NodeName)
+			src = "K8s node name " + k8s.NodeName
+		} else {
+			pid = genDaemonID(apc.Proxy, config)
+			debug.AssertNoErr(cos.ValidateDaemonID(pid))
+			src = "randomly generated ID"
+		}
 	}
-
-	// 3. Read ID from persistent file.
-	if pid := readProxyID(config); pid != "" {
-		nlog.Infof("Initialized %s from file %q", meta.Pname(pid), fname.ProxyID)
-		return pid
+	if !k8s.IsK8s() {
+		if err := os.WriteFile(filepath.Join(config.ConfigDir, fname.ProxyID), []byte(pid), cos.PermRWR); err != nil {
+			return "", fmt.Errorf("failed to persist %s: %w", meta.Pname(pid), err)
+		}
 	}
-
-	// 4. initial deployment
-	pid := genDaemonID(apc.Proxy, config)
-	err := cos.ValidateDaemonID(pid)
-	debug.AssertNoErr(err)
-
-	// store ID on disk
-	if err := os.WriteFile(filepath.Join(config.ConfigDir, fname.ProxyID), []byte(pid), cos.PermRWR); err != nil {
-		cos.ExitLog("failed to write PID:", err, "[", meta.Pname(pid), "]")
-	}
-	nlog.Infoln("Initialized", meta.Pname(pid), "from randomly generated ID")
-	return pid
+	nlog.Infoln("Initialized", meta.Pname(pid), "from", src)
+	return pid, nil
 }
 
-func readProxyID(config *cmn.Config) (pid string) {
-	if b, err := os.ReadFile(filepath.Join(config.ConfigDir, fname.ProxyID)); err == nil {
-		pid = string(b)
-	} else if !cos.IsNotExist(err) {
-		nlog.Errorln(err)
+// K8s: return legacy MY_NODE-derived ID if local Smap records it (and does not record the pod-derived one)
+// - same as pre-5.3: proxy ID follows K8s node, whichever pod runs there (and at whichever IP)
+func _loadPre53PID(config *cmn.Config) string {
+	if !k8s.IsK8s() {
+		return ""
 	}
-	return pid
+	smap, err := _loadSmap(filepath.Join(config.ConfigDir, fname.Smap))
+	if err != nil {
+		return ""
+	}
+
+	source, _ := podIDSource()
+	pod, ns := os.Getenv(env.AisK8sPod), os.Getenv(env.AisK8sNamespace)
+	if scope, ok := parsePodIDSource(source); ok && pod != "" && ns != "" {
+		if smap.GetProxy(derivePodID(apc.Proxy, ns, pod, scope)) != nil {
+			return ""
+		}
+	}
+	if pid := cos.HashK8sProxyID(k8s.NodeName); smap.GetProxy(pid) != nil {
+		return pid
+	}
+	return ""
+}
+
+func readProxyID(config *cmn.Config) (string, error) {
+	fpath := filepath.Join(config.ConfigDir, fname.ProxyID)
+	b, err := os.ReadFile(fpath)
+	if err != nil {
+		if cos.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to read proxy ID %q: %w", fpath, err)
+	}
+	pid := string(b)
+	if err := cos.ValidateDaemonID(pid); err != nil {
+		return "", fmt.Errorf("invalid proxy ID in %q: %w", fpath, err)
+	}
+	return pid, nil
 }
 
 func (p *proxy) pready(smap *smapX, withRR bool /* also check readiness to rebalance */) error {
 	const msg = "%s primary: not ready yet "
-	debug.Assert(smap == nil || smap.IsPrimary(p.si))
+	debug.AssertFunc(func() bool { return smap == nil || smap.IsPrimary(p.si) })
 
 	if !p.ClusterStarted() {
 		return fmt.Errorf(msg+"(cluster is starting up)", p)
@@ -187,9 +270,8 @@ func (p *proxy) pready(smap *smapX, withRR bool /* also check readiness to rebal
 // start proxy runner
 func (p *proxy) Run() error {
 	config := cmn.GCO.Get()
-	p.htrun.init(config)
-	p.setusr1()
-	p.owner.bmd = newBMDOwnerPrx(config)
+	p.htrun.initPhase2(config)
+	p.owner.bmd = newBMDOwnerPrx(config, &p.pagecache)
 	p.owner.etl = newEtlMDOwnerPrx(config)
 
 	p.owner.bmd.init() // initialize owner and load BMD
@@ -200,55 +282,16 @@ func (p *proxy) Run() error {
 	// startup sequence - see earlystart.go for the steps and commentary
 	p.bootstrap()
 
-	p.authn = newAuthManager(config)
+	p.authn = newAuthManager(config, p.statsT)
 
 	p.rproxy.init()
 
 	p.notifs.init(p)
 	p.ic.init(p)
+	p.pagecache.init()
+	stats.RegSmapMetrics(p.owner.smap)
 
-	//
-	// REST API: register proxy handlers and start listening
-	//
-	networkHandlers := []networkHandler{
-		{r: apc.Reverse, h: p.reverseHandler, net: accessNetPublicControl},
-
-		// pubnet handlers: cluster must be started
-		{r: apc.Buckets, h: p.bucketHandler, net: accessNetPublic},
-		{r: apc.Objects, h: p.objectHandler, net: accessNetPublic},
-		{r: apc.Download, h: p.dloadHandler, net: accessNetPublic},
-		{r: apc.ETL, h: p.etlHandler, net: accessNetPublic},
-		{r: apc.Sort, h: p.dsortHandler, net: accessNetPublic},
-
-		{r: apc.IC, h: p.ic.handler, net: accessNetIntraControl},
-		{r: apc.Daemon, h: p.daemonHandler, net: accessNetPublicControl},
-		{r: apc.Cluster, h: p.clusterHandler, net: accessNetPublicControl},
-		{r: apc.Tokens, h: p.tokenHandler, net: accessNetPublic},
-
-		{r: apc.Metasync, h: p.metasyncHandler, net: accessNetIntraControl},
-		{r: apc.Health, h: p.healthHandler, net: accessNetPublicControl},
-		{r: apc.Vote, h: p.voteHandler, net: accessNetIntraControl},
-
-		{r: apc.Notifs, h: p.notifs.handler, net: accessNetIntraControl},
-		{r: apc.EC, h: p.ecHandler, net: accessNetIntraControl},
-
-		// machine learning
-		{r: apc.ML, h: p.mlHandler, net: accessNetPublic},
-
-		// S3 compatibility
-		{r: "/" + apc.S3, h: p.s3Handler, net: accessNetPublic},
-
-		// "easy URL"
-		{r: "/" + apc.GSScheme, h: p.easyURLHandler, net: accessNetPublic},
-		{r: "/" + apc.AZScheme, h: p.easyURLHandler, net: accessNetPublic},
-		{r: "/" + apc.AISScheme, h: p.easyURLHandler, net: accessNetPublic},
-
-		// S3 compatibility, depending on feature flag
-		{r: "/", h: p.rootHandler, net: accessNetPublic},
-
-		// plus, PromHandler() at "/metrics" (see ais/htrun)
-	}
-	p.regNetHandlers(networkHandlers)
+	p.initRecvHandlers()
 
 	nlog.Infoln(cmn.NetPublic+":", "\t\t", p.si.PubNet.URL)
 	if p.si.PubNet.URL != p.si.ControlNet.URL {
@@ -258,9 +301,70 @@ func (p *proxy) Run() error {
 		nlog.Infoln(cmn.NetIntraData+":", "\t", p.si.DataNet.URL)
 	}
 
-	dsort.Pinit(p, config)
-
 	return p.htrun.run(config)
+}
+
+// register API handlers
+// NOTE explicit (apc.Reverse, apc.Cluster, apc.Daemon) split -
+// with added netServer's ConnContext() wiring the corresponding compile-time `isPub`
+// delineation can be simplified out (see reqIsPub asserts in the code)
+func (p *proxy) initRecvHandlers() {
+	networkHandlers := make([]networkHandler, 0, 28)
+	networkHandlers = append(networkHandlers,
+		// (pub + control): apc.Reverse
+		networkHandler{r: apc.Reverse, h: p.revPubHandler, net: accessNetPublic},
+		networkHandler{r: apc.Reverse, h: p.revCtrlHandler, net: accessNetIntraControl},
+
+		// (pub + control): apc.Cluster
+		networkHandler{r: apc.Cluster, h: p.cluPubHandler, net: accessNetPublic},
+		networkHandler{r: apc.Cluster, h: p.cluCtrlHandler, net: accessNetIntraControl},
+
+		// (pub + control): apc.Daemon
+		networkHandler{r: apc.Daemon, h: p.daePubHandler, net: accessNetPublic},
+		networkHandler{r: apc.Daemon, h: p.daeCtrlHandler, net: accessNetIntraControl},
+		networkHandler{r: apc.Buckets, h: p.bckPubHandler, net: accessNetPublic},
+		networkHandler{r: apc.Buckets, h: p.bckCtrlHandler, net: accessNetIntraControl},
+
+		// pub-net handlers
+		networkHandler{r: apc.Objects, h: p.objectHandler, net: accessNetPublic},
+		networkHandler{r: apc.Download, h: p.dloadHandler, net: accessNetPublic},
+		networkHandler{r: apc.ETL, h: p.etlHandler, net: accessNetPublic},
+
+		networkHandler{r: apc.IC, h: p.ic.handler, net: accessNetIntraControl},
+		networkHandler{r: apc.Tokens, h: p.tokenHandler, net: accessNetPublic},
+
+		networkHandler{r: apc.Metasync, h: p.metasyncHandler, net: accessNetIntraControl},
+
+		// TODO:
+		// - accessNetPublicControl is a union (pub) and (control);
+		// - to enforce intra-cluster headers and sign/verify (if enabled):
+		// - follow-up on 0cd8ff1078ee "access control: split public and intra-control handlers"
+		networkHandler{r: apc.Health, h: p.healthHandler, net: accessNetPublicControl},
+
+		networkHandler{r: apc.Vote, h: p.voteHandler, net: accessNetIntraControl},
+		networkHandler{r: apc.Notifs, h: p.notifs.handler, net: accessNetIntraControl},
+		networkHandler{r: apc.EC, h: p.ecHandler, net: accessNetIntraControl},
+
+		// machine learning
+		networkHandler{r: apc.ML, h: p.mlHandler, net: accessNetPublic},
+
+		// S3 compatibility
+		networkHandler{r: "/" + apc.S3, h: p.s3Handler, net: accessNetPublic},
+
+		// "easy URL"
+		networkHandler{r: "/" + apc.GSScheme, h: p.easyURLHandler, net: accessNetPublic},
+		networkHandler{r: "/" + apc.AZScheme, h: p.easyURLHandler, net: accessNetPublic},
+		networkHandler{r: "/" + apc.AISScheme, h: p.easyURLHandler, net: accessNetPublic},
+
+		// S3 compatibility, depending on feature flag
+		networkHandler{r: "/", h: p.rootHandler, net: accessNetPublic},
+
+		// plus:
+		// - PromHandler() at "/metrics" (see ais/htrun)
+		// - dsort stub (removed; see ais/dsort_hdl_stub.go)
+	)
+	networkHandlers = p.regDsortStub(networkHandlers)
+	p.regNetHandlers(networkHandlers)
 }
 
 func (p *proxy) joinCluster(action string, primaryURLs ...string) (status int, err error) {
@@ -273,36 +377,18 @@ func (p *proxy) joinCluster(action string, primaryURLs ...string) (status int, e
 	return
 }
 
-// apart from minor, albeit subtle, differences between `t.joinCluster` vs `p.joinCluster`
-// this method is otherwise identical to t.gojoin (TODO: unify)
 func (p *proxy) gojoin(config *cmn.Config) {
-	var (
-		smap      = p.owner.smap.get()
-		pub, ctrl string
-	)
-	if smap.Primary != nil && smap.Version > 0 {
-		pub = smap.Primary.URL(cmn.NetPublic)
-		ctrl = smap.Primary.URL(cmn.NetIntraControl)
-	}
-	nsti := p.pollClusterStarted(config, smap.Primary)
+	poll := newStartupPoll(&p.htrun, p, config)
+	poll.run()
 	if nlog.Stopping() {
 		return
-	}
-
-	if nsti != nil {
-		// (primary changed)
-		pub, ctrl = nsti.Smap.Primary.PubURL, nsti.Smap.Primary.CtrlURL
-		if status, err := p.joinCluster(apc.ActSelfJoinProxy, ctrl, pub); err != nil {
-			nlog.Errorf(fmtFailedRejoin, p, err, status)
-			return
-		}
 	}
 
 	// normally, immediately return with "is ready";
 	// otherwise, handle: (not present in cluster map | net-info changed)
 	i, sleep, total := 2, config.Timeout.MaxKeepalive.D(), config.Timeout.MaxHostBusy.D()
 	for total >= 0 {
-		smap = p.owner.smap.get()
+		smap := p.owner.smap.get()
 		si := smap.GetNode(p.SID())
 		if si == nil {
 			nlog.Errorf(fmtSelfNotPresent, p, smap.StringEx())
@@ -324,7 +410,8 @@ func (p *proxy) gojoin(config *cmn.Config) {
 		i++
 		total -= sleep
 		smap = p.owner.smap.get()
-		if ctrl == "" && smap.Primary != nil && smap.Version > 0 {
+		var pub, ctrl string
+		if smap.Primary != nil && smap.Version > 0 {
 			pub = smap.Primary.URL(cmn.NetPublic)
 			ctrl = smap.Primary.URL(cmn.NetIntraControl)
 		}
@@ -429,7 +516,8 @@ func (p *proxy) _parseReqTry(w http.ResponseWriter, r *http.Request, bckArgs *bc
 }
 
 // verb /v1/buckets/
-func (p *proxy) bucketHandler(w http.ResponseWriter, r *http.Request) {
+
+func (p *proxy) bckPubHandler(w http.ResponseWriter, r *http.Request) {
 	if !p.cluStartedWithRetry() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -540,7 +628,7 @@ func (p *proxy) easyURLHandler(w http.ResponseWriter, r *http.Request) {
 		} else if !strings.Contains(r.URL.RawQuery, apc.QparamProvider) {
 			r.URL.RawQuery += "&" + apc.QparamProvider + "=" + provider
 		}
-		p.bucketHandler(w, r)
+		p.bckPubHandler(w, r)
 		return
 	}
 	// num items: 2
@@ -576,17 +664,26 @@ func (p *proxy) easyURLHandler(w http.ResponseWriter, r *http.Request) {
 	if objName != "" {
 		p.objectHandler(w, r)
 	} else {
-		p.bucketHandler(w, r)
+		p.bckPubHandler(w, r)
 	}
 }
 
-// +gen:endpoint GET /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string]
-// List buckets or list objects within a bucket
+// +gen:payload apc.ActList={"action": "list", "value": {"prefix": "images/", "props": "name,size,checksum", \
+// "pagesize": 1000}}
+// +gen:payload apc.ActSummaryBck={"action": "summary-bck", "value": {"prefix": "images/", "cached": true}}
+// +gen:payload apc.ActSummaryShard={"action": "summary-shard", "value": {"prefix": "images/"}}
+// +gen:endpoint GET /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string] \
+// action=[apc.ActList=apc.LsoMsg|\
+// apc.ActSummaryBck=apc.BsummCtrlMsg|\
+// apc.ActSummaryShard=apc.ShardSummMsg|\
+// apc.ActShowNBI=apc.ActMsg]
+// List bucket contents, compute a bucket summary, or show a bucket inventory
 func (p *proxy) httpbckget(w http.ResponseWriter, r *http.Request, dpq *dpq) {
 	var (
 		msg     *apc.ActMsg
 		bckName string
 	)
+
 	apiItems, err := p.parseURL(w, r, apc.URLPathBuckets.L, 0, true)
 	if err != nil {
 		return
@@ -594,79 +691,171 @@ func (p *proxy) httpbckget(w http.ResponseWriter, r *http.Request, dpq *dpq) {
 	if len(apiItems) > 0 {
 		bckName = apiItems[0]
 	}
+
 	ctype := r.Header.Get(cos.HdrContentType)
 	if r.ContentLength == 0 && !strings.HasPrefix(ctype, cos.ContentJSON) {
 		// e.g. "easy URL" request: curl -L -X GET 'http://aistore/ais/abc'
-		msg = &apc.ActMsg{Action: apc.ActList, Value: &apc.LsoMsg{}}
-	} else if msg, err = p.readActionMsg(w, r); err != nil {
-		return
+		if bckName == "" {
+			msg = &apc.ActMsg{Action: apc.ActList}
+		} else {
+			msg = &apc.ActMsg{Action: apc.ActList, Value: &apc.LsoMsg{}}
+		}
+	} else {
+		msg, err = p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
+		if err != nil {
+			return
+		}
 	}
+
 	if err := dpq.parse(r.URL.RawQuery); err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
 
-	qbck, errV := newQbckFromQ(bckName, nil, dpq)
+	qbck, errV := qbckFromDpq(bckName, dpq)
 	if errV != nil {
 		p.writeErr(w, r, errV)
 		return
 	}
 
-	// switch (I) through (IV) --------------------------
+	switch {
+	case msg.Action == apc.ActSummaryShard:
+		p.bgetShardSumm(w, r, qbck, msg, dpq)
+	case msg.Action == apc.ActSummaryBck:
+		p.bgetSumm(w, r, qbck, msg, dpq)
+	case msg.Action == apc.ActShowNBI:
+		p.bgetNBI(w, r, qbck, msg, dpq)
 
-	// (I) summarize buckets
-	if msg.Action == apc.ActSummaryBck {
-		var summMsg apc.BsummCtrlMsg
-		if err := cos.MorphMarshal(msg.Value, &summMsg); err != nil {
-			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
-			return
-		}
-		summMsg.Prefix = cos.TrimPrefix(summMsg.Prefix)
-		if qbck.IsBucket() {
-			bck := (*meta.Bck)(qbck)
-			bckArgs := bctx{p: p, w: w, r: r, msg: msg, perms: apc.AceBckHEAD, bck: bck, dpq: dpq}
+	case msg.Action != apc.ActList:
+		p.writeErrAct(w, r, msg.Action)
+	// NOTE:
+	// apc.ActList serves two purposes depending on msg.Value:
+	//   nil       -> list buckets
+	//   non-nil   -> list objects (LsoMsg payload)
+	// TODO: make this explicit in the API in the future.
+	case msg.Value == nil:
+		p.bgetBuckets(w, r, qbck, msg, dpq)
+
+	default:
+		p.bgetObjects(w, r, qbck, msg, dpq)
+	}
+}
+
+func (p *proxy) bgetSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
+	var summMsg apc.BsummCtrlMsg
+	if err := cos.MorphMarshal(msg.Value, &summMsg); err != nil {
+		p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+		return
+	}
+	summMsg.Prefix = cos.TrimPrefix(summMsg.Prefix)
+	if err := cos.ValidatePrefix("bad bucket-summary request", summMsg.Prefix); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+
+	if qbck.IsBucket() {
+		bck := (*meta.Bck)(qbck)
+		bckArgs := allocBctx()
+		{
+			bckArgs.p = p
+			bckArgs.w = w
+			bckArgs.r = r
+			bckArgs.msg = msg
+			bckArgs.perms = apc.AceBckHEAD
+			bckArgs.bck = bck
+			bckArgs.dpq = dpq
 			bckArgs.createAIS = false
 			bckArgs.dontHeadRemote = summMsg.BckPresent
-			if _, err := bckArgs.initAndTry(); err != nil {
+		}
+		b, err := bckArgs.initAndTry()
+		freeBctx(bckArgs)
+		if err != nil {
+			return
+		}
+		qbck = (*cmn.QueryBcks)(b)
+	} else {
+		ace := apc.AceListBuckets
+		if dpq.system {
+			ace |= apc.AceAdmin
+		}
+		if err := p.checkAccess(w, r, nil, ace); err != nil {
+			return
+		}
+		for _, bck := range p.owner.bmd.get().Select(qbck, dpq.system) {
+			if err := p.checkAccess(w, r, (*meta.Bck)(&bck), apc.AceBckHEAD); err != nil {
 				return
 			}
 		}
-		p.bsummact(w, r, qbck, &summMsg)
-		return
 	}
 
-	// (II) invalid action
-	if msg.Action != apc.ActList {
-		p.writeErrAct(w, r, msg.Action)
-		return
-	}
+	p.bsummAct(w, r, qbck, msg, &summMsg, dpq.system)
+}
 
-	// (III) list buckets
-	if msg.Value == nil {
-		if qbck.Name != "" && qbck.Name != msg.Name {
-			p.writeErrf(w, r, "bad list-buckets request: %q vs %q (%+v, %+v)", qbck.Name, msg.Name, qbck, msg)
-			return
-		}
-		qbck.Name = msg.Name
-		if qbck.IsRemoteAIS() {
-			qbck.Ns.UUID = p.a2u(qbck.Ns.UUID)
-		}
-		if err := p.checkAccess(w, r, nil, apc.AceListBuckets); err == nil {
-			p.listBuckets(w, r, qbck, msg, dpq)
-		}
-		return
-	}
-
-	// (IV) list objects (NOTE -- TODO: currently, always forwarding)
+func (p *proxy) bgetShardSumm(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
 	if !qbck.IsBucket() {
-		p.writeErrf(w, r, "bad list-objects request: %q is not a bucket (is a bucket query?)", qbck.String())
+		err := cmn.NewErrNotImpl("shard-summary", "bucket queries")
+		p.writeErr(w, r, err)
 		return
 	}
-	if p.forwardCP(w, r, msg, lsotag+" "+qbck.String()) {
+	var summMsg apc.ShardSummMsg
+	if err := cos.MorphMarshal(msg.Value, &summMsg); err != nil {
+		p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+		return
+	}
+	summMsg.Prefix = cos.TrimPrefix(summMsg.Prefix)
+	if err := cos.ValidatePrefix("bad shard-summary request", summMsg.Prefix); err != nil {
+		p.writeErr(w, r, err)
 		return
 	}
 
-	// lsmsg
+	bck := meta.CloneBck((*cmn.Bck)(qbck))
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.msg = msg
+		bckArgs.perms = apc.AceObjLIST | apc.AceBckHEAD
+		bckArgs.bck = bck
+		bckArgs.dpq = dpq
+		bckArgs.createAIS = false
+		bckArgs.dontHeadRemote = true
+		bckArgs.dontAddRemote = true
+	}
+	bck, err := bckArgs.initAndTry()
+	freeBctx(bckArgs)
+	if err != nil {
+		return
+	}
+
+	p.shardSummAct(w, r, bck, msg, &summMsg)
+}
+
+func (p *proxy) bgetBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
+	if qbck.Name != "" && qbck.Name != msg.Name {
+		p.writeErrf(w, r, "bad list-buckets request: %q vs %q (%+v, %+v)", qbck.Name, msg.Name, qbck, msg)
+		return
+	}
+	qbck.Name = msg.Name
+	if qbck.IsRemoteAIS() {
+		qbck.Ns.UUID = p.a2u(qbck.Ns.UUID)
+	}
+
+	ace := apc.AceListBuckets
+	if dpq.system {
+		ace |= apc.AceAdmin
+	}
+	if err := p.checkAccess(w, r, nil, ace); err == nil {
+		p.listBuckets(w, r, qbck, msg, dpq)
+	}
+}
+
+func (p *proxy) bgetObjects(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
+	if !qbck.IsBucket() {
+		p.writeErrf(w, r, "%s: %q is not a bucket (is a bucket query?)", apc.BadLsoRequest, qbck.String())
+		return
+	}
+
 	var (
 		lsmsg apc.LsoMsg
 		bck   = meta.CloneBck((*cmn.Bck)(qbck))
@@ -676,33 +865,48 @@ func (p *proxy) httpbckget(w http.ResponseWriter, r *http.Request, dpq *dpq) {
 		return
 	}
 	lsmsg.Prefix = cos.TrimPrefix(lsmsg.Prefix)
-	if err := cos.ValidatePrefix("bad list-objects request", lsmsg.Prefix); err != nil {
+	if err := cos.ValidatePrefix(apc.BadLsoRequest, lsmsg.Prefix); err != nil {
 		p.statsT.IncBck(stats.ErrListCount, bck.Bucket())
 		p.writeErr(w, r, err)
 		return
 	}
-	bckArgs := bctx{p: p, w: w, r: r, msg: msg, perms: apc.AceObjLIST, bck: bck, dpq: dpq}
-	bckArgs.createAIS = false
-
-	if lsmsg.IsFlagSet(apc.LsBckPresent) {
-		bckArgs.dontHeadRemote = true
-		bckArgs.dontAddRemote = true
-	} else {
-		bckArgs.tryHeadRemote = lsmsg.IsFlagSet(apc.LsDontHeadRemote)
-		bckArgs.dontAddRemote = lsmsg.IsFlagSet(apc.LsDontAddRemote)
+	if lsmsg.PageSize < 0 {
+		p.statsT.IncBck(stats.ErrListCount, bck.Bucket())
+		p.writeErrf(w, r, "%s: negative page size %d", apc.BadLsoRequest, lsmsg.PageSize)
+		return
 	}
 
-	// do
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.msg = msg
+		bckArgs.perms = apc.AceObjLIST
+		bckArgs.bck = bck
+		bckArgs.dpq = dpq
+		bckArgs.createAIS = false
+		if lsmsg.IsFlagSet(apc.LsBckPresent) {
+			bckArgs.dontHeadRemote = true
+			bckArgs.dontAddRemote = true
+		} else {
+			bckArgs.probeHeadRemote = lsmsg.IsFlagSet(apc.LsDontHeadRemote)
+			bckArgs.dontAddRemote = lsmsg.IsFlagSet(apc.LsDontAddRemote)
+		}
+	}
 	bck, errN := bckArgs.initAndTry()
+	freeBctx(bckArgs)
 	if errN != nil {
 		return
 	}
-	p.listObjects(w, r, bck, msg /*amsg*/, &lsmsg)
+
+	p.listObjects(w, r, bck, &lsmsg)
 }
 
-// +gen:endpoint GET /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string,apc.QparamOrigURL=string,apc.QparamLatestVer=bool]
+// +gen:endpoint GET /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string,\
+// apc.QparamLatestVer=bool]
 // Retrieve the object content with the given uname
-func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request, origURLBck ...string) {
+func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request) {
 	// 1. request
 	apireq := apiReqAlloc(2, apc.URLPathObjects.L, true /*dpq*/)
 	if err := p.parseReq(w, r, apireq); err != nil {
@@ -721,9 +925,6 @@ func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request, origURLBck ..
 		bckArgs.perms = apc.AceGET
 		bckArgs.createAIS = false
 	}
-	if len(origURLBck) > 0 {
-		bckArgs.origURLBck = origURLBck[0]
-	}
 	bck, err := bckArgs.initAndTry()
 	freeBctx(bckArgs)
 
@@ -733,13 +934,11 @@ func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request, origURLBck ..
 		return
 	}
 
-	if err := cos.ValidOname(objName); err != nil {
+	if err := cos.ValidateWname(objName); err != nil {
 		p.statsT.IncBck(stats.ErrGetCount, bck.Bucket())
 		p.writeErr(w, r, err)
 		return
 	}
-
-	started := time.Now()
 
 	// 3. rate limit
 	smap := p.owner.smap.get()
@@ -749,7 +948,7 @@ func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request, origURLBck ..
 	}
 
 	// 4. redirect
-	tsi, netPub, err := smap.HrwMultiHome(bck.MakeUname(objName))
+	tsi, netPub, err := smap.HrwObjMultiHome(bck, objName)
 	if err != nil {
 		p.statsT.IncBck(stats.ErrGetCount, bck.Bucket())
 		p.writeErr(w, r, err)
@@ -759,8 +958,10 @@ func (p *proxy) httpobjget(w http.ResponseWriter, r *http.Request, origURLBck ..
 		nlog.Infoln("GET", bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraData, netPub)
-	http.Redirect(w, r, redurl, http.StatusMovedPermanently)
+	// signed redirects expire (nonce window): 307 - unlike 301, not heuristically cacheable
+	status := cos.Ternary(cmn.Rom.SignVerifyEnabled(), http.StatusTemporaryRedirect, http.StatusMovedPermanently)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
+	http.Redirect(w, r, redurl, status)
 
 	// 5. stats
 	p.statsT.IncBck(stats.GetCount, bck.Bucket())
@@ -803,6 +1004,11 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 			nodeID = items[0] // nodeID; compare w/ apndOI.parse
 		}
 	}
+	// single-object copy or transform reads the source (cf. target: objto takes precedence)
+	objto := apireq.dpq.sys.objto
+	if objto != "" {
+		perms = apc.AceGET
+	}
 
 	// 2. bucket
 	bckArgs := allocBctx()
@@ -820,6 +1026,11 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 		return
 	}
 	vlabs[stats.VlabBucket] = bck.Cname("")
+	if objto != "" {
+		if err := p.initObjto(w, r, objto); err != nil {
+			return
+		}
+	}
 
 	// 3. rate limit
 	smap := p.owner.smap.get()
@@ -831,18 +1042,17 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 	// 4. redirect
 	var (
 		tsi     *meta.Snode
-		started = time.Now()
 		objName = apireq.items[1]
 		netPub  = cmn.NetPublic
 	)
-	if err := cos.ValidOname(objName); err != nil {
+	if err := cos.ValidateWname(objName); err != nil {
 		p.statsT.IncWith(errcnt, vlabs)
 		p.writeErr(w, r, err)
 		return
 	}
 
 	if nodeID == "" {
-		tsi, netPub, err = smap.HrwMultiHome(bck.MakeUname(objName))
+		tsi, netPub, err = smap.HrwObjMultiHome(bck, objName)
 		if err != nil {
 			p.statsT.IncWith(errcnt, vlabs)
 			p.writeErr(w, r, err)
@@ -851,7 +1061,7 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 	} else {
 		if tsi = smap.GetTarget(nodeID); tsi == nil {
 			p.statsT.IncWith(errcnt, vlabs)
-			err = &errNodeNotFound{p.si, smap, verb + " failure:", nodeID}
+			err = &errNodeNotFound{si: p.si, smap: smap, msg: verb + " failure:", id: nodeID}
 			p.writeErr(w, r, err)
 			return
 		}
@@ -862,11 +1072,33 @@ func (p *proxy) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiRe
 		nlog.Infoln(verb, bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraData, netPub)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub, objto)
 	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
 
 	// 5. stats
 	p.statsT.IncWith(scnt, vlabs)
+}
+
+// validate and authorize the destination of a single-object copy or transform (apc.QparamObjTo)
+// - on error, write the response
+func (p *proxy) initObjto(w http.ResponseWriter, r *http.Request, objto string) error {
+	bckTo, _, err := meta.ParseUname(objto, true /*object name required*/)
+	if err != nil {
+		p.writeErr(w, r, err)
+		return err
+	}
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.perms = apc.AcePUT
+		bckArgs.bck = bckTo
+		bckArgs.createAIS = false
+	}
+	_, err = bckArgs.initAndTry()
+	freeBctx(bckArgs)
+	return err
 }
 
 // +gen:endpoint DELETE /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string]
@@ -884,7 +1116,7 @@ func (p *proxy) httpobjdelete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := cos.ValidOname(objName); err != nil {
+	if err := cos.ValidateWname(objName); err != nil {
 		p.statsT.IncBck(stats.ErrDeleteCount, bck.Bucket())
 		p.writeErr(w, r, err)
 		return
@@ -897,7 +1129,7 @@ func (p *proxy) httpobjdelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tsi, err := smap.HrwName2T(bck.MakeUname(objName))
+	tsi, err := smap.HrwObjName2T(bck, objName)
 	if err != nil {
 		p.statsT.IncBck(stats.ErrDeleteCount, bck.Bucket())
 		p.writeErr(w, r, err)
@@ -906,14 +1138,26 @@ func (p *proxy) httpobjdelete(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln("DELETE", bck.Cname(objName), "=>", tsi.StringEx())
 	}
-	started := time.Now()
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
-
+	if r.ContentLength == 0 {
+		// no action message (e.g., api.DeleteObject) - nothing to validate
+		redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraControl, "")
+		http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	} else {
+		body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
+		if err != nil {
+			return
+		}
+		p.relayObj(w, r, smap, tsi, body, nil, apc.LongTimeout)
+	}
 	p.statsT.IncBck(stats.DeleteCount, bck.Bucket())
 }
 
-// +gen:endpoint DELETE /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string,apc.QparamKeepRemote=bool] action=[apc.ActDestroyBck=apc.ActMsg|apc.ActEvictRemoteBck=apc.ActMsg|apc.ActDeleteObjects=apc.EvdMsg|apc.ActEvictObjects=apc.EvdMsg]
+// +gen:endpoint DELETE /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string,\
+// apc.QparamKeepRemote=bool] \
+// action=[apc.ActDestroyBck=apc.ActMsg|\
+// apc.ActEvictRemoteBck=apc.ActMsg|\
+// apc.ActDeleteObjects=apc.EvdMsg|\
+// apc.ActEvictObjects=apc.EvdMsg]
 // +gen:payload apc.ActDeleteObjects={"action": "delete-listrange", "value": {"objnames": ["o1", "o2"]}}
 // +gen:payload apc.ActEvictObjects={"action": "evict-listrange", "value": {"template": "prefix{001..100}"}}
 // Delete a bucket or delete/evict objects within a bucket
@@ -922,28 +1166,45 @@ func (p *proxy) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *ap
 	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	msg, err := p.readActionMsg(w, r)
+	am, err := p.readCtrlMsgRaw(w, r, cmn.MaxLargeCtrlBodySize) // (using user message as is w/ no "BMD fixup" on the target side)
 	if err != nil {
 		return
 	}
+	msg := am.msg
 	delObjs := msg.Action == apc.ActDeleteObjects || msg.Action == apc.ActEvictObjects
 	perms := cos.Ternary(delObjs, apc.AceObjDELETE, apc.AceDestroyBucket)
 
 	// 2. bucket
-	bck := apireq.bck
-	bckArgs := bctx{p: p, w: w, r: r, msg: msg, perms: perms, bck: bck, dpq: apireq.dpq, query: apireq.query}
-	bckArgs.createAIS = false
+	var (
+		bck   = apireq.bck
+		e     error
+		ecode int
+	)
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.msg = msg
+		bckArgs.perms = perms
+		bckArgs.bck = bck
+		bckArgs.dpq = apireq.dpq
+		bckArgs.query = apireq.query
+		bckArgs.createAIS = false
+	}
 	if msg.Action == apc.ActEvictRemoteBck {
-		var ecode int
 		bckArgs.dontHeadRemote = true // unconditionally
-		ecode, err = bckArgs.init()
-		if err != nil {
-			if ecode != http.StatusNotFound && !cmn.IsErrRemoteBckNotFound(err) {
-				p.writeErr(w, r, err, ecode)
+		ecode, e = bckArgs.init()
+		if e != nil {
+			if ecode != http.StatusNotFound && !cmn.IsErrRemoteBckNotFound(e) {
+				p.writeErr(w, r, tok.NoTokenToHTTP(r, e), ecode)
 			}
-			return
 		}
-	} else if bck, err = bckArgs.initAndTry(); err != nil {
+	} else {
+		bck, e = bckArgs.initAndTry()
+	}
+	freeBctx(bckArgs)
+	if e != nil {
 		return
 	}
 
@@ -956,7 +1217,7 @@ func (p *proxy) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *ap
 		}
 		keepMD := cos.IsParseBool(apireq.query.Get(apc.QparamKeepRemote))
 		if keepMD {
-			if err := p.evictRemoteKeepMD(msg, bck); err != nil {
+			if err := p.evictRemoteKeepMD(am, bck); err != nil {
 				p.writeErr(w, r, err)
 			}
 			return
@@ -997,12 +1258,15 @@ func (p *proxy) httpbckdelete(w http.ResponseWriter, r *http.Request, apireq *ap
 				return
 			}
 		}
-		xid, err := p.bcastMultiobj(r.Method, bck.Name, msg, apireq.query)
+		xid, err := p.bcastBckAction(r.Method, bck.Name, msg, apireq.query)
 		if err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
 		writeXid(w, xid)
+	case apc.ActDestroyNBI:
+		p.destroyNBI(w, r, bck, am)
+
 	default:
 		p.writeErrAct(w, r, msg.Action)
 	}
@@ -1041,6 +1305,10 @@ func (p *proxy) metasyncHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !p.ensureIntraControl(w, r, smap, true /* from primary */) {
+		return
+	}
+
 	p.warnMsync(r, smap)
 
 	payload := make(msPayload)
@@ -1057,7 +1325,6 @@ func (p *proxy) metasyncHandler(w http.ResponseWriter, r *http.Request) {
 		newRMD, msgRMD, errRMD              = p.extractRMD(payload, sender)
 		newEtlMD, msgEtlMD, errEtlMD        = p.extractEtlMD(payload, sender)
 		revokedTokens, msgTokens, errTokens = p.extractRevokedTokenList(payload, sender)
-		newCSK, msgCSK, errCSK              = p.extractCSK(payload, sender)
 	)
 
 	// 2. apply
@@ -1081,16 +1348,13 @@ func (p *proxy) metasyncHandler(w http.ResponseWriter, r *http.Request) {
 		nlog.Infoln("msync Rx token list from", sender, "msg:", msgTokens.String(), "num revoked:", len(revokedTokens.Tokens))
 		_ = p.authn.updateRevokedList(r.Context(), revokedTokens)
 	}
-	if errCSK == nil && newCSK != nil {
-		errCSK = p.receiveCSK(newCSK, msgCSK, sender)
-	}
 
 	// 3. respond
-	if errConf == nil && errSmap == nil && errBMD == nil && errRMD == nil && errTokens == nil && errEtlMD == nil && errCSK == nil {
+	if errConf == nil && errSmap == nil && errBMD == nil && errRMD == nil && errTokens == nil && errEtlMD == nil {
 		return
 	}
 	p.fillNsti(nsti)
-	retErr := err.message(errConf, errSmap, errBMD, errRMD, errEtlMD, errTokens, errCSK)
+	retErr := err.message(errConf, errSmap, errBMD, errRMD, errEtlMD, errTokens)
 	p.writeErr(w, r, retErr, http.StatusConflict)
 }
 
@@ -1103,15 +1367,15 @@ func (p *proxy) syncNewICOwners(smap, newSmap *smapX) {
 		if p.SID() != psi.ID() && newSmap.IsIC(psi) && !smap.IsIC(psi) {
 			go func(psi *meta.Snode) {
 				if err := p.ic.sendOwnershipTbl(psi, newSmap); err != nil {
-					nlog.Errorln(p.String()+": failed to send ownership table to", psi.String()+":", err)
+					nlog.Errorln(p.String(), "failed to send ownership table to", psi.String()+":", err)
 				}
 			}(psi)
 		}
 	}
 }
 
-// +gen:endpoint GET /v1/health[apc.QparamPrimaryReadyReb=bool,apc.QparamClusterInfo=bool,apc.QparamAskPrimary=bool]
-// Get cluster and node health status
+// +gen:endpoint GET /v1/health[apc.QparamHealthReadiness=bool,apc.QparamPrimaryReadyReb=bool]
+// probe liveness, external readiness, or primary rebalance readiness
 func (p *proxy) healthHandler(w http.ResponseWriter, r *http.Request) {
 	if !p.NodeStarted() {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1121,33 +1385,76 @@ func (p *proxy) healthHandler(w http.ResponseWriter, r *http.Request) {
 	p.uptime2hdr(w.Header())
 
 	var (
-		prr, getCii, askPrimary bool
+		checkRebalance   bool
+		wantNodeState    bool
+		requirePrimary   bool // responder role, independent of startup
+		startupReadiness bool // internal startup probe (see startupPoll)
+		senderID         string
 	)
+	// 1. parse
 	if r.URL.RawQuery != "" {
 		query := r.URL.Query()
-		prr = cos.IsParseBool(query.Get(apc.QparamPrimaryReadyReb))
-		getCii = cos.IsParseBool(query.Get(apc.QparamClusterInfo))
-		askPrimary = cos.IsParseBool(query.Get(apc.QparamAskPrimary))
-	}
+		checkRebalance = cos.IsParseBool(query.Get(apc.QparamPrimaryReadyReb))
 
-	if !prr {
-		if responded := p.externalWD(w, r); responded {
-			return
-		}
-	}
-	// piggy-backing cluster info on health
-	if getCii {
-		if prr {
-			err := fmt.Errorf("invalid query parameters: %q (internal use only) and %q", apc.QparamClusterInfo, apc.QparamPrimaryReadyReb)
+		// internal bootstrap, election, and discovery protocol
+		// (_not_ public probe options)
+		var (
+			nodeState  = cos.IsParseBool(query.Get(apc.QparamClusterInfo))
+			primaryCii = cos.IsParseBool(query.Get(apc.QparamPrimaryCii))
+			askPrimary = cos.IsParseBool(query.Get(apc.QparamAskPrimary))
+		)
+
+		// validate: primary node-state is shorthand and cannot combine with the two it composes
+		if primaryCii && (nodeState || askPrimary) {
+			err := fmt.Errorf("invalid query: %q implies (%q + %q); the explicit form must not be combined",
+				apc.QparamPrimaryCii, apc.QparamClusterInfo, apc.QparamAskPrimary)
 			p.writeErr(w, r, err)
 			return
 		}
+		// validate: node-state and rebalance readiness are mutually exclusive
+		if checkRebalance && (nodeState || primaryCii) {
+			err := fmt.Errorf("invalid query: %q cannot be combined with %q or %q",
+				apc.QparamPrimaryReadyReb, apc.QparamClusterInfo, apc.QparamPrimaryCii)
+			p.writeErr(w, r, err)
+			return
+		}
+
+		wantNodeState = nodeState || primaryCii
+
+		// internal health protocol
+		requirePrimary = askPrimary || primaryCii
+		startupReadiness = requirePrimary && cos.IsParseBool(query.Get(apc.QparamHealthReadiness))
+	}
+
+	var admitted bool
+
+	// 2. ordinary liveness/readiness probe
+	if !checkRebalance && !wantNodeState {
+		plainPing := !requirePrimary
+		if responded := p._health(w, r, plainPing); responded {
+			return
+		}
+		// arrived via intra-control and checkIntra passed
+		admitted = true
+	}
+	// rebalance readiness is public, but requires admission when received via intra-control
+	smap := p.owner.smap.get()
+	if checkRebalance && _reqNet(r) == reqNetCtrl {
+		if ecode, err := p.checkIntra(r, smap, false /*only primary*/); err != nil {
+			p.writeErr(w, r, err, ecode)
+			return
+		}
+		admitted = true
+	}
+
+	// 3. node-state from any node (no Smap validation required without a primary role requirement)
+	if wantNodeState && !requirePrimary && !checkRebalance {
 		nsti := &cos.NodeStateInfo{}
 		p.fillNsti(nsti)
 		p.writeJSON(w, r, nsti, "cluster-info")
 		return
 	}
-	smap := p.owner.smap.get()
+
 	if err := smap.validate(); err != nil {
 		if !p.ClusterStarted() {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -1157,49 +1464,123 @@ func (p *proxy) healthHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	senderID := r.Header.Get(apc.HdrSenderID)
-	if senderID != "" && smap.GetProxy(senderID) != nil {
+	senderID = r.Header.Get(apc.HdrSenderID)
+	if senderID != "" && smap.GetProxy(senderID) != nil && admitted {
 		p.keepalive.heardFrom(senderID)
 	}
 
-	// primary
-	if smap.isPrimary(p.si) {
-		if prr {
-			if err := p.pready(smap, true); err != nil {
-				if cmn.Rom.V(5, cos.ModAIS) {
-					p.writeErr(w, r, err, http.StatusServiceUnavailable)
-				} else {
-					p.writeErr(w, r, err, http.StatusServiceUnavailable, Silent)
-				}
-				return
+	// 4. non-primary
+	if !smap.isPrimary(p.si) {
+		if !p.ClusterStarted() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if requirePrimary {
+			p.writeErrf(w, r, "%s (non-primary): misdirected health-of-primary request from %q, %s",
+				p, senderID, smap.StringEx())
+			return
+		}
+		if checkRebalance {
+			// readiness question, forward to actual primary
+			if !p.forwardCP(w, r, nil /*msg*/, "health(prr)") {
+				// (unlikely)
+				p.writeErrMsg(w, r, "failing to forward health(prr) => primary", http.StatusServiceUnavailable)
 			}
+			return
 		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	// non-primary
-	if !p.ClusterStarted() {
-		// keep returning 503 until cluster starts up
+
+	// 5. primary
+	if startupReadiness && smap.GetNode(senderID) != nil && !p.weightsReady(smap, r.Header.Get(apc.HdrSenderSmapVer)) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if prr {
-		if !p.forwardCP(w, r, nil /*msg*/, "health(prr)") {
-			// (unlikely)
-			p.writeErrMsg(w, r, "failing to forward health(prr) => primary", http.StatusServiceUnavailable)
+	// 5.1. primary ready to rebalance
+	if checkRebalance {
+		if err := p.pready(smap, true); err != nil {
+			if cmn.Rom.V(5, cos.ModAIS) {
+				p.writeErr(w, r, err, http.StatusServiceUnavailable)
+			} else {
+				p.writeErr(w, r, err, http.StatusServiceUnavailable, Silent)
+			}
+			return
 		}
+	}
+	// 5.2. primary to provide its own NodeStateInfo
+	if wantNodeState {
+		nsti := &cos.NodeStateInfo{}
+		p.fillNsti(nsti)
+		p.writeJSON(w, r, nsti, "cluster-info")
 		return
 	}
-	if askPrimary {
-		p.writeErrf(w, r, "%s (non-primary): misdirected health-of-primary request from %q, %s",
-			p, senderID, smap.StringEx())
-		return
-	}
+
 	w.WriteHeader(http.StatusOK)
 }
 
-// +gen:endpoint PUT /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string]
-// Perform actions on a bucket (like archiving)
+// startup readiness when placement weights are involved (otherwise, a no-op):
+// - pending: wait for the primary to reconcile weights
+// - reconciled: wait for the starting node to hold the reconciled Smap (or newer)
+func (p *proxy) weightsReady(smap *smapX, senderSmapVer string) bool {
+	wver := p.primary().wver.Load()
+	if wver == 0 && !smap.IsWeighted() {
+		return true
+	}
+	if wver <= 0 {
+		if !p.ClusterStarted() {
+			return false // pending
+		}
+		// may have been reconciled in the meantime; otherwise, not reconciled by this primary (e.g., elected later)
+		if wver = p.primary().wver.Load(); wver <= 0 {
+			return true
+		}
+	}
+	v, err := strconv.ParseInt(senderSmapVer, 10, 64)
+	return err == nil && v >= wver
+}
+
+func (p *proxy) _health(w http.ResponseWriter, r *http.Request, plainPing bool) bool {
+	if _reqNet(r) == reqNetCtrl {
+		if ecode, err := p.checkIntra(r, nil /*smap*/, false /*only primary*/); err != nil {
+			if plainPing {
+				if cmn.Rom.V(4, cos.ModAIS) {
+					nlog.Warningln("[health]", p.String(), "rejected intra-control request:", err)
+				}
+				w.WriteHeader(http.StatusOK) // liveness only
+			} else {
+				p.writeErr(w, r, err, ecode)
+			}
+			return true
+		}
+		return false
+	}
+
+	// substring match to avoid ParseQuery alloc on fast path
+	// (the apc constant includes "=true")
+	isReadiness := strings.Contains(r.URL.RawQuery, apc.QparamHealthReady)
+	if cmn.Rom.V(5, cos.ModKalive) {
+		nlog.Infoln(p.String(), "external health-probe:", r.RemoteAddr, isReadiness, "[", r.URL.RawQuery, "]")
+	}
+
+	if !isReadiness {
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+
+	if p.isReady() {
+		w.WriteHeader(http.StatusOK)
+	} else {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	return true
+}
+
+// +gen:endpoint PUT /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string] \
+// action=[apc.ActArchive=cmn.ArchiveBckMsg]
+// +gen:payload apc.ActArchive={"action": "archive", "value": {"tobck": {"name": "destination-bucket", \
+// "provider": "ais"}, "archname": "shard-001.tar", "mime": "tar", "template": "prefix{001..100}"}}
+// Archive objects from a bucket into a new shard object
 func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 	var (
 		msg           *apc.ActMsg
@@ -1209,20 +1590,35 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+
+	// bucket
 	bucket := apiItems[0]
 	bck, err := newBckFromQ(bucket, query, nil)
 	if err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
-	if msg, err = p.readActionMsg(w, r); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize); err != nil { // (archive: explicit list)
 		return
 	}
-	bckArgs := bctx{p: p, w: w, r: r, bck: bck, msg: msg, query: query}
-	bckArgs.createAIS = false
-	if bck, err = bckArgs.initAndTry(); err != nil {
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.bck = bck
+		bckArgs.msg = msg
+		bckArgs.perms = xact.Table[msg.Action].Access
+		bckArgs.query = query
+		bckArgs.createAIS = false
+	}
+	bck, err = bckArgs.initAndTry()
+	freeBctx(bckArgs)
+	if err != nil {
 		return
 	}
+
+	// action
 	switch msg.Action {
 	case apc.ActArchive:
 		var (
@@ -1243,6 +1639,10 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if err := cos.ValidateOname(archMsg.ArchName); err != nil {
+			p.writeErr(w, r, fmt.Errorf("%s: %w", badArchRequest, err))
+			return
+		}
 		//
 		// NOTE: strict enforcement of the standard & supported file extensions
 		//
@@ -1261,21 +1661,44 @@ func (p *proxy) httpbckput(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// +gen:endpoint POST /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string,apc.QparamBckTo=string,apc.QparamDontHeadRemote=bool] action=[apc.ActMoveBck=apc.ActMsg|apc.ActCopyBck=apc.TCBMsg|apc.ActETLBck=apc.TCBMsg|apc.ActCopyObjects=cmn.TCOMsg|apc.ActETLObjects=cmn.TCOMsg|apc.ActAddRemoteBck=apc.ActMsg|apc.ActPrefetchObjects=apc.ActMsg|apc.ActMakeNCopies=apc.ActMsg|apc.ActECEncode=apc.ActMsg]
-// +gen:payload apc.ActCopyBck={"action": "copy-bck", "value": {"dry_run": false, "force": false}}
-// +gen:payload apc.ActETLBck={"action": "etl-bck", "value": {"id": "ETL_NAME"}}
-// +gen:payload apc.ActCopyObjects={"action": "copy-objects", "value": {"to_bck": {"name": "destination-bucket", "provider": "ais"}, "template": "prefix{001..100}"}}
-// +gen:payload apc.ActETLObjects={"action": "etl-objects", "value": {"to_bck": {"name": "destination-bucket", "provider": "ais"}, "transform": {"name": "ETL_NAME"}, "template": "prefix{001..100}"}}
+// +gen:endpoint POST /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string,\
+// apc.QparamBckTo=string,apc.QparamDontHeadRemote=bool,apc.QparamTID=string] \
+// action=[apc.ActCreateBck=cmn.BpropsToSet|\
+// apc.ActMoveBck=apc.ActMsg|\
+// apc.ActCopyBck=apc.TCBMsg|\
+// apc.ActETLBck=apc.TCBMsg|\
+// apc.ActCopyObjects=cmn.TCOMsg|\
+// apc.ActETLObjects=cmn.TCOMsg|\
+// apc.ActPrefetchObjects=apc.PrefetchMsg|\
+// apc.ActMakeNCopies=int|\
+// apc.ActECEncode=cmn.ECConfToSet|\
+// apc.ActRechunk=apc.RechunkMsg|\
+// apc.ActCreateNBI=apc.CreateNBIMsg]
+// +gen:payload apc.ActCopyBck={"action": "copy-bck", "value": {"prefix": "images/", "prepend": "backup/", \
+// "latest-ver": true, "num-workers": 8}}
+// +gen:payload apc.ActETLBck={"action": "etl-bck", "value": {"id": "ETL_NAME", "prefix": "images/", "num-workers": 8}}
+// +gen:payload apc.ActCopyObjects={"action": "copy-objects", "value": {"tobck": {"name": "destination-bucket", \
+// "provider": "ais"}, "template": "shard-{001..100}.tar"}}
+// +gen:payload apc.ActETLObjects={"action": "etl-objects", "value": {"tobck": {"name": "destination-bucket", \
+// "provider": "ais"}, "id": "ETL_NAME", "template": "shard-{001..100}.tar"}}
 // +gen:payload apc.ActPrefetchObjects={"action": "prefetch-objects", "value": {"template": "shard-{001..999}.tar"}}
-// +gen:payload apc.ActMakeNCopies={"action": "make-n-copies", "value": {"copies": 2}}
-// Perform bucket operations: move, copy, ETL transform, prefetch, make copies, EC encode, and add remote buckets
+// +gen:payload apc.ActMakeNCopies={"action": "make-n-copies", "value": 2}
+// +gen:payload apc.ActECEncode={"action": "ec-encode", "value": {"data_slices": 4, "parity_slices": 2}}
+// +gen:payload apc.ActCreateBck={"action": "create-bck", "value": {"versioning": {"enabled": true}, \
+// "mirror": {"enabled": true, "copies": 2}}}
+// +gen:payload apc.ActRechunk={"action": "rechunk", "value": {"prefix": "images/"}}
+// +gen:payload apc.ActCreateNBI={"action": "create-inventory", "value": {"name": "my-inventory"}}
+// +gen:name apc.ActECEncode="Set to \"recover\" to validate and rebuild missing or corrupted EC slices"
+// +gen:value apc.ActMakeNCopies="Target n-way replication level: total number of copies to maintain for each \
+// object in the bucket"
+// Create, rename, copy, transform, or manage a bucket
 func (p *proxy) httpbckpost(w http.ResponseWriter, r *http.Request) {
 	var msg *apc.ActMsg
 	apiItems, err := p.parseURL(w, r, apc.URLPathBuckets.L, 1, true)
 	if err != nil {
 		return
 	}
-	if msg, err = p.readActionMsg(w, r); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize); err != nil {
 		return
 	}
 	bucket := apiItems[0]
@@ -1293,8 +1716,8 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 		errPrependSync  = "prepend option (%q) is incompatible with the request to synchronize buckets"
 	)
 	var (
-		query    = r.URL.Query()
-		bck, err = newBckFromQ(bucket, query, nil)
+		query, qerr = url.ParseQuery(r.URL.RawQuery) // r.URL.Query() that keeps the parsing error
+		bck, err    = newBckFromQ(bucket, query, nil)
 	)
 	if err != nil {
 		p.writeErr(w, r, err)
@@ -1320,15 +1743,25 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 		}
 	}
 
-	bckArgs := bctx{p: p, w: w, r: r, bck: bck, perms: apc.AccessNone /* access checked below */, msg: msg, query: query}
-	bckArgs.createAIS = false
-	if bck, err = bckArgs.initAndTry(); err != nil {
+	// bucket
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.bck = bck
+		bckArgs.perms = dtor.Access
+		bckArgs.msg = msg
+		bckArgs.query = query
+		bckArgs.createAIS = false
+	}
+	bck, err = bckArgs.initAndTry()
+	freeBctx(bckArgs)
+	if err != nil {
 		return
 	}
 
-	//
-	// POST {action} on bucket
-	//
+	// POST {action}
 	var xid string
 	switch msg.Action {
 	case apc.ActMoveBck:
@@ -1398,7 +1831,9 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			return
 		}
 		tcbmsg.Prefix = cos.TrimPrefix(tcbmsg.Prefix)
-		if bckFrom.Equal(bckTo, true, true) {
+		// Same-bucket dry-run is safe for copy and ETL: it exercises the TCB path
+		// without writing objects. ETL inspection uses this request shape.
+		if !tcbmsg.DryRun && bckFrom.Equal(bckTo, true /*same BID*/, true) {
 			if !bckFrom.IsRemote() {
 				p.writeErrf(w, r, "cannot %s bucket %q onto itself", msg.Action, bckFrom.Cname(""))
 				return
@@ -1433,16 +1868,16 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 		//         this one does not
 
 		if !apc.IsFltPresent(fltPresence) && (bckFrom.IsCloud() || bckFrom.IsRemoteAIS()) {
-			lstcx := &lstcx{
+			c := &lstcoCtx{
 				p:       p,
 				bckFrom: bckFrom,
 				bckTo:   bckTo,
 				amsg:    msg,
 				config:  cmn.GCO.Get(),
 			}
-			lstcx.tcomsg.TCBMsg = *tcbmsg
+			c.tcomsg.TCBMsg = *tcbmsg
 			nlog.Infoln("x-tco:", bckFrom.String(), "=>", bckTo.String(), "[", tcbmsg.Prefix, tcbmsg.LatestVer, tcbmsg.Sync, "]")
-			xid, err = lstcx.do()
+			xid, err = c.do(r.Context())
 		} else {
 			nlog.Infoln("x-tcb:", bckFrom.String(), "=>", bckTo.String(), "[", tcbmsg.Prefix, tcbmsg.LatestVer, tcbmsg.Sync, "]")
 			xid, err = p.tcb(bckFrom, bckTo, msg, tcbmsg.DryRun)
@@ -1462,7 +1897,7 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
 			return
 		}
-		if msg.Action == apc.ActETLBck {
+		if msg.Action == apc.ActETLObjects {
 			if err := p.etlExists(tcomsg.Transform.Name); err != nil {
 				p.writeErr(w, r, err, http.StatusNotFound)
 				return
@@ -1481,13 +1916,9 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 		tcomsg.Prefix = cos.TrimPrefix(tcomsg.Prefix) // trim trailing wildcard
 		bckTo = meta.CloneBck(&tcomsg.ToBck)
 
-		if bck.Equal(bckTo, true, true) {
+		if bck.Equal(bckTo, true /*same BID*/, true) {
 			eq = true
 			nlog.Warningf("multi-object operation %q within the same bucket %q", msg.Action, bck)
-		}
-		if bckTo.IsHT() {
-			p.writeErrf(w, r, "cannot %s to HTTP bucket %q", msg.Action, bckTo.Cname(""))
-			return
 		}
 		if !eq {
 			bckTo, ecode, err = p.initBckTo(w, r, query, bckTo)
@@ -1505,7 +1936,7 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			}
 		}
 
-		xid, err = p.tcobjs(bck, bckTo, cmn.GCO.Get(), msg, tcomsg)
+		xid, err = p.tcobjs(bck, bckTo, msg, tcomsg)
 		if err != nil {
 			p.writeErr(w, r, err)
 			return
@@ -1516,13 +1947,31 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			p.writeErr(w, r, err)
 			return
 		}
-		if xid, err = p.bcastMultiobj(r.Method, bucket, msg, query); err != nil {
+		debug.Func(func() {
+			ns := query.Get(apc.QparamNamespace)
+			debug.Assertf(!strings.Contains(ns, "remais"), "query has alias: bck=%s, ns=%s", bck, ns)
+		})
+		// malformed pairs are dropped from the query; a dropped target ID would widen the selection
+		if qerr != nil {
+			p.writeErr(w, r, qerr)
+			return
+		}
+		if xid, err = p.prefetch(bucket, msg, query); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
 	case apc.ActRechunk:
-		// re-chunk bucket objects according to provided args
-		if xid, err = p.bcastMultiobj(r.Method, bucket, msg, query); err != nil {
+		// re-chunk bucket objects according to bucket props
+		if xid, err = p.bcastBckAction(r.Method, bucket, msg, query); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+	case apc.ActIndexShard:
+		// ensure the system bucket for shard indices exists before starting the xaction
+		if err = p.initTrySysBck(w, r, msg, meta.SysBckShardIdx()); err != nil {
+			return
+		}
+		if xid, err = p.bcastBckAction(r.Method, bucket, msg, query); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
@@ -1542,13 +1991,50 @@ func (p *proxy) _bckpost(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg
 			p.writeErr(w, r, err)
 			return
 		}
+	case apc.ActCreateNBI:
+		if !bck.IsRemote() {
+			p.writeErr(w, r, errRemoteOnlyNBI(bck))
+			return
+		}
+		cimsg := &apc.CreateNBIMsg{}
+		if err := cos.MorphMarshal(msg.Value, cimsg); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p, msg.Action, msg.Value, err)
+			return
+		}
+		// create --force: the primary broadcasts page cache invalidation
+		if cimsg.Force && p.forwardCP(w, r, msg, bucket) {
+			return
+		}
+		if err := p.initTrySysBck(w, r, msg, meta.SysBckNBI()); err != nil {
+			return
+		}
+		if xid, err = p.createNBI(msg, cimsg, bck); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
 	default:
 		p.writeErrAct(w, r, msg.Action)
 		return
 	}
 
-	debug.Assertf(xact.IsValidUUID(xid) || strings.IndexByte(xid, ',') > 0, "%q: %q", msg.Action, xid)
+	debug.Func(func() {
+		debug.Assertf(xact.IsValidUUID(xid) || strings.IndexByte(xid, ',') > 0, "%q: %q", msg.Action, xid)
+	})
 	writeXid(w, xid)
+}
+
+// initTrySysBck initializes (or creates) a system bucket in BMD.
+// System operations require admin access (see p.access() for IsSystem).
+func (p *proxy) initTrySysBck(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg, bck *meta.Bck) error {
+	bctx := allocBctx()
+	bctx.p, bctx.w, bctx.r = p, w, r
+	bctx.bck = bck
+	bctx.msg = msg
+	bctx.createAIS = true
+	bctx.perms = apc.AceAdmin
+	_, err := bctx.initAndTry()
+	freeBctx(bctx)
+	return err
 }
 
 // init existing or create remote
@@ -1671,6 +2157,13 @@ func (p *proxy) _bcr(w http.ResponseWriter, r *http.Request, query url.Values, m
 				return
 			}
 		}
+		if backendBck.Props == nil {
+			bargs := bckPropsArgs{bck: backendBck}
+			backendBck.Props = bargs.inheritMerge()
+		}
+		if err := p.checkAccess(w, r, backendBck, apc.AccessRW); err != nil {
+			return
+		}
 	}
 
 	// 3. plain ais://bucket-name with no nothing
@@ -1713,9 +2206,11 @@ func (p *proxy) _bcr(w http.ResponseWriter, r *http.Request, query url.Values, m
 	}
 	if err != nil {
 		// user-friendly:
-		if origAction == apc.ActCreateBck && (ecode == http.StatusNotFound || ecode == http.StatusBadRequest) {
+		if origAction == apc.ActCreateBck && ecode == http.StatusNotFound {
 			ecode = http.StatusNotImplemented
-			err = cmn.NewErrNotImpl("create", bck.Provider+" bucket")
+			e := cmn.NewErrRemBckNotFound(rembck)
+			e.CannotCreate()
+			err = e
 		}
 		p.writeErr(w, r, err, ecode)
 		return
@@ -1731,10 +2226,6 @@ func (p *proxy) _bcr(w http.ResponseWriter, r *http.Request, query url.Values, m
 	}
 
 	// 7. finally
-	if bck.Props == nil {
-		bargs := bckPropsArgs{bck: bck}
-		bck.Props = bargs.inheritMerge() // all cluster-defaults
-	}
 	if err := p.createBucket(msg, bck, remoteHdr); err != nil {
 		p.writeErr(w, r, err, crerrStatus(err))
 	}
@@ -1750,11 +2241,14 @@ func crerrStatus(err error) (ecode int) {
 	return
 }
 
-// +gen:endpoint POST /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string] action=[apc.ActPromote=apc.PromoteArgs|apc.ActBlobDl=apc.BlobMsg]
+// +gen:endpoint POST /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,\
+// apc.QparamNamespace=string] \
+// action=[apc.ActPromote=apc.PromoteArgs|\
+// apc.ActBlobDl=apc.BlobMsg]
 // +gen:payload apc.ActBlobDl={"action": "blob-download", "value": {"chunk-size": 10485760, "num-workers": 4}}
 // Perform actions on objects (rename, promote, blob download, check lock)
 func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	msg, err := p.readActionMsg(w, r)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -1765,22 +2259,39 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-
-	bck := apireq.bck
-	bckArgs := bctx{p: p, w: w, r: r, msg: msg, perms: apc.AccessNone /* access checked below */, bck: bck}
-	bckArgs.createAIS = false
-
-	// for actions that either don't support remote buckets, or don't require that the target remote bucket exists in the cluster,
-	// set dontHeadRemote to skip adding remote bucket.
-	switch msg.Action {
-	case apc.ActRenameObject, apc.ActCheckLock:
-		bckArgs.dontHeadRemote = true
-	}
-
-	if _, err := bckArgs.initAndTry(); err != nil {
+	if err := validateObjPostName(msg, apireq); err != nil {
+		p.writeErr(w, r, err)
 		return
 	}
 
+	// bucket
+	bck := apireq.bck
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.msg = msg
+		bckArgs.perms = xact.Table[msg.Action].Access
+		bckArgs.bck = bck
+		bckArgs.dpq = apireq.dpq
+		bckArgs.query = apireq.query
+		bckArgs.createAIS = false
+
+		// for actions that either don't support remote buckets, or don't require that the target remote bucket exists in the cluster,
+		// set dontHeadRemote to skip adding remote bucket.
+		switch msg.Action {
+		case apc.ActRenameObject, apc.ActCheckLock:
+			bckArgs.dontHeadRemote = true
+		}
+	}
+	_, e := bckArgs.initAndTry()
+	freeBctx(bckArgs)
+	if e != nil {
+		return
+	}
+
+	// action
 	switch msg.Action {
 	case apc.ActRenameObject:
 		if err := p.checkAccess(w, r, bck, apc.AceObjMOVE); err != nil {
@@ -1792,32 +2303,30 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 			p.writeErr(w, r, err)
 			return
 		}
-		p.redirectAction(w, r, bck, apireq.items[1], msg)
+		p.relayAction(w, r, bck, apireq.items[1], msg)
 		p.statsT.IncBck(stats.RenameCount, bck.Bucket())
 	case apc.ActPromote:
-		if err := p.checkAccess(w, r, bck, apc.AcePromote); err != nil {
-			p.statsT.IncBck(stats.ErrRenameCount, bck.Bucket())
-			return
-		}
-		// ActionMsg.Name is the source
-		if !filepath.IsAbs(msg.Name) {
-			if msg.Name == "" {
-				p.writeErrMsg(w, r, "promoted source pathname is empty")
-			} else {
-				p.writeErrf(w, r, "promoted source must be an absolute path (got %q)", msg.Name)
-			}
-			return
-		}
+		// AcePromote already checked above - bctx.init defaults perms from xact.Table
+		// (bucket ACL, with cluster fall-through when there is no bucket entry).
 		args := &apc.PromoteArgs{}
 		if err := cos.MorphMarshal(msg.Value, args); err != nil {
 			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
 			return
 		}
+		// Ensure name == args.SrcFQN and SrcFQN is valid
+		srcFQN, err := apc.ValidatePromote(msg.Name, args)
+		if err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+		args.SrcFQN = srcFQN
+		msg.Name = srcFQN
+		msg.Value = args
 		var tsi *meta.Snode
 		if args.DaemonID != "" {
 			smap := p.owner.smap.get()
 			if tsi = smap.GetTarget(args.DaemonID); tsi == nil {
-				err := &errNodeNotFound{p.si, smap, apc.ActPromote + " failure:", args.DaemonID}
+				err := &errNodeNotFound{si: p.si, smap: smap, msg: apc.ActPromote + " failure:", id: args.DaemonID}
 				p.writeErr(w, r, err)
 				return
 			}
@@ -1839,17 +2348,17 @@ func (p *proxy) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiR
 			return
 		}
 		objName := msg.Name
-		p.redirectAction(w, r, bck, objName, msg)
+		p.relayAction(w, r, bck, objName, msg)
 	case apc.ActMptUpload, apc.ActMptAbort, apc.ActMptComplete:
 		if err := p.checkAccess(w, r, bck, apc.AccessRW); err != nil {
 			return
 		}
-		p.redirectAction(w, r, bck, apireq.items[1], msg)
+		p.relayAction(w, r, bck, apireq.items[1], msg)
 	case apc.ActCheckLock:
 		if err := p.checkAccess(w, r, bck, apc.AccessRO); err != nil {
 			return
 		}
-		p.redirectAction(w, r, bck, apireq.items[1], msg)
+		p.relayAction(w, r, bck, apireq.items[1], msg)
 	default:
 		p.writeErrAct(w, r, msg.Action)
 	}
@@ -1865,9 +2374,6 @@ func _checkObjMv(bck *meta.Bck, msg *apc.ActMsg, apireq *apiRequest) error {
 		return cmn.NewErrUnsuppErr(err)
 	}
 	objName, objNameTo := apireq.items[1], msg.Name
-	if err := cos.ValidOname(objName); err != nil {
-		return err
-	}
 	if err := cos.ValidateOname(objNameTo); err != nil {
 		return err
 	}
@@ -1877,10 +2383,9 @@ func _checkObjMv(bck *meta.Bck, msg *apc.ActMsg, apireq *apiRequest) error {
 	return nil
 }
 
-// +gen:endpoint HEAD /v1/buckets/{bucket-name}/[apc.QparamFltPresence=string,apc.QparamBinfoWithOrWithoutRemote=string,apc.QparamDontAddRemote=bool]
+// +gen:endpoint HEAD /v1/buckets/{bucket-name}[apc.QparamFltPresence=int,\
+// apc.QparamBinfoWithOrWithoutRemote=string,apc.QparamDontAddRemote=bool]
 // Get bucket metadata and properties
-// with additional preparsing step to support api.GetBucketInfo prefix
-// (e.g. 'ais ls ais://nnn --summary --prefix=aaa/bbb')
 func (p *proxy) httpbckhead(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
 	var prefix string
 
@@ -1896,10 +2401,10 @@ func (p *proxy) httpbckhead(w http.ResponseWriter, r *http.Request, apireq *apiR
 		}
 	}
 
-	err := p.parseReq(w, r, apireq)
-	if err != nil {
+	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
+
 	bckArgs := bctx{p: p, w: w, r: r, bck: apireq.bck, perms: apc.AceBckHEAD, dpq: apireq.dpq, query: apireq.query}
 	bckArgs.dontAddRemote = apireq.dpq.dontAddRemote // QparamDontAddRemote
 
@@ -1911,6 +2416,7 @@ func (p *proxy) httpbckhead(w http.ResponseWriter, r *http.Request, apireq *apiR
 		status      int
 	)
 	if flt := dpq.get(apc.QparamFltPresence); flt != "" {
+		var err error
 		fltPresence, err = strconv.Atoi(flt)
 		if err != nil {
 			p.writeErrf(w, r, "%s: parse 'flt-presence': %w", p, err)
@@ -1939,18 +2445,20 @@ func (p *proxy) httpbckhead(w http.ResponseWriter, r *http.Request, apireq *apiR
 	if err != nil {
 		return
 	}
+	isPresent, exists := bckArgs.isPresent, bckArgs.exists
 
 	// 1. bucket is present (and was present prior to this call), and we are done with it here
-	if bckArgs.isPresent {
+	if isPresent {
 		if fltPresence == apc.FltExistsOutside {
 			nlog.Warningf("bucket %s is present, flt %d=\"outside\" not implemented yet", bck.Cname(""), fltPresence)
 		}
 		if dpq.get(apc.QparamBinfoWithOrWithoutRemote) != "" {
-			info, status, err = p.bsummhead(bck, &msg)
+			info, status, err = p.bsummHead(bck, &msg)
 			if err != nil {
 				p.writeErr(w, r, err)
 				return
 			}
+			// TODO: review IsBckPresent vs p.bsummHead() success
 			if info != nil {
 				info.IsBckPresent = true
 			}
@@ -1960,8 +2468,8 @@ func (p *proxy) httpbckhead(w http.ResponseWriter, r *http.Request, apireq *apiR
 	}
 
 	// 2. bucket is remote and does exist
-	debug.Assert(bck.IsRemote(), bck.String())
-	debug.Assert(bckArgs.exists)
+	debug.Func(func() { debug.Assert(bck.IsRemote(), bck.String()) })
+	debug.Assert(exists)
 
 	// [filtering] when the bucket that must be present is not
 	if apc.IsFltPresent(fltPresence) {
@@ -1969,18 +2477,14 @@ func (p *proxy) httpbckhead(w http.ResponseWriter, r *http.Request, apireq *apiR
 		return
 	}
 
-	var (
-		bprops *cmn.Bprops
-		bmd    = p.owner.bmd.get()
-	)
-	bprops, bckArgs.isPresent = bmd.Get(bck)
-	if bprops != nil {
+	bmd := p.owner.bmd.get()
+	if bprops, _ := bmd.Get(bck); bprops != nil {
 		// just added via bckArgs.initAndTry() above, with dontAdd == false
 		bck.Props = bprops
 	} // otherwise, keep bck.Props as per (#18995)
 
 	if dpq.get(apc.QparamBinfoWithOrWithoutRemote) != "" {
-		info, status, err = p.bsummhead(bck, &msg)
+		info, status, err = p.bsummHead(bck, &msg)
 		if err != nil {
 			p.writeErr(w, r, err)
 			return
@@ -2008,8 +2512,12 @@ func toHdr(w http.ResponseWriter, bck *meta.Bck, info *cmn.BsummResult, status i
 	}
 }
 
-// +gen:endpoint PATCH /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string]
-// Update bucket properties and settings
+// +gen:endpoint PATCH /v1/buckets/{bucket-name}[apc.QparamProvider=string,apc.QparamNamespace=string] \
+// action=[apc.ActSetBprops=cmn.BpropsToSet|\
+// apc.ActResetBprops=apc.ActMsg]
+// +gen:payload apc.ActSetBprops={"action": "set-bprops", "value": {"versioning": {"enabled": true}, \
+// "mirror": {"enabled": true, "copies": 2}}}
+// Update or reset bucket properties
 func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
 	var (
 		err           error
@@ -2018,14 +2526,14 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 		xid           string
 		nprops        *cmn.Bprops // complete instance of bucket props with propsToUpdate changes
 	)
-	if err = p.parseReq(w, r, apireq); err != nil {
+	if err := p.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if msg, err = p.readActionMsg(w, r); err != nil {
+	if msg, err = p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	if err := cos.MorphMarshal(msg.Value, &propsToUpdate); err != nil {
-		p.writeErrMsg(w, r, "invalid props-to-update value in apireq: "+msg.String())
+		p.writeErrf(w, r, "invalid set-bucket-props request (msg=%s): %v", msg, err)
 		return
 	}
 	bck := apireq.bck
@@ -2033,19 +2541,35 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 		return
 	}
 	perms := apc.AcePATCH
-	if propsToUpdate.Access != nil {
+	// reset-bprops overwrites Access with the default (apc.AccessAll)
+	if propsToUpdate.Access != nil || msg.Action == apc.ActResetBprops {
 		perms |= apc.AceBckSetACL
 	}
-	bckArgs := bctx{p: p, w: w, r: r, bck: bck, msg: msg, skipBackend: true,
-		perms: perms, dpq: apireq.dpq, query: apireq.query}
-	bckArgs.createAIS = false
-	if bck, err = bckArgs.initAndTry(); err != nil {
+
+	// bucket
+	bckArgs := allocBctx()
+	{
+		bckArgs.p = p
+		bckArgs.w = w
+		bckArgs.r = r
+		bckArgs.bck = bck
+		bckArgs.msg = msg
+		bckArgs.skipBackend = true
+		bckArgs.perms = perms
+		bckArgs.dpq = apireq.dpq
+		bckArgs.query = apireq.query
+		bckArgs.createAIS = false
+	}
+	bck, err = bckArgs.initAndTry()
+	freeBctx(bckArgs)
+	if err != nil {
 		return
 	}
-	if err = _checkAction(msg, apc.ActSetBprops, apc.ActResetBprops); err != nil {
+	if err := _checkAction(msg, apc.ActSetBprops, apc.ActResetBprops); err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
+
 	// make and validate new props
 	if nprops, err = p.makeNewBckProps(bck, &propsToUpdate); err != nil {
 		p.writeErr(w, r, err)
@@ -2056,13 +2580,28 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 		backendBck := meta.CloneBck(&nprops.BackendBck)
 		backendBck.Props = nil
 
-		args := bctx{p: p, w: w, r: r, bck: backendBck, msg: msg, dpq: apireq.dpq, query: apireq.query}
-		args.createAIS = false
-		if _, err = args.initAndTry(); err != nil {
+		bckArgs := allocBctx()
+		{
+			bckArgs.p = p
+			bckArgs.w = w
+			bckArgs.r = r
+			bckArgs.bck = backendBck
+			bckArgs.msg = msg
+			if !nprops.BackendBck.Equal(&bck.Props.BackendBck) {
+				bckArgs.perms = apc.AccessRW
+			}
+			bckArgs.dpq = apireq.dpq
+			bckArgs.query = apireq.query
+			bckArgs.createAIS = false
+		}
+		_, err := bckArgs.initAndTry()
+		freeBctx(bckArgs)
+		if err != nil {
 			return
 		}
+
 		// init and validate
-		if err = p.initBackendProp(nprops); err != nil {
+		if err := p.initBackendProp(nprops); err != nil {
 			p.writeErr(w, r, err)
 			return
 		}
@@ -2076,9 +2615,21 @@ func (p *proxy) httpbckpatch(w http.ResponseWriter, r *http.Request, apireq *api
 	}
 }
 
-// +gen:endpoint HEAD /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string,apc.QparamSilent=bool]
+// +gen:endpoint HEAD /v1/objects/{bucket-name}/{object-name}[apc.QparamHeadProps=string required allowEmptyValue,apc.QparamProvider=string,\
+// apc.QparamNamespace=string,apc.QparamSilent=bool]
 // Get object metadata and properties
-func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request, origURLBck ...string) {
+func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request) {
+	apireq := apiReqAlloc(2, apc.URLPathObjects.L, false /*dpq*/)
+	if err := p.parseReq(w, r, apireq); err != nil {
+		apiReqFree(apireq)
+		return
+	}
+	// reject HEAD(object) v1
+	if !apireq.query.Has(apc.QparamHeadProps) {
+		apiReqFree(apireq)
+		p.writeErr(w, r, errHeadNoProps(p), http.StatusBadRequest)
+		return
+	}
 	bckArgs := allocBctx()
 	{
 		bckArgs.p = p
@@ -2086,11 +2637,12 @@ func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request, origURLBck .
 		bckArgs.r = r
 		bckArgs.perms = apc.AceObjHEAD
 		bckArgs.createAIS = false
+		bckArgs.bck, bckArgs.query = apireq.bck, apireq.query
 	}
-	if len(origURLBck) > 0 {
-		bckArgs.origURLBck = origURLBck[0]
-	}
-	bck, objName, err := p._parseReqTry(w, r, bckArgs)
+	objName := apireq.items[1]
+	bck, err := bckArgs.initAndTry()
+	apiReqFree(apireq)
+	freeBctx(bckArgs)
 	if err != nil {
 		return
 	}
@@ -2098,7 +2650,7 @@ func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request, origURLBck .
 	// TODO: control plane multihoming: return LRU data plane interface - here and elsewhere (bcast)
 
 	smap := p.owner.smap.get()
-	si, err := smap.HrwName2T(bck.MakeUname(objName))
+	si, err := smap.HrwObjName2T(bck, objName)
 	if err != nil {
 		p.writeErr(w, r, err, http.StatusInternalServerError)
 		return
@@ -2107,15 +2659,13 @@ func (p *proxy) httpobjhead(w http.ResponseWriter, r *http.Request, origURLBck .
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", si.StringEx())
 	}
 
-	started := time.Now()
-	redurl := p.redurl(r, si, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
+	redurl := p.redurl(r, si, smap.Version, cmn.NetIntraControl, "")
 	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
 }
 
 // +gen:endpoint PATCH /v1/objects/{bucket-name}/{object-name}[apc.QparamProvider=string,apc.QparamNamespace=string]
 // Update object metadata and custom properties
 func (p *proxy) httpobjpatch(w http.ResponseWriter, r *http.Request) {
-	started := time.Now()
 	bckArgs := allocBctx()
 	{
 		bckArgs.p = p
@@ -2128,12 +2678,12 @@ func (p *proxy) httpobjpatch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := cos.ValidOname(objName); err != nil {
+	if err := cos.ValidateWname(objName); err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
 	smap := p.owner.smap.get()
-	si, err := smap.HrwName2T(bck.MakeUname(objName))
+	si, err := smap.HrwObjName2T(bck, objName)
 	if err != nil {
 		p.writeErr(w, r, err, http.StatusInternalServerError)
 		return
@@ -2141,8 +2691,11 @@ func (p *proxy) httpobjpatch(w http.ResponseWriter, r *http.Request) {
 	if cmn.Rom.V(5, cos.ModAIS) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", si.StringEx())
 	}
-	redurl := p.redurl(r, si, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
-	http.Redirect(w, r, redurl, http.StatusTemporaryRedirect)
+	body, err := p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
+	if err != nil {
+		return
+	}
+	p.relayObj(w, r, smap, si, body, nil, apc.DefaultTimeout)
 }
 
 func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.QueryBcks, msg *apc.ActMsg, dpq *dpq) {
@@ -2150,8 +2703,8 @@ func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.Qu
 		bmd     = p.owner.bmd.get()
 		present bool
 	)
-	if qbck.IsAIS() || qbck.IsHT() {
-		bcks := bmd.Select(qbck)
+	if qbck.IsAIS() {
+		bcks := bmd.Select(qbck, dpq.system)
 		p.writeJSON(w, r, bcks, "list-buckets")
 		return
 	}
@@ -2163,7 +2716,7 @@ func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.Qu
 		}
 	}
 	if present {
-		bcks := bmd.Select(qbck)
+		bcks := bmd.Select(qbck, dpq.system)
 		p.writeJSON(w, r, bcks, "list-buckets")
 		return
 	}
@@ -2176,6 +2729,7 @@ func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.Qu
 		return
 	}
 
+	amsg := p.newAmsg(msg, bmd)
 	cargs := allocCargs()
 	{
 		cargs.si = si
@@ -2184,7 +2738,7 @@ func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.Qu
 			Path:     r.URL.Path,
 			RawQuery: r.URL.RawQuery,
 			Header:   r.Header,
-			Body:     cos.MustMarshal(msg),
+			Body:     cos.MustMarshal(amsg),
 		}
 		cargs.timeout = apc.DefaultTimeout
 	}
@@ -2205,7 +2759,176 @@ func (p *proxy) listBuckets(w http.ResponseWriter, r *http.Request, qbck *cmn.Qu
 	}
 }
 
-func (p *proxy) bcastMultiobj(method, bucket string, msg *apc.ActMsg, query url.Values) (xid string, err error) {
+// run prefetch on the selected targets, if any; otherwise, on all active targets
+func (p *proxy) prefetch(bucket string, msg *apc.ActMsg, query url.Values) (string, error) {
+	tids := query[apc.QparamTID] // one value per target: tid=t1&tid=t2
+	if len(tids) == 0 {
+		return p._prefetchDT(bucket, msg, query)
+	}
+	query.Del(apc.QparamTID) // used by the proxy only; not forwarded to targets
+
+	var (
+		smap    = p.owner.smap.get()
+		targets = make(meta.NodeMap, len(tids))
+	)
+	for _, tid := range tids {
+		if targets.Contains(tid) {
+			return "", fmt.Errorf("duplicate prefetch target %q", tid)
+		}
+		tsi := smap.GetTarget(tid)
+		if tsi == nil {
+			return "", fmt.Errorf("cannot prefetch: %q is not a target", tid)
+		}
+		if tsi.InMaintOrDecomm() {
+			return "", cmn.NewErrXactTgtInMaint(msg.Action, tsi.StringEx())
+		}
+		targets[tid] = tsi
+	}
+	var (
+		actMsgExt = p.newAmsg(msg, nil, cos.GenUUID())
+		body      = cos.MustMarshal(actMsgExt)
+		path      = apc.URLPathBuckets.Join(bucket)
+	)
+	nlb := xact.NewXactNL(actMsgExt.UUID, actMsgExt.Action, &smap.Smap, targets)
+	nlb.SetOwner(equalIC)
+	p.ic.registerEqual(regIC{smap: smap, query: query, nl: nlb})
+	args := allocBcArgs()
+	{
+		args.req = cmn.HreqArgs{Method: http.MethodPost, Path: path, Query: query, Body: body}
+		args.smap = smap
+		args.network = cmn.NetIntraControl
+		args.selected = targets.ActiveNodes()
+		args.nodeCount = len(targets)
+		args.timeout = apc.DefaultTimeout
+	}
+	results := p.bcastSelected(args)
+	freeBcArgs(args)
+	var err error
+	for _, res := range results {
+		if res.err == nil {
+			continue
+		}
+		err = res.errorf("%s failed to %q List/Range", res.si, msg.Action)
+		break
+	}
+	freeBcastRes(results)
+	return actMsgExt.UUID, err
+}
+
+// prefetch on all active targets - two-phase startup (compare with x-moss in ais/ml.go):
+// - select designated target (DT): HRW(xid)
+// - phase 1: start all other targets (receivers)
+// - phase 2: start DT (sender)
+// - targets learn DT via apc.QparamTID and verify same Smap
+// - abort all on failure; fail on mixed node versions
+// (user-selected targets, if any: single bcast and no DT - see above)
+func (p *proxy) _prefetchDT(bucket string, msg *apc.ActMsg, query url.Values) (string, error) {
+	smap := p.owner.smap.get()
+	if smap.CountActiveTs() <= 1 {
+		return p.bcastBckAction(http.MethodPost, bucket, msg, query)
+	}
+	var (
+		actMsgExt = p.newAmsg(msg, nil, cos.GenUUID())
+		xid       = actMsgExt.UUID
+		dt, err   = smap.HrwTargetTask(xid)
+	)
+	if err != nil {
+		return "", err
+	}
+	nlb := xact.NewXactNL(xid, actMsgExt.Action, &smap.Smap, nil)
+	nlb.SetOwner(equalIC)
+	p.ic.registerEqual(regIC{smap: smap, query: query, nl: nlb})
+
+	query.Set(apc.QparamTID, dt.ID())
+	var (
+		active = smap.Tmap.ActiveNodes()
+		hreq   = cmn.HreqArgs{
+			Method: http.MethodPost,
+			Path:   apc.URLPathBuckets.Join(bucket),
+			Query:  query,
+			Body:   cos.MustMarshal(actMsgExt),
+		}
+	)
+
+	// phase 1: all other targets
+	selected := make(meta.Nodes, 0, len(active)-1)
+	for _, tsi := range active {
+		if tsi.ID() != dt.ID() {
+			selected = append(selected, tsi)
+		}
+	}
+	args := allocBcArgs()
+	{
+		args.req = hreq
+		args.smap = smap
+		args.network = cmn.NetIntraControl
+		args.selected = selected
+		args.nodeCount = len(selected)
+		args.timeout = apc.DefaultTimeout
+	}
+	results := p.bcastSelected(args)
+	freeBcArgs(args)
+	for _, res := range results {
+		if err = p._prfStarted(res, msg.Action, "phase 1"); err != nil {
+			break
+		}
+	}
+	freeBcastRes(results)
+	if err != nil {
+		p._prfAbort(xid, smap, active, err)
+		return xid, err
+	}
+
+	// phase 2: DT
+	cargs := allocCargs()
+	{
+		cargs.si = dt
+		cargs.req = hreq
+		cargs.timeout = apc.DefaultTimeout
+	}
+	res := p.call(cargs, smap)
+	err = p._prfStarted(res, msg.Action, "phase 2: DT")
+	freeCR(res)
+	freeCargs(cargs)
+	if err != nil {
+		p._prfAbort(xid, smap, active, err)
+	}
+	return xid, err
+}
+
+// check call result and node version (two-phase startup)
+func (p *proxy) _prfStarted(res *callResult, action, phase string) error {
+	if res.err != nil {
+		return res.errorf("%s failed to %q [%s]", res.si, action, phase)
+	}
+	if ver := res.header.Get(apc.HdrNodeVersion); ver != cmn.VersionAIStore {
+		return &errNodeVersDiffer{si: p.si, action: action, differ: []string{_verTag(res.si, ver)}}
+	}
+	return nil
+}
+
+func (p *proxy) _prfAbort(xid string, smap *smapX, active meta.Nodes, cause error) {
+	nlog.Errorln(p.String(), "aborting two-phase startup", xact.Cname(apc.ActPrefetchObjects, xid), "[", cause, "]")
+
+	msg := apc.ActMsg{
+		Action: apc.ActXactStop,
+		Value:  xact.ArgsMsg{ID: xid, Kind: apc.ActPrefetchObjects},
+	}
+	args := allocBcArgs()
+	{
+		args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathXactions.S, Body: cos.MustMarshal(&msg)}
+		args.smap = smap
+		args.network = cmn.NetIntraControl
+		args.selected = active
+		args.nodeCount = len(active)
+		args.timeout = cmn.Rom.MaxKeepalive()
+		args.noResults = true
+	}
+	p.bcastSelected(args)
+	freeBcArgs(args)
+}
+
+func (p *proxy) bcastBckAction(method, bucket string, msg *apc.ActMsg, query url.Values) (xid string, err error) {
 	var (
 		smap      = p.owner.smap.get()
 		actMsgExt = p.newAmsg(msg, nil, cos.GenUUID())
@@ -2238,7 +2961,33 @@ func (p *proxy) bcastMultiobj(method, bucket string, msg *apc.ActMsg, query url.
 //
 
 // [METHOD] /v1/daemon
-func (p *proxy) daemonHandler(w http.ResponseWriter, r *http.Request) {
+func (p *proxy) daeCtrlHandler(w http.ResponseWriter, r *http.Request) {
+	p._dae(w, r, false /*isPub*/)
+}
+
+func (p *proxy) daePubHandler(w http.ResponseWriter, r *http.Request) {
+	p._dae(w, r, true /*isPub*/)
+}
+
+func (p *proxy) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
+	var ace apc.AccessAttrs
+	switch r.Method {
+	case http.MethodGet:
+		ace = apc.AceShowCluster
+	case http.MethodPost, http.MethodPut:
+		ace = apc.AceAdmin
+	default:
+		cmn.WriteErr405(w, r, http.MethodGet, http.MethodPost, http.MethodPut)
+		return
+	}
+
+	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
+	if isPub {
+		if err := p.checkAccess(w, r, nil, ace); err != nil {
+			return
+		}
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		p.httpdaeget(w, r)
@@ -2251,18 +3000,57 @@ func (p *proxy) daemonHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *proxy) handlePendingRenamedLB(renamedBucket string) {
+// remove renamed bucket from BMD (the last step of bucket rename)
+// - requested by target upon finishing x-move-bck (see xs.BckRename and t.BMDVersionFixup)
+// - intra-control only, primary only, target senders only
+func (p *proxy) handlePendingRenamedLB(r *http.Request, renamedBucket string) (int, error) {
+	if net := _reqNet(r); net != reqNetCtrl {
+		return http.StatusForbidden, errReqNet(p, reqNetCtrl, net)
+	}
+	smap := p.owner.smap.get()
+	if ecode, err := p.checkIntra(r, smap, false /*only primary*/); err != nil {
+		return ecode, err
+	}
+	// (not trusting unknown senders; proxies relay, including /v1/reverse)
+	if tsi := smap.GetNode(r.Header.Get(apc.HdrSenderID)); tsi == nil || !tsi.IsTarget() {
+		return http.StatusForbidden, fmt.Errorf("%s: %q requires target sender (have %q)",
+			p, whatRenamedLB, r.Header.Get(apc.HdrSenderName))
+	}
+	// target retries, possibly with updated Smap
+	if !smap.IsPrimary(p.si) {
+		return http.StatusServiceUnavailable, newErrNotPrimary(p.si, smap)
+	}
+	bck, err := renamedLB(renamedBucket)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
 	ctx := &bmdModifier{
 		pre:   p.bmodPostMv,
 		final: p.bmodSync,
-		msg:   &apc.ActMsg{Value: apc.ActMoveBck},
-		bcks:  []*meta.Bck{meta.NewBck(renamedBucket, apc.AIS, cmn.NsGlobal)},
+		msg:   &apc.ActMsg{Action: apc.ActMoveBck},
+		bcks:  []*meta.Bck{bck},
 		wait:  true,
 	}
-	_, err := p.owner.bmd.modify(ctx)
-	debug.AssertNoErr(err)
+	_, err = p.modifyBMD(ctx)
+	return 0, err
 }
 
+// bucket uname (see bck.MakeUname)
+func renamedLB(s string) (*meta.Bck, error) {
+	if !strings.Contains(s, "/") {
+		return meta.NewBck(s, apc.AIS, cmn.NsGlobal), nil
+	}
+	bck, _, err := meta.ParseUname(s, false /*with objname*/)
+	if err != nil {
+		return nil, err
+	}
+	if !bck.IsAIS() {
+		return nil, fmt.Errorf("%q: expecting ais:// bucket, got %s", whatRenamedLB, bck.Cname(""))
+	}
+	return bck, nil
+}
+
+// on the first rename notification, remove the old bucket name from the BMD
 func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck            = ctx.bcks[0]
@@ -2274,7 +3062,7 @@ func (p *proxy) bmodPostMv(ctx *bmdModifier, clone *bucketMD) error {
 		return nil
 	}
 	if props.Renamed == "" {
-		nlog.Errorf("%s: renamed bucket %s: unexpected props %+v", p, bck.Name, *bck.Props)
+		nlog.Errorf("%s: renamed bucket %s: unexpected props %+v", p, bck.Name, props)
 		ctx.terminate = true
 		return nil
 	}
@@ -2291,13 +3079,13 @@ func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
 		query = r.URL.Query()
 		what  = query.Get(apc.QparamWhat)
 	)
-	if err := p.checkAccess(w, r, nil, apc.AceShowCluster); err != nil {
-		return
-	}
 	switch what {
 	case apc.WhatBMD:
 		if renamedBucket := query.Get(whatRenamedLB); renamedBucket != "" {
-			p.handlePendingRenamedLB(renamedBucket)
+			if ecode, err := p.handlePendingRenamedLB(r, renamedBucket); err != nil {
+				p.writeErr(w, r, err, ecode)
+				return
+			}
 		}
 		fallthrough // fallthrough
 	case apc.WhatNodeConfig, apc.WhatSmapVote, apc.WhatSnode, apc.WhatLog, apc.WhatNodeStats, apc.WhatMetricNames:
@@ -2308,7 +3096,14 @@ func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
 		daeStats := p.statsT.GetStats()
 		ds.Tracker = daeStats.Tracker
 		p.fillNsti(&ds.Cluster)
-		p.writeJSON(w, r, ds, what)
+		if cos.AcceptsMsgPack(r.Header) {
+			p.writeMsgPack(w, ds, what)
+		} else {
+			p.writeJSON(w, r, ds, what)
+		}
+
+	case apc.WhatRemoteAIS:
+		p.writeJSON(w, r, p._remaisCopy(), what)
 
 	case apc.WhatSysInfo:
 		p.writeJSON(w, r, apc.GetMemCPU(), what)
@@ -2337,7 +3132,7 @@ func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if checkReady := r.Header.Get(apc.HdrReadyToJoinClu); checkReady != "" {
-			if err := p.readyToJoinClu(smap); err != nil {
+			if err := p.readyToJoinClu(r, smap); err != nil {
 				p.writeErr(w, r, err)
 				return
 			}
@@ -2348,16 +3143,20 @@ func (p *proxy) httpdaeget(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *proxy) readyToJoinClu(smap *smapX) error {
+func (p *proxy) readyToJoinClu(r *http.Request, smap *smapX) error {
 	switch {
 	case !smap.IsPrimary(p.si):
 		return newErrNotPrimary(p.si, smap)
 	case cmn.GCO.Get().Rebalance.Enabled && smap.CountTargets() > 1:
-		return errors.New(p.String() + ": please disable global rebalance for the duration of the critical (force-join) operation")
+		return newErrNotReadyToJoin(r, errors.New(p.String()+
+			": destination cluster has rebalance enabled; disable global rebalance on the destination cluster for the duration of the critical force-join operation"))
 	case nlog.Stopping():
 		return p.errStopping()
 	}
-	return p.pready(smap, true)
+	if err := p.pready(smap, true); err != nil {
+		return newErrNotReadyToJoin(r, err)
+	}
+	return nil
 }
 
 // +gen:endpoint PUT /v1/daemon[apc.QparamForce=bool]
@@ -2367,41 +3166,82 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
-		return
-	}
 	// urlpath items
 	if len(apiItems) > 0 {
 		p.daeputItems(w, r, apiItems)
 		return
 	}
+
 	// action-message
 	query := r.URL.Query()
-	msg, err := p.readActionMsg(w, r)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
 		return
 	}
 
-	// primary?
+	// (I) node/cluster lifecycle
 	switch msg.Action {
 	case apc.ActStartMaintenance, apc.ActDecommissionCluster, apc.ActDecommissionNode, apc.ActShutdownNode, apc.ActShutdownCluster:
 		smap := p.owner.smap.get()
-		if !smap.isPrimary(p.si) {
-			break
-		}
-		if msg.Action == apc.ActShutdownCluster {
-			force := cos.IsParseBool(query.Get(apc.QparamForce))
-			if force {
-				break
+		isPrimary := smap.isPrimary(p.si)
+		if isPrimary {
+			if msg.Action != apc.ActShutdownCluster || !cos.IsParseBool(query.Get(apc.QparamForce)) {
+				err = fmt.Errorf("primary %s: invalid action %q (node-level operation on primary?), %s",
+					p, msg.Action, smap.StringEx())
+				p.writeErr(w, r, err)
+				return
 			}
+		} else if !p.ensureIntraControl(w, r, smap, true /* from primary */) {
+			return
 		}
-		err = fmt.Errorf("primary %s: invalid action %q (node-level operation on primary?), %s", p, msg.Action, smap.StringEx())
-		p.writeErr(w, r, err)
+
+		switch msg.Action {
+		case apc.ActStartMaintenance:
+			p.termKalive(msg.Action)
+		case apc.ActDecommissionCluster, apc.ActDecommissionNode:
+			var opts apc.ActValRmNode
+			if err := cos.MorphMarshal(msg.Value, &opts); err != nil {
+				p.writeErr(w, r, err)
+				return
+			}
+			p.termKalive(msg.Action)
+			p.decommission(msg.Action, &opts)
+		case apc.ActShutdownNode:
+			p.termKalive(msg.Action)
+			p.shutdown(msg.Action)
+		case apc.ActShutdownCluster:
+			if !isPrimary {
+				p.Stop(&errNoUnregister{msg.Action})
+				return
+			}
+			_ = syscall.Kill(syscall.Getpid(), syscall.SIGINT)
+		}
 		return
 	}
 
+	// (II) miscellaneous
 	switch msg.Action {
-	case apc.ActSetConfig: // set-config #2 - via action message
+	case apc.ActXactStop:
+		if !p.ensureIntraControl(w, r, nil, true /*from primary*/) {
+			return
+		}
+		var xargs xact.ArgsMsg
+		if err := cos.MorphMarshal(msg.Value, &xargs); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			return
+		}
+		p.pagecache.abort(&xargs)
+	case apc.ActDestroyNBI, apc.ActCreateNBI:
+		if !p.ensureIntraControl(w, r, nil, true /*from primary*/) {
+			return
+		}
+		var bck cmn.Bck
+		if err := cos.MorphMarshal(msg.Value, &bck); err != nil {
+			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
+			return
+		}
+		p.pagecache.invalidate(msg.Action, &bck, msg.Name)
+	case apc.ActSetConfig:
 		p.setDaemonConfigMsg(w, r, msg, query)
 	case apc.ActResetConfig:
 		if err := p.owner.config.resetDaemonConfig(); err != nil {
@@ -2412,41 +3252,6 @@ func (p *proxy) httpdaeput(w http.ResponseWriter, r *http.Request) {
 	case apc.ActResetStats:
 		errorsOnly := msg.Value.(bool)
 		p.statsT.ResetStats(errorsOnly)
-
-	case apc.ActStartMaintenance:
-		if !p.ensureIntraControl(w, r, true /* from primary */) {
-			return
-		}
-		p.termKalive(msg.Action)
-	case apc.ActDecommissionCluster, apc.ActDecommissionNode:
-		if !p.ensureIntraControl(w, r, true /* from primary */) {
-			return
-		}
-		var opts apc.ActValRmNode
-		if err := cos.MorphMarshal(msg.Value, &opts); err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		p.termKalive(msg.Action)
-		p.decommission(msg.Action, &opts)
-	case apc.ActShutdownNode:
-		if !p.ensureIntraControl(w, r, true /* from primary */) {
-			return
-		}
-		p.termKalive(msg.Action)
-		p.shutdown(msg.Action)
-	case apc.ActShutdownCluster:
-		smap := p.owner.smap.get()
-		isPrimary := smap.isPrimary(p.si)
-		if !isPrimary {
-			if !p.ensureIntraControl(w, r, true /* from primary */) {
-				return
-			}
-			p.Stop(&errNoUnregister{msg.Action})
-			return
-		}
-		// (see "force" above)
-		_ = syscall.Kill(syscall.Getpid(), syscall.SIGINT)
 	case apc.LoadX509:
 		p.daeLoadX509(w, r)
 	default:
@@ -2458,20 +3263,6 @@ func (p *proxy) daeputItems(w http.ResponseWriter, r *http.Request, apiItems []s
 	switch apiItems[0] {
 	case apc.Proxy:
 		p.daeSetPrimary(w, r)
-	case apc.SyncSmap:
-		newsmap := &smapX{}
-		if cmn.ReadJSON(w, r, newsmap) != nil {
-			return
-		}
-		if err := newsmap.validate(); err != nil {
-			p.writeErrf(w, r, "%s: invalid %s: %v", p.si, newsmap, err)
-			return
-		}
-		if err := p.owner.smap.synchronize(p.si, newsmap, nil /*ms payload*/, p.htrun.smapUpdatedCB); err != nil {
-			p.writeErr(w, r, cmn.NewErrFailedTo(p, "synchronize", newsmap, err))
-			return
-		}
-		nlog.Infof("%s: %s %s done", p, apc.SyncSmap, newsmap)
 	case apc.ActSetConfig: // set-config #1 - via query parameters and "?n1=v1&n2=v2..."
 		p.setDaemonConfigQuery(w, r)
 	case apc.LoadX509:
@@ -2492,9 +3283,6 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 		p.writeErrURL(w, r)
 		return
 	}
-	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
-		return
-	}
 	act := apiItems[0]
 	if act == apc.ActPrimaryForce {
 		p.daeForceJoin(w, r)
@@ -2504,13 +3292,14 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 		p.writeErrURL(w, r)
 		return
 	}
+
+	w.Header().Set(apc.HdrNodeVersion, cmn.VersionAIStore)
 	if !p.keepalive.paused() {
 		nlog.Warningf("%s: keepalive is already active - proceeding to resume (and reset) anyway", p)
 	}
 	p.keepalive.ctrl(kaResumeMsg)
-	body, err := cmn.ReadBytes(r)
+	body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize) // (cluster metadata)
 	if err != nil {
-		p.writeErr(w, r, err)
 		return
 	}
 	sender := r.Header.Get(apc.HdrSenderName)
@@ -2526,17 +3315,17 @@ func (p *proxy) httpdaepost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *proxy) ensureConfigURLs() (config *globalConfig, err error) {
-	config, err = p.owner.config.modify(&configModifier{pre: p._configURLs})
+	config, err = p.modifyConfig(&configModifier{pre: p._configURLs})
 	if err != nil {
 		err = cmn.NewErrFailedTo(p, "update config (primary, original, discovery) URLs", config, err)
 	}
 	return config, err
 }
 
-// using cmn.NetIntraControl network for all three: PrimaryURL, OriginalURL, and DiscoveryURL
+// after a primary or IC change, update primary, original and discovery URLs (intra-control)
 func (p *proxy) _configURLs(_ *configModifier, clone *globalConfig) (updated bool, _ error) {
 	smap := p.owner.smap.get()
-	debug.Assert(smap.isPrimary(p.si))
+	debug.AssertFunc(func() bool { return smap.isPrimary(p.si) })
 
 	if prim := smap.Primary.URL(cmn.NetIntraControl); clone.Proxy.PrimaryURL != prim {
 		clone.Proxy.PrimaryURL = prim
@@ -2554,100 +3343,6 @@ func (p *proxy) _configURLs(_ *configModifier, clone *globalConfig) (updated boo
 	return updated, nil
 }
 
-// +gen:endpoint POST /v1/sort model=[dsort.RequestSpec]
-// +gen:endpoint GET /v1/sort
-// +gen:endpoint DELETE /v1/sort/abort
-// +gen:endpoint DELETE /v1/sort
-// +gen:payload dsort.RequestSpec={"input_bck":{"name":"<input-bucket-name>","provider":"<provider>"},"input_format":{"template":"<input-template>"},"output_format":"<output-template>","output_shard_size":"<shard-size>","input_extension":"<input-ext>","output_extension":"<output-ext>","description":"<description>","algorithm":{"kind":"<algorithm-kind>"}}
-// Start, monitor, abort, or remove distributed sort (dsort) jobs
-func (p *proxy) dsortHandler(w http.ResponseWriter, r *http.Request) {
-	if !p.cluStartedWithRetry() {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
-		return
-	}
-	apiItems, err := cmn.ParseURL(r.URL.Path, apc.URLPathdSort.L, 0, true)
-	if err != nil {
-		p.writeErrURL(w, r)
-		return
-	}
-
-	switch r.Method {
-	case http.MethodPost:
-		// - validate request, check input_bck and output_bck
-		// - start dsort
-		body, err := cos.ReadAllN(r.Body, r.ContentLength)
-		if err != nil {
-			p.writeErrStatusf(w, r, http.StatusInternalServerError, "failed to receive dsort request: %v", err)
-			return
-		}
-		rs := &dsort.RequestSpec{}
-		if err := jsoniter.Unmarshal(body, rs); err != nil {
-			err = fmt.Errorf(cmn.FmtErrUnmarshal, p, "dsort request", cos.BHead(body), err)
-			p.writeErr(w, r, err)
-			return
-		}
-		parsc, err := rs.ParseCtx()
-		if err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		bck := meta.CloneBck(&parsc.InputBck)
-		args := bctx{p: p, w: w, r: r, bck: bck, perms: apc.AceObjLIST | apc.AceGET}
-		if _, err = args.initAndTry(); err != nil {
-			return
-		}
-		if !parsc.OutputBck.Equal(&parsc.InputBck) {
-			bckTo := meta.CloneBck(&parsc.OutputBck)
-			bckTo, ecode, err := p.initBckTo(w, r, nil /*query*/, bckTo)
-			if err != nil {
-				return
-			}
-			if ecode == http.StatusNotFound {
-				if err := p.checkAccess(w, r, nil, apc.AceCreateBucket); err != nil {
-					return
-				}
-				naction := "dsort-create-output-bck"
-				warnfmt := "%s: %screate 'output_bck' %s with the 'input_bck' (%s) props"
-				if p.forwardCP(w, r, nil /*msg*/, naction, body /*orig body*/) { // to create
-					return
-				}
-				ctx := &bmdModifier{
-					pre:   bmodCpProps,
-					final: p.bmodSync,
-					msg:   &apc.ActMsg{Action: naction},
-					txnID: "",
-					bcks:  []*meta.Bck{bck, bckTo},
-					wait:  true,
-				}
-				if _, err = p.owner.bmd.modify(ctx); err != nil {
-					debug.AssertNoErr(err)
-					err = fmt.Errorf(warnfmt+": %w", p, "failed to ", bckTo.String(), bck.String(), err)
-					p.writeErr(w, r, err)
-					return
-				}
-				nlog.Warningf(warnfmt, p, "", bckTo.String(), bck.String())
-			}
-		}
-		dsort.PstartHandler(w, r, parsc)
-	case http.MethodGet:
-		dsort.PgetHandler(w, r)
-	case http.MethodDelete:
-		switch {
-		case len(apiItems) == 1 && apiItems[0] == apc.Abort:
-			dsort.PabortHandler(w, r)
-		case len(apiItems) == 0:
-			dsort.PremoveHandler(w, r)
-		default:
-			p.writeErrURL(w, r)
-		}
-	default:
-		cmn.WriteErr405(w, r, http.MethodDelete, http.MethodGet, http.MethodPost)
-	}
-}
-
 func (p *proxy) rootHandler(w http.ResponseWriter, r *http.Request) {
 	const fs3 = "/" + apc.S3
 	if !p.cluStartedWithRetry() {
@@ -2657,14 +3352,7 @@ func (p *proxy) rootHandler(w http.ResponseWriter, r *http.Request) {
 
 	// by default, s3 is serviced at `/s3`
 	if !cmn.Rom.Features().IsSet(feat.S3APIviaRoot) {
-		config := cmn.GCO.Get()
-		if config.Backend.Get(apc.HT) == nil {
-			p.writeErrURL(w, r)
-			return
-		}
-
-		// `/` root reserved for vanilla http locations via ht:// mechanism
-		p.htHandler(w, r)
+		p.writeErrURL(w, r)
 		return
 	}
 
@@ -2678,34 +3366,6 @@ func (p *proxy) rootHandler(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = fs3 + "/" + r.URL.Path
 	}
 	p.s3Handler(w, r)
-}
-
-// GET | HEAD vanilla http(s) location via `ht://` bucket with the corresponding `OrigURLBck`
-func (p *proxy) htHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Scheme == "" {
-		p.writeErrURL(w, r)
-		return
-	}
-	baseURL := r.URL.Scheme + "://" + r.URL.Host
-	if cmn.Rom.V(5, cos.ModAIS) {
-		nlog.Infoln("[HTTP CLOUD] RevProxy handler:", baseURL, "-->", r.URL.Path)
-	}
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		// bck.IsHT()
-		hbo := cmn.NewHTTPObj(r.URL)
-		q := r.URL.Query()
-		q.Set(apc.QparamOrigURL, r.URL.String())
-		q.Set(apc.QparamProvider, apc.HT)
-		r.URL.Path = apc.URLPathObjects.Join(hbo.Bck.Name, hbo.ObjName)
-		r.URL.RawQuery = q.Encode()
-		if r.Method == http.MethodGet {
-			p.httpobjget(w, r, hbo.OrigURLBck)
-		} else {
-			p.httpobjhead(w, r, hbo.OrigURLBck)
-		}
-		return
-	}
-	p.writeErrf(w, r, "%q provider doesn't support %q", apc.HT, r.Method)
 }
 
 //
@@ -2736,74 +3396,8 @@ func (p *proxy) receiveConfig(newConfig *globalConfig, msg *actMsgExt, payload m
 		return // nothing to do
 	}
 
-	go p._remais(&newConfig.ClusterConfig, false)
+	go p.remaisRefresh(&newConfig.ClusterConfig)
 	return
-}
-
-// refresh local p.remais cache via intra-cluster call to a random target
-func (p *proxy) _remais(newConfig *cmn.ClusterConfig, blocking bool) {
-	const maxretries = 5
-	if !p.remais.in.CAS(false, true) {
-		return
-	}
-	var (
-		sleep      = newConfig.Timeout.CplaneOperation.D()
-		retries    = maxretries
-		over, nver int64
-	)
-	if blocking {
-		retries = 1
-	} else {
-		maxsleep := newConfig.Timeout.MaxKeepalive.D()
-		if uptime := p.keepalive.cluUptime(mono.NanoTime()); uptime < maxsleep {
-			sleep = 2 * maxsleep
-		}
-	}
-	for ; retries > 0; retries-- {
-		time.Sleep(sleep)
-		all, err := p.getRemAisVec(false /*refresh*/)
-		if err != nil {
-			if retries < maxretries {
-				nlog.Errorf("%s: failed to get remais (%d attempts)", p, retries-1)
-			}
-			continue
-		}
-		p.remais.mu.Lock()
-		if over <= 0 {
-			over = p.remais.Ver
-		}
-		if p.remais.Ver < all.Ver {
-			// keep old/detached clusters to support access to existing ("cached") buckets
-			// i.e., the ability to resolve remote alias to Ns.UUID (see p.a2u)
-			for _, a := range p.remais.RemAisVec.A {
-				var found bool
-				for _, b := range p.remais.old {
-					if b.UUID == a.UUID {
-						*b = *a
-						found = true
-						break
-					}
-					if b.Alias == a.Alias {
-						nlog.Errorf("duplicated remais alias: (%q, %q) vs (%q, %q)", a.UUID, a.Alias, b.UUID, b.Alias)
-					}
-				}
-				if !found {
-					p.remais.old = append(p.remais.old, a)
-				}
-			}
-
-			p.remais.RemAisVec = *all
-			nver = p.remais.Ver
-			p.remais.mu.Unlock()
-			break
-		}
-		p.remais.mu.Unlock()
-		nlog.Errorf("%s: retrying remais ver=%d (%d attempts)", p, all.Ver, retries-1)
-		sleep = newConfig.Timeout.CplaneOperation.D()
-	}
-
-	p.remais.in.Store(false)
-	nlog.Infof("%s: remais v%d => v%d", p, over, nver)
 }
 
 func (p *proxy) receiveRMD(newRMD *rebMD, msg *actMsgExt, sender string) error {
@@ -2835,7 +3429,17 @@ func (p *proxy) receiveRMD(newRMD *rebMD, msg *actMsgExt, sender string) error {
 	// Register `nl` for rebalance/resilver
 	smap := p.owner.smap.get()
 	if smap.IsIC(p.si) && smap.CountActiveTs() > 0 && (smap.IsPrimary(p.si) || p.ClusterStarted()) {
-		nl := xact.NewXactNL(xact.RebID2S(newRMD.Version), apc.ActRebalance, &smap.Smap, nil)
+		xid := xact.RebID2S(newRMD.Version)
+
+		// when rebalance is limited to user-specified bucket(s)
+		var bcks []*cmn.Bck
+		if msg.Action == apc.ActRebalance {
+			if args, _ := msg.rebalanceArgs(xid); !args.Bck.IsEmpty() {
+				bcks = []*cmn.Bck{&args.Bck}
+			}
+		}
+
+		nl := xact.NewXactNL(xid, apc.ActRebalance, &smap.Smap, nil, bcks...)
 		nl.SetOwner(equalIC)
 		err := p.notifs.add(nl)
 		debug.AssertNoErr(err)
@@ -2938,7 +3542,7 @@ func (p *proxy) _bhead(bck *cmn.Bck, hreq *cmn.HreqArgs) (http.Header, int, erro
 	if err != nil {
 		return nil, 0, err
 	}
-	if bck.IsBuiltTagged() {
+	if bck.IsCloud() {
 		config := cmn.GCO.Get()
 		if config.Backend.Get(bck.Provider) == nil {
 			err := &cmn.ErrMissingBackend{Provider: bck.Provider}
@@ -3013,23 +3617,19 @@ func resolveUUIDBMD(bmds bmds) (*bucketMD, error) {
 	for u, lst := range mlist {
 		if l == len(lst) && u != uuid {
 			s := fmt.Sprintf("%s: BMDs have different UUIDs with no simple majority:\n%v",
-				ciError(60), mlist)
+				ciError(cieBmdUUIDSplit), mlist)
 			return nil, &errBmdUUIDSplit{s}
 		}
 	}
 	var err error
 	if len(mlist) > 1 {
 		s := fmt.Sprintf("%s: BMDs have different UUIDs with simple majority: %s:\n%v",
-			ciError(70), uuid, mlist)
+			ciError(cieBmdUUIDMajority), uuid, mlist)
 		err = &errTgtBmdUUIDDiffer{s}
 	}
 	bmd := maxor[uuid]
 	cos.Assert(cos.IsValidUUID(bmd.UUID))
 	return bmd, err
-}
-
-func ciError(num int) string {
-	return fmt.Sprintf(cmn.FmtErrIntegrity, ciePrefix, num, cmn.GitHubHome)
 }
 
 //
@@ -3090,8 +3690,7 @@ func (p *proxy) notifyCandidate(npsi *meta.Snode, smap *smapX) {
 	if err != nil {
 		return
 	}
-	req.Header.Set(apc.HdrSenderID, p.SID())
-	req.Header.Set(apc.HdrSenderSmapVer, smap.vstr)
+	p.setIntraHdrs(req, smap, true)
 	g.client.control.Do(req) //nolint:bodyclose // exiting
 	cmn.HreqFree(req)
 }

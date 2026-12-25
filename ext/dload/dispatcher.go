@@ -1,6 +1,7 @@
 // Package dload implements functionality to download resources into AIS cluster from external source.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package dload
 
@@ -50,7 +51,6 @@ type (
 		store *infoStore
 
 		// Downloader selects one of the two clients (below) by the destination URL.
-		// Certification check is disabled for now and does not depend on cluster settings.
 		clientH   *http.Client
 		clientTLS *http.Client
 
@@ -61,7 +61,7 @@ type (
 var g global
 
 func Init(db kvdb.Driver, clientConf *cmn.ClientConf) {
-	g.clientH, g.clientTLS = cmn.NewDefaultClients(clientConf.TimeoutLong.D())
+	g.clientH, g.clientTLS = newDloadClients(clientConf.TimeoutLong.D())
 
 	if db == nil { // unit tests only
 		return
@@ -106,8 +106,8 @@ mloop:
 		case <-d.xdl.IdleTimer():
 			nlog.Infoln(d.xdl.Name(), "idle timeout")
 			break mloop
-		case errCause := <-d.xdl.ChanAbort():
-			nlog.Infoln(d.xdl.Name(), "aborted:", errCause)
+		case <-d.xdl.ChanAbort():
+			nlog.Infoln(d.xdl.Name(), "aborted:", d.xdl.AbortErr())
 			break mloop
 		case <-ctx.Done():
 			break mloop
@@ -122,11 +122,14 @@ mloop:
 			select {
 			case <-d.xdl.IdleTimer():
 				nlog.Infoln(d.xdl.Name(), "idle timeout")
+				d.abandon(job)
 				break mloop
-			case errCause := <-d.xdl.ChanAbort():
-				nlog.Infoln(d.xdl.Name(), "aborted:", errCause)
+			case <-d.xdl.ChanAbort():
+				nlog.Infoln(d.xdl.Name(), "aborted:", d.xdl.AbortErr())
+				d.abandon(job)
 				break mloop
 			case <-ctx.Done():
+				d.abandon(job)
 				break mloop
 			case <-sema.TryAcquire():
 				group.Go(func() error {
@@ -168,6 +171,14 @@ func (d *dispatcher) cleanupJob(jobID string) {
 		delete(d.abortJob, jobID)
 	}
 	d.mtx.Unlock()
+}
+
+// finalize a job that `Download` handed off (via `workCh`),
+// but that the `dispatcher` is exiting without dispatching
+func (d *dispatcher) abandon(job jobif) {
+	g.store.setAborted(job.ID())
+	d.cleanupJob(job.ID())
+	job.cleanup()
 }
 
 func (d *dispatcher) finish(job jobif) {

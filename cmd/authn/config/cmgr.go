@@ -1,18 +1,17 @@
 // Package config manages config for the auth service
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package config
 
 import (
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,35 +20,63 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/jsp"
 	"github.com/NVIDIA/aistore/cmn/nlog"
-
-	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
 const (
-	ServiceName = "AuthN"
-)
-
-// Constants for creating RSA keys and key set
-const (
-	SigningKeyUsage  = "sig"
-	PublicKeyPEMType = "PUBLIC KEY"
+	ServiceName       = "AuthN"
+	defaultLogDir     = "logs"
+	defaultJWKSMaxAge = 24 * time.Hour
 )
 
 // ConfManager Used by AuthN to interface with the shared authN config used on both API and server-side
 // Provides utilities used only by the authN service (not API)
-type ConfManager struct {
-	filePath string
-	conf     atomic.Pointer[authn.Config]
-	jwks     jwk.Set
-	mu       sync.Mutex
-}
+type (
+	ConfManager struct {
+		filePath    string
+		logDir      string
+		conf        atomic.Pointer[authn.Config]
+		mu          sync.Mutex
+		externalURL *url.URL
+	}
+	RSAKeyConfig struct {
+		Filepath string
+		Size     int
+		// ExternallyProvisioned is true when auth.signing_key.mode is "external".
+		// A missing key file is a fatal configuration error; key rotation via API is rejected.
+		ExternallyProvisioned bool
+	}
+)
 
 func NewConfManager() *ConfManager {
 	cm := &ConfManager{}
 	cm.conf.Store(&authn.Config{})
 	return cm
+}
+
+func resolveConfigPath(flagConf string) (string, error) {
+	confPath := cos.GetEnvOrDefault(env.AisAuthConfDir, flagConf)
+	if confPath == "" {
+		return "", fmt.Errorf("missing %s configuration file (use '-config' or '%s')",
+			ServiceName, env.AisAuthConfDir)
+	}
+	fi, err := os.Stat(confPath)
+	if err != nil {
+		if e, ok := errors.AsType[*os.PathError](err); ok {
+			err = e.Err
+		}
+		return "", fmt.Errorf("invalid file path %q: %v", confPath, err)
+	}
+	confPath, err = filepath.Abs(confPath)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve absolute path for %q: %v", confPath, err)
+	}
+	if fi.IsDir() {
+		return filepath.Join(confPath, fname.AuthNConfig), nil
+	}
+	return confPath, nil
 }
 
 // Server setup and general config functions
@@ -59,93 +86,127 @@ func (cm *ConfManager) GetConf() *authn.Config {
 }
 
 func (cm *ConfManager) UpdateConf(cu *authn.ConfigToUpdate) error {
-	var newExpiry *cos.Duration
 	// Validate updated values
-	if cu.Server == nil {
-		return errors.New("configuration is empty")
-	}
-	if cu.Server.Secret != nil && *cu.Server.Secret == "" {
-		return errors.New("secret not defined")
-	}
-	if cu.Server.Expire != nil {
-		exp, err := time.ParseDuration(*cu.Server.Expire)
-		if err != nil {
-			return fmt.Errorf("invalid time format %s: %v", *cu.Server.Expire, err)
-		}
-		d := cos.Duration(exp)
-		newExpiry = &d
+	if err := cu.Validate(); err != nil {
+		return fmt.Errorf("invalid config update: %v", err)
 	}
 	// Lock to allow partial updates
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	old := cm.conf.Load()
 	next := *old // shallow copy
-	if cu.Server.Secret != nil {
-		next.Server.Secret = *cu.Server.Secret
+	if cu.Server != nil {
+		if cu.Server.Secret != nil {
+			next.Server.Secret = *cu.Server.Secret
+		}
+		if cu.Server.Expire != nil {
+			next.Server.Expire = *cu.Server.Expire
+		}
 	}
-	if newExpiry != nil {
-		next.Server.Expire = *newExpiry
+	if cu.Log != nil && cu.Log.Level != nil {
+		next.Log.Level = *cu.Log.Level
+	}
+	// Validate config after updates before storing
+	err := next.Validate()
+	if err != nil {
+		return fmt.Errorf("invalid configuration: %v", err)
 	}
 	// re-init to copy into private fields
 	next.Init()
 	cm.conf.Store(&next)
-	if cm.filePath != "" {
-		if err := jsp.SaveMeta(cm.filePath, cm.conf.Load(), nil); err != nil {
-			return err
-		}
-	}
-	return nil
+	return cm.saveToDisk()
 }
 
-func (cm *ConfManager) Init(configPath string) {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-	conf, err := cm.loadFromDisk(configPath)
+func (cm *ConfManager) Init(cfgPathArg string) {
+	filePath, err := resolveConfigPath(cfgPathArg)
+	if err != nil {
+		cos.ExitLogf("Invalid config for %s: %v", ServiceName, err)
+	}
+	cm.filePath = filePath
+	conf, err := cm.loadFromDisk()
 	if err != nil {
 		cos.ExitLogf("%s service failed to start: %v", ServiceName, err)
 	}
+	// Store raw config so initLogs and initExternalURL can read it
+	cm.conf.Store(conf)
+	err = cm.initLogs()
+	if err != nil {
+		cos.ExitLogf("Failed to set up logger: %v", err)
+	}
+	err = cm.initExternalURL()
+	if err != nil {
+		cos.ExitLogf("Failed to set up external URL: %v", err)
+	}
+	nlog.Infoln("Loaded configuration from", cm.filePath)
 	if val := os.Getenv(env.AisAuthSecretKey); val != "" {
 		conf.Server.Secret = val
 	}
 	conf.Init()
 	cm.conf.Store(conf)
-	if cm.HasHMACSecret() {
-		return
-	}
-	nlog.Infof("No HMAC secret provided via config or %q, initializing with RSA", env.AisAuthSecretKey)
-	err = cm.createRSA()
-	if err != nil {
-		cos.ExitLogf("Failed to initialize RSA key: %v", err)
-	}
 }
 
-func (cm *ConfManager) loadFromDisk(configPath string) (*authn.Config, error) {
-	cm.filePath = configPath
-	rawConf := &authn.Config{}
-	if _, err := jsp.LoadMeta(configPath, rawConf); err != nil {
-		return nil, fmt.Errorf("failed to load configuration from %q: %v", configPath, err)
+func (cm *ConfManager) initLogs() error {
+	cfg := cm.conf.Load()
+	logDir := cos.GetEnvOrDefault(env.AisAuthLogDir, cfg.Log.Dir)
+	// If not provided, use a subdirectory in the same directory as the config
+	if logDir == "" {
+		logDir = filepath.Join(filepath.Dir(cm.filePath), defaultLogDir)
 	}
-	if rawConf.Verbose() {
-		nlog.Infof("Loaded configuration from %s", configPath)
+	if err := cos.CreateDir(logDir); err != nil {
+		return fmt.Errorf("failed to create log dir %q, err: %v", logDir, err)
+	}
+	cm.logDir = logDir
+	nlog.SetPre(logDir, "auth")
+	nlog.SetPost(false /*to stderr*/, int64(cfg.Log.MaxSize))
+	nlog.Infoln("Logging to", logDir)
+	return nil
+}
+
+// Parse the URL configured for an external client to access this service
+// Note this is most likely different from what we serve, because of port mappings, tls termination, etc.
+func (cm *ConfManager) initExternalURL() error {
+	var (
+		external *url.URL
+		err      error
+	)
+	raw := cos.GetEnvOrDefault(env.AisAuthExternalURL, cm.conf.Load().Net.ExternalURL)
+	if raw != "" {
+		external, err = authn.ParseExternalURL(raw)
+		if err != nil {
+			return err
+		}
+	} else {
+		// fallback to localhost if not configured
+		external = cm.getLocalHost()
+	}
+	nlog.Infof("Using %s as externally accessible URL", external)
+	cm.externalURL = external
+	return nil
+}
+
+func (cm *ConfManager) loadFromDisk() (*authn.Config, error) {
+	rawConf := &authn.Config{}
+	if _, err := jsp.LoadMeta(cm.filePath, rawConf); err != nil {
+		return nil, fmt.Errorf("failed to load configuration from %q: %v", cm.filePath, err)
+	}
+	if err := rawConf.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration from %q: %v", cm.filePath, err)
 	}
 	return rawConf, nil
 }
 
-func (cm *ConfManager) SaveToDisk(configPath string) error {
-	return jsp.SaveMeta(configPath, cm.conf.Load(), nil)
+func (cm *ConfManager) saveToDisk() error {
+	return jsp.SaveMeta(cm.filePath, cm.conf.Load(), nil)
 }
 
-func (cm *ConfManager) GetLogDir() string {
-	return cos.GetEnvOrDefault(env.AisAuthLogDir, cm.conf.Load().Log.Dir)
+func (cm *ConfManager) GetLogFlushInterval() time.Duration {
+	return cm.conf.Load().Log.FlushInterval.D()
 }
 
-func (cm *ConfManager) ParseExternalURL() (*url.URL, error) {
-	raw := cos.GetEnvOrDefault(env.AisAuthExternalURL, cm.conf.Load().Net.ExternalURL)
-	if raw != "" {
-		return url.Parse(raw)
-	}
-	// fallback to localhost if not configured
-	return cm.getLocalHost(), nil
+func (cm *ConfManager) GetLogDir() string { return cm.logDir }
+
+func (cm *ConfManager) GetLogMaxTotal() int64 {
+	return int64(cm.conf.Load().Log.MaxTotal)
 }
 
 func (cm *ConfManager) getLocalHost() *url.URL {
@@ -154,9 +215,10 @@ func (cm *ConfManager) getLocalHost() *url.URL {
 		scheme = "https"
 	}
 	port := cm.GetPort()
+	host := cmn.HostPort("localhost", port)
 	u := &url.URL{
 		Scheme: scheme,
-		Host:   "localhost" + port,
+		Host:   host,
 	}
 	nlog.Warningf("No external URL configured for %s; defaulting to %s", ServiceName, u.String())
 	return u
@@ -178,136 +240,69 @@ func (cm *ConfManager) GetServerKey() string {
 	return cos.GetEnvOrDefault(env.AisAuthServerKey, cm.conf.Load().Net.HTTP.Key)
 }
 
-func (cm *ConfManager) GetPort() string {
-	portStr := os.Getenv(env.AisAuthPort)
-	if portStr == "" {
-		portStr = fmt.Sprintf(":%d", cm.conf.Load().Net.HTTP.Port)
-	} else {
-		portStr = ":" + portStr
+func (cm *ConfManager) GetPort() (s string) {
+	s = os.Getenv(env.AisAuthPort)
+	if s == "" {
+		s = strconv.Itoa(cm.conf.Load().Net.HTTP.Port)
 	}
-	return portStr
+	return
 }
 
 func (cm *ConfManager) IsVerbose() bool {
 	return cm.conf.Load().Verbose()
 }
 
-func (cm *ConfManager) GetSigConf() (*cmn.AuthSignatureConf, error) {
-	conf := cm.conf.Load()
-	if secret := conf.Secret(); secret != "" {
-		return &cmn.AuthSignatureConf{Key: secret, Method: cmn.SigMethodHMAC}, nil
-	}
-	if key := conf.Server.PubKey; key != nil {
-		// Public key is not sensitive, but must be a censored type in conf
-		return &cmn.AuthSignatureConf{Key: cmn.Censored(*key), Method: cmn.SigMethodRSA}, nil
-	}
-	return nil, fmt.Errorf("invalid config for %s service: no validation key provided", ServiceName)
+func (cm *ConfManager) GetExpiry() time.Duration {
+	return cm.conf.Load().Server.Expire.D()
 }
 
-func (cm *ConfManager) GetExpiry() time.Duration {
-	return cm.conf.Load().Expire()
+func (cm *ConfManager) GetMaxTokenAge() cos.Duration {
+	return cm.conf.Load().Server.MaxTokenAge
 }
 
 func (cm *ConfManager) GetDefaultTimeout() time.Duration {
 	return time.Duration(cm.conf.Load().Timeout.Default)
 }
 
+// GetJWKSMaxAge Determines time a client can wait before refreshing the JWKS, set via Cache-Control max-age header
+func (*ConfManager) GetJWKSMaxAge() int {
+	return int(defaultJWKSMaxAge.Seconds())
+}
+
+func (cm *ConfManager) GetDBType() string {
+	return cm.conf.Load().Server.DBConf.DBType
+}
+
+func (cm *ConfManager) GetDBPath() string {
+	dbConf := cm.conf.Load().Server.DBConf
+	if fp := dbConf.Filepath; fp != "" {
+		return fp
+	}
+	return filepath.Join(filepath.Dir(cm.filePath), fname.AuthNDB)
+}
+
+func (cm *ConfManager) GetExternalURL() *url.URL {
+	return cm.externalURL
+}
+
 //////////
 // HMAC //
 //////////
-
-func (cm *ConfManager) HasHMACSecret() bool { return cm.conf.Load().Secret() != "" }
 
 func (cm *ConfManager) GetSecret() cmn.Censored {
 	return cm.conf.Load().Secret()
 }
 
-func (cm *ConfManager) GetSecretChecksum() string {
-	secret := string(cm.conf.Load().Secret())
-	return cos.ChecksumB2S(cos.UnsafeB(secret), cos.ChecksumSHA256)
-}
+/////////
+// RSA //
+/////////
 
-//////////////////
-// RSA and OIDC //
-//////////////////
-
-// Updates both the service config and the jwks, must be called under lock
-func (cm *ConfManager) createRSA() error {
-	// Generate RSA256 key pair
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return err
-	}
-	// Convert to PKIX bytes
-	pubBytes, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		return err
-	}
-	// Encode as PEM string
-	pubPem := string(pem.EncodeToMemory(&pem.Block{
-		Type:  PublicKeyPEMType,
-		Bytes: pubBytes,
-	}))
-	cm.setRSAKey(key, pubPem)
-	return cm.createPubJWKS()
-}
-
-// Must be called under lock to enable partial update of config
-func (cm *ConfManager) setRSAKey(pKey *rsa.PrivateKey, pubStr string) {
-	old := cm.conf.Load()
-	next := *old
-	next.SetPrivateKey(pKey)
-	next.Server.PubKey = &pubStr
-	next.Init()
-	cm.conf.Store(&next)
-}
-
-func (cm *ConfManager) GetPrivateKey() *rsa.PrivateKey {
-	return cm.conf.Load().GetPrivateKey()
-}
-
-func (cm *ConfManager) GetPublicKeyString() *string {
-	return cm.conf.Load().Server.PubKey
-}
-
-func (cm *ConfManager) GetKeySet() jwk.Set {
-	return cm.jwks
-}
-
-// Sets jwks for the manager, must be called under lock when creating RSA
-func (cm *ConfManager) createPubJWKS() error {
+func (cm *ConfManager) GetRSAConfig() *RSAKeyConfig {
+	keyFilePath := cos.GetEnvOrDefault(env.AisAuthPrivateKeyFile, filepath.Join(filepath.Dir(cm.filePath), fname.AuthNRSAKey))
 	conf := cm.conf.Load()
-	pubJWK, err := createPubJWK(conf.GetPrivateKey())
-	if err != nil {
-		return fmt.Errorf("failed to generate public JWK: %w", err)
+	return &RSAKeyConfig{
+		Filepath:              keyFilePath,
+		Size:                  conf.Server.SigningKey.Bits,
+		ExternallyProvisioned: conf.Server.SigningKey.Mode == authn.SigningKeyModeExternal,
 	}
-	keySet := jwk.NewSet()
-	err = keySet.AddKey(pubJWK)
-	if err != nil {
-		return fmt.Errorf("failed to add public key to keyset: %w", err)
-	}
-	cm.jwks = keySet
-	return nil
-}
-
-func createPubJWK(pKey *rsa.PrivateKey) (jwk.Key, error) {
-	jwkKey, err := jwk.FromRaw(pKey)
-	if err != nil {
-		return nil, fmt.Errorf("invalid key: %w", err)
-	}
-	// jwk Key does not automatically assign a key ID, so use the utility function to do this
-	err = jwk.AssignKeyID(jwkKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to assign key id: %w", err)
-	}
-	// Set metadata "alg" and "use"
-	err = jwkKey.Set(jwk.AlgorithmKey, authn.SigningMethodRS256)
-	if err != nil {
-		return nil, fmt.Errorf("failed to set algorithm: %w", err)
-	}
-	err = jwkKey.Set(jwk.KeyUsageKey, SigningKeyUsage)
-	if err != nil {
-		return nil, fmt.Errorf("failed to set key usage: %w", err)
-	}
-	return jwkKey.PublicKey()
 }

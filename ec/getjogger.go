@@ -1,15 +1,17 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -40,12 +42,15 @@ type (
 		stopCh cos.StopCh    // Jogger management channel: to stop it
 	}
 	restoreCtx struct {
-		lom      *core.LOM            // replica
-		meta     *Metadata            // restored object's EC metafile
-		nodes    map[string]*Metadata // EC metafiles downloaded from other targets
-		slices   []*slice             // slices downloaded from other targets
-		idToNode map[int]string       // existing sliceID <-> target
-		toDisk   bool                 // use memory or disk for temporary files
+		lom        *core.LOM            // replica
+		meta       *Metadata            // restored object's EC metafile
+		legacyBase string               // old encoder's wire name, from the main's physical FQN
+		legacyMD   *Metadata            // metafile read under the logical name
+		nodes      map[string]*Metadata // EC metafiles downloaded from other targets
+		slices     []*slice             // slices downloaded from other targets
+		idToNode   map[int]string       // existing sliceID <-> target
+		toDisk     bool                 // use memory or disk for temporary files
+		baseline   os.FileInfo          // destination when the restore was requested (nil: absent)
 	}
 )
 
@@ -76,6 +81,7 @@ func (c *getJogger) newCtx(req *request) (*restoreCtx, error) {
 	ctx := allocRestoreCtx()
 	ctx.toDisk = useDisk(0 /*size of the original object is unknown*/, c.parent.config)
 	ctx.lom = lom
+	ctx.baseline = req.baseline
 	err = lom.Load(false /*cache it*/, false /*locked*/)
 	if cos.IsNotExist(err) {
 		err = nil
@@ -142,7 +148,6 @@ func (c *getJogger) ec(req *request) {
 	}
 	if err == nil {
 		c.parent.stats.updateObjTime(time.Since(req.putTime))
-		err = ctx.lom.Persist()
 	}
 	c.freeCtx(ctx)
 	c.finalizeReq(req, err)
@@ -151,67 +156,74 @@ func (c *getJogger) ec(req *request) {
 // The final step of replica restoration process: the main target detects which
 // nodes do not have replicas and then runs respective replications.
 // * reader - replica content to send to remote targets
+// Callers must not free the reader, this function owns (and frees) the reader.
 func (c *getJogger) copyMissingReplicas(ctx *restoreCtx, reader cos.ReadOpenCloser) error {
-	if err := ctx.lom.Load(false /*cache it*/, false /*locked*/); err != nil {
+	lom := ctx.lom
+	lom.Lock(false)
+	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+		lom.Unlock(false)
+		freeObject(reader)
 		return err
 	}
-	smap := core.T.Sowner().Get()
-	targets, err := smap.HrwTargetList(ctx.lom.UnamePtr(), ctx.meta.Parity+1)
+	md, err := LoadMetafile(lom.GenFQN(fs.ECMetaCT))
+	if err != nil || md.Generation != ctx.meta.Generation {
+		lom.Unlock(false)
+		freeObject(reader)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%s changed EC generation before replica transmission", lom.Cname())
+	}
+	if !ctx.meta.matchesLOM(lom) {
+		lom.Unlock(false)
+		freeObject(reader)
+		return fmt.Errorf("%s changed before replica transmission", lom.Cname())
+	}
+	targets, err := core.T.Sowner().Get().HrwObjTargetList(lom.Bck(), lom.Digest(), ctx.meta.Parity+1)
 	if err != nil {
+		lom.Unlock(false)
+		freeObject(reader)
 		return err
 	}
-
-	// Fill the list of daemonIDs that do not have replica
 	daemons := make([]string, 0, len(targets))
 	for _, target := range targets {
-		if target.ID() == core.T.SID() {
-			continue
-		}
-
-		if _, ok := ctx.nodes[target.ID()]; !ok {
-			daemons = append(daemons, target.ID())
+		if target.ID() != core.T.SID() {
+			if _, ok := ctx.nodes[target.ID()]; !ok {
+				daemons = append(daemons, target.ID())
+			}
 		}
 	}
-
-	// If any target lost its replica send the replica to it, and free allocated
-	// memory on completion. Otherwise free allocated memory and return immediately
 	if len(daemons) == 0 {
+		lom.Unlock(false)
 		freeObject(reader)
 		return nil
 	}
-
 	var srcReader cos.ReadOpenCloser
-	switch r := reader.(type) {
-	case *memsys.SGL:
-		srcReader = memsys.NewReader(r)
-	case *core.LomHandle:
-		srcReader, err = ctx.lom.NewHandle(true /*loaded*/)
-	default:
-		debug.FailTypeCast(reader)
-		err = fmt.Errorf("unsupported reader type: %T", reader)
-	}
-
-	if err != nil {
-		return err
-	}
-
-	// _ io.ReadCloser: pass copyMisssingReplicas reader argument(memsys.SGL type)
-	// instead of callback's reader argument(memsys.Reader type) to freeObject
-	// Reason: memsys.Reader does not provide access to internal memsys.SGL that must be freed
-	cb := func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
+	if reader == nil {
+		// keep the LOM alive for reader reopens and chunked reads
+		snapshot := lom.Clone()
+		srcReader, err = snapshot.NewHandle(true /*loaded*/)
 		if err != nil {
-			nlog.Errorf("%s failed to send %s to %v: %v", core.T, ctx.lom, daemons, err)
+			core.FreeLOM(snapshot)
+			lom.Unlock(false)
+			return err
 		}
-		freeObject(reader)
-		srcReader.Close()
+		lif := lom.LIF()
+		srcReader = newSendROC(srcReader, func() { lif.Unlock(false); core.FreeLOM(snapshot) })
+	} else {
+		sgl, ok := reader.(*memsys.SGL)
+		debug.Assert(ok)
+		lif := lom.LIF()
+		srcReader = newSendROC(memsys.NewReader(sgl), func() { lif.Unlock(false); sgl.Free() })
 	}
-	src := &dataSource{
-		reader:   srcReader,
-		size:     ctx.lom.Lsize(),
-		metadata: ctx.meta,
-		reqType:  reqPut,
+	cname := lom.Cname()
+	cb := func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, sendErr error) {
+		if sendErr != nil {
+			nlog.Errorf("%s failed to send %s to %v: %v", core.T, cname, daemons, sendErr)
+		}
 	}
-	return c.parent.writeRemote(daemons, ctx.lom, src, cb)
+	src := &dataSource{reader: srcReader, size: lom.Lsize(), metadata: ctx.meta, reqType: reqPut}
+	return c.parent.writeRemote(daemons, lom, src, cb)
 }
 
 func (c *getJogger) restoreReplicaFromMem(ctx *restoreCtx) error {
@@ -224,7 +236,7 @@ func (c *getJogger) restoreReplicaFromMem(ctx *restoreCtx) error {
 		iReqBuf := newIntraReq(reqGet, ctx.meta, ctx.lom.Bck()).NewPack(g.smm)
 
 		w := g.smm.NewSGL(cos.KiB)
-		if _, err := c.parent.readRemote(ctx.lom, node, uname, iReqBuf, w); err != nil {
+		if _, err := c.parent.readRemote(ctx, node, uname, iReqBuf, w); err != nil {
 			nlog.Errorf("%s failed to read from %s", core.T, node)
 			w.Free()
 			g.smm.Free(iReqBuf)
@@ -232,7 +244,7 @@ func (c *getJogger) restoreReplicaFromMem(ctx *restoreCtx) error {
 		}
 
 		g.smm.Free(iReqBuf)
-		if w.Size() != 0 {
+		if w.Size() == ctx.meta.Size {
 			// A valid replica is found - break and do not free SGL
 			writer = w
 			break
@@ -251,20 +263,21 @@ func (c *getJogger) restoreReplicaFromMem(ctx *restoreCtx) error {
 	args := &WriteArgs{
 		Reader:     memsys.NewReader(writer),
 		MD:         ctx.meta.NewPack(),
-		Cksum:      cos.NewCksum(ctx.meta.CksumType, ctx.meta.CksumValue),
+		Cksum:      cos.NewCksum(ctx.meta.CksumType, ctx.meta.ObjCksum),
 		Generation: ctx.meta.Generation,
 		Xact:       c.parent,
+		baseline:   ctx.baseline,
+		restoring:  true,
 	}
 	if err := WriteReplicaAndMeta(ctx.lom, args); err != nil {
 		writer.Free()
+		if errors.Is(err, ErrorNewerGeneration) {
+			return nil // keep the newer local object
+		}
 		return err
 	}
 
-	err := c.copyMissingReplicas(ctx, writer)
-	if err != nil {
-		writer.Free()
-	}
-	return err
+	return c.copyMissingReplicas(ctx, writer)
 }
 
 func (c *getJogger) restoreReplicaFromDsk(ctx *restoreCtx) error {
@@ -285,10 +298,10 @@ loop: //nolint:gocritic // keeping label for readability
 			break loop
 		}
 		iReqBuf := newIntraReq(reqGet, ctx.meta, ctx.lom.Bck()).NewPack(g.smm)
-		size, err = c.parent.readRemote(ctx.lom, node, uname, iReqBuf, wfh)
+		size, err = c.parent.readRemote(ctx, node, uname, iReqBuf, wfh)
 		g.smm.Free(iReqBuf)
 
-		if err == nil && size > 0 {
+		if err == nil && size == ctx.meta.Size {
 			// found valid replica
 			if ctx.lom.IsFeatureSet(feat.FsyncPUT) {
 				err = wfh.Sync()
@@ -324,37 +337,23 @@ loop: //nolint:gocritic // keeping label for readability
 	if cmn.Rom.V(4, cos.ModEC) {
 		nlog.Infoln("found meta -> obj get", ctx.lom.Cname())
 	}
-	if err := ctx.lom.RenameFinalize(tmpFQN); err != nil {
+	fh, err := cos.NewFileHandle(tmpFQN)
+	if err != nil {
 		return err
 	}
-	if err := ctx.lom.Persist(); err != nil {
-		return err
+	defer cos.Close(fh)
+	defer cos.RemoveFile(tmpFQN)
+	args := &WriteArgs{
+		Reader: fh, MD: ctx.meta.NewPack(), Cksum: ctx.lom.Checksum(), workFQN: tmpFQN,
+		Generation: ctx.meta.Generation, Xact: c.parent, baseline: ctx.baseline, restoring: true,
 	}
-
-	b := cos.MustMarshal(ctx.meta)
-	ctMeta := core.NewCTFromLOM(ctx.lom, fs.ECMetaCT)
-	if err := ctMeta.Write(bytes.NewReader(b), -1, "" /*work fqn*/); err != nil {
-		return err
-	}
-	if _, exists := core.T.Bowner().Get().Get(ctMeta.Bck()); !exists {
-		if errRm := cos.RemoveFile(ctMeta.FQN()); errRm != nil {
-			nlog.Errorf("nested error: save restored replica -> remove metafile: %v", errRm)
+	if err := WriteReplicaAndMeta(ctx.lom, args); err != nil {
+		if errors.Is(err, ErrorNewerGeneration) {
+			return nil // keep the newer local object
 		}
-		return fmt.Errorf("%s metafile saved while bucket %s was being destroyed", ctMeta.ObjectName(), ctMeta.Bucket())
-	}
-
-	ctx.lom.Lock(false)
-	reader, err := ctx.lom.NewHandle(false)
-	if err != nil {
-		ctx.lom.Unlock(false)
 		return err
 	}
-	err = c.copyMissingReplicas(ctx, reader)
-	ctx.lom.Unlock(false)
-	if err != nil {
-		freeObject(reader)
-	}
-	return err
+	return c.copyMissingReplicas(ctx, nil)
 }
 
 // Main object is not found and it is clear that it was encoded. Request
@@ -397,6 +396,7 @@ func (c *getJogger) requestSlices(ctx *restoreCtx) error {
 			}
 		}
 		ctx.slices[v.SliceID-1] = writer
+		writer.generation, writer.sliceID = ctx.meta.Generation, v.SliceID
 		ctx.idToNode[v.SliceID] = k
 		wgSlices.Add(1)
 		uname := unique(k, ctx.lom.Bck(), ctx.lom.ObjName)
@@ -413,24 +413,26 @@ func (c *getJogger) requestSlices(ctx *restoreCtx) error {
 		Opaque:  request,
 		Opcode:  reqGet,
 	}
+	ctx.addLegacyKey(&hdr)
 	hdr.Bck.Copy(ctx.lom.Bucket())
 
 	o := transport.AllocSend()
 	o.Hdr = hdr
+	o.SentCB = func(hdr *transport.ObjHdr, reader io.ReadCloser, arg any, err error) {
+		g.smm.Free(hdr.Opaque)
+		cbReq(hdr, reader, arg, err)
+	}
 
 	// Broadcast slice request and wait for targets to respond
 	if cmn.Rom.V(4, cos.ModEC) {
 		nlog.Infof("Requesting daemons %v for slices of %s", daemons, ctx.lom)
 	}
 	if err := c.parent.sendByDaemonID(daemons, o, nil, true); err != nil {
-		freeSlices(ctx.slices)
-		g.smm.Free(request)
 		return err
 	}
 	if wgSlices.WaitTimeout(c.parent.config.Timeout.SendFile.D()) {
 		nlog.Errorf("%s timed out waiting for %s slices", core.T, ctx.lom)
 	}
-	g.smm.Free(request)
 	return nil
 }
 
@@ -472,7 +474,7 @@ func cksumSlice(reader io.Reader, recvCksum *cos.Cksum, objName string) error {
 	if cksumType == cos.ChecksumNone {
 		return nil
 	}
-	_, actualCksum, err := cos.CopyAndChecksum(io.Discard, reader, nil, cksumType)
+	_, actualCksum, err := cos.ChecksumReader(reader, cksumType)
 	if err != nil {
 		return fmt.Errorf("failed to checksum: %v", err)
 	}
@@ -488,6 +490,23 @@ func closeReaders(objs []io.ReadCloser) {
 			obj.Close()
 		}
 	}
+}
+
+// check downloaded slice before using it to reconstruct
+func (ctx *restoreCtx) checkSlice(sl *slice, sliceID int, sliceSize int64) (err error) {
+	switch {
+	case sl.rxErr != nil:
+		err = fmt.Errorf("failed to receive: %w", sl.rxErr)
+	case sl.generation != 0 && sl.generation != ctx.meta.Generation:
+		err = fmt.Errorf("generation %d, expected %d", displayGen(sl.generation), displayGen(ctx.meta.Generation))
+	case sl.n != sliceSize:
+		err = fmt.Errorf("invalid size %d, expected %d", sl.n, sliceSize)
+	case sl.version != "" && ctx.meta.ObjVersion != "" && sl.version != ctx.meta.ObjVersion:
+		err = fmt.Errorf("version %q, expected %q", sl.version, ctx.meta.ObjVersion)
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s slice %d from %s: %w", ctx.lom.Cname(), sliceID, meta.Tname(ctx.idToNode[sliceID]), err)
 }
 
 // Reconstruct the main object from slices. Returns the list of reconstructed slices.
@@ -508,6 +527,14 @@ func (c *getJogger) restoreMainObj(ctx *restoreCtx) ([]*slice, error) {
 		if sl != nil && sl.writer != nil {
 			if cmn.Rom.V(4, cos.ModEC) {
 				nlog.Infof("Got slice %d size %d (want %d) of %s", i+1, sl.n, sliceSize, ctx.lom)
+			}
+			// treat as missing: failed to receive, wrong size, or another version (generation);
+			// otherwise, reconstruction would silently produce garbage
+			if sl.n != 0 {
+				if errV := ctx.checkSlice(sl, i+1, sliceSize); errV != nil {
+					nlog.Warningln(core.T, "discarding:", errV)
+					sl.n = 0
+				}
 			}
 			if sl.n == 0 {
 				freeObject(sl.obj)
@@ -608,7 +635,7 @@ func (c *getJogger) restoreMainObj(ctx *restoreCtx) ([]*slice, error) {
 			continue
 		}
 
-		debug.Assert(restored[i] != nil)
+		debug.AssertFunc(func() bool { return restored[i] != nil })
 		if version == "" {
 			version = restored[i].version
 		}
@@ -644,9 +671,11 @@ func (c *getJogger) restoreMainObj(ctx *restoreCtx) ([]*slice, error) {
 	args := &WriteArgs{
 		Reader:     src.mr,
 		MD:         mainMeta.NewPack(),
-		Cksum:      cos.NewCksum(cksumType, ""),
+		Cksum:      cos.NewCksum(ctx.meta.CksumType, ctx.meta.ObjCksum),
 		Generation: mainMeta.Generation,
 		Xact:       c.parent,
+		baseline:   ctx.baseline,
+		restoring:  true,
 	}
 	err = WriteReplicaAndMeta(ctx.lom, args)
 	src.Close()
@@ -676,7 +705,7 @@ func (*getJogger) emptyTargets(ctx *restoreCtx) ([]string, error) {
 	}
 	// Generate the list of targets that should have a slice.
 	smap := core.T.Sowner().Get()
-	targets, err := smap.HrwTargetList(ctx.lom.UnamePtr(), sliceCnt+1)
+	targets, err := smap.HrwObjTargetList(ctx.lom.Bck(), ctx.lom.Digest(), sliceCnt+1)
 	if err != nil {
 		nlog.Warningln(err)
 		return nil, err
@@ -718,6 +747,7 @@ func (c *getJogger) uploadRestoredSlices(ctx *restoreCtx, slices []*slice) error
 		sl        *slice
 		remoteErr error
 		counter   = atomic.NewInt32(0)
+		cname     = ctx.lom.Cname() // (ctx may be freed before send completions)
 	)
 	// First, count the number of slices and initialize the counter to avoid
 	// races when network is faster than FS and transport callback comes before
@@ -764,7 +794,7 @@ func (c *getJogger) uploadRestoredSlices(ctx *restoreCtx, slices []*slice) error
 		cb := func(daemonID string, s *slice, rdr cos.ReadOpenCloser) transport.SentCB {
 			return func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
 				if err != nil {
-					nlog.Errorf("%s failed to send %s to %v: %v", core.T, ctx.lom, daemonID, err)
+					nlog.Errorf("%s failed to send %s to %v: %v", core.T, cname, daemonID, err)
 				}
 				s.free()
 				rdr.Close()
@@ -810,9 +840,12 @@ func (c *getJogger) restoreEncoded(ctx *restoreCtx) error {
 	// Restore and save locally the main replica
 	restored, err := c.restoreMainObj(ctx)
 	if err != nil {
-		nlog.Errorf("%s failed to restore main object %s: %v", core.T, ctx.lom, err)
 		c.freeDownloaded(ctx)
 		freeSlices(restored)
+		if errors.Is(err, ErrorNewerGeneration) {
+			return nil // keep the newer local object; do not upload older slices
+		}
+		nlog.Errorf("%s failed to restore main object %s: %v", core.T, ctx.lom, err)
 		return err
 	}
 
@@ -866,57 +899,74 @@ func (c *getJogger) restore(ctx *restoreCtx) error {
 // nodes(with their EC metadata) that have the latest object version
 func (c *getJogger) requestMeta(ctx *restoreCtx) error {
 	var (
-		wg     = cos.NewLimitedWaitGroup(sys.MaxParallelism(), 8)
-		mtx    = &sync.Mutex{}
-		tmap   = core.T.Sowner().Get().Tmap
-		ctMeta = core.NewCTFromLOM(ctx.lom, fs.ECMetaCT)
+		wg   cos.WG
+		mtx  = &sync.Mutex{}
+		smap = core.T.Sowner().Get()
 
-		md, err  = LoadMetadata(ctMeta.FQN())
+		md, err  = LoadMetafile(ctx.lom.GenFQN(fs.ECMetaCT))
 		mdExists = err == nil && len(md.Daemons) != 0
 	)
+	query := func(si *meta.Snode) {
+		if !si.InMaintOrDecomm() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx.requestMeta(si, c, mtx, mdExists)
+			}()
+		}
+	}
 	if mdExists {
-		// Metafile exists and contains a list of targets
+		if md.SliceID == 0 {
+			ctx.useLegacy(md)
+		}
 		nodes := md.RemoteTargets()
 		ctx.nodes = make(map[string]*Metadata, len(nodes))
+		wg = cos.NewClusterWaitGroup(sys.NumCPU(), len(nodes))
 		for _, node := range nodes {
-			if node.InMaintOrDecomm() {
-				continue
-			}
-			wg.Add(1)
-			go func(si *meta.Snode, c *getJogger, mtx *sync.Mutex, mdExists bool) {
-				ctx.requestMeta(si, c, mtx, mdExists)
-				wg.Done()
-			}(node, c, mtx, mdExists)
+			query(node)
 		}
 	} else {
-		// Otherwise, broadcast
-		ctx.nodes = make(map[string]*Metadata, len(tmap))
-		for _, node := range tmap {
-			if node.ID() == core.T.SID() {
-				continue
+		num := smap.CountTargets()
+		ctx.nodes = make(map[string]*Metadata, num)
+		wg = cos.NewClusterWaitGroup(sys.NumCPU(), num)
+		for _, node := range smap.Tmap {
+			if node.ID() != core.T.SID() {
+				query(node)
 			}
-			if node.InMaintOrDecomm() {
-				continue
-			}
-			wg.Add(1)
-			go func(si *meta.Snode, c *getJogger, mtx *sync.Mutex, mdExists bool) {
-				ctx.requestMeta(si, c, mtx, mdExists)
-				wg.Done()
-			}(node, c, mtx, mdExists)
 		}
 	}
 	wg.Wait()
-
+	// a current peer can identify the generation when the main metafile is gone
+	if cos.IsNotExist(err) && ctx.meta != nil && ctx.useLegacy(ctx.meta) {
+		nodes := ctx.meta.RemoteTargets()
+		missing := nodes[:0]
+		for _, node := range nodes {
+			if ctx.nodes[node.ID()] == nil {
+				missing = append(missing, node)
+			}
+		}
+		for _, node := range missing {
+			query(node)
+		}
+		wg.Wait()
+	}
 	// No EC metadata found
 	if len(ctx.nodes) == 0 {
 		return ErrorNoMetafile
 	}
 
+	if ctx.legacyMD != nil {
+		if ctx.meta.Generation == ctx.legacyMD.Generation {
+			ctx.meta = ctx.legacyMD
+		} else {
+			ctx.legacyBase = ""
+		}
+	}
 	// Cleanup: delete all metadatas with "obsolete" information
 	for k, v := range ctx.nodes {
 		if v.Generation != ctx.meta.Generation {
-			nlog.Warningf("Target %s[slice id %d] old generation: %v == %v",
-				k, v.SliceID, v.Generation, ctx.meta.Generation)
+			nlog.Warningf("Target %s[slice id %d] old generation: %d != %d",
+				k, v.SliceID, displayGen(v.Generation), displayGen(ctx.meta.Generation))
 			delete(ctx.nodes, k)
 		}
 	}
@@ -928,8 +978,35 @@ func (c *getJogger) requestMeta(ctx *restoreCtx) error {
 // restoreCtx //
 ////////////////
 
+func (ctx *restoreCtx) useLegacy(md *Metadata) bool {
+	if !fs.IsFntl(ctx.lom.ObjName) || md.FullReplica != core.T.SID() {
+		return false
+	}
+	if id, ok := md.Daemons[md.FullReplica]; !ok || id != 0 {
+		return false
+	}
+	ctx.legacyMD, ctx.legacyBase = md, filepath.Base(ctx.lom.FQN)
+	return true
+}
+
+func (ctx *restoreCtx) addLegacyKey(hdr *transport.ObjHdr) {
+	if ctx.legacyBase != "" {
+		hdr.ObjAttrs.SetCustomKey(legacyKey, ctx.legacyBase)
+	}
+}
+
 func (ctx *restoreCtx) requestMeta(si *meta.Snode, c *getJogger, mtx *sync.Mutex, mdExists bool) {
-	md, err := RequestECMeta(ctx.lom.Bucket(), ctx.lom.ObjName, si, c.client)
+	var (
+		src = ctx.legacyMD
+		gen int64
+	)
+	if src != nil {
+		gen = src.Generation
+	}
+	md, err := requestECMeta(ctx.lom.Bucket(), ctx.lom.ObjName, si, c.client, ctx.legacyBase, gen)
+	if err == nil && src != nil && md.Generation == src.Generation && !src.matchesPeer(md, si.ID()) {
+		err = ErrorCTChanged
+	}
 	if err != nil {
 		warn := fmt.Sprintf("%s: %s failed request-meta(%s) request: %v", core.T, ctx.lom.Cname(), si, err)
 		if mdExists {

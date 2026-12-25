@@ -10,16 +10,16 @@ jobs:
   build:
     strategy:
       matrix:
-        go-version: ['1.25.x']
+        go-version: ['1.27.x']
         os: [ubuntu-latest]
         # TODO: provide support for MacOS (revisit !7808)
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
@@ -42,3 +42,5 @@ jobs:
           make authn
           make cli
           make aisloader
+          # 8) ETL
+          TAGS=etl MODE=debug make node

@@ -1,10 +1,13 @@
 // Package xact provides core functionality for the AIStore eXtended Actions (xactions).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xact
 
 import (
+	"context"
+
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs/mpather"
@@ -17,7 +20,7 @@ type BckJog struct {
 }
 
 func (r *BckJog) Init(id, kind string, bck *meta.Bck, opts *mpather.JgroupOpts, config *cmn.Config) {
-	r.InitBase(id, kind, bck)
+	r.InitBase(context.Background(), id, kind, bck)
 	r.joggers = mpather.NewJgroup(opts, config, nil)
 	r.Config = config
 }
@@ -40,14 +43,14 @@ func (r *BckJog) NumVisits() int64 {
 
 func (r *BckJog) Wait() error {
 	select {
-	case errCause := <-r.ChanAbort():
+	case <-r.ChanAbort():
+		errCause := r.AbortErr()
 		r.joggers.Stop()
 		if cmn.IsErrAborted(errCause) {
 			return errCause
 		}
 		return cmn.NewErrAborted(r.Name(), "x-bck-jog", errCause)
 	case <-r.joggers.ListenFinished():
-		err := r.joggers.Stop()
-		return err
+		return r.joggers.Stop()
 	}
 }

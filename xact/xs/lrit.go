@@ -1,12 +1,16 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
+	"fmt"
+	"io"
 	"sync"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -18,6 +22,11 @@ import (
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/sys"
+	"github.com/NVIDIA/aistore/transport"
+	"github.com/NVIDIA/aistore/transport/bundle"
+	"github.com/NVIDIA/aistore/xact"
+
+	"github.com/tinylib/msgp/msgp"
 )
 
 // Assorted multi-object (list/range templated) xactions: evict, delete, prefetch multiple objects
@@ -28,8 +37,8 @@ import (
 //   3. if none of the above, fall back to just prefix matching
 
 // TODO:
-// - user-assigned (configurable) num-workers
-// - jogger(s) per mountpath type concurrency
+// - R-flow pagination: support all lrit jobs (evict/delete, tcobjs, archive) and create-nbi
+// - DT to partition pages by target (vs broadcast)
 
 const (
 	lrpList = iota + 1
@@ -37,20 +46,14 @@ const (
 	lrpPrefix
 )
 
+// error context for all list-range name/prefix validation
+const badLrRequest = "bad list-range request"
+
 // common for all list-range
 type (
 	// one multi-object operation work item
 	lrwi interface {
 		do(*core.LOM, *lrit, []byte)
-	}
-	// a strict subset of core.Xact, includes only the methods
-	// lrit needs for itself
-	lrxact interface {
-		Abort(error) bool
-		IsAborted() bool // used exclusively to break iteration
-		IsDone() bool    // ditto
-		Name() string
-		ChanAbort() <-chan error
 	}
 
 	// running concurrency
@@ -64,7 +67,8 @@ type (
 
 	// common multi-object operation context and list|range|prefix logic
 	lrit struct {
-		parent lrxact
+		parent core.Xact
+		pageR  func(core.Backend, *apc.LsoMsg, *cmn.LsoRes) (int, error) // optional remote page source
 		bck    *meta.Bck
 		msg    *apc.ListRange      // traverse: msg
 		pt     *cos.ParsedTemplate // traverse: template
@@ -81,11 +85,25 @@ type (
 	}
 )
 
+type lrpages struct {
+	parent  core.Xact
+	lrit    *lrit
+	config  *cmn.Config
+	smap    *meta.Smap
+	streams *bundle.Streams
+	recvCh  chan *cmn.LsoRes
+	dt      string
+	recvMu  sync.RWMutex
+	stopCh  cos.StopCh
+	startCh cos.StopCh
+	started bool // DT announced startup
+}
+
 //////////
 // lrit //
 //////////
 
-func (r *lrit) init(xctn lrxact, msg *apc.ListRange, bck *meta.Bck, lsflags uint64, numWorkers, confBurst int) error {
+func (r *lrit) init(xctn core.Xact, msg *apc.ListRange, bck *meta.Bck, lsflags uint64, numWorkers, confBurst int) error {
 	l := fs.NumAvail()
 	if l == 0 {
 		xctn.Abort(cmn.ErrNoMountpaths)
@@ -107,14 +125,20 @@ func (r *lrit) init(xctn lrxact, msg *apc.ListRange, bck *meta.Bck, lsflags uint
 	}
 
 	// run single-threaded
-	if numWorkers == nwpNone {
+	if numWorkers == xact.NwpNone {
 		return nil
 	}
 
-	// tuneup number of concurrent workers (heuristic)
-	if numWorkers == nwpDflt {
-		numWorkers = l
+	// tune up: media-aware default + load-based clamping
+	numWorkers, err := xact.TuneNumWorkers(r.parent.Name(), numWorkers, l)
+	if err != nil {
+		return err
 	}
+	if numWorkers == xact.NwpNone {
+		return nil
+	}
+
+	// bump for large workloads when there's parallelism headroom
 	if a := sys.MaxParallelism(); a > numWorkers+8 {
 		var bump bool
 		a <<= 1
@@ -130,19 +154,8 @@ func (r *lrit) init(xctn lrxact, msg *apc.ListRange, bck *meta.Bck, lsflags uint
 			numWorkers += 2
 		}
 	}
-	n, err := clampNumWorkers(r.parent.Name(), numWorkers, l)
-	if err != nil {
-		return err
-	}
-	if n != numWorkers {
-		nlog.Warningln(r.parent.Name(), "throttle num-workers:", n, "[ from", numWorkers, "]")
-		numWorkers = n
-	}
-	if numWorkers == nwpNone {
-		return nil
-	}
-	debug.Assert(numWorkers > 0 && numWorkers < 9999, numWorkers)
 
+	debug.Assert(numWorkers > 0 && numWorkers < 9999, numWorkers)
 	r._iniNwp(numWorkers, confBurst)
 	return nil
 }
@@ -154,7 +167,7 @@ func (r *lrit) _iniNwp(numWorkers, confBurst int) {
 	}
 
 	// [burst] work channel capacity: up to 4 pending work items per
-	chsize := cos.ClampInt(numWorkers*nwpBurstMult, confBurst, nwpBurstMax)
+	chsize := cos.ClampInt(numWorkers*xact.NwpBurstMult, confBurst, xact.NwpBurstMax)
 	r.nwp.workCh = make(chan lrpair, chsize)
 	nlog.Infoln(r.parent.Name(), "workers:", numWorkers)
 }
@@ -173,17 +186,18 @@ func (r *lrit) _inipr(msg *apc.ListRange) error {
 		}
 		return err
 	}
-	if err := cos.ValidatePrefix("bad list-range request", pt.Prefix); err != nil {
+	if err := cos.ValidatePrefix(badLrRequest, pt.Prefix); err != nil {
 		nlog.Errorln(err)
 		return err
 	}
 	if pt.IsRange() {
+		// NOTE: multi-object xactions intentionally support unbounded template iteration.
 		r.pt = &pt
 		r.lrp = lrpRange
 		return nil
 	}
 pref:
-	debug.Assert(pt.IsPrefixOnly())
+	debug.AssertFunc(pt.IsPrefixOnly)
 	r.prefix = pt.Prefix
 	r.lrp = lrpPrefix
 	return nil
@@ -228,6 +242,11 @@ func (r *lrit) wait() {
 	}
 	close(r.nwp.workCh)
 	r.nwp.wg.Wait()
+
+	// drain and free for aborted workers
+	for pair := range r.nwp.workCh {
+		core.FreeLOM(pair.lom)
+	}
 }
 
 func (r *lrit) done() bool { return r.parent.IsAborted() || r.parent.IsDone() }
@@ -275,7 +294,7 @@ func (r *lrit) _prefix(wi lrwi, smap *meta.Smap) error {
 	var (
 		lst     *cmn.LsoRes
 		lsmsg   = &apc.LsoMsg{Prefix: r.prefix, Props: apc.GetPropsStatus, Flags: r.lsflags | apc.LsNoDirs}
-		npg     = newNpgCtx(r.bck, lsmsg, noopCb, nil /*inventory*/, nil /*bp: see below*/)
+		npg     = newNpgCtx(r.bck, lsmsg, nil /*bp: see below*/)
 		bremote = r.bck.IsRemote()
 	)
 	if err := r.bck.Init(core.T.Bowner()); err != nil {
@@ -287,25 +306,39 @@ func (r *lrit) _prefix(wi lrwi, smap *meta.Smap) error {
 		smap = nil // no need
 	}
 
+	var (
+		page     = make(cmn.LsoEntries, 0, iniPageCap)
+		nextPage = r.pageR
+	)
+	if nextPage == nil {
+		nextPage = r.lsoPage
+	}
 	for !r.done() {
 		var (
 			err   error
 			ecode int
 		)
+		if cap(page) > maxPageCap { // prevent unbounded growth
+			page = make(cmn.LsoEntries, 0, apc.MaxPageSizeGlobal)
+		}
+		page = page[:0]
+
 		if bremote {
-			lst = &cmn.LsoRes{Entries: allocLsoEntries()}
-			// TODO: this is the last remaining place where we list remote bucket by each and every target
-			ecode, err = npg.bp.ListObjects(r.bck, lsmsg, lst)
+			lst = &cmn.LsoRes{Entries: page}
+			ecode, err = nextPage(npg.bp, lsmsg, lst)
 		} else {
-			npg.page.Entries = allocLsoEntries()
+			npg.page.Entries = page
 			err = npg.nextPageA()
 			lst = &npg.page
 		}
 		if err != nil {
-			nlog.Errorln(core.T.String(), "[", err, "ecode", ecode, "]")
-			freeLsoEntries(lst.Entries)
+			if !r.parent.IsAborted() { // (log only the original cause)
+				nlog.Errorln(r.bck.Cname(""), "failed list-objects: [", err, ecode, "]")
+			}
 			return err
 		}
+
+		page = lst.Entries
 		for _, be := range lst.Entries {
 			if !be.IsStatusOK() {
 				continue
@@ -314,21 +347,18 @@ func (r *lrit) _prefix(wi lrwi, smap *meta.Smap) error {
 				continue
 			}
 			if r.done() {
-				freeLsoEntries(lst.Entries)
 				return nil
 			}
 			lom := core.AllocLOM(be.Name)
 			done, err := r.do(lom, wi, smap)
 			if err != nil {
 				core.FreeLOM(lom)
-				freeLsoEntries(lst.Entries)
 				return err
 			}
 			if done {
 				core.FreeLOM(lom)
 			}
 		}
-		freeLsoEntries(lst.Entries)
 		// last page listed
 		if lst.ContinuationToken == "" {
 			break
@@ -340,7 +370,17 @@ func (r *lrit) _prefix(wi lrwi, smap *meta.Smap) error {
 	return nil
 }
 
+func (r *lrit) lsoPage(bp core.Backend, lsmsg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
+	return bp.ListObjects(r.parent.BackendCtx(), r.bck, lsmsg, lst)
+}
+
 func (r *lrit) do(lom *core.LOM, wi lrwi, smap *meta.Smap) (bool /*this lom done*/, error) {
+	// names that come from users and remote
+	if r.lrp != lrpPrefix || r.bck.IsRemote() {
+		if err := cos.ValidateOname(lom.ObjName); err != nil {
+			return false, fmt.Errorf("%s: %w", badLrRequest, err)
+		}
+	}
 	if err := lom.InitBck(r.bck); err != nil {
 		return false, err
 	}
@@ -363,11 +403,14 @@ func (r *lrit) do(lom *core.LOM, wi lrwi, smap *meta.Smap) (bool /*this lom done
 	l, c := len(r.nwp.workCh), cap(r.nwp.workCh)
 	r.nwp.chanFull.Check(l, c)
 
-	// lom eventually freed below
+	// worker frees lom; on abort, the caller does
 	// TODO: consider core.LIF with subsequent lif.LOM() conversion
-
-	r.nwp.workCh <- lrpair{lom, wi}
-	return false, nil
+	select {
+	case r.nwp.workCh <- lrpair{lom, wi}:
+		return false, nil
+	case <-r.parent.ChanAbort():
+		return true, nil
+	}
 }
 
 //////////////
@@ -395,4 +438,234 @@ outer:
 	if buf != nil {
 		slab.Free(buf)
 	}
+}
+
+// R-flow for list-range-prefix (lrit) jobs: remote prefix listed by a single designated target (DT)
+// - DT: lists remote pages and broadcasts each page to all other participants
+// - participants: receive pages in order; each keeps its own (HRW) names
+// - lrit: plugs in via `pageR` (in place of backend.ListObjects)
+// - two-phase startup (proxy): receivers first, DT second
+// - abort on: target membership change, listing/send/receive errors
+// - bound DT startup; backend LIST and retry keep their own timeout policy
+
+var _ meta.Slistener = (*lrpages)(nil)
+
+// must be called after lrit.init and parent's InitBase
+func newLrpages(lrit *lrit, config *cmn.Config, smap *meta.Smap, dt string) (*lrpages, error) {
+	p := &lrpages{
+		parent: lrit.parent,
+		lrit:   lrit,
+		config: config,
+		smap:   smap,
+		dt:     dt,
+		recvCh: make(chan *cmn.LsoRes, 1),
+	}
+	if err := p.init(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *lrpages) String() string { return "lrpages-" + p.parent.ID() }
+
+func (p *lrpages) isDT() bool { return p.dt == core.T.SID() }
+
+func (p *lrpages) init() error {
+	p.stopCh.Init()
+	p.startCh.Init()
+	// streams have the same participants as the proxy's startup waves
+	streamsSmap := *p.smap
+	streamsSmap.Tmap = p.smap.Tmap.ActiveMap()
+	if err := transport.Handle(p.String(), p.recv); err != nil {
+		return err
+	}
+	if p.isDT() {
+		p.streams = bundle.New(transport.NewIntraDataClient(), bundle.Args{
+			Trname: p.String(),
+			Extra: &transport.Extra{
+				Config:      p.config,
+				Smap:        &streamsSmap,
+				SbundleMult: 1,
+				Parent:      &transport.Parent{Xact: p.parent},
+			},
+		})
+	}
+	core.T.Sowner().Listeners().Reg(p)
+	p.ListenSmapChanged()
+	return nil
+}
+
+func (p *lrpages) ListenSmapChanged() {
+	current := core.T.Sowner().Get()
+	if !p.smap.CompareTargets(current) {
+		p.parent.SetClusterAbort()
+		p.parent.Abort(cmn.NewErrMembershipChange(p.parent.Name(), p.smap.StringEx(), current.StringEx()))
+	}
+}
+
+func (p *lrpages) cleanup() {
+	core.T.Sowner().Listeners().Unreg(p)
+	p.stopCh.Close()
+	if p.streams != nil {
+		p.streams.Close(!p.parent.IsAborted())
+	}
+	if err := transport.Unhandle(p.String()); err != nil {
+		nlog.Errorln(p.parent.Name(), err)
+	}
+	p.recvMu.Lock()
+	cos.DrainAnyChan(p.recvCh)
+	p.recvMu.Unlock()
+}
+
+// lrit.pageR
+func (p *lrpages) next(bp core.Backend, msg *apc.LsoMsg, page *cmn.LsoRes) (int, error) {
+	if !p.isDT() {
+		return 0, p.recvNext(page)
+	}
+	if !p.started {
+		if err := p.bcast(nil); err != nil {
+			return 0, err
+		}
+		p.started = true
+	}
+	msg.UUID = p.parent.ID()
+	ecode, err := p.lrit.lsoPage(bp, msg, page)
+	if err != nil {
+		return ecode, err
+	}
+	page.UUID = p.parent.ID()
+	return 0, p.bcast(page)
+}
+
+// receiver: bound startup separately from backend LIST and backpressure
+func (p *lrpages) recvNext(page *cmn.LsoRes) error {
+	if !p.started {
+		wait := max(p.config.Client.ListObjTimeout.D(), 2*p.config.Timeout.CplaneOperation.D())
+		timer := time.NewTimer(wait)
+		select {
+		case <-p.startCh.Listen():
+			timer.Stop()
+			p.started = true
+		case <-p.parent.ChanAbort():
+			timer.Stop()
+			return p.parent.AbortErr()
+		case <-timer.C:
+			return fmt.Errorf("%s: timed out waiting for DT %s to start (%v)", p.parent.Name(), meta.Tname(p.dt), wait)
+		}
+	}
+	select {
+	case npage := <-p.recvCh:
+		*page = *npage
+		return nil
+	case <-p.parent.ChanAbort():
+		return p.parent.AbortErr()
+	}
+}
+
+// one encoded page in flight
+// the receive queue and lrit workers apply backpressure
+// nil page announces DT startup before the first LIST
+func (p *lrpages) bcast(page *cmn.LsoRes) error {
+	var (
+		sgl *memsys.SGL
+		roc cos.ReadOpenCloser
+	)
+	if page != nil {
+		mm := core.T.PageMM()
+		buf, slab := mm.AllocSize(cmn.MsgpLsoBufSize)
+		sgl = mm.NewSGL(memsys.DefaultBufSize)
+		mw := msgp.NewWriterBuf(sgl, buf)
+		err := page.EncodeMsg(mw)
+		if err == nil {
+			err = mw.Flush()
+		}
+		slab.Free(buf)
+		if err != nil {
+			sgl.Free()
+			return err
+		}
+		roc = memsys.NewReader(sgl)
+	}
+	sent := make(chan error, 1)
+	o := transport.AllocSend()
+	o.Hdr.Bck = p.parent.Bck().Clone()
+	o.Hdr.ObjName = p.parent.Name()
+	if page == nil {
+		o.Hdr.Opcode = transport.OpcStarted
+	} else {
+		o.Hdr.ObjAttrs.Size = sgl.Len()
+	}
+	o.SentCB = func(_ *transport.ObjHdr, _ io.ReadCloser, _ any, err error) {
+		if sgl != nil {
+			sgl.Free()
+		}
+		if err != nil {
+			p.parent.Abort(err)
+		}
+		sent <- err
+	}
+	if err := p.streams.Send(o, roc); err != nil {
+		return err
+	}
+	select {
+	case err := <-sent:
+		return err
+	case <-p.parent.ChanAbort():
+		return p.parent.AbortErr()
+	}
+}
+
+func (p *lrpages) recv(hdr *transport.ObjHdr, reader io.Reader, err error) error {
+	p.recvMu.RLock()
+	defer func() {
+		transport.DrainAndFreeReader(reader)
+		p.recvMu.RUnlock()
+	}()
+
+	// stopped or aborted: drop quietly (not a receive error)
+	select {
+	case <-p.stopCh.Listen():
+		return nil
+	default:
+	}
+	if p.parent.IsAborted() {
+		return nil
+	}
+	if err != nil {
+		p.parent.Abort(err)
+		return err
+	}
+
+	if hdr.SID == p.dt && hdr.Opcode == transport.OpcStarted {
+		debug.Assert(hdr.IsHeaderOnly())
+		p.startCh.Close()
+		return nil
+	}
+	if hdr.SID != p.dt || hdr.Opcode != 0 {
+		err := fmt.Errorf("%s: unexpected page from %s, opcode %d", p.parent.Name(), hdr.SID, hdr.Opcode)
+		p.parent.Abort(err)
+		return err
+	}
+
+	buf, slab := core.T.PageMM().AllocSize(cmn.MsgpLsoBufSize)
+	page := &cmn.LsoRes{}
+	err = page.DecodeMsg(msgp.NewReaderBuf(reader, buf))
+	slab.Free(buf)
+	if err == nil && page.UUID != p.parent.ID() {
+		err = fmt.Errorf("%s: unexpected page UUID %q", p.parent.Name(), page.UUID)
+	}
+	if err != nil {
+		if p.parent.IsAborted() {
+			return nil
+		}
+		p.parent.Abort(err)
+		return err
+	}
+
+	select {
+	case p.recvCh <- page:
+	case <-p.parent.ChanAbort():
+	case <-p.stopCh.Listen():
+	}
+	return nil
 }

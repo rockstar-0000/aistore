@@ -1,16 +1,47 @@
 // Package apc: API control messages and constants
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package apc
 
-import "strings"
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/NVIDIA/aistore/cmn/cos"
+)
+
+// PromoteRoot is the only allowed source tree for promote commands.
+const PromoteRoot = "/var/lib/ais/promote"
+
+type errInvalidPromoteSource struct {
+	src    string
+	detail string
+}
+
+func (e *errInvalidPromoteSource) Error() string {
+	msg := "invalid promote source"
+	if e.src != "" {
+		msg += fmt.Sprintf(" %q", e.src)
+	}
+	if e.detail != "" {
+		msg += ": " + e.detail
+	}
+	return msg
+}
+
+// beyond lexical validation: symlinks, non-regular files (see fs.StatNoSymlinks and friends)
+func NewErrInvalidPromoteSource(src, detail string) error {
+	return &errInvalidPromoteSource{src: src, detail: detail}
+}
 
 // common part that's used in `api.PromoteArgs` and `PromoteParams`(server side), both
-// swagger:model
 type PromoteArgs struct {
 	DaemonID  string `json:"tid,omitempty"` // target ID
-	SrcFQN    string `json:"src,omitempty"` // source file or directory (must be absolute pathname)
+	SrcFQN    string `json:"src,omitempty"` // source file or directory (must be absolute path under PromoteRoot)
 	ObjName   string `json:"obj,omitempty"` // destination object name or prefix
 	Recursive bool   `json:"rcr,omitempty"` // recursively promote nested dirs
 	// once successfully promoted:
@@ -22,7 +53,48 @@ type PromoteArgs struct {
 	SrcIsNotFshare bool `json:"notshr,omitempty"` // the source is not a file share equally accessible by all targets
 }
 
-func (msg *PromoteArgs) Str(sb *strings.Builder) {
+// check the lexical pathname requirements for a promote source;
+// separately, AIS restricts access to promote root and rejects symlinks
+func validatePromoteSource(src string) error {
+	if src == "" {
+		return &errInvalidPromoteSource{detail: "pathname is empty"}
+	}
+	if !filepath.IsAbs(src) {
+		return &errInvalidPromoteSource{src: src, detail: "must be an absolute path"}
+	}
+	if err := cos.ValidateRname(src); err != nil {
+		return &errInvalidPromoteSource{src: src, detail: "must not contain '.' or '..' path elements"}
+	}
+	if src != PromoteRoot && !strings.HasPrefix(src, PromoteRoot+"/") {
+		return &errInvalidPromoteSource{src: src, detail: "must be under " + PromoteRoot}
+	}
+	return nil
+}
+
+// ValidatePromote ensures a valid promote request including name, args, and source path.
+func ValidatePromote(name string, args *PromoteArgs) (string, error) {
+	if args == nil {
+		return "", errors.New("missing promote args")
+	}
+	src := name
+	if args.SrcFQN != "" {
+		if name != "" && name != args.SrcFQN {
+			return "", fmt.Errorf("conflicting promote source: %q vs %q", name, args.SrcFQN)
+		}
+		if src == "" {
+			src = args.SrcFQN
+		}
+	}
+	if err := validatePromoteSource(src); err != nil {
+		return "", err
+	}
+	if err := cos.ValidatePrefix("object name or prefix", args.ObjName); err != nil {
+		return "", err
+	}
+	return src, nil
+}
+
+func (msg *PromoteArgs) Str(sb *cos.SB) {
 	sb.WriteString("src:")
 	sb.WriteString(msg.SrcFQN)
 	sb.WriteString(", dst:")
@@ -39,15 +111,15 @@ func (msg *PromoteArgs) Str(sb *strings.Builder) {
 		sb.WriteString("non-recurs")
 	}
 	if msg.OverwriteDst {
-		sb.WriteByte(',')
+		sb.WriteUint8(',')
 		sb.WriteString("overwrite")
 	}
 	if msg.DeleteSrc {
-		sb.WriteByte(',')
+		sb.WriteUint8(',')
 		sb.WriteString("delete-src")
 	}
 	if msg.SrcIsNotFshare {
-		sb.WriteByte(',')
+		sb.WriteUint8(',')
 		sb.WriteString("not-file-share")
 	}
 }

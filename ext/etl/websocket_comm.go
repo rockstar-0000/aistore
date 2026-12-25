@@ -1,6 +1,9 @@
+//go:build etl
+
 // Package etl provides utilities to initialize and use transformation pods.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package etl
 
@@ -9,10 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -33,15 +36,6 @@ type (
 	statefulCommunicator interface {
 		Communicator
 		createSession(xctn core.Xact, multiplier int) (Session, error)
-	}
-
-	// Session represents a per-xaction communication context created by the statefulCommunicator.
-	Session interface {
-		// Finish cleans up the job's communication channel, and aborts the undergoing xaction (`TCB`/`TCO`) if errCause is provided
-		Finish(errCause error) error
-		OfflineWrite(lom *core.LOM, latestVer, sync bool, writer io.WriteCloser, args *core.ETLArgs) (written int64, ecode int, err error)
-
-		transform(lom *core.LOM, latestVer, sync bool, writer io.WriteCloser, args *core.ETLArgs) (written int64, ecode int, err error)
 	}
 
 	//nolint:dupword // ASCII diagram contains repeated characters by design
@@ -317,8 +311,8 @@ func (wss *wsSession) Finish(errCause error) error {
 		wsConn.finish(errCause)
 	}
 	drainTaskCh(wss.workCh, errCause)
-	debug.AssertCounterEquals(wss.txctn.ID()+"-task", 0) // all tasks should be done
-	debug.AssertCounterEquals(wss.txctn.ID()+"-conn", 0) // all connections should be closed
+	debug.Func(func() { debug.AssertCounterEquals(wss.txctn.ID()+"-task", 0) }) // all tasks should be done
+	debug.Func(func() { debug.AssertCounterEquals(wss.txctn.ID()+"-conn", 0) }) // all connections should be closed
 	return nil
 }
 
@@ -412,7 +406,7 @@ func (wctx *wsConnCtx) readLoop() (err error) {
 				// Handle benign errors that occur when the connection is closed by the ETL server
 				// These errors indicate normal closure or server shutdown and should exit the read loop without reporting the error
 				if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseServiceRestart) ||
-					cos.IsErrRetriableConn(err) || strings.Contains(err.Error(), "use of closed network connection") { // common errors
+					cos.IsErrRetriableConn(err) || errors.Is(err, net.ErrClosed) { // common errors
 					return nil
 				}
 				// For other errors, log and propagate them as they indicate unexpected issues during message reading

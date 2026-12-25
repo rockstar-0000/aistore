@@ -1,196 +1,82 @@
 // Package main contains logic for the aisinit container
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package main
 
 import (
 	"time"
 
-	aisapc "github.com/NVIDIA/aistore/api/apc"
 	aiscmn "github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
+// Production bootstrap defaults for a generated cluster configuration.
+//
+// Before changing this list or any value below, read cmd/aisinit/README.md.
+// In particular, do not duplicate defaults that aisnode reconstructs through
+// default-omittable section hydration, and do not replace environment-specific
+// production tuning with generic cmn defaults.
+//
+// Every section below is retained explicitly as production bootstrap policy:
+// - non-omittable value sections whose intended settings cannot all be reconstructed from zero values
+// or
+// - settings whose correct values depend on the deployment environment.
 var (
 	defaultAuth = aiscmn.AuthConf{
-		Enabled: false,
-	}
-
-	defaultCksum = aiscmn.CksumConf{
-		Type:            cos.ChecksumCesXxh,
-		ValidateColdGet: false,
-	}
-
-	defaultClientConf = aiscmn.ClientConf{
-		Timeout:        cos.Duration(10 * time.Second),
-		TimeoutLong:    cos.Duration(5 * time.Minute),
-		ListObjTimeout: cos.Duration(5 * time.Minute),
-	}
-
-	defaultTransport = aiscmn.TransportConf{
-		MaxHeaderSize:   4096,
-		Burst:           512,
-		IdleTeardown:    cos.Duration(4 * time.Second),
-		QuiesceTime:     cos.Duration(10 * time.Second),
-		LZ4BlockMaxSize: cos.SizeIEC(256 * cos.KiB),
-	}
-
-	defaultXconf = aiscmn.XactConf{
-		Compression: aisapc.CompressNever,
-		SbundleMult: 2,
-		Burst:       512,
-	}
-	defaultTCB  = aiscmn.TCBConf{XactConf: defaultXconf}
-	defaultTCO  = aiscmn.TCOConf{XactConf: defaultXconf}
-	defaultArch = aiscmn.ArchConf{XactConf: defaultXconf}
-
-	defaultDisk = aiscmn.DiskConf{
-		DiskUtilLowWM:   20,
-		DiskUtilHighWM:  80,
-		DiskUtilMaxWM:   95,
-		IostatTimeLong:  cos.Duration(2 * time.Second),
-		IostatTimeShort: cos.Duration(100 * time.Millisecond),
+		ClientAuthRequired: false,
 	}
 
 	defaultNet = aiscmn.NetConf{
 		L4: aiscmn.L4Conf{
-			Proto: "tcp",
+			Proto:         "tcp",
+			SndRcvBufSize: aiscmn.SndRcvBufAuto, // kernel auto-tuning
 		},
 		HTTP: aiscmn.HTTPConf{
-			UseHTTPS: false,
-			Chunked:  true,
+			UseHTTPS:            false,
+			Chunked:             true,
+			IdleConnTimeout:     cos.Duration(20 * time.Second),
+			MaxIdleConnsPerHost: 128,
+			MaxIdleConns:        4096,
 		},
 	}
 
-	defaultFSHC = aiscmn.FSHCConf{
-		TestFileCount: 4,
-		HardErrs:      2,
-		IOErrs:        10,
-		IOErrTime:     cos.Duration(10 * time.Second),
-		Enabled:       true,
-	}
-
-	defaultDsort = aiscmn.DsortConf{
-		XactConf:            defaultXconf,
-		DuplicatedRecords:   aiscmn.IgnoreReaction,
-		MissingShards:       aiscmn.IgnoreReaction,
-		EKMMalformedLine:    aisapc.Abort,
-		EKMMissingKey:       aisapc.Abort,
-		DefaultMaxMemUsage:  "80%",
-		DsorterMemThreshold: "100GB",
-		CallTimeout:         cos.Duration(10 * time.Minute),
-	}
-
-	defaultDownloader = aiscmn.DownloaderConf{
-		Timeout: cos.Duration(time.Hour),
-	}
-
-	defaultEC = aiscmn.ECConf{
-		XactConf:     defaultXconf,
-		Enabled:      false,
-		ObjSizeLimit: 262144,
-		DataSlices:   2,
-		ParitySlices: 2,
-	}
-
-	defaultKeepalive = aiscmn.KeepaliveConf{
-		Proxy: aiscmn.KeepaliveTrackerConf{
-			Interval: cos.Duration(10 * time.Second),
-			Name:     "heartbeat",
-			Factor:   3,
-		},
-		Target: aiscmn.KeepaliveTrackerConf{
-			Interval: cos.Duration(10 * time.Second),
-			Name:     "heartbeat",
-			Factor:   3,
-		},
-		RetryFactor: 4,
-	}
-
-	defaultLog = aiscmn.LogConf{
-		Level:     "3",
-		MaxSize:   cos.SizeIEC(4 * cos.MiB),
-		MaxTotal:  cos.SizeIEC(128 * cos.MiB),
-		FlushTime: cos.Duration(time.Minute),
-		StatsTime: cos.Duration(3 * time.Minute),
-	}
-
-	defaultSpace = aiscmn.SpaceConf{
-		CleanupWM: 65,
-		LowWM:     75,
-		HighWM:    90,
-		OOS:       95,
-	}
-
+	// Environment-specific: production nodes and developer machines require
+	// different memory tuning.
 	defaultMemsys = aiscmn.MemsysConf{
-		MinFree:        cos.SizeIEC(2 * cos.GiB),
-		DefaultBufSize: cos.SizeIEC(32 * cos.KiB),
-		SizeToGC:       cos.SizeIEC(2 * cos.GiB),
-		HousekeepTime:  cos.Duration(90 * time.Second),
+		MinFree:        cos.SizeIEC(8 * cos.GiB),
+		DefaultBufSize: cos.SizeIEC(64 * cos.KiB),
+		SizeToGC:       cos.SizeIEC(8 * cos.GiB),
+		HousekeepTime:  cos.Duration(3 * time.Minute),
 	}
 
-	defaultLRU = aiscmn.LRUConf{
-		Enabled:         false,
-		DontEvictTime:   cos.Duration(120 * time.Minute),
-		CapacityUpdTime: cos.Duration(10 * time.Minute),
+	// Enabled-by-default bool sections cannot reconstruct their intended value
+	// from an all-zero struct.
+	defaultResilver = aiscmn.ResilverConf{
+		Enabled: true,
 	}
-
-	defaultMirror = aiscmn.MirrorConf{
-		Enabled: false,
-		Copies:  2,
-		Burst:   512,
-	}
-
-	defaultPeriodic = aiscmn.PeriodConf{
-		StatsTime:     cos.Duration(10 * time.Second),
-		NotifTime:     cos.Duration(30 * time.Second),
-		RetrySyncTime: cos.Duration(2 * time.Second),
-	}
-
-	defaultRebalance = aiscmn.RebalanceConf{
-		XactConf:      defaultXconf,
-		Enabled:       true,
-		DestRetryTime: cos.Duration(2 * time.Minute),
+	defaultVersioning = aiscmn.VersionConf{
+		Enabled:         true,
+		ValidateWarmGet: false,
 	}
 
 	defaultTimeout = aiscmn.TimeoutConf{
 		CplaneOperation: cos.Duration(2 * time.Second),
-		MaxKeepalive:    cos.Duration(4 * time.Second),
+		MaxKeepalive:    cos.Duration(5 * time.Second),
 		MaxHostBusy:     cos.Duration(20 * time.Second),
 		Startup:         cos.Duration(time.Minute),
+		JoinAtStartup:   cos.Duration(3 * time.Minute),
 		SendFile:        cos.Duration(5 * time.Minute),
-	}
-
-	defaultVersioning = aiscmn.VersionConf{
-		Enabled:         true,
-		ValidateWarmGet: false,
 	}
 )
 
 func newDefaultConfig() *aiscmn.ClusterConfig {
 	return &aiscmn.ClusterConfig{
 		Auth:       defaultAuth,
-		Cksum:      defaultCksum,
-		Client:     defaultClientConf,
-		Transport:  defaultTransport,
-		TCB:        defaultTCB,
-		TCO:        defaultTCO,
-		Arch:       defaultArch,
-		Disk:       defaultDisk,
 		Net:        defaultNet,
-		FSHC:       defaultFSHC,
-		Dsort:      defaultDsort,
-		Downloader: defaultDownloader,
-		EC:         defaultEC,
-		Keepalive:  defaultKeepalive,
-		Log:        defaultLog,
-		Space:      defaultSpace,
 		Memsys:     defaultMemsys,
-		LRU:        defaultLRU,
-		Mirror:     defaultMirror,
-		Periodic:   defaultPeriodic,
-		Rebalance:  defaultRebalance,
+		Resilver:   defaultResilver,
 		Timeout:    defaultTimeout,
 		Versioning: defaultVersioning,
 	}

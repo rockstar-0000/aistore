@@ -1,32 +1,64 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import os
 import random
 import shutil
 import string
 import tarfile
+import tempfile
 import io
 import unittest
+import warnings
 from itertools import product
+from multiprocessing import get_context
 from pathlib import Path
 from unittest.mock import Mock
 
-from typing import Any, Callable, Dict, List, Iterator, Tuple
+from typing import Any, Callable, Dict, List, Iterator, Optional, Tuple
 from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
     retry_if_exception_type,
+    retry_if_exception,
 )
 
 import requests
 from requests.exceptions import ChunkedEncodingError
 
 from aistore.sdk import Client, Object
-from aistore.sdk.const import UTF_ENCODING
-from aistore.sdk.obj.content_iterator import ContentIterProvider
+from aistore.sdk.const import (
+    HTTP_METHOD_GET,
+    QPARAM_WHAT,
+    URL_PATH_CLUSTER,
+    UTF_ENCODING,
+    WHAT_CLUSTER_CONFIG,
+)
+from aistore.sdk.obj.content_iterator import ContentIterProvider, StreamBounds
 from aistore.sdk.response_handler import ResponseHandler
 from aistore.sdk.types import BucketModel
-from tests.const import KB
+from aistore.sdk.errors import AISError
+from tests.const import KB, PROMOTE_ROOT, TEST_TIMEOUT
 from tests.integration.sdk import DEFAULT_TEST_CLIENT
+
+
+def run_forked_test(child: Callable[[], None], timeout: float = TEST_TIMEOUT) -> None:
+    """Run assertions in a forked child, checking its exit status and cleaning up."""
+    process = get_context("fork").Process(target=child)
+    process.start()
+    try:
+        process.join(timeout=timeout)
+        assert process.exitcode == 0, (
+            f"Forked test failed or timed out after {timeout}s: "
+            f"exitcode={process.exitcode}"
+        )
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        process.close()
 
 
 # pylint: disable=too-few-public-methods
@@ -74,26 +106,88 @@ class BadContentIterProvider(ContentIterProvider):
         chunk_size: int,
         error: Exception = ChunkedEncodingError("Simulated ChunkedEncodingError"),
     ):
-        super().__init__(client=Mock(), chunk_size=chunk_size)
+        client = Mock()
+        client.can_get_at_offset.return_value = True
+        super().__init__(client=client, chunk_size=chunk_size)
         self.data = data
         self.fail_on_read = fail_on_read
         self.error = error
         self.read_position = 0
 
-    def create_iter(self, offset: int = 0) -> Iterator[bytes]:
+    def create_iter(
+        self, offset: int = 0, bounds: Optional[StreamBounds] = None
+    ) -> Iterator[bytes]:
         """Streams data using `BadContentStream`, starting from `offset`."""
         stream = BadContentStream(
             self.data[offset:], fail_on_read=self.fail_on_read, error=self.error
         )
         self.read_position = offset
+        bounds = bounds or StreamBounds()
 
         def iterator():
+            # The real providers learn the start from the response, so set it here.
+            bounds.start = offset
             while self.read_position < len(self.data):
                 chunk = stream.read(self._chunk_size)
                 self.read_position += len(chunk)
                 yield chunk
 
         return iterator()
+
+
+def scripted_content_provider(
+    streams: List[Tuple[int, int, Optional[Exception]]],
+    data: bytes,
+    *,
+    resumable: Optional[List[bool]] = None,
+    ignores_offset: bool = False,
+    known_length: bool = True,
+) -> Mock:
+    """
+    Mock content provider that serves `data` through a scripted list of streams.
+
+    Args:
+        streams: One entry per stream, giving its end offset, its chunk size, and the
+            error that ends it.
+        data: The object content the streams read from.
+        resumable: One answer per `can_get_at_offset()` call. Defaults to always False.
+        ignores_offset: Whether the streams start at byte 0 whatever the caller asks for.
+        known_length: Whether the streams report an expected end.
+
+    Returns:
+        Mock: A provider that also records `offsets` and `closed_streams`.
+    """
+    provider = Mock()
+    if resumable is None:
+        provider.client.can_get_at_offset.return_value = False
+    else:
+        provider.client.can_get_at_offset.side_effect = resumable
+    provider.client.path = "objects/bucket/object"
+    provider.offsets = []
+    provider.closed_streams = []
+
+    def create_iter(offset=0, bounds=None):
+        stream_index = len(provider.offsets)
+        end, chunk_size, error = streams[stream_index]
+        provider.offsets.append(offset)
+        start = 0 if ignores_offset else offset
+        bounds = bounds or StreamBounds()
+
+        def iterator():
+            bounds.start = start
+            bounds.expected_end = len(data) if known_length else None
+            try:
+                for pos in range(start, end, chunk_size):
+                    yield data[pos : min(pos + chunk_size, end)]
+                if error:
+                    raise error
+            finally:
+                provider.closed_streams.append(stream_index)
+
+        return iterator()
+
+    provider.create_iter.side_effect = create_iter
+    return provider
 
 
 # pylint: disable=unused-variable
@@ -128,6 +222,19 @@ def cleanup_local(path: str):
         shutil.rmtree(path)
     except FileNotFoundError:
         pass
+
+
+def promote_test_dir(prefix: str = "prm-") -> Path:
+    """
+    Create a directory under the promote root (apc.PromoteRoot), the only source tree
+    promote accepts. Skips the calling test when the root is not writable.
+    """
+    root = Path(PROMOTE_ROOT)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(root)))
+    except OSError as err:
+        raise unittest.SkipTest(f"cannot create under {root}: {err}") from err
 
 
 def cases(*args):
@@ -260,6 +367,21 @@ def has_targets(n: int = 2) -> bool:
         return False  # Assume failure means insufficient targets or unreachable cluster (AuthN)
 
 
+def direct_target_access_allowed() -> bool:
+    """Check if the cluster allows direct target access."""
+    try:
+        response = DEFAULT_TEST_CLIENT.cluster().client.request(
+            HTTP_METHOD_GET,
+            URL_PATH_CLUSTER,
+            params={QPARAM_WHAT: WHAT_CLUSTER_CONFIG},
+        )
+    except Exception:
+        return False
+
+    auth = response.json().get("auth", {})
+    return not (auth.get("enabled") or (auth.get("intra_cluster") or {}).get("enabled"))
+
+
 def handler_parse_and_assert(
     test: unittest.TestCase,
     handler: "ResponseHandler",
@@ -298,3 +420,25 @@ def assert_with_retries(
     assertion_fn: Callable[..., None], *args: Any, **kwargs: Any
 ) -> None:
     assertion_fn(*args, **kwargs)
+
+
+def _warn_on_busy_retry(retry_state):
+    exc = retry_state.outcome.exception()
+    warnings.warn(
+        f"ErrBusy (409) encountered, retrying (attempt {retry_state.attempt_number}/5).",
+        RuntimeWarning,
+    )
+
+
+@retry(
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=0.4, max=6),
+    retry=retry_if_exception(
+        lambda e: isinstance(e, AISError) and e.status_code == 409
+    ),
+    before_sleep=_warn_on_busy_retry,
+    reraise=True,
+)
+def call_with_busy_retry(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Retry API calls that might fail with ErrBusy (409) due to concurrent requests."""
+    return fn(*args, **kwargs)

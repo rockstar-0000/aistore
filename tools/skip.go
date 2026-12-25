@@ -1,11 +1,13 @@
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/NVIDIA/aistore/api"
@@ -19,19 +21,23 @@ import (
 type SkipTestArgs struct {
 	Bck                   cmn.Bck
 	RequiredDeployment    ClusterType
+	RequiredCloudProvider string
 	MinTargets            int
 	MinProxies            int
 	MinMountpaths         int
 	MaxTargets            int
 	RequiresRemoteCluster bool
 	RequiresAuth          bool
+	RequiresETL           bool
 	RequiresTLS           bool
+	NoNodeJoinSecret      bool
+	NoProxyMediation      bool
 	Long                  bool
 	RemoteBck             bool
 	CloudBck              bool
-	RequiredCloudProvider string
+	NotCloudBck           bool
 	K8s                   bool
-	Local                 bool
+	NonRoot               bool
 }
 
 const fmtSkippingShort = "skipping %s in short mode"
@@ -53,8 +59,28 @@ func CheckSkip(tb testing.TB, args *SkipTestArgs) {
 	if args.RequiresAuth && LoggedUserToken == "" {
 		tb.Skipf("%s requires authentication token", tb.Name())
 	}
+	if args.RequiresETL && !etlBuilt {
+		tb.Skipf("%s requires an ETL-enabled build", tb.Name())
+	}
 	if args.RequiresTLS && !cos.IsHTTPS(proxyURLReadOnly) {
 		tb.Skipf("%s requires TLS cluster deployment", tb.Name())
+	}
+	if args.NonRoot && os.Geteuid() == 0 {
+		tb.Skipf("%s cannot run as root: root bypasses file permissions", tb.Name())
+	}
+	if args.NoNodeJoinSecret {
+		config, err := getClusterConfig()
+		tassert.CheckFatal(tb, err)
+		if config.Auth.NodeJoinSecretPath() != "" {
+			tb.Skipf("%s requires a cluster without node-join secret", tb.Name())
+		}
+	}
+	if args.NoProxyMediation {
+		config, err := getClusterConfig()
+		tassert.CheckFatal(tb, err)
+		if config.Auth.RequiresProxyMediation() {
+			tb.Skipf("%s requires direct access to targets (no proxy mediation)", tb.Name())
+		}
 	}
 	if args.Long && testing.Short() {
 		tb.Skipf(fmtSkippingShort, tb.Name())
@@ -68,6 +94,7 @@ func CheckSkip(tb testing.TB, args *SkipTestArgs) {
 	}
 	if args.CloudBck || args.RequiredCloudProvider != "" {
 		tassert.Fatalf(tb, !args.Bck.IsEmpty(), "bucket is missing in the args")
+		tassert.Fatalf(tb, !args.NotCloudBck, "mutually exclusive requirements: cloud vs non-cloud")
 		cname := args.Bck.Cname("")
 
 		switch {
@@ -82,6 +109,11 @@ func CheckSkip(tb testing.TB, args *SkipTestArgs) {
 			if !exists {
 				tb.Skipf("%s requires cloud bucket %s to be in-cluster", tb.Name(), cname)
 			}
+		}
+	} else if args.NotCloudBck {
+		tassert.Fatalf(tb, !args.Bck.IsEmpty(), "bucket is missing in the args")
+		if args.Bck.IsCloud() {
+			tb.Skipf("%s: skipping cloud bucket %s", tb.Name(), args.Bck.Cname(""))
 		}
 	}
 
@@ -112,21 +144,24 @@ func CheckSkip(tb testing.TB, args *SkipTestArgs) {
 	}
 
 	if args.MinTargets > 0 {
-		if smap.CountTargets() < args.MinTargets {
-			tb.Skipf("%s requires at least %d targets (have %d)",
-				tb.Name(), args.MinTargets, smap.CountTargets())
+		if n := smap.CountActiveTs(); n < args.MinTargets {
+			tb.Skipf("%s requires at least %d active targets (have %d)",
+				tb.Name(), args.MinTargets, n)
 		}
 	}
 
 	if args.MinProxies > 0 {
-		if smap.CountProxies() < args.MinProxies {
-			tb.Skipf("%s requires at least %d proxies (have %d)",
+		if smap.CountActivePs() < args.MinProxies {
+			tb.Skipf("%s requires at least %d active proxies (have %d)",
 				tb.Name(), args.MinProxies, smap.CountProxies())
 		}
 	}
 
 	if args.MinMountpaths > 0 {
 		targets := smap.Tmap.ActiveNodes()
+		if len(targets) == 0 {
+			tb.Skipf("%s requires at least %d mountpaths (have no active targets)", tb.Name(), args.MinMountpaths)
+		}
 		proxyURL := GetPrimaryURL()
 		bp := BaseAPIParams(proxyURL)
 		mpList, err := api.GetMountpaths(bp, targets[0])

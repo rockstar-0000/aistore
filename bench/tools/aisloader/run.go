@@ -1,6 +1,7 @@
 // Package aisloader
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 
 // `aisloader` is a benchmarking tool to measure storage performance. It's a load
@@ -28,6 +29,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -70,16 +72,21 @@ const (
 
 	defaultClusterIP   = "localhost"
 	defaultClusterIPv4 = "127.0.0.1"
+
+	randomReadOff = "random" // -readoff=random
+
+	cachedText = "--cached option (to list \"cached\" objects only) "
 )
 
 type (
 	// sts records accumulated puts/gets information.
 	sts struct {
-		statsd   stats.Metrics
-		put      stats.HTTPReq
-		get      stats.HTTPReq
-		getBatch stats.HTTPReq
-		putMPU   stats.HTTPReq // multipart upload operations
+		statsd       stats.Metrics
+		put          stats.HTTPReq
+		get          stats.HTTPReq
+		getBatch     stats.HTTPReq
+		putMPU       stats.HTTPReq // multipart upload operations
+		getMpdStream stats.HTTPReq // multipart download stream operations
 	}
 
 	jsonStats struct {
@@ -98,9 +105,12 @@ type (
 var (
 	runParams        *params
 	rnd              *rand.Rand
+	readOffRnd       *rand.Rand // -readoff=random
 	intervalStats    sts
 	accumulatedStats sts
 	objnameGetter    namegetter.Basic
+	objSizes         map[string]int64
+	putNames         []string // successful PUTs to delete upon cleanup (nil when not tracking)
 	statsPrintHeader = "%-10s%-6s%-22s\t%-22s\t%-36s\t%-22s\t%-10s\n"
 	statsdC          *statsd.Client
 
@@ -109,10 +119,12 @@ var (
 	// by the single-threaded producer (main) loop. Do NOT access from
 	// worker goroutines - or switch to atomics or refactor accordingly.
 	// ===========================================================
-	getPending      int64  // main-loop only
-	putPending      int64  // main-loop only
-	totalWOs        uint64 // main-loop only (used for deterministic hashing)
-	getBatchPending int64  // main-loop only
+	getPending       int64  // main-loop only
+	putPending       int64  // main-loop only
+	totalWOs         uint64 // main-loop only (used for deterministic hashing)
+	getBatchPending  int64  // main-loop only
+	mpdStreamPending int64  // main-loop only
+	epochReadsPosted int64  // main-loop only: object reads posted toward `-epochs`
 
 	traceHTTPSig atomic.Bool
 
@@ -120,7 +132,7 @@ var (
 	flagVersion bool
 	flagQuiet   bool
 
-	etlInitSpec *etl.InitSpecMsg
+	etlInitSpec *etl.ETLSpecMsg
 	etlName     string
 
 	useRandomObjName bool
@@ -128,8 +140,6 @@ var (
 
 	suffixIDMaskLen uint
 	suffixID        uint64
-
-	numGets atomic.Int64
 
 	gmm      *memsys.MMSA
 	stopping atomic.Bool
@@ -167,6 +177,18 @@ func Start(version, buildtime string) (err error) {
 	// parse flags
 	f := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	addCmdLine(f, runParams)
+	parseCmdLine(f)
+	if err = loadConfig(f, runParams.configPath); err != nil {
+		return err
+	}
+
+	// capture supplied values before initialization assigns defaults and normalizes flags
+	repeatFlags := runParams.repeatableNameFlags()
+	var custom string
+	// TODO: refactor dry-run so that all actions it needs to take exist in one location
+	if runParams.dryRun {
+		custom = customSettings(f)
+	}
 
 	// validate and finish initialization
 	if err = initParams(runParams); err != nil {
@@ -174,36 +196,17 @@ func Start(version, buildtime string) (err error) {
 	}
 
 	// print arguments unless quiet
-	if !flagQuiet && !runParams.getLoaderID {
+	if !flagQuiet && !runParams.getLoaderID && !runParams.dryRun {
 		printArguments(f)
 	}
 
+	// TODO: Make -getloaderid and -dry-run mutually exclusive.
 	if runParams.getLoaderID {
 		fmt.Printf("0x%x\n", suffixID)
 		if useRandomObjName {
 			fmt.Fprintf(os.Stderr, "Warning: loaderID 0x%x used only for StatsD, not for object names!\n", suffixID)
 		}
 		return nil
-	}
-
-	// If none of duration, epochs, or put upper bound is specified, it is a no op.
-	// Note that stoppable prevents being a no op
-	// This can be used as a cleanup only run (no put no get).
-	if runParams.duration.Val == 0 {
-		if runParams.putSizeUpperBound == 0 && runParams.numEpochs == 0 && !runParams.stoppable {
-			if runParams.cleanUp.Val {
-				cleanup()
-			}
-			return nil
-		}
-
-		runParams.duration.Val = time.Duration(math.MaxInt64)
-	}
-
-	if runParams.readerType == readers.File && runParams.putPct > 0 {
-		if err := cos.CreateDir(runParams.tmpDir + "/" + myName); err != nil {
-			return fmt.Errorf("failed to create local test directory %q, err = %s", runParams.tmpDir, err.Error())
-		}
 	}
 
 	// usage is currently limited to selecting a random proxy (gateway)
@@ -221,9 +224,59 @@ func Start(version, buildtime string) (err error) {
 	runParams.bp.Token = loggedUserToken
 	runParams.bp.UA = ua
 
+	if runParams.listOut != "" {
+		if err := runParams.checkListOut(); err != nil {
+			return err
+		}
+		names, _, _, err := listObjects()
+		if err != nil {
+			return err
+		}
+		return runParams.writeObjList(names)
+	}
+
+	if runParams.duration.Val == 0 {
+		runParams.duration.Val = time.Duration(math.MaxInt64)
+	}
+
+	if runParams.readerType == readers.File && runParams.putPct > 0 {
+		if err := cos.CreateDir(runParams.tmpDir + "/" + myName); err != nil {
+			return fmt.Errorf("failed to create local test directory %q, err = %s", runParams.tmpDir, err.Error())
+		}
+	}
+
+	// check stats destination before creating benchmark bucket
+	if runParams.statsOutputObj != "" {
+		if err := runParams.checkStatsOutputObj(); err != nil {
+			return err
+		}
+	}
+
+	output, err := runParams.openStatsOutput()
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, output.closeAndRemoveTemp()) }()
+	statsWriter := output.writer
+
 	var created bool
 	if err := setupBucket(runParams, &created); err != nil {
 		return err
+	}
+	if !created {
+		if runParams.putPct > 0 && runParams.subDir == "" {
+			fmt.Fprintln(os.Stderr, "Warning: use '-subdir' with an unused prefix to keep this run's PUTs separate from existing objects.")
+		}
+		if len(repeatFlags) > 0 {
+			fmt.Fprintf(os.Stderr, "Warning: PUT object names can repeat across runs with %s and overwrite existing objects.\n", strings.Join(repeatFlags, ", "))
+			if runParams.cleanUp.Val {
+				fmt.Fprintf(os.Stderr, "Cleanup deletes any objects those PUTs overwrite in %s.\n", runParams.bck.Cname(""))
+			}
+		}
+		// a bucket created by this run is destroyed as a whole - no need to track names
+		if runParams.cleanUp.Val {
+			putNames = []string{}
+		}
 	}
 
 	if isDirectS3() {
@@ -236,44 +289,60 @@ func Start(version, buildtime string) (err error) {
 		}
 	}
 
+	if runParams.dryRun {
+		rt := dryRunRuntime{Proxy: runParams.proxyURL, DurationSet: runParams.duration.IsSet}
+		if runParams.bck.Provider == apc.AIS {
+			rt.BckExists = apc.Ptr(!created)
+		}
+		if runParams.putPct > 0 {
+			// other namegetters require listing, which is skipped in dry-run
+			rt.NameGetter = apc.Ptr(randomGetterLabel)
+		}
+		if runParams.statsOutputObjName != "" {
+			rt.StatsBucket = runParams.statsBck.Cname("")
+			rt.StatsObjectName = runParams.statsOutputObjName
+		}
+		return printDryRun(f, runParams, rt, custom)
+	}
+
 	// list objects, or maybe not
 	switch {
 	case created:
-		if runParams.putPct < 100 {
-			return errors.New("new bucket, expecting 100% PUT")
-		}
 		objnameGetter = &namegetter.Random{}
 		objnameGetter.Init([]string{}, rnd)
 
-		// note that "'-skiplist' option is ignored when '-filelist' is specified"
+		// note that "'-skiplist' option is ignored when '-filelist' or '-filelist-obj' is specified"
 	case !runParams.skipList:
-		names, fcnt, err := listObjects()
+		names, sizes, fcnt, err := listObjects()
 		if err != nil {
 			return err
 		}
+		numListed := len(names)
+		if runParams.splitReads {
+			names, fcnt = loaderShare(names, runParams.loaderIdx, runParams.loaderCnt)
+		}
 
-		// more validations:
+		// validate the names to GET
 		var (
 			l               = len(names)
 			ng, isPermBased = newNameGetter(names)
 		)
-		if runParams.putPct < 100 && isPermBased && l < 2 {
-			mixed := cos.Ternary(runParams.putPct > 0, " mixed", " read-only")
-			return fmt.Errorf("need at least 2 existing objects for epochs-based%s workload (got %d)", mixed, l)
-		}
-		if runParams.putPct == 0 && l == 0 {
-			if runParams.subDir == "" {
-				return errors.New("the bucket is empty, cannot run 100% read benchmark")
+		if isPermBased && l < 2 {
+			msg := fmt.Sprintf("need at least 2 objects to GET from, got %d", l)
+			if runParams.splitReads {
+				msg += fmt.Sprintf(" (loader %d of %d's '-split-reads' share of %d names)", runParams.loaderIdx, runParams.loaderCnt, numListed)
 			}
-			return errors.New("no objects with prefix '" + runParams.subDir + "' in the bucket, cannot run 100% read benchmark")
+			return errors.New(msg)
 		}
 		if runParams.getBatchSize > l {
 			return fmt.Errorf("batch size (%d) exceeds dataset size (%d)", runParams.getBatchSize, l)
 		}
+		runParams.epochReadLimit = int64(runParams.numEpochs) * int64(l)
 
 		// initialize global name-getter and announce
 		objnameGetter = ng
 		objnameGetter.Init(names, rnd)
+		objSizes = sizes
 		switch fcnt {
 		case 0:
 			fmt.Printf("Found %s existing object%s\n\n", cos.FormatBigInt(l), cos.Plural(l))
@@ -294,16 +363,13 @@ func Start(version, buildtime string) (err error) {
 	}
 
 	printRunParams(runParams)
-	if runParams.dryRun { // dry-run so just print the configurations and exit
-		os.Exit(0)
-	}
 
 	if runParams.cleanUp.Val {
-		v := "destroyed"
-		if !runParams.bck.IsAIS() {
-			v = "emptied"
+		if created {
+			fmt.Printf("Cleanup is enabled: bucket %s created by this run will be destroyed upon termination.\n", runParams.bck.String())
+		} else {
+			fmt.Printf("Cleanup is enabled: only objects PUT by this run will be deleted from %s upon termination.\n", runParams.bck.String())
 		}
-		fmt.Printf("BEWARE: cleanup is enabled, bucket %s will be %s upon termination!\n", runParams.bck.String(), v)
 		time.Sleep(time.Second)
 	}
 
@@ -327,6 +393,10 @@ func Start(version, buildtime string) (err error) {
 	hk.WaitStarted()
 
 	config := &cmn.Config{}
+	// materialize default-omittable sections: a bare cmn.Config{} never goes through GCO
+	if err := config.ClusterConfig.HydrateOmittables(); err != nil {
+		return err
+	}
 	config.Log.Level = "3"
 	// memsys.Init(prefixC, prefixC, config) // TODO: revisit
 	gmm = memsys.PageMM()
@@ -334,19 +404,20 @@ func Start(version, buildtime string) (err error) {
 
 	if etlInitSpec != nil {
 		fmt.Println(now(), "Starting ETL...")
-		etlName, err = api.ETLInit(runParams.bp, etlInitSpec)
+		_, err = api.ETLInit(runParams.bp, etlInitSpec)
 		if err != nil {
 			return fmt.Errorf("failed to initialize ETL: %v", err)
 		}
+		etlName = etlInitSpec.Name()
 		fmt.Println(now(), etlName, "started")
 
 		defer func() {
-			fmt.Println(now(), "Stopping ETL", etlName)
-			if err := api.ETLStop(runParams.bp, etlName); err != nil {
-				fmt.Printf("%s Failed to stop ETL %s: %v\n", now(), etlName, err)
+			fmt.Println(now(), "Deleting ETL", etlName)
+			if err := api.ETLDelete(runParams.bp, etlName); err != nil {
+				fmt.Printf("%s Failed to delete ETL %s: %v\n", now(), etlName, err)
 				return
 			}
-			fmt.Println(now(), etlName, "stopped")
+			fmt.Println(now(), etlName, "deleted")
 		}()
 	}
 
@@ -355,7 +426,7 @@ func Start(version, buildtime string) (err error) {
 	wg := &sync.WaitGroup{}
 	for range runParams.numWorkers {
 		wg.Add(1)
-		go worker(workCh, resCh, wg, &numGets)
+		go worker(workCh, resCh, wg)
 	}
 	if runParams.putPct != 0 {
 		wo2Free = make([]*workOrder, 0, wo2FreeSize)
@@ -374,17 +445,6 @@ func Start(version, buildtime string) (err error) {
 	intervalStats = newStats(tsStart)
 	accumulatedStats = newStats(tsStart)
 
-	statsWriter := os.Stdout
-
-	if runParams.statsOutput != "" {
-		f, err := cos.CreateFile(runParams.statsOutput)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to create stats-out %q: %v\n", runParams.statsOutput, err)
-		}
-
-		statsWriter = f
-	}
-
 	osSigChan := make(chan os.Signal, 2)
 	if runParams.stoppable {
 		signal.Notify(osSigChan, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
@@ -393,32 +453,33 @@ func Start(version, buildtime string) (err error) {
 	}
 
 	preWriteStats(statsWriter, runParams.jsonFormat)
+	if err := statsWriter.Flush(); err != nil {
+		goto Done
+	}
 
 	// Get the workers started
 	for range runParams.numWorkers {
-		if err = postNewWorkOrder(); err != nil {
+		if runParams.numEpochs > 0 && epochLimitReached() {
 			break
 		}
-	}
-	if err != nil {
-		goto Done
+		if err = postNewWorkOrder(); err != nil {
+			goto Done
+		}
 	}
 
 MainLoop:
 	for runParams.putSizeUpperBound == 0 || accumulatedStats.put.TotalBytes() < runParams.putSizeUpperBound {
-		if runParams.numEpochs > 0 { // if defined
-			if numGets.Load() > int64(runParams.numEpochs)*int64(objnameGetter.Len()) {
-				break
-			}
+		if runParams.numEpochs > 0 && epochLimitReached() {
+			break
 		}
 
 		// Prioritize showing stats otherwise we will dropping the stats intervals.
 		select {
 		case <-statsTicker.C:
-			accumulatedStats.aggregate(&intervalStats)
-			writeStats(statsWriter, runParams.jsonFormat, false /* final */, &intervalStats, &accumulatedStats)
-			sendStatsdStats(&intervalStats)
-			intervalStats = newStats(time.Now())
+			showIntervalStats(statsWriter)
+			if err := statsWriter.Flush(); err != nil {
+				break MainLoop
+			}
 		default:
 		}
 
@@ -437,10 +498,10 @@ MainLoop:
 				break MainLoop
 			}
 		case <-statsTicker.C:
-			accumulatedStats.aggregate(&intervalStats)
-			writeStats(statsWriter, runParams.jsonFormat, false /* final */, &intervalStats, &accumulatedStats)
-			sendStatsdStats(&intervalStats)
-			intervalStats = newStats(time.Now())
+			showIntervalStats(statsWriter)
+			if err := statsWriter.Flush(); err != nil {
+				break MainLoop
+			}
 		case sig := <-osSigChan:
 			switch sig {
 			case syscall.SIGHUP:
@@ -472,28 +533,17 @@ Done:
 	}
 
 	finalizeStats(statsWriter)
-	fmt.Printf("Stats written to %s\n", statsWriter.Name())
-
-	// Verify chunked objects if multipart upload was used
-	if runParams.multipartChunks > 0 && runParams.putPct > 0 {
-		chunkedLs, err := api.ListObjects(runParams.bp, runParams.bck, &apc.LsoMsg{Props: apc.GetPropsChunked}, api.ListArgs{})
-		if err != nil {
-			fmt.Println("failed to list chunked objects: ", err)
-		} else {
-			var actualChunked int64
-			for _, entry := range chunkedLs.Entries {
-				if entry.Flags&apc.EntryIsChunked != 0 {
-					actualChunked++
-				}
-			}
-			if actualChunked != accumulatedStats.putMPU.Total() {
-				fmt.Fprintf(os.Stderr, "Warning: Expected %d chunked objects but found %d\n", accumulatedStats.putMPU.Total(), actualChunked)
-			}
-		}
+	if errFlush := statsWriter.Flush(); errFlush != nil {
+		fmt.Fprintln(os.Stderr, "\nFinal statistics (failed to write statistics output):")
+		writeFinalStats(os.Stderr, runParams.jsonFormat, &accumulatedStats)
+		fmt.Fprintln(os.Stderr)
+		err = errors.Join(err, output.closeAndRetain(errFlush))
+	} else {
+		err = errors.Join(err, output.closeAndUpload(runParams.bp))
 	}
 
 	if runParams.cleanUp.Val {
-		cleanup()
+		cleanup(created)
 	}
 
 	fmt.Printf("\nActual run duration: %v\n", time.Since(tsStart))
@@ -501,8 +551,19 @@ Done:
 	return err
 }
 
+func epochLimitReached() bool {
+	return epochReadsPosted >= runParams.epochReadLimit
+}
+
+func showIntervalStats(to io.Writer) {
+	accumulatedStats.aggregate(&intervalStats)
+	writeStats(to, runParams.jsonFormat, false /* final */, &intervalStats, &accumulatedStats)
+	sendStatsdStats(&intervalStats)
+	intervalStats = newStats(time.Now())
+}
+
 func isDirectS3() bool {
-	debug.Assert(flag.Parsed())
+	debug.AssertFunc(flag.Parsed)
 	return s3Endpoint != ""
 }
 
@@ -536,10 +597,11 @@ func printArguments(set *flag.FlagSet) {
 // newStats returns a new stats object with given time as the starting point
 func newStats(t time.Time) sts {
 	return sts{
-		put:      stats.NewHTTPReq(t),
-		get:      stats.NewHTTPReq(t),
-		putMPU:   stats.NewHTTPReq(t),
-		getBatch: stats.NewHTTPReq(t),
+		put:          stats.NewHTTPReq(t),
+		get:          stats.NewHTTPReq(t),
+		putMPU:       stats.NewHTTPReq(t),
+		getBatch:     stats.NewHTTPReq(t),
+		getMpdStream: stats.NewHTTPReq(t),
 		// StatsD is deprecated
 		statsd: stats.NewStatsdMetrics(t),
 	}
@@ -551,26 +613,15 @@ func (s *sts) aggregate(other *sts) {
 	s.put.Aggregate(other.put)
 	s.putMPU.Aggregate(other.putMPU)
 	s.getBatch.Aggregate(other.getBatch)
+	s.getMpdStream.Aggregate(other.getMpdStream)
 }
 
 func setupBucket(runParams *params, created *bool) error {
-	if strings.Contains(runParams.bck.Name, apc.BckProviderSeparator) {
-		bck, objName, err := cmn.ParseBckObjectURI(runParams.bck.Name, cmn.ParseURIOpts{})
-		if err != nil {
-			return err
-		}
-		if objName != "" {
-			return fmt.Errorf("expecting bucket name or a bucket URI with no object name in it: %s => [%v, %s]",
-				runParams.bck.String(), bck.String(), objName)
-		}
-		if runParams.bck.Provider != apc.AIS /*cmdline default*/ && runParams.bck.Provider != bck.Provider {
-			return fmt.Errorf("redundant and different bucket provider: %q vs %q in %s",
-				runParams.bck.Provider, bck.Provider, bck.String())
-		}
-		runParams.bck = bck
+	var err error
+	runParams.bck, err = parseBucket(runParams.bck)
+	if err != nil {
+		return err
 	}
-
-	const cachedText = "--cached option (to list \"cached\" objects only) "
 
 	if isDirectS3() {
 		if apc.ToScheme(runParams.bck.Provider) != apc.S3Scheme {
@@ -584,32 +635,45 @@ func setupBucket(runParams *params, created *bool) error {
 		return errors.New(cachedText + "is incompatible with 100% PUT workload")
 	}
 	if runParams.bck.Provider != apc.AIS {
+		// TODO: check a named cloud bucket exists during dry-run
 		return nil
 	}
-	if runParams.cached && !runParams.bck.IsRemote() {
-		return fmt.Errorf(cachedText+"applies to remote buckets only (have %s)", runParams.bck.Cname(""))
-	}
-	if runParams.listDirs && !runParams.bck.IsRemote() {
-		return fmt.Errorf("--list-dirs option applies to remote buckets only (have %s)", runParams.bck.Cname(""))
+	if err := runParams.validateListFlags(runParams.bck); err != nil {
+		return err
 	}
 
 	//
 	// ais:// or ais://@remais
 	//
-	if runParams.bck.Name == "" {
-		runParams.bck.Name = cos.CryptoRandS(8)
-		fmt.Printf("New bucket name %q\n", runParams.bck.Name)
+	var exists bool
+	if runParams.bck.Name != "" {
+		_, err = api.HeadBucket(runParams.bp, runParams.bck, true /*dontAddRemote*/)
+		if err != nil && !cmn.IsErrHTTPNotFound(err) {
+			if herr := cmn.AsErrHTTP(err); herr != nil {
+				return herr
+			}
+			return fmt.Errorf("%v (bucket %s)", err, runParams.bck.String())
+		}
+		exists = err == nil
 	}
-	exists, err := api.QueryBuckets(runParams.bp, cmn.QueryBcks(runParams.bck), apc.FltPresent)
-	if err != nil {
-		return fmt.Errorf("%s not found: %v", runParams.bck.String(), err)
+	if !exists && runParams.putPct < 100 {
+		return errors.New("new bucket, expecting 100% PUT")
 	}
+	*created = !exists
+	if runParams.dryRun {
+		// TODO: validate '-bprops' against returned properties during dry-run
+		return nil
+	}
+
 	if !exists {
+		if runParams.bck.Name == "" {
+			runParams.bck.Name = cos.CryptoRandS(8)
+		}
 		if err := api.CreateBucket(runParams.bp, runParams.bck, nil); err != nil {
 			return fmt.Errorf("failed to create %s: %v", runParams.bck.String(), err)
 		}
-		*created = true
 	}
+
 	if runParams.bPropsStr == "" {
 		return nil
 	}
@@ -619,22 +683,14 @@ func setupBucket(runParams *params, created *bool) error {
 	if err != nil {
 		return fmt.Errorf("failed to read bucket %s properties: %v", runParams.bck.String(), err)
 	}
+	requested := bpropsToSet(&runParams.bProps)
 	change := false
 	if runParams.bProps.EC.Enabled != oldProps.EC.Enabled {
-		propsToUpdate.EC = &cmn.ECConfToSet{
-			Enabled:      apc.Ptr(runParams.bProps.EC.Enabled),
-			ObjSizeLimit: apc.Ptr[int64](runParams.bProps.EC.ObjSizeLimit),
-			DataSlices:   apc.Ptr(runParams.bProps.EC.DataSlices),
-			ParitySlices: apc.Ptr(runParams.bProps.EC.ParitySlices),
-		}
+		propsToUpdate.EC = requested.EC
 		change = true
 	}
 	if runParams.bProps.Mirror.Enabled != oldProps.Mirror.Enabled {
-		propsToUpdate.Mirror = &cmn.MirrorConfToSet{
-			Enabled: apc.Ptr(runParams.bProps.Mirror.Enabled),
-			Copies:  apc.Ptr[int64](runParams.bProps.Mirror.Copies),
-			Burst:   apc.Ptr(runParams.bProps.Mirror.Burst),
-		}
+		propsToUpdate.Mirror = requested.Mirror
 		change = true
 	}
 	if change {
@@ -643,6 +699,25 @@ func setupBucket(runParams *params, created *bool) error {
 		}
 	}
 	return nil
+}
+
+func parseBucket(bck cmn.Bck) (cmn.Bck, error) {
+	if !strings.Contains(bck.Name, apc.BckProviderSeparator) {
+		return bck, nil
+	}
+	parsed, objName, err := cmn.ParseBckObjectURI(bck.Name, cmn.ParseURIOpts{})
+	if err != nil {
+		return bck, err
+	}
+	if objName != "" {
+		return bck, fmt.Errorf("expecting bucket name or a bucket URI with no object name in it: %s => [%v, %s]",
+			bck.String(), parsed.String(), objName)
+	}
+	if bck.Provider != apc.AIS /*cmdline default*/ && bck.Provider != parsed.Provider {
+		return bck, fmt.Errorf("redundant and different bucket provider: %q vs %q in %s",
+			bck.Provider, parsed.Provider, parsed.String())
+	}
+	return parsed, nil
 }
 
 func getIDFromString(val string, hashLen uint) uint64 {
@@ -657,31 +732,30 @@ func sendStatsdStats(s *sts) {
 	s.statsd.SendAll(statsdC)
 }
 
-func cleanup() {
+func cleanup(bucketCreatedByRun bool) {
 	stopping.Store(true)
 	time.Sleep(time.Second)
 	fmt.Println(now() + " Cleaning up...")
-	if objnameGetter != nil {
-		// `objnameGetter` has been actually assigned to/initialized.
+	if bucketCreatedByRun {
+		api.DestroyBucket(runParams.bp, runParams.bck)
+	} else if len(putNames) > 0 {
+		// existing bucket: delete only the objects PUT by this run
 		var (
 			w       = runParams.numWorkers
-			objsLen = objnameGetter.Len()
+			objs    = putNames
+			objsLen = len(objs)
 			n       = objsLen / w
 			wg      = &sync.WaitGroup{}
 		)
 		for i := range w {
 			wg.Add(1)
-			go cleanupObjs(objnameGetter.Names()[i*n:(i+1)*n], wg)
+			go cleanupObjs(objs[i*n:(i+1)*n], wg)
 		}
 		if objsLen%w != 0 {
 			wg.Add(1)
-			go cleanupObjs(objnameGetter.Names()[n*w:], wg)
+			go cleanupObjs(objs[n*w:], wg)
 		}
 		wg.Wait()
-	}
-
-	if runParams.bck.IsAIS() {
-		api.DestroyBucket(runParams.bp, runParams.bck)
 	}
 	fmt.Println(now() + " Done")
 }
@@ -694,33 +768,29 @@ func cleanupObjs(objs []string, wg *sync.WaitGroup) {
 		return
 	}
 
-	// Only delete objects if it's not an AIS bucket (because otherwise we just go ahead
-	// and remove the bucket itself)
-	if runParams.bck.IsRemote() {
-		b := min(t, runParams.evictBatchSize)
-		n := t / b
-		for i := range n {
-			evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: objs[i*b : (i+1)*b]}}
-			xid, err := api.DeleteMultiObj(runParams.bp, runParams.bck, evdMsg)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "delete multi-obj err:", err)
-			}
-			args := xact.ArgsMsg{ID: xid, Kind: apc.ActDeleteObjects}
-			if _, err = api.WaitForXactionIC(runParams.bp, &args); err != nil {
-				fmt.Fprintln(os.Stderr, "wait for xaction err:", err)
-			}
+	b := min(t, runParams.evictBatchSize)
+	n := t / b
+	for i := range n {
+		evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: objs[i*b : (i+1)*b]}}
+		xid, err := api.DeleteMultiObj(runParams.bp, runParams.bck, evdMsg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "delete multi-obj err:", err)
 		}
+		args := xact.ArgsMsg{ID: xid, Kind: apc.ActDeleteObjects}
+		if _, err = api.WaitForXactionIC(runParams.bp, &args); err != nil {
+			fmt.Fprintln(os.Stderr, "wait for xaction err:", err)
+		}
+	}
 
-		if t%b != 0 {
-			evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: objs[n*b:]}}
-			xid, err := api.DeleteMultiObj(runParams.bp, runParams.bck, evdMsg)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "delete err:", err)
-			}
-			args := xact.ArgsMsg{ID: xid, Kind: apc.ActDeleteObjects}
-			if _, err = api.WaitForXactionIC(runParams.bp, &args); err != nil {
-				fmt.Fprintln(os.Stderr, "wait for xaction err:", err)
-			}
+	if t%b != 0 {
+		evdMsg := &apc.EvdMsg{ListRange: apc.ListRange{ObjNames: objs[n*b:]}}
+		xid, err := api.DeleteMultiObj(runParams.bp, runParams.bck, evdMsg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "delete err:", err)
+		}
+		args := xact.ArgsMsg{ID: xid, Kind: apc.ActDeleteObjects}
+		if _, err = api.WaitForXactionIC(runParams.bp, &args); err != nil {
+			fmt.Fprintln(os.Stderr, "wait for xaction err:", err)
 		}
 	}
 
@@ -733,49 +803,90 @@ func cleanupObjs(objs []string, wg *sync.WaitGroup) {
 	}
 }
 
-func objNamesFromFile() (names []string, err error) {
-	var fh *os.File
-	if fh, err = os.Open(runParams.fileList); err != nil {
-		return
-	}
+func objNamesFromList(r io.Reader) (names []string, err error) {
 	names = make([]string, 0, 1024)
-	scanner := bufio.NewScanner(fh)
+	scanner := bufio.NewScanner(r)
 	regex := regexp.MustCompile(`\s`)
 	for scanner.Scan() {
 		n := strings.TrimSpace(scanner.Text())
-		if strings.Contains(n, " ") || regex.MatchString(n) {
+		if n == "" || strings.Contains(n, " ") || regex.MatchString(n) {
 			continue
 		}
 		names = append(names, n)
 	}
-	fh.Close()
-	return
+	return names, scanner.Err()
 }
 
-func listObjects() (names []string, fcnt int, err error) {
+func listObjects() (names []string, sizes map[string]int64, fcnt int, err error) {
 	switch {
 	case runParams.fileList != "":
-		names, err = objNamesFromFile()
+		names, err = objNamesFromFile(runParams.fileList)
+	case runParams.fileListObj != "":
+		names, err = objNamesFromObj(runParams)
 	case isDirectS3():
 		names, err = s3ListObjects()
 	default:
-		names, fcnt, err = listObjectNames(runParams)
+		names, sizes, fcnt, err = listObjectData(runParams)
 	}
-	return names, fcnt, err
+	return names, sizes, fcnt, err
+}
+
+func loaderShare(names []string, loaderID, loaderCnt uint64) ([]string, int) {
+	var (
+		share = make([]string, 0, len(names)/int(loaderCnt)+1)
+		fcnt  int
+	)
+	for _, name := range names {
+		// hash the shard name, so that all files in a shard (with '-arch.list') go to the same loader
+		shard, archpath := decodeArchName(name)
+		if onexxh.Checksum64S(cos.UnsafeB(shard), cos.MLCG32)%loaderCnt != loaderID {
+			continue
+		}
+		share = append(share, name)
+		// count files inside shards in this share only, so Start() reports this loader's counts
+		if archpath != "" {
+			fcnt++
+		}
+	}
+	return share, fcnt
+}
+
+func objNamesFromFile(path string) ([]string, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open '-filelist=%s': %w", path, err)
+	}
+	defer cos.Close(fh)
+	names, err := objNamesFromList(fh)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read '-filelist=%s': %w", path, err)
+	}
+	return names, nil
+}
+
+func objNamesFromObj(p *params) ([]string, error) {
+	uri := p.fileListObj
+	r, _, err := api.GetObjectReader(p.bp, p.fileListBck, p.fileListObjName, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get '-filelist-obj=%s': %w", uri, err)
+	}
+	defer cos.Close(r)
+	names, err := objNamesFromList(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read '-filelist-obj=%s': %w", uri, err)
+	}
+	return names, nil
 }
 
 func newNameGetter(names []string) (ng namegetter.Basic, isPermBased bool) {
 	var (
-		readOnly  = runParams.putPct == 0
-		epoching  = runParams.numEpochs > 0
+		addsNames = runParams.putPct > 0 // new PUTs add names at runtime ('-pctupdate' only overwrites existing ones)
 		threshold = runParams.permShuffleMax
 		n         = len(names)
 	)
 	switch {
-	case !readOnly && !epoching:
+	case addsNames:
 		ng = &namegetter.Random{}
-	case !readOnly && epoching:
-		ng = &namegetter.RandomUnique{}
 	case n > int(threshold) && n > namegetter.AffineMinN:
 		// O(1) memory, strict per-epoch
 		ng = &namegetter.PermAffinePrime{}

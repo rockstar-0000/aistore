@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -9,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
@@ -33,21 +36,20 @@ type bctx struct {
 	query url.Values
 	dpq   *dpq
 
-	origURLBck string
-
 	reqBody []byte          // request body of original request
 	perms   apc.AccessAttrs // apc.AceGET, apc.AcePATCH etc.
 
 	// 5 user or caller-provided control flags followed by
 	// 3 result flags
-	skipBackend    bool // initialize bucket via `bck.InitNoBackend`
-	createAIS      bool // create ais bucket on the fly
-	dontAddRemote  bool // do not create (ie., add -> BMD) remote bucket on the fly
-	dontHeadRemote bool // do not HEAD remote bucket (to find out whether it exists and/or get properties)
-	tryHeadRemote  bool // when listing objects anonymously (via ListObjsMsg.Flags LsTryHeadRemote)
-	isPresent      bool // the bucket is confirmed to be present (in the cluster's BMD)
-	exists         bool // remote bucket is confirmed to exist
-	modified       bool // bucket-defining control structure got modified
+	skipBackend     bool // initialize bucket via `bck.InitNoBackend`
+	createAIS       bool // create ais bucket on the fly
+	dontAddRemote   bool // do not create (ie., add -> BMD) remote bucket on the fly
+	dontHeadRemote  bool // do not HEAD remote bucket (to find out whether it exists and/or get properties)
+	probeHeadRemote bool // probe remote bucket existence via HEAD, but do not fail the request (e.g., when listing anonymously)
+
+	// out
+	isPresent bool // the bucket is confirmed to be present (in the cluster's BMD) // caution wrt mem-pool
+	exists    bool // remote bucket is confirmed to exist                          // ditto; httpbckhead
 }
 
 ////////////////
@@ -74,44 +76,25 @@ func freeBctx(a *bctx) {
 // lookup and add buckets on the fly
 //
 
-func (p *proxy) a2u(aliasOrUUID string) string {
-	p.remais.mu.RLock()
-	for _, remais := range p.remais.A {
-		if aliasOrUUID == remais.Alias || aliasOrUUID == remais.UUID {
-			p.remais.mu.RUnlock()
-			return remais.UUID
-		}
-	}
-	l := len(p.remais.old)
-	for i := l - 1; i >= 0; i-- {
-		remais := p.remais.old[i]
-		if aliasOrUUID == remais.Alias || aliasOrUUID == remais.UUID {
-			p.remais.mu.RUnlock()
-			return remais.UUID
-		}
-	}
-	p.remais.mu.RUnlock()
-	return aliasOrUUID
-}
-
 // initialize bucket and check access permissions
 func (bctx *bctx) init() (int, error) {
 	debug.Assert(bctx.bck != nil)
 
+	p := bctx.p
 	bck := bctx.bck
 
 	// remote ais aliasing
 	if bck.IsRemoteAIS() {
-		if uuid := bctx.p.a2u(bck.Ns.UUID); uuid != bck.Ns.UUID {
-			bctx.modified = true
-			// care of targets
-			query := bctx.query
-			if query == nil {
-				query = bctx.r.URL.Query()
+		if p.remaisVersionFixup() {
+			if uuid := p.a2u(bck.Ns.UUID); uuid != bck.Ns.UUID {
+				// substitute the remote AIS cluster alias with its UUID
+				// update both the API's `bck` and original query
+				if cmn.Rom.V(5, cos.ModAIS) {
+					nlog.Infoln(p.String(), "remais-subst", bck.String(), "query", bck.Ns.UUID, "=>", uuid)
+				}
+				bck.Ns.UUID = uuid
+				bctx.setNamespace()
 			}
-			bck.Ns.UUID = uuid
-			query.Set(apc.QparamNamespace, bck.Ns.Uname())
-			bctx.r.URL.RawQuery = query.Encode()
 		}
 	}
 
@@ -121,9 +104,9 @@ func (bctx *bctx) init() (int, error) {
 
 	var err error
 	if bctx.skipBackend {
-		err = bck.InitNoBackend(bctx.p.owner.bmd)
+		err = bck.InitNoBackend(p.owner.bmd)
 	} else {
-		err = bck.Init(bctx.p.owner.bmd)
+		err = bck.Init(p.owner.bmd)
 	}
 	if err != nil {
 		if cmn.IsErrBucketNought(err) {
@@ -159,11 +142,6 @@ func (bctx *bctx) accessSupported() error {
 		op = "rename/move remote bucket"
 		goto rerr
 	}
-	// HTTP buckets are not writeable
-	if bctx.bck.IsHT() && bctx._perm(apc.AcePUT) {
-		op = "write to HTTP bucket"
-		goto rerr
-	}
 	// Cloud bucket: destroy op. not allowed, and not supported yet
 	// (have no separate perm for eviction, that's why an extra check)
 	if rmb := bctx.bck.IsCloud() && bctx._perm(apc.AceDestroyBucket) && bctx.msg.Action == apc.ActDestroyBck; !rmb {
@@ -176,16 +154,17 @@ rerr:
 
 // (compare w/ accessSupported)
 func (bctx *bctx) accessAllowed(bck *meta.Bck) (ecode int, err error) {
-	err = bctx.p.access(bctx.r.Context(), bctx.r.Header, bck, bctx.perms)
+	err = bctx.p.access(bctx.r, bck, bctx.perms)
 	ecode = aceErrToCode(err)
 	return ecode, err
 }
 
 // initAndTry initializes the bucket (proxy-only, as the filename implies).
-// The method _may_ try to add it to the BMD if the bucket doesn't exist.
+// The method _may_:
+// - try to add remote bucket to BMD if it doesn't exist (grep "on-the-fly")
+// - substitute a remote AIS cluster alias with its UUID in the original query
 // NOTE:
 // - on error it calls `p.writeErr` and friends, so make sure _not_ to do the same in the caller
-// - for remais buckets: user-provided alias(***)
 func (bctx *bctx) initAndTry() (bck *meta.Bck, err error) {
 	var (
 		p     = bctx.p
@@ -197,21 +176,22 @@ func (bctx *bctx) initAndTry() (bck *meta.Bck, err error) {
 		return bck, nil
 	}
 	if ecode != http.StatusNotFound {
+		werr := tok.NoTokenToHTTP(bctx.r, err)
 		// user GET and PUT requests: making a _silent_ exception for assorted error codes
 		// (counting them via stats.Inc though)
 		if bctx.perms == apc.AceGET || bctx.perms == apc.AcePUT {
 			if ecode == http.StatusUnauthorized || ecode == http.StatusForbidden {
-				p.writeErr(bctx.w, bctx.r, err, ecode, Silent)
+				p.writeErr(bctx.w, bctx.r, werr, ecode, Silent)
 				return nil, err
 			}
 		}
-		p.writeErr(bctx.w, bctx.r, err, ecode)
+		p.writeErr(bctx.w, bctx.r, werr, ecode)
 		return nil, err
 	}
 	// 2. handle two specific errors
 	switch {
 	case cmn.IsErrBckNotFound(err):
-		debug.Assert(bck.IsAIS())
+		debug.AssertFunc(func() bool { return bck.IsAIS() })
 		if !bctx.createAIS {
 			if bctx.perms == apc.AceBckHEAD {
 				p.writeErr(bctx.w, bctx.r, err, ecode, Silent)
@@ -221,32 +201,52 @@ func (bctx *bctx) initAndTry() (bck *meta.Bck, err error) {
 			return nil, err
 		}
 	case cmn.IsErrRemoteBckNotFound(err):
-		debug.Assert(bck.IsRemote())
+		debug.AssertFunc(func() bool { return bck.IsRemote() })
 		// when remote-bucket lookup is not permitted
 		if bctx.dontHeadRemote {
 			p.writeErr(bctx.w, bctx.r, err, ecode, Silent)
 			return nil, err
 		}
 	default:
-		debug.Assertf(false, "%q: unexpected %v(%d)", bctx.bck.String(), err, ecode)
+		debug.Func(func() { debug.Assertf(false, "%q: unexpected %v(%d)", bctx.bck.String(), err, ecode) })
 		p.writeErr(bctx.w, bctx.r, err, ecode)
 		return nil, err
 	}
 
 	// 3. create ais bucket _or_ lookup and, *if* confirmed, add remote bucket to the BMD
 	// (see also: "on the fly")
-	return bctx.try()
+	ns := bctx.bck.Ns
+	bck, err = bctx.try()
+	if err == nil && bctx.bck.IsRemoteAIS() && bctx.bck.Ns != ns {
+		// Substitute the remote AIS cluster alias with its UUID in the request.
+		bctx.setNamespace()
+	}
+	return bck, err
+}
+
+func (bctx *bctx) setNamespace() {
+	ns := bctx.bck.Ns.Uname()
+	if bctx.dpq != nil {
+		bctx.dpq.bck.namespace = ns
+		if bctx.query == nil {
+			bctx.query = bctx.r.URL.Query()
+		}
+	}
+	if bctx.query != nil {
+		bctx.query.Set(apc.QparamNamespace, ns)
+		bctx.r.URL.RawQuery = bctx.query.Encode()
+	}
 }
 
 func (bctx *bctx) try() (bck *meta.Bck, _ error) {
 	p := bctx.p
-	bck, ecode, err := bctx._try()
+	bck, ecode, err := bctx._try() // NOTE: shadowing (may get reassigned to BackendBck, if defined)
 	switch {
 	case err == nil || err == errForwarded:
 		return bck, err
 	case cmn.IsErrBucketAlreadyExists(err):
 		// a separate process may have created the bucket, re-init our in-memory bck obj
-		nlog.Infoln(p.String(), err, " - re-initializing bucket")
+		nlog.Infoln(p.String(), err, "- re-initializing bucket")
 		errN := bck.Init(p.owner.bmd)
 		if errN != nil {
 			nlog.Errorf("%s: nested bucket initialization err: %v, %v", p.String(), err, errN)
@@ -254,11 +254,12 @@ func (bctx *bctx) try() (bck *meta.Bck, _ error) {
 		}
 		return bck, errN
 	default:
+		werr := tok.NoTokenToHTTP(bctx.r, err)
 		if bctx.perms == apc.AceBckHEAD {
-			p.writeErr(bctx.w, bctx.r, err, ecode, Silent)
+			p.writeErr(bctx.w, bctx.r, werr, ecode, Silent)
 		} else {
 			// likely, apc.AceObjLIST
-			p.writeErr(bctx.w, bctx.r, err, ecode)
+			p.writeErr(bctx.w, bctx.r, werr, ecode)
 		}
 		return bck, err
 	}
@@ -286,11 +287,23 @@ func (bctx *bctx) _try() (*meta.Bck, int, error) {
 		bck = backend // NOTE: from here on backend
 	}
 	if bck.IsAIS() {
-		if err := p.access(bctx.r.Context(), bctx.r.Header, nil /*bck*/, apc.AceCreateBucket); err != nil {
+		if err := p.access(bctx.r, nil /*bck*/, apc.AceCreateBucket); err != nil {
 			return bck, aceErrToCode(err), err
 		}
 		nlog.Warningf("%s: %q doesn't exist, proceeding to create", p, bctx.bck.String())
 		return bctx._creadd(bck, nil, action)
+	}
+
+	// authorize before remote lookup (first touch)
+	if bctx.perms != apc.AccessNone {
+		// bck.Init() returns ErrRemoteBckNotFound and leaves Props nil on first touch
+		if bctx.bck.Props == nil {
+			bargs := bckPropsArgs{bck: bck}
+			bctx.bck.Props = bargs.inheritMerge()
+		}
+		if ecode, err := bctx.accessAllowed(bctx.bck); err != nil {
+			return bck, ecode, err
+		}
 	}
 
 	// lookup remote
@@ -299,55 +312,39 @@ func (bctx *bctx) _try() (*meta.Bck, int, error) {
 	if err == nil && ecode != http.StatusOK && bck.IsCloud() {
 		debug.Assert(ecode == http.StatusNotFound, ecode)
 		e := cmn.NewErrRemBckNotFound(bck.Bucket())
-		e.Set(" (cannot create cloud bucket on the fly)")
+		e.CannotCreate()
 		err = e
 	}
 	if err != nil {
-		return nil, ecode, err
-	}
-
-	// orig-url for the ht:// bucket
-	if bck.IsHT() {
-		if bctx.origURLBck != "" {
-			remoteHdr.Set(apc.HdrOrigURLBck, bctx.origURLBck)
-		} else {
-			var (
-				origURL = bctx.getOrigURL()
-			)
-			if origURL == "" {
-				return bck, 0, cmn.NewErrFailedTo(p, "initialize", bctx.bck, errors.New("missing HTTP URL"))
+		// e.g. sequence: (create ais://@remais/foo; ais put bar ais://@remais/foo) back to back
+		if cmn.IsErrRemoteBckNotFound(err) && bck.IsRemoteAIS() && cos.IsValidUUID(bck.Ns.UUID) {
+			// retry 3 times with backoff (total time < 1s)
+			debug.Assert(!bctx.isPresent)
+			for _, sleep := range []time.Duration{cos.PollSleepShort, cos.PollSleepMedium, cos.PollSleepLong} {
+				time.Sleep(sleep)
+				remoteHdr, ecode, err = bctx.lookup(bck)
+				if err == nil {
+					break
+				}
 			}
-			hbo, err := cmn.NewHTTPObjPath(origURL)
-			if err != nil {
-				return nil, 0, err
-			}
-			remoteHdr.Set(apc.HdrOrigURLBck, hbo.OrigURLBck)
+		}
+		if err != nil {
+			return nil, ecode, err
 		}
 	}
+
+	bargs := bckPropsArgs{bck: bck, hdr: remoteHdr}
+	bck.Props = bargs.inheritMerge()
 
 	// when explicitly asked _not to_
 	bctx.exists = true
 	if bctx.dontAddRemote {
-		var err error
 		if bck.IsRemoteAIS() {
-			bargs := bckPropsArgs{bck: bck, hdr: remoteHdr}
+			var err error
 			bck.Props, err = bargs.makeRemote()
-		} else {
-			// Background (#18995):
-			//
-			// The bucket is not in the BMD - has no local representation. The best we could do
-			// is return remote metadata as is. But there's no control structure for that
-			// other than (AIS-only) `BucketProps`.
-			// Therefore: return the result of merging cluster defaults with the remote header
-			// resulting from the backend.Head(bucket) call and containing actual
-			// values (e.g. versioning).
-			// The returned bucket props will have its BID == 0 (zero), which also means:
-			// this bucket is not initialized and/or not present in BMD.
-
-			bargs := bckPropsArgs{bck: bck, hdr: remoteHdr}
-			bck.Props = bargs.inheritMerge()
+			return bck, 0, err
 		}
-		return bck, 0, err
+		return bck, 0, nil
 	}
 
 	return bctx._creadd(bck, remoteHdr, action)
@@ -371,32 +368,18 @@ func (bctx *bctx) _creadd(bck *meta.Bck, remoteHdr http.Header, action string) (
 	return bctx.bck, 0, err // original
 }
 
-func (bctx *bctx) getOrigURL() (ourl string) {
-	if bctx.query != nil {
-		debug.Assert(bctx.dpq == nil)
-		ourl = bctx.query.Get(apc.QparamOrigURL)
-	} else {
-		ourl = bctx.dpq.sys.origURL
-	}
-	return
-}
-
 func (bctx *bctx) lookup(bck *meta.Bck) (hdr http.Header, code int, err error) {
 	var (
 		q       = url.Values{}
 		retried bool
 	)
-	if bck.IsHT() {
-		origURL := bctx.getOrigURL()
-		q.Set(apc.QparamOrigURL, origURL)
-	}
-	if bctx.tryHeadRemote {
+	if bctx.probeHeadRemote {
 		q.Set(apc.QparamSilent, "true")
 	}
 retry:
 	hdr, code, err = bctx.p.headRemoteBck(bck.Bucket(), q)
 
-	if (code == http.StatusUnauthorized || code == http.StatusForbidden) && bctx.tryHeadRemote {
+	if (code == http.StatusUnauthorized || code == http.StatusForbidden) && bctx.probeHeadRemote {
 		if bctx.dontAddRemote {
 			return nil, code, err
 		}

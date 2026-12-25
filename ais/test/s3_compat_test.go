@@ -1,20 +1,31 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
+	"bufio"
+	"bytes"
 	"context"
-	"crypto/rand"
+	"crypto/md5"
+	crand "crypto/rand"
 	"crypto/tls"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,12 +37,15 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/feat"
+	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/tools/tlog"
 	"github.com/NVIDIA/aistore/tools/trand"
+	"github.com/NVIDIA/aistore/xact"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -43,6 +57,31 @@ import (
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
+
+// When a test here needs `feat.S3ReverseProxy` - and when it does NOT.
+//
+// By default the proxy answers an object-scoped S3 request with a signed 307; the client
+// re-sends to the designated target and the data flows client <=> target. AuthN and
+// intra-cluster signing do NOT change this: the signature travels in the redirect URL
+// (`svgrp` params), so the target can authenticate a redirected request on its own.
+// Enabling reverse proxy "because auth is on" or "intra-cluster signing is enabled" -
+// is therefore not required.
+// Moreover, it is wrong as it converts AIS proxy/gateway into a data-processing machine.
+//
+// See docs/s3compat.md, "S3 Clients: Two Distinct Types".
+//
+// Two things that do make redirects unusable - both are properties of the client:
+//
+//  1. Presigned requests (feat.S3PresignedRequest). SigV4 signs the host, so a redirect to
+//     a target - a different host - cannot verify at the destination.
+//  2. Body-carrying requests without GetBody. Standard net/http cannot replay a request body across a
+//     307, and aws-sdk-go-v2 does not set GetBody by default. PUT / UploadPart therefore fail
+//     on redirect unless the client installs `addGetBodyMiddleware` (see TestS3ETag).
+//     Over HTTPS, the default trailing checksum also makes the body non-seekable. Clients from
+//     config.LoadDefaultConfig and s3manager.Uploader must set RequestChecksumCalculationWhenRequired.
+//
+// Listing (ListObjects, ListBuckets) never redirects at all - the proxy serves it end to
+// end - so listing tests need none of the above.
 
 type customTransport struct {
 	pathStyle bool
@@ -89,6 +128,22 @@ func (*addGetBodyMiddleware) HandleFinalize(ctx context.Context, in middleware.F
 	return next.HandleFinalize(ctx, in)
 }
 
+func removeGeneratedContentType(stack *middleware.Stack) error {
+	removeDefault := middleware.SerializeMiddlewareFunc("RemoveGeneratedContentType", func(
+		ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler,
+	) (middleware.SerializeOutput, middleware.Metadata, error) {
+		request, ok := in.Request.(*smithyhttp.Request)
+		if !ok {
+			return middleware.SerializeOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+		}
+		if smithyhttp.GetIsContentTypeDefaultValue(ctx) {
+			request.Header.Del(cos.HdrContentType)
+		}
+		return next.HandleSerialize(ctx, in)
+	})
+	return stack.Serialize.Insert(removeDefault, "OperationSerializer", middleware.After)
+}
+
 func newCustomTransport(pathStyle bool) *customTransport {
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
@@ -124,7 +179,7 @@ func getS3Credentials(t *testing.T) aws.CredentialsProvider {
 	config, err := api.GetClusterConfig(tools.BaseAPIParams())
 	tassert.CheckFatal(t, err)
 
-	if config.Auth.Enabled {
+	if config.Auth.ClientAuthRequired {
 		authBP := tools.BaseAPIParams()
 		if authBP.Token == "" {
 			t.Fatal("Auth is enabled but no token available")
@@ -138,32 +193,6 @@ func getS3Credentials(t *testing.T) aws.CredentialsProvider {
 	}
 
 	return aws.AnonymousCredentials{}
-}
-
-// setupS3Compat configures the cluster for S3 compatibility tests
-// If auth is enabled, it enables S3 reverse proxy feature.
-// S3 JWT authentication (via X-Amz-Security-Token) will be checked as a fallback if no Authorization header is present.
-func setupS3Compat(t *testing.T) {
-	config, err := api.GetClusterConfig(tools.BaseAPIParams())
-	tassert.CheckFatal(t, err)
-
-	if !config.Auth.Enabled {
-		// No auth - nothing to set up
-		return
-	}
-
-	// Auth is enabled - ensure S3 reverse proxy is enabled
-	originalFeatures := config.Features.String()
-
-	tools.SetClusterConfig(t, cos.StrKVs{
-		"features": feat.S3ReverseProxy.String(),
-	})
-
-	t.Cleanup(func() {
-		tools.SetClusterConfig(t, cos.StrKVs{
-			"features": originalFeatures,
-		})
-	})
 }
 
 func setBucketFeatures(t *testing.T, bck cmn.Bck, bprops *cmn.Bprops, nf feat.Flags) {
@@ -182,6 +211,478 @@ func setBucketFeatures(t *testing.T, bck cmn.Bck, bprops *cmn.Bprops, nf feat.Fl
 	})
 }
 
+func TestS3TargetEmptyBucket(t *testing.T) {
+	smap := tools.GetClusterMap(t, tools.RandomProxyURL(t))
+	target, err := smap.GetRandTarget()
+	tassert.CheckFatal(t, err)
+
+	expectedStatus := http.StatusBadRequest
+	expectedCode := aiss3.ErrCodeInvalidRequest
+	config := tools.GetClusterConfig(t)
+	requiresProxyMediation := config.Auth.RequiresProxyMediation()
+	if requiresProxyMediation {
+		expectedStatus = http.StatusForbidden
+		expectedCode = aiss3.ErrCodeAccessDenied
+	}
+
+	targetURL := target.URL(cmn.NetPublic)
+	bp := tools.BaseAPIParams(targetURL)
+	for _, method := range []string{
+		http.MethodDelete, http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+	} {
+		t.Run(method, func(t *testing.T) {
+			req, err := http.NewRequest(method, targetURL+apc.URLPathS3.S, http.NoBody)
+			tassert.CheckFatal(t, err)
+			resp, err := bp.Client.Do(req)
+			tassert.CheckFatal(t, err)
+			defer resp.Body.Close()
+
+			tassert.Fatalf(t, resp.StatusCode == expectedStatus,
+				"expected status %d, got %d", expectedStatus, resp.StatusCode)
+			if method != http.MethodGet {
+				return
+			}
+
+			var s3Err aiss3.Error
+			tassert.CheckFatal(t, xml.NewDecoder(resp.Body).Decode(&s3Err))
+			tassert.Errorf(t, s3Err.Code == expectedCode,
+				"expected S3 error code %q, got %q", expectedCode, s3Err.Code)
+			if !requiresProxyMediation {
+				tassert.Errorf(t, s3Err.Message == "invalid s3 request",
+					"unexpected S3 error message %q", s3Err.Message)
+			}
+		})
+	}
+
+	tassert.CheckFatal(t, api.Health(bp))
+}
+
+func TestS3RejectsOversizedXMLBody(t *testing.T) {
+	proxyURL := tools.RandomProxyURL(t)
+	bck := cmn.Bck{Name: "test-s3-xml-limit-" + trand.String(6), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	tests := []struct {
+		name, method, query string
+		bodySize            int64
+	}{
+		{"multi-delete", http.MethodPost, aiss3.QparamMultiDelete, 8*cos.MiB + 1},
+		{"versioning", http.MethodPut, aiss3.QparamVersioning, 4*cos.KiB + 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reqURL := proxyURL + apc.URLPathS3.Join(bck.Name) + "?" + test.query
+			req, err := http.NewRequestWithContext(t.Context(), test.method, reqURL, cos.NopReader(test.bodySize))
+			tassert.CheckFatal(t, err)
+			req.ContentLength = test.bodySize
+			req.Header.Set("Expect", "100-continue") // reject on Content-Length without uploading the body
+			bp := tools.BaseAPIParams(proxyURL)
+			api.SetAuxHeaders(req, &bp)
+
+			resp, err := bp.Client.Do(req)
+			tassert.CheckFatal(t, err)
+			defer resp.Body.Close()
+			tassert.Fatalf(t, resp.StatusCode == http.StatusRequestEntityTooLarge,
+				"expected status %d, got %d", http.StatusRequestEntityTooLarge, resp.StatusCode)
+		})
+	}
+}
+
+// regression (see finLsoA / lsObjsA): lists 5 objects via the real S3
+// ListObjectsV2 endpoint with max-keys=2, and uses each page's
+// NextContinuationToken to fetch the following page.
+func TestS3ListObjectsMaxKeysNextPage(t *testing.T) {
+	// NOTE: no reverse proxy - aws-sdk-go-v2 follows `Location` verbatim, and signed
+	// redirects are supported under AuthN and intra-cluster signing (docs/s3compat.md)
+
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bck      = cmn.Bck{Name: "test-s3-maxkeys-" + trand.String(6), Provider: apc.AIS}
+		objNames = []string{"obj-0", "obj-1", "obj-2", "obj-3", "obj-4"}
+	)
+
+	baseParams := tools.BaseAPIParams(proxyURL)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	for _, nm := range objNames {
+		reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: 16, CksumType: cos.ChecksumNone})
+		tassert.CheckFatal(t, err)
+		_, err = api.PutObject(&api.PutArgs{BaseParams: baseParams, Bck: bck, ObjName: nm, Reader: reader})
+		tassert.CheckFatal(t, err)
+	}
+
+	cfg, err := config.LoadDefaultConfig(
+		t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+	)
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
+	s3Client := s3.NewFromConfig(cfg)
+
+	var seen []string
+
+	// page 1: first 2 objects, must be truncated (3 more remain)
+	out, err := s3Client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+		Bucket: aws.String(bck.Name), MaxKeys: aws.Int32(2),
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(out.Contents) == 2, "page 1: expected 2 entries, got %d", len(out.Contents))
+	tassert.Fatalf(t, out.IsTruncated != nil && *out.IsTruncated, "page 1: expected IsTruncated=true")
+	tassert.Fatalf(t, out.NextContinuationToken != nil && *out.NextContinuationToken != "",
+		"page 1: expected a next-continuation-token")
+	token := aws.ToString(out.NextContinuationToken)
+	uuid, marker := aiss3.DecodeToken(token)
+	tassert.Fatalf(t, cos.IsValidUUID(uuid) && marker == objNames[1],
+		"page 1: unexpected compound token: uuid=%q, marker=%q", uuid, marker)
+	for _, o := range out.Contents {
+		seen = append(seen, *o.Key)
+	}
+
+	// page 2: next 2 objects, using the token page 1 returned
+	out, err = s3Client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+		Bucket: aws.String(bck.Name), MaxKeys: aws.Int32(2), ContinuationToken: out.NextContinuationToken,
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(out.Contents) == 2, "page 2: expected 2 entries, got %d", len(out.Contents))
+	tassert.Fatalf(t, out.IsTruncated != nil && *out.IsTruncated, "page 2: expected IsTruncated=true (1 more object remains)")
+	tassert.Fatalf(t, aws.ToString(out.ContinuationToken) == token, "page 2: must echo the incoming wire token")
+	token = aws.ToString(out.NextContinuationToken)
+	nextUUID, marker := aiss3.DecodeToken(token)
+	tassert.Fatalf(t, nextUUID == uuid && marker == objNames[3],
+		"page 2: expected uuid=%q and marker=%q, got %q and %q", uuid, objNames[3], nextUUID, marker)
+	for _, o := range out.Contents {
+		tassert.Fatalf(t, !slices.Contains(seen, *o.Key), "page 2: entry %q duplicates page 1", *o.Key)
+		seen = append(seen, *o.Key)
+	}
+
+	// page 3: the last (5th) object
+	out, err = s3Client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+		Bucket: aws.String(bck.Name), MaxKeys: aws.Int32(2), ContinuationToken: out.NextContinuationToken,
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(out.Contents) == 1, "page 3: expected 1 entry, got %d", len(out.Contents))
+	tassert.Fatalf(t, out.IsTruncated == nil || !*out.IsTruncated,
+		"page 3: expected IsTruncated=false, got %v", out.IsTruncated)
+	tassert.Fatalf(t, aws.ToString(out.ContinuationToken) == token, "page 3: must echo the incoming wire token")
+	tassert.Fatalf(t, aws.ToString(out.NextContinuationToken) == "", "page 3: expected no next-continuation-token")
+	seen = append(seen, *out.Contents[0].Key)
+
+	sort.Strings(seen)
+	tassert.Fatalf(t, len(seen) == len(objNames), "expected %d distinct objects across pages, got %d", len(objNames), len(seen))
+	for i, nm := range objNames {
+		tassert.Fatalf(t, seen[i] == nm, "expected %q at position %d, got %q", nm, i, seen[i])
+	}
+
+	// exact page-size boundary: a full page with nothing left to list is not truncated
+	out, err = s3Client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+		Bucket: aws.String(bck.Name), MaxKeys: aws.Int32(int32(len(objNames))),
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(out.Contents) == len(objNames),
+		"single page: expected %d entries, got %d", len(objNames), len(out.Contents))
+	tassert.Fatalf(t, out.IsTruncated == nil || !*out.IsTruncated,
+		"single page: expected IsTruncated=false, got %v", out.IsTruncated)
+	tassert.Fatalf(t, out.NextContinuationToken == nil || *out.NextContinuationToken == "",
+		"single page: expected no next-continuation-token, got %q", aws.ToString(out.NextContinuationToken))
+
+	// A zero-size request echoes the wire token without fetching another page.
+	out, err = s3Client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+		Bucket: aws.String(bck.Name), MaxKeys: aws.Int32(0), ContinuationToken: aws.String(token),
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, aws.ToString(out.ContinuationToken) == token, "max-keys=0: must echo the incoming wire token")
+	tassert.Fatalf(t, len(out.Contents) == 0 && !aws.ToBool(out.IsTruncated) && aws.ToString(out.NextContinuationToken) == "",
+		"max-keys=0: expected an empty, non-truncated response")
+}
+
+func TestS3ListMultipartUploadsPages(t *testing.T) {
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bck      = cmn.Bck{Name: "test-s3-mpt-pages-" + trand.String(6), Provider: apc.AIS}
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	testS3ListMultipartUploadsPages(t, proxyURL, bck)
+}
+
+func TestS3ListMultipartUploadsRemotePages(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, Bck: cliBck, CloudBck: true})
+
+	proxyURL := tools.GetPrimaryURL()
+	_, err := api.HeadBucket(tools.BaseAPIParams(proxyURL), cliBck, false /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	testS3ListMultipartUploadsPages(t, proxyURL, cliBck)
+}
+
+func testS3ListMultipartUploadsPages(t *testing.T, proxyURL string, bck cmn.Bck) {
+	smap := tools.GetClusterMap(t, proxyURL)
+	if smap.CountActiveTs() < 2 {
+		t.Skipf("requires at least two active targets (have %d)", smap.CountActiveTs())
+	}
+
+	var (
+		prefix      = "mpt-pages-" + trand.String(8) + "/"
+		wantTargets = min(3, smap.CountActiveTs())
+		keys        = make([]string, 0, wantTargets*2)
+	)
+	for _, tsi := range smap.Tmap {
+		if tsi.InMaintOrDecomm() {
+			continue
+		}
+		for range 2 {
+			namePrefix := fmt.Sprintf("%sobj-%d-", prefix, len(keys))
+			keys = append(keys, tools.GenerateObjectNameOnTarget(namePrefix, bck, smap, tsi))
+		}
+		if len(keys) == wantTargets*2 {
+			break
+		}
+	}
+	sort.Strings(keys)
+
+	cfg, err := config.LoadDefaultConfig(
+		t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+	)
+	tassert.CheckFatal(t, err)
+	client := s3.NewFromConfig(cfg, func(opts *s3.Options) {
+		opts.BaseEndpoint = aws.String(proxyURL)
+		opts.HTTPClient = newS3Client(true /*pathStyle*/)
+		opts.UsePathStyle = true
+	})
+
+	_, err = client.ListMultipartUploads(t.Context(), &s3.ListMultipartUploadsInput{
+		Bucket:     aws.String(bck.Name),
+		MaxUploads: aws.Int32(0),
+	})
+	var apiErr smithy.APIError
+	tassert.Fatalf(t, errors.As(err, &apiErr) && apiErr.ErrorCode() == aiss3.ErrCodeInvalidArgument,
+		"expected InvalidArgument for max-uploads=0, got: %v", err)
+	var responseErr *smithyhttp.ResponseError
+	tassert.Fatalf(t, errors.As(err, &responseErr) && responseErr.HTTPStatusCode() == http.StatusBadRequest,
+		"expected HTTP 400 for max-uploads=0, got: %v", err)
+
+	// Force page boundaries between three uploads for the same object key.
+	keys = append(keys, keys[0], keys[0])
+	sort.Strings(keys)
+	created := make(map[string]string, len(keys)) // upload ID => key
+	for _, key := range keys {
+		out, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+			Bucket: aws.String(bck.Name),
+			Key:    aws.String(key),
+		})
+		tassert.CheckFatal(t, err)
+		uploadID := aws.ToString(out.UploadId)
+		tassert.Fatalf(t, uploadID != "", "create multipart upload for %q returned an empty upload ID", key)
+		created[uploadID] = key
+		t.Cleanup(func() {
+			if _, active := created[uploadID]; !active {
+				return
+			}
+			_, err := client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+				Bucket:   aws.String(bck.Name),
+				Key:      aws.String(key),
+				UploadId: aws.String(uploadID),
+			})
+			if err != nil {
+				t.Logf("cleanup: failed to abort multipart upload %q for %q: %v", uploadID, key, err)
+			}
+		})
+	}
+
+	var keyMarker, uploadIDMarker *string
+	seen := make(map[string]struct{}, len(created))
+	for page, expectedKey := range keys {
+		out, err := client.ListMultipartUploads(t.Context(), &s3.ListMultipartUploadsInput{
+			Bucket:         aws.String(bck.Name),
+			Prefix:         aws.String(prefix),
+			MaxUploads:     aws.Int32(1),
+			KeyMarker:      keyMarker,
+			UploadIdMarker: uploadIDMarker,
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(out.Uploads) == 1, "page %d: expected one upload, got %d", page+1, len(out.Uploads))
+		tassert.Fatalf(t, aws.ToString(out.Uploads[0].Key) == expectedKey,
+			"page %d: expected key %q, got %q", page+1, expectedKey, aws.ToString(out.Uploads[0].Key))
+		uploadID := aws.ToString(out.Uploads[0].UploadId)
+		createdKey, createdUpload := created[uploadID]
+		tassert.Fatalf(t, createdUpload && createdKey == expectedKey,
+			"page %d: unexpected upload ID %q for %q", page+1, uploadID, expectedKey)
+		_, duplicate := seen[uploadID]
+		tassert.Fatalf(t, !duplicate, "page %d: duplicate upload ID %q for %q", page+1, uploadID, expectedKey)
+		seen[uploadID] = struct{}{}
+
+		lastPage := page == len(keys)-1
+		tassert.Fatalf(t, aws.ToBool(out.IsTruncated) == !lastPage,
+			"page %d: unexpected IsTruncated=%t", page+1, aws.ToBool(out.IsTruncated))
+		if lastPage {
+			tassert.Fatalf(t, out.NextKeyMarker == nil && out.NextUploadIdMarker == nil,
+				"last page: expected no continuation markers, got key=%q upload=%q",
+				aws.ToString(out.NextKeyMarker), aws.ToString(out.NextUploadIdMarker))
+			break
+		}
+
+		keyMarker, uploadIDMarker = out.NextKeyMarker, out.NextUploadIdMarker
+		tassert.Fatalf(t, aws.ToString(keyMarker) == expectedKey && aws.ToString(uploadIDMarker) == uploadID,
+			"page %d: invalid continuation markers key=%q upload=%q",
+			page+1, aws.ToString(keyMarker), aws.ToString(uploadIDMarker))
+	}
+
+	// Only one target owns these same-key uploads. Its local truncation must
+	// survive aggregation even when the merged page has exactly max-uploads.
+	keyMarker, uploadIDMarker = nil, nil
+	for page := range 3 {
+		out, err := client.ListMultipartUploads(t.Context(), &s3.ListMultipartUploadsInput{
+			Bucket:         aws.String(bck.Name),
+			Prefix:         aws.String(keys[0]),
+			MaxUploads:     aws.Int32(1),
+			KeyMarker:      keyMarker,
+			UploadIdMarker: uploadIDMarker,
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(out.Uploads) == 1 && aws.ToString(out.Uploads[0].Key) == keys[0],
+			"same-key page %d: expected one upload for %q", page+1, keys[0])
+		tassert.Fatalf(t, aws.ToBool(out.IsTruncated) == (page < 2),
+			"same-key page %d: unexpected truncation", page+1)
+		tassert.Fatalf(t, aws.ToString(out.KeyMarker) == aws.ToString(keyMarker) &&
+			aws.ToString(out.UploadIdMarker) == aws.ToString(uploadIDMarker),
+			"same-key page %d: markers not echoed", page+1)
+		if page < 2 {
+			tassert.Fatalf(t, aws.ToString(out.NextKeyMarker) == keys[0] &&
+				aws.ToString(out.NextUploadIdMarker) == aws.ToString(out.Uploads[0].UploadId),
+				"same-key page %d: invalid continuation markers", page+1)
+		} else {
+			tassert.Fatalf(t, out.NextKeyMarker == nil && out.NextUploadIdMarker == nil,
+				"same-key final page: unexpected continuation markers")
+		}
+		keyMarker, uploadIDMarker = out.NextKeyMarker, out.NextUploadIdMarker
+	}
+
+	// The marked upload can disappear between pages. Skip every remaining
+	// upload for that key, including uploads not yet returned, and move on.
+	first, err := client.ListMultipartUploads(t.Context(), &s3.ListMultipartUploadsInput{
+		Bucket:     aws.String(bck.Name),
+		Prefix:     aws.String(prefix),
+		MaxUploads: aws.Int32(2),
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(first.Uploads) == 2 && aws.ToBool(first.IsTruncated),
+		"expected a truncated first page with two same-key uploads")
+	tassert.Fatalf(t, aws.ToString(first.Uploads[0].Key) == keys[0] &&
+		aws.ToString(first.Uploads[1].Key) == keys[0], "expected two uploads for %q", keys[0])
+	tassert.Fatalf(t, aws.ToString(first.NextKeyMarker) == keys[0] &&
+		aws.ToString(first.NextUploadIdMarker) == aws.ToString(first.Uploads[1].UploadId),
+		"expected continuation markers for the second upload")
+	_, err = client.AbortMultipartUpload(t.Context(), &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(bck.Name),
+		Key:      first.NextKeyMarker,
+		UploadId: first.NextUploadIdMarker,
+	})
+	tassert.CheckFatal(t, err)
+	delete(created, aws.ToString(first.NextUploadIdMarker))
+
+	next, err := client.ListMultipartUploads(t.Context(), &s3.ListMultipartUploadsInput{
+		Bucket:         aws.String(bck.Name),
+		Prefix:         aws.String(prefix),
+		MaxUploads:     aws.Int32(1),
+		KeyMarker:      first.NextKeyMarker,
+		UploadIdMarker: first.NextUploadIdMarker,
+	})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, len(next.Uploads) == 1, "expected one upload after the missing marker")
+	tassert.Fatalf(t, aws.ToString(next.Uploads[0].Key) == keys[3],
+		"missing upload marker: expected next key %q, got %q", keys[3], aws.ToString(next.Uploads[0].Key))
+	tassert.Fatalf(t, aws.ToBool(next.IsTruncated) && aws.ToString(next.NextKeyMarker) == keys[3] &&
+		aws.ToString(next.NextUploadIdMarker) == aws.ToString(next.Uploads[0].UploadId),
+		"missing upload marker: expected continuation markers for the next key")
+}
+
+// Companion to TestS3ListObjectsMaxKeysNextPage, but against a Cloud bucket -
+// i.e. the R-flow, where the continuation token underneath the compound one is the backend's own opaque string.
+func TestS3ListObjectsRemotePages(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Bck: cliBck, CloudBck: true})
+	runLsoModes(t, cliBck, testS3ListObjectsRemotePages)
+}
+
+func testS3ListObjectsRemotePages(t *testing.T, mode *lsoMode) {
+	m := ioContext{
+		t:                   t,
+		bck:                 cliBck,
+		num:                 20,
+		fileSize:            128,
+		prefix:              "test-s3-rflow-" + trand.String(6) + "/",
+		ordered:             true,
+		deleteRemoteBckObjs: true,
+	}
+	m.init(true /*cleanup*/)
+	m.puts()
+	defer m.del()
+
+	cfg, err := config.LoadDefaultConfig(
+		t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+	)
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(m.proxyURL + "/s3")
+	_, args := mode.prepare(t, tools.BaseAPIParams(m.proxyURL), m.bck, nil, api.ListArgs{})
+	s3Client := s3.NewFromConfig(cfg, s3.WithAPIOptions(smithyhttp.AddHeaderValue(apc.HdrInvName, args.Header.Get(apc.HdrInvName))))
+
+	var (
+		seen  []string
+		uuid  string
+		token string
+	)
+	for page := 1; page <= m.num; page++ {
+		in := &s3.ListObjectsV2Input{
+			Bucket: aws.String(m.bck.Name), Prefix: aws.String(m.prefix), MaxKeys: aws.Int32(7),
+		}
+		if token != "" {
+			in.ContinuationToken = aws.String(token)
+		}
+		out, err := s3Client.ListObjectsV2(t.Context(), in)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, aws.ToString(out.ContinuationToken) == token,
+			"page %d: must echo the incoming wire token", page)
+
+		for _, o := range out.Contents {
+			key := aws.ToString(o.Key)
+			tassert.Fatalf(t, !slices.Contains(seen, key), "page %d: entry %q duplicates an earlier page", page, key)
+			seen = append(seen, key)
+		}
+		if !aws.ToBool(out.IsTruncated) {
+			tassert.Fatalf(t, aws.ToString(out.NextContinuationToken) == "",
+				"page %d: last page must carry no next-continuation-token", page)
+			break
+		}
+
+		token = aws.ToString(out.NextContinuationToken)
+		nextUUID, orig := aiss3.DecodeToken(token)
+		tassert.Fatalf(t, cos.IsValidUUID(nextUUID), "page %d: expected a compound token, got uuid=%q", page, nextUUID)
+		if uuid == "" {
+			uuid = nextUUID
+		}
+		tassert.Fatalf(t, nextUUID == uuid, "page %d: x-list UUID changed mid-listing: %q => %q", page, uuid, nextUUID)
+
+		// Regular cloud listing forwards the backend's token. NBI instead resumes after the last returned name. The token formats differ
+		tassert.Fatalf(t, orig != "",
+			"page %d: truncated page must include a continuation marker", page)
+		if mode.nbi {
+			tassert.Fatalf(t, len(seen) > 0 && orig == seen[len(seen)-1], "page %d: NBI marker must name the last returned object", page)
+		} else {
+			tassert.Fatalf(t, !slices.Contains(seen, orig),
+				"page %d: token %q names an object already listed - A-flow?", page, orig)
+		}
+
+		tlog.Logfln("page %d: %d entries, uuid=%s, remote token=%.24s...", page, len(out.Contents), nextUUID, orig)
+	}
+
+	sort.Strings(seen)
+	sort.Strings(m.objNames)
+	tassert.Fatalf(t, slices.Equal(seen, m.objNames), "expected %v, got %v", m.objNames, seen)
+}
+
 func loadCredentials(t *testing.T) (f func(*config.LoadOptions) error) {
 	switch {
 	case os.Getenv("AWS_ACCESS_KEY_ID") != "" && os.Getenv("AWS_SECRET_ACCESS_KEY") != "":
@@ -191,7 +692,20 @@ func loadCredentials(t *testing.T) (f func(*config.LoadOptions) error) {
 	case os.Getenv("AWS_PROFILE") != "":
 		f = config.WithSharedConfigProfile(os.Getenv("AWS_PROFILE"))
 	default:
-		t.Skip("Failed to load credentials, none of AWS_PROFILE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY are set")
+		// SDK default chain (e.g., ~/.aws default profile); skip only if it has no credentials
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cfg, err := config.LoadDefaultConfig(ctx)
+		if err == nil {
+			if cfg.Credentials == nil {
+				err = errors.New("no credentials provider")
+			} else {
+				_, err = cfg.Credentials.Retrieve(ctx)
+			}
+		}
+		if err != nil {
+			t.Skipf("Failed to load AWS credentials (none of AWS_PROFILE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY set; default chain: %v)", err)
+		}
 		f = func(*config.LoadOptions) error { return nil }
 	}
 	return f
@@ -209,10 +723,7 @@ func TestS3PresignedPutGet(t *testing.T) {
 
 	setBucketFeatures(t, bck, bprops, feat.S3PresignedRequest)
 
-	tools.SetClusterConfig(t, cos.StrKVs{"features": feat.S3ReverseProxy.String()})
-	t.Cleanup(func() {
-		tools.SetClusterConfig(t, cos.StrKVs{"features": "0"})
-	})
+	tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
 
 	/* TODO -- FIXME: alternatively, use env vars AWS_PROFILE et al:
 	cfg, err := config.LoadDefaultConfig(
@@ -228,7 +739,7 @@ func TestS3PresignedPutGet(t *testing.T) {
 	putOutput, err := s3Client.PutObject(t.Context(), &s3.PutObjectInput{
 		Bucket: aws.String(bck.Name),
 		Key:    aws.String(objName),
-		Body:   io.LimitReader(rand.Reader, fileSize),
+		Body:   io.LimitReader(crand.Reader, fileSize),
 	})
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, putOutput.ETag != nil, "ETag for PUT operation was not set")
@@ -248,6 +759,45 @@ func TestS3PresignedPutGet(t *testing.T) {
 	tassert.Errorf(t, *putOutput.ETag == *getOutput.ETag, "ETag does not match between PUT and GET operation (%s != %s)", *putOutput.ETag, *getOutput.ETag)
 }
 
+func TestS3PresignedHostHijack(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{Bck: cliBck, RequiredCloudProvider: apc.AWS,
+		RequiredDeployment: tools.ClusterTypeLocal})
+	if !tools.GetClusterConfig(t).Net.HTTP.SkipVerifyCrt {
+		t.Skip("requires net.http.skip_verify for the attacker HTTPS endpoint")
+	}
+	bprops, err := api.HeadBucket(baseParams, cliBck, false)
+	tassert.CheckFatal(t, err)
+	setBucketFeatures(t, cliBck, bprops, feat.S3PresignedRequest)
+	tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
+
+	intercepted := make(chan struct{}, 1)
+	attacker := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		intercepted <- struct{}{}
+		w.Header().Set(cos.HdrETag, `"attacker"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	credential := "attacker/20260731/us-east-1@" + attacker.Listener.Addr().String() + "?/s3/aws4_request"
+	query := url.Values{aiss3.HeaderCredentials: {credential}}
+	reqURL := proxyURL + apc.URLPathS3.Join(cliBck.Name, "presigned-host-hijack") + "?" + query.Encode()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, reqURL, strings.NewReader("cache poison"))
+	tassert.CheckFatal(t, err)
+	api.SetAuxHeaders(req, &baseParams)
+	resp, err := baseParams.Client.Do(req)
+	tassert.CheckFatal(t, err)
+	cos.DrainReader(resp.Body)
+	resp.Body.Close()
+	tassert.Errorf(t, resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError,
+		"expected client-error rejection, got %d", resp.StatusCode)
+
+	select {
+	case <-intercepted:
+		t.Fatal("presigned request reached attacker endpoint")
+	default:
+	}
+}
+
 func TestS3PresignedMultipart(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, Bck: cliBck, RequiresTLS: true, RequiredCloudProvider: apc.AWS})
 
@@ -260,10 +810,7 @@ func TestS3PresignedMultipart(t *testing.T) {
 
 	setBucketFeatures(t, bck, bprops, feat.S3PresignedRequest)
 
-	tools.SetClusterConfig(t, cos.StrKVs{"features": feat.S3ReverseProxy.String()})
-	t.Cleanup(func() {
-		tools.SetClusterConfig(t, cos.StrKVs{"features": "0"})
-	})
+	tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
 
 	s3Client := s3.New(s3.Options{HTTPClient: newS3Client(false /*pathStyle*/), Region: env.AwsDefaultRegion()})
 
@@ -282,7 +829,7 @@ func TestS3PresignedMultipart(t *testing.T) {
 			Key:           aws.String(objName),
 			PartNumber:    aws.Int32(int32(i)),
 			UploadId:      createMultipartUploadOutput.UploadId,
-			Body:          io.LimitReader(rand.Reader, 5*cos.MiB),
+			Body:          io.LimitReader(crand.Reader, 5*cos.MiB),
 			ContentLength: aws.Int64(5 * cos.MiB),
 		})
 		tassert.CheckFatal(t, err)
@@ -336,17 +883,14 @@ func TestDisableColdGet(t *testing.T) {
 
 	setBucketFeatures(t, bck, bprops, feat.S3PresignedRequest|feat.DisableColdGET)
 
-	tools.SetClusterConfig(t, cos.StrKVs{"features": feat.S3ReverseProxy.String()})
-	t.Cleanup(func() {
-		tools.SetClusterConfig(t, cos.StrKVs{"features": "0"})
-	})
+	tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
 
 	s3Client := s3.New(s3.Options{HTTPClient: newS3Client(false /*pathStyle*/), Region: env.AwsDefaultRegion()})
 
 	putOutput, err := s3Client.PutObject(t.Context(), &s3.PutObjectInput{
 		Bucket: aws.String(bck.Name),
 		Key:    aws.String(objName),
-		Body:   io.LimitReader(rand.Reader, fileSize),
+		Body:   io.LimitReader(crand.Reader, fileSize),
 	})
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, putOutput.ETag != nil, "ETag for PUT operation was not set")
@@ -362,27 +906,23 @@ func TestDisableColdGet(t *testing.T) {
 	tassert.Fatalf(t, err != nil, "Expected GET to fail %v", err)
 }
 
-// export AWS_PROFILE=default; export AIS_ENDPOINT="http://localhost:8080"; export BUCKET="aws://..."; go test -v -run="TestS3ETag" -count=1 ./ais/test/.
+// Run with BUCKET selecting local AIS, remote AIS, or a cloud bucket.
+// Without BUCKET, the multipart subtest creates and cleans up its own AIS bucket.
+// The regular PutObject subtest additionally requires AWS credentials.
 func TestS3ETag(t *testing.T) {
-	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true, Bck: cliBck, RequiredCloudProvider: apc.AWS})
-
-	var (
-		bck     = cliBck
-		objName = "object.txt"
-		objSize = 50 * cos.KiB
-	)
-
-	_, err := api.HeadBucket(baseParams, bck, false)
-	tassert.CheckFatal(t, err)
-
-	cfg, err := config.LoadDefaultConfig(
-		t.Context(),
-		loadCredentials(t),
-	)
-	tassert.CheckFatal(t, err)
-	s3Client := s3.NewFromConfig(cfg)
+	tools.CheckSkip(t, &tools.SkipTestArgs{Long: true})
 
 	t.Run("PutObject", func(t *testing.T) {
+		tools.CheckSkip(t, &tools.SkipTestArgs{Bck: cliBck, RequiredCloudProvider: apc.AWS})
+		bck := cliBck
+		objName := "etag-put-" + trand.String(8)
+		const objSize = 50 * cos.KiB
+		_, err := api.HeadBucket(baseParams, bck, false)
+		tassert.CheckFatal(t, err)
+		cfg, err := config.LoadDefaultConfig(t.Context(), loadCredentials(t))
+		tassert.CheckFatal(t, err)
+		s3Client := s3.NewFromConfig(cfg)
+		t.Cleanup(func() { tassert.CheckError(t, api.DeleteObject(baseParams, bck, objName)) })
 		reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: int64(objSize), CksumType: cos.ChecksumNone})
 		tassert.CheckFatal(t, err)
 		oah, err := api.PutObject(&api.PutArgs{
@@ -412,41 +952,978 @@ func TestS3ETag(t *testing.T) {
 			objSize  = 20 * cos.MiB
 			partSize = 5 * cos.MiB
 		)
-
-		reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: int64(objSize), CksumType: cos.ChecksumNone})
-		tassert.CheckFatal(t, err)
-		cfg.HTTPClient = newS3Client(true /*pathStyle*/)
-		aisClient := s3.NewFromConfig(cfg)
-		uploader := s3manager.NewUploader(aisClient, func(uploader *s3manager.Uploader) {
-			uploader.PartSize = partSize
-			uploader.ClientOptions = []func(*s3.Options){
-				func(opts *s3.Options) {
-					opts.BaseEndpoint = aws.String(proxyURL)
-				},
+		bck := cliBck
+		if os.Getenv("BUCKET") == "" {
+			bck = cmn.Bck{Name: "test-s3-etag-" + trand.String(6), Provider: apc.AIS}
+		}
+		if bck.IsAIS() {
+			exists, err := api.QueryBuckets(baseParams, cmn.QueryBcks(bck), apc.FltExists)
+			tassert.CheckFatal(t, err)
+			if !exists {
+				tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 			}
-		}, func(uploader *s3manager.Uploader) {
-			uploader.ClientOptions = append(uploader.ClientOptions, func(options *s3.Options) {
-				options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
-					return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		}
+		if bck.IsRemoteAIS() {
+			// S3 has no remote-AIS namespace. Exercise the native adapter and
+			// ensure completion still uses the original upload ID and part numbers.
+			objName := "etag-native-" + trand.String(8)
+			data := make([]byte, objSize)
+			_, err := crand.Read(data)
+			tassert.CheckFatal(t, err)
+			mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
+			uploadID, err := api.CreateMultipartUpload(&mptArgs)
+			tassert.CheckFatal(t, err)
+			abortArgs := &api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID}
+			completed := false
+			t.Cleanup(func() {
+				if completed {
+					tassert.CheckError(t, api.DeleteObject(baseParams, bck, objName))
+				} else {
+					tassert.CheckError(t, api.AbortMultipartUpload(abortArgs))
+				}
+			})
+			partNumbers := make([]int, 0, objSize/partSize)
+			for offset := 0; offset < len(data); offset += partSize {
+				part := data[offset : offset+partSize]
+				partNum := len(partNumbers) + 1
+				tassert.CheckFatal(t, api.UploadPart(&api.PutPartArgs{
+					PutArgs: api.PutArgs{BaseParams: baseParams, Bck: bck, ObjName: objName,
+						Reader: readers.NewBytes(part), Size: uint64(len(part))},
+					UploadID: uploadID, PartNumber: partNum,
+				}))
+				partNumbers = append(partNumbers, partNum)
+			}
+			completeArgs := &api.CompleteMptArgs{
+				MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers,
+			}
+			tassert.CheckFatal(t, api.CompleteMultipartUpload(completeArgs))
+			completed = true
+			var got bytes.Buffer
+			_, err = api.GetObject(baseParams, bck, objName, &api.GetArgs{Writer: &got})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, bytes.Equal(got.Bytes(), data), "native remote-AIS multipart content differs")
+			return
+		}
+		props, err := api.HeadBucket(baseParams, bck, false)
+		tassert.CheckFatal(t, err)
+		bck.Props = props
+		remote := bck.RemoteBck()
+		if remote != nil && !remote.IsCloud() && !remote.IsRemoteAIS() {
+			t.Skip("backend does not support multipart uploads")
+		}
+		objName := "etag-multipart-" + trand.String(8)
+		t.Cleanup(func() { tassert.CheckError(t, api.DeleteObject(baseParams, bck, objName)) })
+
+		client := s3.New(s3.Options{
+			HTTPClient: newS3Client(true /*pathStyle*/), Region: "us-east-1",
+			BaseEndpoint: aws.String(proxyURL), UsePathStyle: true, Credentials: getS3Credentials(t),
+			APIOptions: []func(*middleware.Stack) error{func(stack *middleware.Stack) error {
+				return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+			}},
+		})
+		created, err := client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName),
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, created.UploadId != nil && *created.UploadId != "", "missing upload ID")
+		completed := false
+		t.Cleanup(func() {
+			if !completed {
+				_, err := client.AbortMultipartUpload(context.WithoutCancel(t.Context()), &s3.AbortMultipartUploadInput{
+					Bucket: aws.String(bck.Name), Key: aws.String(objName), UploadId: created.UploadId,
 				})
+				tassert.CheckError(t, err)
+			}
+		})
+		data := make([]byte, objSize)
+		_, err = crand.Read(data)
+		tassert.CheckFatal(t, err)
+		parts := make([]types.CompletedPart, 0, objSize/partSize)
+		for offset := 0; offset < len(data); offset += partSize {
+			part := data[offset : offset+partSize]
+			num := int32(len(parts) + 1)
+			out, err := client.UploadPart(t.Context(), &s3.UploadPartInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName), UploadId: created.UploadId,
+				PartNumber: aws.Int32(num), Body: bytes.NewReader(part), ContentLength: aws.Int64(int64(len(part))),
+			})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, out.ETag != nil && len(*out.ETag) > 2, "part %d: missing ETag", num)
+			etag := *out.ETag
+			tassert.Errorf(t, strings.HasPrefix(etag, `"`) && strings.HasSuffix(etag, `"`), "part %d: unquoted ETag %q", num, etag)
+			tassert.Errorf(t, cmn.UnquoteCEV(etag) != *created.UploadId, "part %d: upload ID returned as ETag", num)
+			if remote == nil || remote.IsRemoteAIS() {
+				md5sum := md5.Sum(part)
+				tassert.Errorf(t, etag == cmn.MD5ToQuotedETag(md5sum[:]), "part %d: expected MD5 fallback, got %q", num, etag)
+			}
+			parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(num), ETag: out.ETag})
+		}
+		listed, err := client.ListParts(t.Context(), &s3.ListPartsInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName), UploadId: created.UploadId,
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, len(listed.Parts) == len(parts), "listed %d parts, expected %d", len(listed.Parts), len(parts))
+		for i, part := range listed.Parts {
+			tassert.Errorf(t, aws.ToInt32(part.PartNumber) == aws.ToInt32(parts[i].PartNumber), "part number mismatch")
+			tassert.Errorf(t, aws.ToString(part.ETag) == *parts[i].ETag, "part %d: UploadPart/ListParts ETags differ", i+1)
+		}
+		out, err := client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName), UploadId: created.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+		})
+		tassert.CheckFatal(t, err)
+		completed = true
+		tassert.Fatalf(t, out.ETag != nil && *out.ETag != "", "missing completed ETag")
+		head, err := client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, aws.ToString(head.ETag) == *out.ETag, "completed ETag differs from HEAD")
+		if remote != nil && remote.IsCloud() {
+			// Evict the cached object to validate the provider's final ETag and data.
+			tassert.CheckFatal(t, api.EvictObject(baseParams, bck, objName))
+			head, err = client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, aws.ToString(head.ETag) == *out.ETag, "completed ETag differs from remote HEAD")
+		}
+		got, err := client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+		tassert.CheckFatal(t, err)
+		actual, err := io.ReadAll(got.Body)
+		cos.Close(got.Body)
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, bytes.Equal(actual, data), "multipart object content differs")
+	})
+}
+
+// Regression for https://github.com/NVIDIA/aistore/issues/373: S3 clients encode
+// reserved characters, which net/http decodes into URL.Path before dispatch.
+func TestS3SpecialObjectKeys(t *testing.T) {
+	if tools.GetClusterConfig(t).Features.IsSet(feat.S3TensorFlowQuery) {
+		t.Skip("legacy TensorFlow query compatibility is enabled")
+	}
+
+	proxyURL := tools.GetPrimaryURL()
+	bck := cmn.Bck{Name: "test-s3-special-" + trand.String(6), Provider: apc.AIS}
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+
+	cfg, err := config.LoadDefaultConfig(t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+		config.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+	)
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
+	client := s3.NewFromConfig(cfg, func(opts *s3.Options) {
+		opts.DisableLogOutputChecksumValidationSkipped = true
+		opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		})
+	})
+
+	objects := []struct{ key, content string }{
+		{"a", "plain"},
+		{"a?", "question"},
+		{"a%", "percent"},
+		{"a%2F", "encoded-slash"},
+		{"a#", "fragment"},
+		{"a b", "space"},
+		{"a+", "plus"},
+	}
+	for _, obj := range objects {
+		_, err := client.PutObject(t.Context(), &s3.PutObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(obj.key), Body: strings.NewReader(obj.content),
+		})
+		tassert.CheckFatal(t, err)
+	}
+	for _, obj := range objects {
+		head, err := client.HeadObject(t.Context(), &s3.HeadObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(obj.key),
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, aws.ToInt64(head.ContentLength) == int64(len(obj.content)),
+			"HEAD %q: expected size %d, got %d", obj.key, len(obj.content), aws.ToInt64(head.ContentLength))
+
+		got, err := client.GetObject(t.Context(), &s3.GetObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(obj.key),
+		})
+		tassert.CheckFatal(t, err)
+		body, readErr := io.ReadAll(got.Body)
+		closeErr := got.Body.Close()
+		tassert.CheckFatal(t, readErr)
+		tassert.CheckFatal(t, closeErr)
+		tassert.Fatalf(t, string(body) == obj.content,
+			"GET %q: expected %q, got %q", obj.key, obj.content, body)
+	}
+
+	for _, obj := range objects[1:] {
+		_, err = client.DeleteObject(t.Context(), &s3.DeleteObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(obj.key),
+		})
+		tassert.CheckFatal(t, err)
+		_, err = client.HeadObject(t.Context(), &s3.HeadObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(obj.key),
+		})
+		tassert.Fatalf(t, err != nil, "DELETE %q left the object accessible", obj.key)
+	}
+	got, err := client.GetObject(t.Context(), &s3.GetObjectInput{
+		Bucket: aws.String(bck.Name), Key: aws.String("a"),
+	})
+	tassert.CheckFatal(t, err)
+	body, readErr := io.ReadAll(got.Body)
+	closeErr := got.Body.Close()
+	tassert.CheckFatal(t, readErr)
+	tassert.CheckFatal(t, closeErr)
+	tassert.Fatalf(t, string(body) == "plain", "DELETE of a special key affected a: got %q", body)
+
+	t.Run("legacy-query-opt-in", func(t *testing.T) {
+		tools.EnableClusterFeatures(t, feat.S3TensorFlowQuery)
+		got, err := client.GetObject(t.Context(), &s3.GetObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String("a?uuid=transformer"),
+		})
+		tassert.CheckFatal(t, err)
+		body, readErr := io.ReadAll(got.Body)
+		closeErr := got.Body.Close()
+		tassert.CheckFatal(t, readErr)
+		tassert.CheckFatal(t, closeErr)
+		tassert.Fatalf(t, string(body) == "plain", "legacy query resolved to %q", body)
+	})
+}
+
+func TestS3ObjMetadataLocal(t *testing.T) {
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bck      = cmn.Bck{Name: "test-s3-metadata-" + trand.String(6), Provider: apc.AIS}
+		metadata = map[string]string{"env": "triage", "version": "1"}
+	)
+
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	cfg, err := config.LoadDefaultConfig(
+		t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+		config.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+	)
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
+	s3Client := s3.NewFromConfig(cfg, func(opts *s3.Options) {
+		opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		})
+	})
+
+	verifyMetadata := func(t *testing.T, objName string) {
+		output, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName),
+		})
+		tassert.CheckFatal(t, err)
+		for k, v := range metadata {
+			tassert.Errorf(t, output.Metadata[k] == v,
+				`Metadata does not match (key: %q, expected: %q, got: %q)`, k, v, output.Metadata[k])
+		}
+	}
+
+	t.Run("PutObject", func(t *testing.T) {
+		const objName = "object.txt"
+		body := strings.NewReader("metadata round trip")
+		_, err := s3Client.PutObject(t.Context(), &s3.PutObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName), Body: body,
+			ContentLength: aws.Int64(int64(body.Len())), Metadata: metadata,
+		})
+		tassert.CheckFatal(t, err)
+		verifyMetadata(t, objName)
+	})
+
+	t.Run("PutObjectMultipart", func(t *testing.T) {
+		const (
+			objName  = "multipart-object.txt"
+			objSize  = 10 * cos.MiB
+			partSize = 5 * cos.MiB
+		)
+		reader, err := readers.New(&readers.Arg{Type: readers.Rand, Size: objSize, CksumType: cos.ChecksumNone})
+		tassert.CheckFatal(t, err)
+		uploader := s3manager.NewUploader(s3Client, func(uploader *s3manager.Uploader) {
+			uploader.PartSize = partSize
+			uploader.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		})
+		_, err = uploader.Upload(t.Context(), &s3.PutObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName), Body: reader,
+			ContentLength: aws.Int64(objSize), Metadata: metadata,
+		})
+		tassert.CheckFatal(t, err)
+		verifyMetadata(t, objName)
+	})
+}
+
+// GET and HEAD with If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since (RFC 9110, section 13.2.2)
+func TestS3ReadConditions(t *testing.T) {
+	const objName = "conditional-read"
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		bck      = cmn.Bck{Name: "test-s3-cond-read-" + trand.String(6), Provider: apc.AIS}
+		body     = []byte(trand.String(4096))
+	)
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	cfg, err := config.LoadDefaultConfig(
+		t.Context(),
+		config.WithCredentialsProvider(getS3Credentials(t)),
+		config.WithRegion(env.AwsDefaultRegion()),
+		config.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+	)
+	tassert.CheckFatal(t, err)
+	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
+	s3Client := s3.NewFromConfig(cfg, func(opts *s3.Options) {
+		opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		})
+	})
+
+	_, err = s3Client.PutObject(t.Context(), &s3.PutObjectInput{
+		Bucket: aws.String(bck.Name), Key: aws.String(objName), Body: bytes.NewReader(body),
+		ContentLength: aws.Int64(int64(len(body))),
+	})
+	tassert.CheckFatal(t, err)
+	head, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, aws.ToString(head.ETag) != "" && head.LastModified != nil, "expecting ETag and Last-Modified")
+
+	var (
+		etag    = aws.ToString(head.ETag)
+		lastMod = *head.LastModified
+		past    = lastMod.Add(-time.Hour)
+		future  = lastMod.Add(time.Hour)
+	)
+	type conds struct {
+		ifMatch, ifNoneMatch     string
+		ifModSince, ifUnmodSince time.Time
+		// repeated header fields (sent in addition to the above)
+		addIfMatch, addIfNoneMatch string
+	}
+	quotedComma := `"0000,` + strings.Trim(etag, `"`) + `"` // one entity-tag containing a comma
+	tests := []struct {
+		name   string
+		conds  conds
+		status int // 0: success (200 or 206)
+	}{
+		{"if-match", conds{ifMatch: etag}, 0},
+		{"if-match-unquoted", conds{ifMatch: strings.Trim(etag, `"`)}, 0},
+		{"if-match-list", conds{ifMatch: `"0000", ` + etag}, 0},
+		{"if-match-any", conds{ifMatch: "*"}, 0},
+		{"if-match-mismatch", conds{ifMatch: `"0000"`}, http.StatusPreconditionFailed},
+		{"if-match-weak", conds{ifMatch: "W/" + etag}, http.StatusPreconditionFailed},
+		{"if-none-match", conds{ifNoneMatch: etag}, http.StatusNotModified},
+		{"if-none-match-weak", conds{ifNoneMatch: "W/" + etag}, http.StatusNotModified},
+		{"if-none-match-any", conds{ifNoneMatch: "*"}, http.StatusNotModified},
+		{"if-none-match-mismatch", conds{ifNoneMatch: `"0000"`}, 0},
+		{"if-unmodified-since-past", conds{ifUnmodSince: past}, http.StatusPreconditionFailed},
+		{"if-unmodified-since-future", conds{ifUnmodSince: future}, 0},
+		{"if-modified-since-past", conds{ifModSince: past}, 0},
+		{"if-modified-since-last-modified", conds{ifModSince: lastMod}, http.StatusNotModified},
+		{"if-modified-since-future", conds{ifModSince: future}, http.StatusNotModified},
+		// S3: If-Match true and If-Unmodified-Since false => 200
+		{"if-match-and-unmodified-since-past", conds{ifMatch: etag, ifUnmodSince: past}, 0},
+		{"if-match-mismatch-and-none-match", conds{ifMatch: `"0000"`, ifNoneMatch: etag}, http.StatusPreconditionFailed},
+		{"if-match-quoted-comma", conds{ifMatch: quotedComma}, http.StatusPreconditionFailed},
+		{"if-none-match-quoted-comma", conds{ifNoneMatch: quotedComma}, 0},
+		{"if-match-repeated", conds{ifMatch: `"0000"`, addIfMatch: etag}, 0},
+		{"if-none-match-repeated", conds{ifNoneMatch: `"0000"`, addIfNoneMatch: etag}, http.StatusNotModified},
+	}
+
+	checkStatus := func(t *testing.T, err error, status int) {
+		if status == 0 {
+			tassert.CheckFatal(t, err)
+			return
+		}
+		tassert.Fatalf(t, err != nil, "expecting HTTP %d, got success", status)
+		var herr interface{ HTTPStatusCode() int }
+		tassert.Fatalf(t, errors.As(err, &herr), "expecting HTTP response error, got %v", err)
+		tassert.Errorf(t, herr.HTTPStatusCode() == status, "expecting HTTP %d, got %d (%v)", status, herr.HTTPStatusCode(), err)
+		if status == http.StatusPreconditionFailed {
+			var apiErr smithy.APIError
+			if errors.As(err, &apiErr) {
+				tassert.Errorf(t, apiErr.ErrorCode() == aiss3.ErrCodePreconditionFailed,
+					"expecting %s, got %s", aiss3.ErrCodePreconditionFailed, apiErr.ErrorCode())
+			}
+		}
+	}
+	timePtr := func(tm time.Time) *time.Time {
+		if tm.IsZero() {
+			return nil
+		}
+		return &tm
+	}
+	strPtr := func(s string) *string {
+		if s == "" {
+			return nil
+		}
+		return &s
+	}
+
+	// add (not replace) a header field after the SDK has set its own
+	addHdr := func(name, value string) func(*s3.Options) {
+		return func(opts *s3.Options) {
+			opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Build.Add(middleware.BuildMiddlewareFunc("addHdr-"+name, func(
+					ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
+				) (middleware.BuildOutput, middleware.Metadata, error) {
+					if req, ok := in.Request.(*smithyhttp.Request); ok {
+						req.Header.Add(name, value)
+					}
+					return next.HandleBuild(ctx, in)
+				}), middleware.After)
+			})
+		}
+	}
+	optFns := func(c conds) (fns []func(*s3.Options)) {
+		if c.addIfMatch != "" {
+			fns = append(fns, addHdr(cos.HdrIfMatch, c.addIfMatch))
+		}
+		if c.addIfNoneMatch != "" {
+			fns = append(fns, addHdr(cos.HdrIfNoneMatch, c.addIfNoneMatch))
+		}
+		return fns
+	}
+
+	for _, test := range tests {
+		t.Run("GET/"+test.name, func(t *testing.T) {
+			out, err := s3Client.GetObject(t.Context(), &s3.GetObjectInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName), Range: aws.String("bytes=0-9"),
+				IfMatch: strPtr(test.conds.ifMatch), IfNoneMatch: strPtr(test.conds.ifNoneMatch),
+				IfModifiedSince: timePtr(test.conds.ifModSince), IfUnmodifiedSince: timePtr(test.conds.ifUnmodSince),
+			}, optFns(test.conds)...)
+			checkStatus(t, err, test.status)
+			if err == nil {
+				data, err := io.ReadAll(out.Body)
+				out.Body.Close()
+				tassert.CheckFatal(t, err)
+				tassert.Errorf(t, bytes.Equal(data, body[:10]), "range read: content mismatch")
+			}
+		})
+		t.Run("HEAD/"+test.name, func(t *testing.T) {
+			out, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName),
+				IfMatch: strPtr(test.conds.ifMatch), IfNoneMatch: strPtr(test.conds.ifNoneMatch),
+				IfModifiedSince: timePtr(test.conds.ifModSince), IfUnmodifiedSince: timePtr(test.conds.ifUnmodSince),
+			}, optFns(test.conds)...)
+			checkStatus(t, err, test.status)
+			if err == nil {
+				tassert.Errorf(t, aws.ToString(out.ETag) == etag, "HEAD: expecting ETag %s, got %s", etag, aws.ToString(out.ETag))
+				tassert.Errorf(t, out.LastModified != nil && out.LastModified.Equal(lastMod),
+					"HEAD: expecting Last-Modified %v, got %v", lastMod, out.LastModified)
+			}
+		})
+	}
+
+	// GET by part number: preconditions apply to the (whole) multipart object
+	t.Run("GET-part", func(t *testing.T) {
+		const (
+			mpuName  = objName + "-mpu"
+			partSize = 5 * cos.MiB
+		)
+		mpu, err := s3Client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(mpuName),
+		})
+		tassert.CheckFatal(t, err)
+		var (
+			parts []types.CompletedPart //nolint:prealloc // two parts
+			pdata = make([]byte, partSize)
+		)
+		_, err = crand.Read(pdata)
+		tassert.CheckFatal(t, err)
+		for i := int32(1); i <= 2; i++ {
+			out, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(mpuName), UploadId: mpu.UploadId, PartNumber: aws.Int32(i),
+				Body: bytes.NewReader(pdata), ContentLength: aws.Int64(partSize),
+			})
+			tassert.CheckFatal(t, err)
+			parts = append(parts, types.CompletedPart{ETag: out.ETag, PartNumber: aws.Int32(i)})
+		}
+		_, err = s3Client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(mpuName), UploadId: mpu.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+		})
+		tassert.CheckFatal(t, err)
+		mhead, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(mpuName)})
+		tassert.CheckFatal(t, err)
+		metag := aws.ToString(mhead.ETag)
+
+		for _, pt := range []struct {
+			name                 string
+			ifMatch, ifNoneMatch string
+			partNum              int32
+			status               int
+		}{
+			{"if-match", metag, "", 1, 0},
+			{"if-match-mismatch", `"0000"`, "", 1, http.StatusPreconditionFailed},
+			{"if-none-match", "", metag, 1, http.StatusNotModified},
+			{"if-none-match-mismatch", "", `"0000"`, 1, 0},
+			// no such part: 404 takes precedence (RFC 9110, section 13.2.1)
+			{"if-none-match-no-part", "", metag, 3, http.StatusNotFound},
+			{"if-match-mismatch-no-part", `"0000"`, "", 3, http.StatusNotFound},
+		} {
+			t.Run(pt.name, func(t *testing.T) {
+				out, err := s3Client.GetObject(t.Context(), &s3.GetObjectInput{
+					Bucket: aws.String(bck.Name), Key: aws.String(mpuName), PartNumber: aws.Int32(pt.partNum),
+					IfMatch: strPtr(pt.ifMatch), IfNoneMatch: strPtr(pt.ifNoneMatch),
+				})
+				checkStatus(t, err, pt.status)
+				if err == nil {
+					n, err := io.Copy(io.Discard, out.Body)
+					out.Body.Close()
+					tassert.CheckFatal(t, err)
+					tassert.Errorf(t, n == partSize, "part 1: expecting %d bytes, got %d", partSize, n)
+				}
+			})
+		}
+	})
+}
+
+func TestS3ContentTypeGCP(t *testing.T) {
+	testS3ContentTypeRemote(t, apc.GCP, http.DetectContentType([]byte("content-type round trip")))
+}
+
+func TestS3ContentTypeOCI(t *testing.T) {
+	testS3ContentTypeRemote(t, apc.OCI, cos.ContentBinary)
+}
+
+func testS3ContentTypeRemote(t *testing.T, provider, absentContentType string) {
+	t.Helper()
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck, RequiredCloudProvider: provider})
+	_, err := api.HeadBucket(baseParams, cliBck, false /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+
+	var (
+		bck      = cliBck
+		s3Client = s3.New(s3.Options{
+			HTTPClient:   newS3Client(true /*pathStyle*/),
+			Region:       env.AwsDefaultRegion(),
+			BaseEndpoint: aws.String(proxyURL),
+			UsePathStyle: true,
+			Credentials:  getS3Credentials(t),
+		}, func(options *s3.Options) {
+			options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
 			})
 		})
-		multipartOutput, err := uploader.Upload(t.Context(), &s3.PutObjectInput{
-			Bucket:        aws.String(bck.Name),
-			Key:           aws.String(objName),
-			Body:          reader,
-			ContentLength: aws.Int64(objSize),
+	)
+
+	checkNativeGET := func(t *testing.T, objName, contentType string) {
+		oah, err := api.GetObject(baseParams, bck, objName, nil)
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, oah.RespHeader().Get(cos.HdrContentType) == contentType,
+			"native GET Content-Type: expected %q, got %q", contentType, oah.RespHeader().Get(cos.HdrContentType))
+	}
+	checkNativeHEAD := func(t *testing.T, objName, contentType string, latest, present bool) {
+		u, err := url.Parse(baseParams.URL + apc.URLPathObjects.Join(bck.Name, objName))
+		tassert.CheckFatal(t, err)
+		q := u.Query()
+		bck.SetQuery(q)
+		if latest {
+			q.Set(apc.QparamLatestVer, "true")
+		}
+		q.Set(apc.QparamProps, apc.GetPropsNameSize)
+		u.RawQuery = q.Encode()
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, u.String(), http.NoBody)
+		tassert.CheckFatal(t, err)
+		api.SetAuxHeaders(req, &baseParams)
+		resp, err := baseParams.Client.Do(req)
+		tassert.CheckFatal(t, err)
+		defer resp.Body.Close()
+		tassert.Errorf(t, resp.StatusCode == http.StatusOK, "native HEAD status: expected %d, got %d", http.StatusOK, resp.StatusCode)
+		tassert.Errorf(t, resp.Header.Get(cmn.HdrObjPresent) == strconv.FormatBool(present),
+			"native HEAD present: expected %t, got %q", present, resp.Header.Get(cmn.HdrObjPresent))
+		tassert.Errorf(t, resp.Header.Get(cos.HdrContentType) == contentType,
+			"native HEAD Content-Type: expected %q, got %q", contentType, resp.Header.Get(cos.HdrContentType))
+	}
+	checkS3GET := func(t *testing.T, objName, contentType string) {
+		out, err := s3Client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+		tassert.CheckFatal(t, err)
+		_, copyErr := io.Copy(io.Discard, out.Body)
+		closeErr := out.Body.Close()
+		tassert.CheckFatal(t, copyErr)
+		tassert.CheckFatal(t, closeErr)
+		tassert.Errorf(t, out.ContentType != nil && *out.ContentType == contentType,
+			"S3 GET Content-Type: expected %q, got %v", contentType, out.ContentType)
+	}
+	checkS3Metadata := func(t *testing.T, objName, contentType string) {
+		out, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(bck.Name), Key: aws.String(objName)})
+		tassert.CheckFatal(t, err)
+		tassert.Errorf(t, out.ContentType != nil && *out.ContentType == contentType,
+			"S3 HEAD Content-Type: expected %q, got %v", contentType, out.ContentType)
+		if provider == apc.GCP && contentType == absentContentType {
+			// S3 must return listing metadata even when the detected Content-Type contains a space.
+			page, err := s3Client.ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{Bucket: aws.String(bck.Name), Prefix: aws.String(objName)})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(page.Contents) == 1, "expected one S3 entry for %q, got %d", objName, len(page.Contents))
+			obj := page.Contents[0]
+			tassert.Errorf(t, aws.ToString(obj.Key) == objName && aws.ToString(obj.ETag) != "" && !aws.ToTime(obj.LastModified).IsZero(),
+				"incomplete S3 listing for %q: %+v", objName, obj)
+
+			// The native listing must preserve the full Content-Type, including the charset.
+			lst, err := api.ListObjects(baseParams, bck, &apc.LsoMsg{Prefix: objName, Props: apc.GetPropsCustom}, api.ListArgs{})
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, len(lst.Entries) == 1 && cmn.S2CustomVal(lst.Entries[0].Custom, cos.HdrContentType) == contentType,
+				"expected native listing for %q to include Content-Type %q", objName, contentType)
+		}
+	}
+
+	const payload = "content-type round trip"
+	tests := []struct {
+		name, contentType, expected string
+		omitContentType             bool
+	}{
+		{name: "Custom", contentType: "application/x-aistore-content-type-test", expected: "application/x-aistore-content-type-test"},
+		{name: "ExplicitDefault", contentType: cos.ContentBinary, expected: cos.ContentBinary},
+		{name: "Absent", expected: absentContentType, omitContentType: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var (
+				objName     = "content-type-" + trand.String(8)
+				body        = strings.NewReader(payload)
+				contentType *string
+				options     []func(*s3.Options)
+			)
+			if test.contentType != "" {
+				contentType = aws.String(test.contentType)
+			}
+			if test.omitContentType {
+				// The SDK supplies application/octet-stream when ContentType is nil.
+				// Remove that generated value to exercise a truly absent wire header.
+				options = append(options, func(options *s3.Options) {
+					options.APIOptions = append(options.APIOptions, removeGeneratedContentType)
+				})
+			}
+
+			_, err := s3Client.PutObject(t.Context(), &s3.PutObjectInput{
+				Bucket: aws.String(bck.Name), Key: aws.String(objName), Body: body,
+				ContentLength: aws.Int64(int64(body.Len())), ContentType: contentType,
+			}, options...)
+			tassert.CheckFatal(t, err)
+			t.Cleanup(func() { _ = api.DeleteObject(baseParams, bck, objName) })
+
+			t.Run("Warm", func(t *testing.T) {
+				checkS3Metadata(t, objName, test.expected)
+				checkNativeHEAD(t, objName, test.expected, false /*latest*/, true /*present*/)
+				checkNativeHEAD(t, objName, test.expected, true /*latest*/, true /*present*/)
+				checkNativeGET(t, objName, test.expected)
+			})
+
+			tassert.CheckFatal(t, api.EvictObject(baseParams, bck, objName))
+			t.Run("ColdHEAD", func(t *testing.T) {
+				// Native HEAD only emits Content-Type for an in-cluster object.
+				checkNativeHEAD(t, objName, "", false /*latest*/, false /*present*/)
+				checkNativeHEAD(t, objName, "", true /*latest*/, false /*present*/)
+				checkS3Metadata(t, objName, test.expected) // remote HEAD does not cache the object
+			})
+
+			t.Run("ColdNativeGET", func(t *testing.T) {
+				checkNativeGET(t, objName, test.expected)
+				checkNativeHEAD(t, objName, test.expected, false /*latest*/, true /*present*/)
+				checkS3GET(t, objName, test.expected) // warm after the native cold GET
+			})
+
+			tassert.CheckFatal(t, api.EvictObject(baseParams, bck, objName))
+			t.Run("ColdS3GET", func(t *testing.T) {
+				checkS3GET(t, objName, test.expected)
+				checkNativeHEAD(t, objName, test.expected, false /*latest*/, true /*present*/)
+				checkNativeGET(t, objName, test.expected) // warm after the S3 cold GET
+			})
+		})
+	}
+}
+
+func TestS3ObjMetadataGCP(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck, RequiredCloudProvider: apc.GCP})
+	_, err := api.HeadBucket(baseParams, cliBck, false /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+
+	var (
+		bck             = cliBck
+		objName         = "metadata-" + trand.String(8)
+		metadata        = map[string]string{"env": "triage", "version": "1"}
+		requestMetadata = map[string]string{
+			"env": "triage", "version": "1",
+			"ais-cksum-type": "forged", "x-goog-meta-ais-cksum-val": "forged",
+		}
+		s3Client = s3.New(s3.Options{
+			HTTPClient:   newS3Client(true /*pathStyle*/),
+			Region:       env.AwsDefaultRegion(),
+			BaseEndpoint: aws.String(proxyURL),
+			UsePathStyle: true,
+			Credentials:  getS3Credentials(t),
+		}, func(options *s3.Options) {
+			options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+			})
+		})
+	)
+
+	checkS3 := func(t *testing.T) {
+		out, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{
+			Bucket: aws.String(bck.Name), Key: aws.String(objName),
 		})
 		tassert.CheckFatal(t, err)
-
-		headOutput, err := s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{
-			Bucket: aws.String(bck.Name),
-			Key:    aws.String(objName),
-		})
+		for k, v := range metadata {
+			tassert.Errorf(t, out.Metadata[k] == v,
+				"S3 HEAD metadata %q: expected %q, got %q", k, v, out.Metadata[k])
+		}
+		for _, k := range []string{"ais-cksum-type", "ais-cksum-val"} {
+			tassert.Errorf(t, out.Metadata[k] != "forged",
+				"S3 HEAD returned forged checksum metadata %q=%q", k, out.Metadata[k])
+		}
+	}
+	checkNative := func(t *testing.T) {
+		op, err := api.HeadObjectV2(baseParams, bck, objName, apc.GetPropsCustom, api.HeadArgs{})
 		tassert.CheckFatal(t, err)
+		var userCount int
+		for k, v := range op.CustomMD {
+			if !strings.HasPrefix(k, aiss3.HeaderMetaPrefix) {
+				continue
+			}
+			userCount++
+			key := strings.ToLower(strings.TrimPrefix(k, aiss3.HeaderMetaPrefix))
+			tassert.Errorf(t, metadata[key] == v,
+				"native HEAD returned unexpected metadata %q=%q", k, v)
+		}
+		tassert.Errorf(t, userCount == len(metadata),
+			"native HEAD returned %d user metadata entries, expected %d: %v", userCount, len(metadata), op.CustomMD)
+	}
 
-		tassert.Errorf(t, *multipartOutput.ETag == *headOutput.ETag, "ETag for PUT does not match (local: %v != remote: %v)", *multipartOutput.ETag, *headOutput.ETag)
+	body := strings.NewReader("metadata round trip")
+	_, err = s3Client.PutObject(t.Context(), &s3.PutObjectInput{
+		Bucket: aws.String(bck.Name), Key: aws.String(objName), Body: body,
+		ContentLength: aws.Int64(int64(body.Len())), Metadata: requestMetadata,
 	})
+	tassert.CheckFatal(t, err)
+	t.Cleanup(func() { _ = api.DeleteObject(baseParams, bck, objName) })
+
+	t.Run("Warm", func(t *testing.T) {
+		checkS3(t)
+		checkNative(t)
+	})
+
+	// Eviction proves that subsequent checks reconstruct metadata from GCP,
+	// rather than from AIStore's cached LOM.
+	tassert.CheckFatal(t, api.EvictObject(baseParams, bck, objName))
+	t.Run("ColdHEAD", func(t *testing.T) {
+		checkS3(t)
+		checkNative(t)
+	})
+
+	t.Run("ColdNativeGET", func(t *testing.T) {
+		oah, err := api.GetObject(baseParams, bck, objName, nil)
+		tassert.CheckFatal(t, err)
+		attrs := oah.Attrs()
+		for k, v := range metadata {
+			key := http.CanonicalHeaderKey(aiss3.HeaderMetaPrefix + k)
+			tassert.Errorf(t, attrs.CustomMD[key] == v,
+				"native GET metadata %q: expected %q, got %q", key, v, attrs.CustomMD[key])
+		}
+		checkS3(t) // warm after the native cold GET
+	})
+}
+
+func TestS3ObjMetadataOCI(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RemoteBck: true, Bck: cliBck, RequiredCloudProvider: apc.OCI})
+	_, err := api.HeadBucket(baseParams, cliBck, false /*dontAddRemote*/)
+	tassert.CheckFatal(t, err)
+	s3Client := s3.New(s3.Options{
+		HTTPClient: newS3Client(true /*pathStyle*/), Region: env.AwsDefaultRegion(),
+		BaseEndpoint: aws.String(proxyURL), UsePathStyle: true, Credentials: getS3Credentials(t),
+	}, func(options *s3.Options) {
+		options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		})
+	})
+
+	for _, mode := range []string{"S3PUT", "NativePUT", "NativeMultipart"} {
+		t.Run(mode, func(t *testing.T) {
+			testS3ObjMetadataOCI(t, s3Client, mode)
+		})
+	}
+}
+
+func testS3ObjMetadataOCI(t *testing.T, s3Client *s3.Client, mode string) {
+	t.Helper()
+	size := 128
+	if mode == "NativeMultipart" {
+		size = 650000
+		value := os.Getenv(env.OCIMultiPartUploadThreshold)
+		if value == "" {
+			t.Skipf("set %s in deployment and tests to exercise automatic MPU", env.OCIMultiPartUploadThreshold)
+		}
+		threshold, err := cos.ParseSize(value, "")
+		tassert.CheckFatal(t, err)
+		if threshold >= int64(size) {
+			t.Skipf("automatic MPU threshold %d must be below object size %d", threshold, size)
+		}
+	}
+	payload := []byte("metadata round trip\n")
+	data := bytes.Repeat(payload, (size+len(payload)-1)/len(payload))[:size]
+	objName := "metadata-" + trand.String(8)
+	t.Cleanup(func() { _ = api.DeleteObject(baseParams, cliBck, objName) })
+	const contentType = "application/x-aistore-metadata-test"
+	metadata := map[string]string{"env": "triage", "version": "1"}
+	putOCIAttributes(t, s3Client, mode, objName, data, contentType, metadata, true)
+	checkOCIAttributes(t, s3Client, objName, data, contentType, metadata)
+	for _, forwarded := range []bool{false, true} {
+		name := "CopySameTarget"
+		if forwarded {
+			name = "CopyOtherTarget"
+		}
+		t.Run(name, func(t *testing.T) { testOCICopyAttributes(t, s3Client, objName, data, forwarded) })
+	}
+	if mode == "NativeMultipart" {
+		t.Run("RangeReads", func(t *testing.T) { testOCIBlobAttributes(t, s3Client, objName, data) })
+	}
+	// Overwrite the cached object, first with fewer keys and a different type, then with neither.
+	for _, replacement := range []struct {
+		name, contentType string
+		metadata          map[string]string
+	}{
+		{"Replace", "application/x-aistore-replacement", map[string]string{"env": "replacement"}},
+		{"Clear", "", nil},
+	} {
+		t.Run(replacement.name, func(t *testing.T) {
+			testOCIOverwriteAttributes(t, s3Client, mode, objName, data, replacement.contentType, replacement.metadata)
+		})
+	}
+}
+
+func putOCIAttributes(t *testing.T, client *s3.Client, mode, objName string, data []byte, contentType string, metadata map[string]string, forged bool) {
+	t.Helper()
+	md := make(map[string]string, len(metadata)+2)
+	for k, v := range metadata {
+		md[k] = v
+	}
+	if forged {
+		md["ais-cksum-type"] = "forged"
+		md["opc-meta-ais-cksum-val"] = "forged"
+	}
+	if mode == "S3PUT" {
+		input := &s3.PutObjectInput{Bucket: aws.String(cliBck.Name), Key: aws.String(objName), Body: bytes.NewReader(data), ContentLength: aws.Int64(int64(len(data))), Metadata: md}
+		if contentType != "" {
+			input.ContentType = aws.String(contentType)
+		}
+		_, err := client.PutObject(t.Context(), input)
+		tassert.CheckFatal(t, err)
+		return
+	}
+	header := make(http.Header)
+	if contentType != "" {
+		header.Set(cos.HdrContentType, contentType)
+	}
+	for k, v := range md {
+		prefix := cmn.AwsHeaderMetaPrefix
+		if k == "version" {
+			prefix = cmn.OCIHeaderMetaPrefix
+		}
+		header.Set(prefix+k, v)
+	}
+	_, err := api.PutObject(&api.PutArgs{BaseParams: baseParams, Bck: cliBck, ObjName: objName, Reader: readers.NewBytes(data), Size: uint64(len(data)), Header: header})
+	tassert.CheckFatal(t, err)
+}
+
+func checkOCIAttributes(t *testing.T, client *s3.Client, objName string, data []byte, contentType string, metadata map[string]string) {
+	t.Helper()
+	if contentType == "" {
+		contentType = cos.ContentBinary
+	}
+	for _, cold := range []bool{false, true} {
+		if cold {
+			tassert.CheckFatal(t, api.EvictObject(baseParams, cliBck, objName))
+		}
+		head, err := client.HeadObject(t.Context(), &s3.HeadObjectInput{Bucket: aws.String(cliBck.Name), Key: aws.String(objName)})
+		tassert.CheckFatal(t, err)
+		checkOCIMetadataValues(t, head.Metadata, metadata)
+		tassert.Errorf(t, aws.ToString(head.ContentType) == contentType, "S3 HEAD Content-Type: got %q, want %q", aws.ToString(head.ContentType), contentType)
+		native, err := api.HeadObjectV2(baseParams, cliBck, objName, apc.GetPropsCustom, api.HeadArgs{})
+		tassert.CheckFatal(t, err)
+		checkOCIMetadataValues(t, native.CustomMD, metadata)
+		var body bytes.Buffer
+		got, err := api.GetObject(baseParams, cliBck, objName, &api.GetArgs{Writer: &body})
+		tassert.CheckFatal(t, err)
+		checkOCIMetadataValues(t, got.Attrs().CustomMD, metadata)
+		tassert.Errorf(t, bytes.Equal(body.Bytes(), data), "native GET contents differ (cold=%t)", cold)
+		tassert.Errorf(t, got.RespHeader().Get(cos.HdrContentType) == contentType, "native GET Content-Type: got %q, want %q", got.RespHeader().Get(cos.HdrContentType), contentType)
+		if cold {
+			tassert.CheckFatal(t, api.EvictObject(baseParams, cliBck, objName))
+		}
+		out, err := client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: aws.String(cliBck.Name), Key: aws.String(objName)})
+		tassert.CheckFatal(t, err)
+		actual, readErr := io.ReadAll(out.Body)
+		closeErr := out.Body.Close()
+		tassert.CheckFatal(t, readErr)
+		tassert.CheckFatal(t, closeErr)
+		checkOCIMetadataValues(t, out.Metadata, metadata)
+		tassert.Errorf(t, bytes.Equal(actual, data), "S3 GET contents differ (cold=%t)", cold)
+		tassert.Errorf(t, aws.ToString(out.ContentType) == contentType, "S3 GET Content-Type: got %q, want %q", aws.ToString(out.ContentType), contentType)
+	}
+}
+
+func checkOCIMetadataValues(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	normalized := make(map[string]string, len(got))
+	for k, v := range got {
+		k = strings.TrimPrefix(k, cmn.AwsHeaderMetaPrefix)
+		normalized[strings.ToLower(k)] = v
+		tassert.Errorf(t, v != "forged", "exposed forged metadata %q=%q", k, v)
+	}
+	// AIS adds checksum metadata, so validate the requested keys rather than map length.
+	for _, k := range []string{"env", "version"} {
+		value, present := normalized[k]
+		expected, required := want[k]
+		tassert.Errorf(t, present == required && value == expected, "metadata %q: got %q (present=%t), want %q (present=%t)", k, value, present, expected, required)
+	}
+}
+
+func testOCIOverwriteAttributes(t *testing.T, client *s3.Client, mode, objName string, data []byte, contentType string, metadata map[string]string) {
+	t.Helper()
+	putOCIAttributes(t, client, mode, objName, data, contentType, metadata, false)
+	checkOCIAttributes(t, client, objName, data, contentType, metadata)
+}
+
+func testOCICopyAttributes(t *testing.T, client *s3.Client, src string, data []byte, forwarded bool) {
+	t.Helper()
+	smap := tools.GetClusterMap(t, proxyURL)
+	if forwarded && smap.CountActiveTs() < 2 {
+		t.Skip("forwarded copy requires two targets")
+	}
+	smap.InitDigests()
+	bck := meta.CloneBck(&cliBck)
+	owner, err := smap.HrwObjName2T(bck, src)
+	tassert.CheckFatal(t, err)
+	dst := ""
+	for i := range 1000 {
+		candidate := fmt.Sprintf("%s-copy-%d", src, i)
+		target, err := smap.HrwObjName2T(bck, candidate)
+		tassert.CheckFatal(t, err)
+		if (target.ID() != owner.ID()) == forwarded {
+			dst = candidate
+			break
+		}
+	}
+	tassert.Fatalf(t, dst != "", "could not select destination for forwarded=%t", forwarded)
+	t.Cleanup(func() { _ = api.DeleteObject(baseParams, cliBck, dst) })
+	tassert.CheckFatal(t, api.CopyObject(baseParams, &api.CopyArgs{FromBck: cliBck, FromObjName: src, ToBck: cliBck, ToObjName: dst}))
+	checkOCIAttributes(t, client, dst, data, "application/x-aistore-metadata-test", map[string]string{"env": "triage", "version": "1"})
+}
+
+func testOCIBlobAttributes(t *testing.T, client *s3.Client, objName string, data []byte) {
+	t.Helper()
+	tassert.CheckFatal(t, api.EvictObject(baseParams, cliBck, objName))
+	xid, err := blobDownload(baseParams, cliBck, objName, &apc.BlobMsg{
+		FullSize: int64(len(data)), ChunkSize: cmn.ChunkSizeMin, NumWorkers: 4,
+	})
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, api.WaitForXaction(baseParams, &xact.ArgsMsg{
+		ID: xid, Kind: apc.ActBlobDl, Timeout: tools.EvictPrefetchTimeout,
+	}))
+	props, err := api.HeadObjectV2(baseParams, cliBck, objName, apc.GetPropsChunked, api.HeadArgs{})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, props.Chunks != nil && props.Chunks.ChunkCount > 1, "expected parallel blob download to create multiple chunks")
+	checkOCIAttributes(t, client, objName, data, "application/x-aistore-metadata-test", map[string]string{"env": "triage", "version": "1"})
 }
 
 // export AWS_PROFILE=default; export AIS_ENDPOINT="http://localhost:8080"; export BUCKET="aws://..."; go test -v -run="TestS3ObjMetadata" -count=1 ./ais/test/.
@@ -499,6 +1976,24 @@ func TestS3ObjMetadata(t *testing.T) {
 		for k, v := range metadata {
 			tassert.Errorf(t, output.Metadata[strings.ToLower(k)] == v, `Metadata does not match (key: %q, local: %q != remote: %q)`, k, v, output.Metadata[k])
 		}
+
+		// Evict the cached copy to force a remote HEAD through the AIStore S3 gateway.
+		tassert.CheckFatal(t, api.EvictObject(baseParams, bck, objName))
+		cfg.HTTPClient = newS3Client(true /*pathStyle*/)
+		aisClient := s3.NewFromConfig(cfg, func(opts *s3.Options) {
+			opts.BaseEndpoint = aws.String(proxyURL)
+			opts.UsePathStyle = true
+		})
+		output, err = aisClient.HeadObject(t.Context(), &s3.HeadObjectInput{
+			Bucket: aws.String(bck.Name),
+			Key:    aws.String(objName),
+		})
+		tassert.CheckFatal(t, err)
+		for k, v := range metadata {
+			tassert.Errorf(t, output.Metadata[strings.ToLower(k)] == v,
+				`Metadata does not match after cold HEAD (key: %q, local: %q != remote: %q)`,
+				k, v, output.Metadata[k])
+		}
 	})
 
 	t.Run("PutObjectMultipart", func(t *testing.T) {
@@ -513,6 +2008,7 @@ func TestS3ObjMetadata(t *testing.T) {
 		aisClient := s3.NewFromConfig(cfg)
 		uploader := s3manager.NewUploader(aisClient, func(uploader *s3manager.Uploader) {
 			uploader.PartSize = partSize
+			uploader.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			uploader.ClientOptions = []func(*s3.Options){
 				func(opts *s3.Options) {
 					opts.BaseEndpoint = aws.String(proxyURL)
@@ -549,8 +2045,6 @@ func TestS3ObjMetadata(t *testing.T) {
 // This test specifically targets the rlock implementation in tgts3mpt.go
 // We will create large object (forces multipart storage) + concurrent S3 range requests
 func TestS3MultipartPartOperations(t *testing.T) {
-	setupS3Compat(t) // Enable S3 JWT compat if auth is enabled
-
 	var (
 		proxyURL = tools.GetPrimaryURL()
 		bck      = cmn.Bck{Name: "test-mpt-rlock-" + trand.String(6), Provider: apc.AIS}
@@ -649,7 +2143,8 @@ func TestS3MultipartPartOperations(t *testing.T) {
 }
 
 func TestS3MultipartErrorHandling(t *testing.T) {
-	setupS3Compat(t) // Enable S3 JWT compat if auth is enabled
+	// NOTE: reverse proxy is set unconditionally below - see also docs/s3compat.md
+	// ("Feature flags: S3-Redirect-Rebuild versus S3-Reverse-Proxy")
 
 	var (
 		proxyURL = tools.GetPrimaryURL()
@@ -659,10 +2154,7 @@ func TestS3MultipartErrorHandling(t *testing.T) {
 
 	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
 
-	tools.SetClusterConfig(t, cos.StrKVs{"features": feat.S3ReverseProxy.String()})
-	t.Cleanup(func() {
-		tools.SetClusterConfig(t, cos.StrKVs{"features": "0"})
-	})
+	tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
 
 	s3Client := s3.New(s3.Options{
 		HTTPClient:   newS3Client(true /*pathStyle*/),
@@ -672,30 +2164,169 @@ func TestS3MultipartErrorHandling(t *testing.T) {
 		Credentials:  getS3Credentials(t),
 	})
 
-	// Call UploadPart with invalid upload ID
-	_, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
-		Bucket:        aws.String(bck.Name),
-		Key:           aws.String("test-object"),
-		PartNumber:    aws.Int32(1),
-		UploadId:      aws.String("invalid-upload-id"),
-		Body:          strings.NewReader(testData),
-		ContentLength: aws.Int64(int64(len(testData))),
-	})
+	// invalid upload IDs, including a long one with dots (see ais/tgtmpt.go ufestID)
+	for _, uploadID := range []string{"invalid-upload-id", strings.Repeat("Ab3.x_Z-9", 29)[:255]} {
+		_, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
+			Bucket:        aws.String(bck.Name),
+			Key:           aws.String("test-object"),
+			PartNumber:    aws.Int32(1),
+			UploadId:      aws.String(uploadID),
+			Body:          strings.NewReader(testData),
+			ContentLength: aws.Int64(int64(len(testData))),
+		})
+		checkNoSuchUpload(t, "upload-part", uploadID, err)
 
-	// Check that the error code is NoSuchUpload
+		_, err = s3Client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+			Bucket:   aws.String(bck.Name),
+			Key:      aws.String("test-object"),
+			UploadId: aws.String(uploadID),
+			MultipartUpload: &types.CompletedMultipartUpload{
+				Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: aws.String("etag")}},
+			},
+		})
+		checkNoSuchUpload(t, "complete", uploadID, err)
+
+		_, err = s3Client.AbortMultipartUpload(t.Context(), &s3.AbortMultipartUploadInput{
+			Bucket:   aws.String(bck.Name),
+			Key:      aws.String("test-object"),
+			UploadId: aws.String(uploadID),
+		})
+		checkNoSuchUpload(t, "abort", uploadID, err)
+	}
+}
+
+func checkNoSuchUpload(t *testing.T, op, uploadID string, err error) {
+	t.Helper()
 	var s3Err smithy.APIError
 	tassert.Errorf(t, errors.As(err, &s3Err) && s3Err.ErrorCode() == "NoSuchUpload",
-		"expected NoSuchUpload error, got: %v", err)
+		"%s [len(upload ID)=%d]: expected NoSuchUpload error, got: %v", op, len(uploadID), err)
 
-	// Check that the status code is 404
 	var httpErr *smithyhttp.ResponseError
-	tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == 404,
-		"expected HTTP 404, got: %v", err)
+	tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusNotFound,
+		"%s [len(upload ID)=%d]: expected HTTP 404, got: %v", op, len(uploadID), err)
+}
+
+func TestS3MultipartUploadObjectBinding(t *testing.T) {
+	var (
+		proxyURL = tools.GetPrimaryURL()
+		srcBck   = cmn.Bck{Name: "test-s3-mpt-bind-src-" + trand.String(6), Provider: apc.AIS}
+		dstBck   = cmn.Bck{Name: "test-s3-mpt-bind-dst-" + trand.String(6), Provider: apc.AIS}
+	)
+
+	tools.CreateBucket(t, proxyURL, srcBck, nil, true /*cleanup*/)
+	tools.CreateBucket(t, proxyURL, dstBck, nil, true /*cleanup*/)
+
+	smap := tools.GetClusterMap(t, proxyURL)
+	tsi, err := smap.GetRandTarget()
+	tassert.CheckFatal(t, err)
+
+	s3Client := s3.New(s3.Options{
+		HTTPClient:   newS3Client(true /*pathStyle*/),
+		Region:       env.AwsDefaultRegion(),
+		BaseEndpoint: aws.String(proxyURL),
+		UsePathStyle: true,
+		Credentials:  getS3Credentials(t),
+		APIOptions: []func(*middleware.Stack) error{func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		}},
+	})
+
+	for _, test := range []struct {
+		name         string
+		requestBck   cmn.Bck
+		differentObj bool
+		wantStatus   int
+	}{
+		{name: "same-object", requestBck: srcBck, wantStatus: http.StatusOK},
+		{name: "same-bucket-different-object", requestBck: srcBck, differentObj: true, wantStatus: http.StatusNotFound},
+		{name: "different-bucket", requestBck: dstBck, differentObj: true, wantStatus: http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srcObj := tools.GenerateObjectNameOnTarget(test.name+"-src-", srcBck, smap, tsi)
+			requestObj := srcObj
+			if test.differentObj {
+				requestObj = tools.GenerateObjectNameOnTarget(test.name+"-request-", test.requestBck, smap, tsi)
+			}
+			body := []byte("multipart object binding")
+
+			created, err := s3Client.CreateMultipartUpload(t.Context(), &s3.CreateMultipartUploadInput{
+				Bucket: aws.String(srcBck.Name),
+				Key:    aws.String(srcObj),
+			})
+			tassert.CheckFatal(t, err)
+			uploadOpen := true
+			t.Cleanup(func() {
+				if uploadOpen {
+					_, _ = s3Client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+						Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+					})
+				}
+			})
+
+			part, err := s3Client.UploadPart(t.Context(), &s3.UploadPartInput{
+				Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+				PartNumber: aws.Int32(1), Body: bytes.NewReader(body), ContentLength: aws.Int64(int64(len(body))),
+			})
+			tassert.CheckFatal(t, err)
+			completed := &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{
+				ETag: part.ETag, PartNumber: aws.Int32(1),
+			}}}
+
+			if test.wantStatus != http.StatusOK {
+				_, err = s3Client.AbortMultipartUpload(t.Context(), &s3.AbortMultipartUploadInput{
+					Bucket: aws.String(test.requestBck.Name), Key: aws.String(requestObj), UploadId: created.UploadId,
+				})
+				var abortAPIErr smithy.APIError
+				tassert.Fatalf(t, errors.As(err, &abortAPIErr) && abortAPIErr.ErrorCode() == "NoSuchUpload",
+					"expected abort NoSuchUpload for upload bound to %s/%s, got: %v", srcBck.Name, srcObj, err)
+				var abortHTTPErr *smithyhttp.ResponseError
+				tassert.Fatalf(t, errors.As(err, &abortHTTPErr) && abortHTTPErr.HTTPStatusCode() == test.wantStatus,
+					"expected abort HTTP %d, got: %v", test.wantStatus, err)
+			}
+			_, err = s3Client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+				Bucket: aws.String(test.requestBck.Name), Key: aws.String(requestObj),
+				UploadId: created.UploadId, MultipartUpload: completed,
+			})
+			if test.wantStatus == http.StatusOK {
+				tassert.CheckFatal(t, err)
+				uploadOpen = false
+				return
+			}
+			var apiErr smithy.APIError
+			tassert.Fatalf(t, errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchUpload",
+				"expected NoSuchUpload for upload bound to %s/%s, got: %v", srcBck.Name, srcObj, err)
+			var httpErr *smithyhttp.ResponseError
+			tassert.Errorf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == test.wantStatus,
+				"expected HTTP %d, got: %v", test.wantStatus, err)
+
+			_, err = s3Client.HeadObject(t.Context(), &s3.HeadObjectInput{
+				Bucket: aws.String(test.requestBck.Name), Key: aws.String(requestObj),
+			})
+			tassert.Fatalf(t, errors.As(err, &httpErr) && httpErr.HTTPStatusCode() == http.StatusNotFound,
+				"rejected completion published destination object: %v", err)
+
+			_, err = s3Client.ListParts(t.Context(), &s3.ListPartsInput{
+				Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId,
+			})
+			tassert.CheckFatal(t, err)
+			_, err = s3Client.CompleteMultipartUpload(t.Context(), &s3.CompleteMultipartUploadInput{
+				Bucket: created.Bucket, Key: created.Key, UploadId: created.UploadId, MultipartUpload: completed,
+			})
+			tassert.CheckFatal(t, err)
+			uploadOpen = false
+
+			got, err := s3Client.GetObject(t.Context(), &s3.GetObjectInput{Bucket: created.Bucket, Key: created.Key})
+			tassert.CheckFatal(t, err)
+			data, err := io.ReadAll(got.Body)
+			got.Body.Close()
+			tassert.CheckFatal(t, err)
+			tassert.Errorf(t, bytes.Equal(data, body), "rejected completion changed the original upload's data")
+		})
+	}
 }
 
 func TestS3JWTAuth(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
-	setupS3Compat(t) // Enable S3 JWT compat mode
 
 	var (
 		proxyURL = tools.GetPrimaryURL()
@@ -719,12 +2350,20 @@ func TestS3JWTAuth(t *testing.T) {
 		context.Background(),
 		config.WithCredentialsProvider(getS3Credentials(t)),
 		config.WithRegion(env.AwsDefaultRegion()),
+		config.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
 	)
 	tassert.CheckFatal(t, err)
 
 	cfg.HTTPClient = newS3Client(false /*pathStyle*/)
 	cfg.BaseEndpoint = aws.String(proxyURL + "/s3")
-	s3Client := s3.NewFromConfig(cfg)
+
+	// NOTE: PutObject below carries a body; without GetBody net/http cannot replay it
+	// when following the proxy's 307 - hence the middleware (compare with TestS3ETag)
+	s3Client := s3.NewFromConfig(cfg, func(options *s3.Options) {
+		options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(&addGetBodyMiddleware{}, middleware.After)
+		})
+	})
 
 	// Test 1: List buckets
 	// This request will have:
@@ -799,7 +2438,7 @@ func TestS3JWTAuth(t *testing.T) {
 // is enabled but invalid or missing credentials are provided
 func TestS3JWTAuthFailures(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiresAuth: true})
-	setupS3Compat(t) // Enable S3 JWT compat mode
+	// NOTE: no reverse proxy - every request below is expected to be rejected on auth
 
 	var (
 		proxyURL = tools.GetPrimaryURL()
@@ -893,4 +2532,210 @@ func TestS3JWTAuthFailures(t *testing.T) {
 	_, err = malformedClient.ListBuckets(context.Background(), &s3.ListBucketsInput{})
 	tassert.Fatalf(t, err != nil, "Expected request with malformed JWT to fail, but it succeeded")
 	tlog.Logfln("✓ Malformed JWT signature failed as expected: %v", err)
+}
+
+// Cross-proxy S3 pagination:
+// make sure each page (size = 3) lands on a different proxy: the owner (local execution) or non-owner (forwardLSO path).
+func TestS3ListObjectsCrossProxyPages(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinProxies: 2})
+
+	m := ioContext{
+		t:        t,
+		bck:      cmn.Bck{Name: "test-s3-xproxy-" + trand.String(6), Provider: apc.AIS},
+		num:      110,
+		fileSize: 16,
+		prefix:   "xp/",
+		ordered:  true,
+	}
+	debug.Assert(m.num > 50) // (page sizing below)
+
+	m.init(true /*cleanup*/)
+	tools.CreateBucket(t, proxyURL, m.bck, nil, true /*cleanup*/)
+	m.puts()
+
+	expected := make([]string, len(m.objNames))
+	copy(expected, m.objNames)
+	sort.Strings(expected)
+
+	newClient := func(url string) *s3.Client {
+		cfg, err := config.LoadDefaultConfig(
+			t.Context(),
+			config.WithCredentialsProvider(getS3Credentials(t)),
+			config.WithRegion(env.AwsDefaultRegion()),
+		)
+		tassert.CheckFatal(t, err)
+		cfg.HTTPClient = newS3Client(false /*pathStyle*/)
+		cfg.BaseEndpoint = aws.String(url + "/s3")
+		return s3.NewFromConfig(cfg)
+	}
+
+	// page 1 - wherever the client happens to land
+	pageSize := int32(1 + rand.IntN(m.num/10))
+	out, err := newClient(proxyURL).ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+		Bucket: aws.String(m.bck.Name), MaxKeys: aws.Int32(pageSize),
+	})
+	tassert.CheckFatal(t, err)
+	token := aws.ToString(out.NextContinuationToken)
+	uuid, _ := aiss3.DecodeToken(token)
+	tassert.Fatalf(t, cos.IsValidUUID(uuid), "page 1: bad compound token %q", token)
+
+	// the listing is owned by HRW(uuid) over the proxy map - the same selection every
+	// proxy makes independently; alternate owner / non-owner from here on
+	smap := tools.GetClusterMap(t, proxyURL)
+	owner, err := smap.HrwProxyTask(uuid)
+	tassert.CheckFatal(t, err)
+	var other *meta.Snode
+	for _, psi := range smap.Pmap {
+		if psi.ID() != owner.ID() && !psi.InMaintOrDecomm() {
+			other = psi
+			break
+		}
+	}
+	tassert.Fatalf(t, other != nil, "expecting a second active proxy")
+	tlog.Logf("x-list[%s]: owner %s, non-owner %s\n", uuid, owner.StringEx(), other.StringEx())
+
+	seen := make([]string, 0, m.num)
+	for _, o := range out.Contents {
+		seen = append(seen, *o.Key)
+	}
+
+	for page := 2; token != ""; page++ {
+		// even pages => owner (local execution), odd pages => non-owner (forwardLSO)
+		via := owner
+		if page%2 == 1 {
+			via = other
+		}
+
+		// new s3 client: next-page(random-page-size)
+		pageSize = int32(1 + rand.IntN(m.num/10))
+		out, err = newClient(via.URL(cmn.NetPublic)).ListObjectsV2(t.Context(), &s3.ListObjectsV2Input{
+			Bucket: aws.String(m.bck.Name), MaxKeys: aws.Int32(pageSize),
+			ContinuationToken: aws.String(token),
+		})
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, aws.ToString(out.ContinuationToken) == token,
+			"page %d via %s: must echo the incoming wire token", page, via.StringEx())
+
+		next := aws.ToString(out.NextContinuationToken)
+		if next != "" {
+			nextUUID, _ := aiss3.DecodeToken(next)
+			tassert.Fatalf(t, nextUUID == uuid,
+				"page %d via %s: x-list UUID changed %q => %q", page, via.StringEx(), uuid, nextUUID)
+		}
+		for _, o := range out.Contents {
+			tassert.Fatalf(t, !slices.Contains(seen, *o.Key),
+				"page %d via %s: duplicate entry %q", page, via.StringEx(), *o.Key)
+			tassert.Fatalf(t, len(seen) == 0 || seen[len(seen)-1] < *o.Key,
+				"page %d via %s: out of order: %q after %q", page, via.StringEx(), *o.Key, seen[len(seen)-1])
+			seen = append(seen, *o.Key)
+		}
+		token = next
+		tassert.Fatalf(t, page < 2*m.num, "runaway pagination")
+	}
+
+	tassert.Fatalf(t, len(seen) == len(expected), "expected %d objects across pages, got %d", len(expected), len(seen))
+	for i := range expected {
+		tassert.Fatalf(t, seen[i] == expected[i], "position %d: expected %q, got %q", i, expected[i], seen[i])
+	}
+}
+
+// S3 clients (Boto3, AWS CLI) expose user metadata in case-sensitive dictionaries:
+// check x-amz-meta-* names on the wire - direct (redirect) and reverse-proxied
+func TestS3MetadataHeaderCasing(t *testing.T) {
+	config := tools.GetClusterConfig(t)
+	if !strings.HasPrefix(proxyURL, "http://") || config.Auth.ClientAuthRequired || config.Auth.RequiresProxyMediation() {
+		t.Skip("raw HTTP header check requires HTTP cluster without authentication")
+	}
+	var (
+		bp = tools.BaseAPIParams(proxyURL)
+		m  = ioContext{
+			t:         t,
+			bck:       cmn.Bck{Name: "s3-meta-" + trand.String(8), Provider: apc.AIS},
+			num:       1,
+			fileSize:  128,
+			fixedSize: true,
+		}
+		metadata = cos.StrKVs{"X-Amz-Meta-Owner": "TeamA", "X-Amz-Meta-Suite": "META-02", "X-Amz-Meta-Project-Name": "Training"}
+	)
+	tools.CreateBucket(t, proxyURL, m.bck, nil, true /*cleanup*/)
+	m.init(false /*cleanup*/)
+	m.puts()
+	objName := m.objNames[0]
+	tassert.CheckFatal(t, api.SetObjectCustomProps(bp, m.bck, objName, metadata, true /*setNew*/))
+
+	check := func(t *testing.T) {
+		for _, method := range []string{http.MethodHead, http.MethodGet} {
+			hdrs := rawS3Headers(t, method, proxyURL+"/s3/"+m.bck.Name+"/"+objName)
+			for k, v := range metadata {
+				tassert.Errorf(t, hdrs[strings.ToLower(k)] == v, "%s: missing lowercase %q: %v", method, k, hdrs)
+			}
+			// all x-amz-meta-* (including ais checksum)
+			for k := range hdrs {
+				if l := len(aiss3.HeaderMetaPrefix); len(k) > l && strings.EqualFold(k[:l], aiss3.HeaderMetaPrefix) {
+					tassert.Errorf(t, k == strings.ToLower(k), "%s: not lowercase: %q", method, k)
+				}
+			}
+		}
+	}
+	t.Run("redirect", func(t *testing.T) {
+		if config.Features.IsSet(feat.S3ReverseProxy) {
+			t.Skip("cluster runs with", feat.S3ReverseProxy.String())
+		}
+		check(t)
+	})
+	t.Run("reverse-proxy", func(t *testing.T) {
+		tools.EnableClusterFeatures(t, feat.S3ReverseProxy)
+		check(t)
+	})
+}
+
+// read raw response header names (net/http and SDKs canonicalize them); follow 307
+func rawS3Headers(t *testing.T, method, endpoint string) map[string]string {
+	t.Helper()
+	for range 5 {
+		status, hdrs := rawS3Req(t, method, endpoint)
+		if strings.Contains(status, " 307 ") {
+			u, err := url.Parse(endpoint)
+			tassert.CheckFatal(t, err)
+			redirect, err := u.Parse(hdrs["Location"])
+			tassert.CheckFatal(t, err)
+			endpoint = redirect.String()
+			continue
+		}
+		tassert.Fatalf(t, strings.Contains(status, " 200 "), "unexpected response %q", status)
+		return hdrs
+	}
+	t.Fatal("too many S3 redirects")
+	return nil
+}
+
+func rawS3Req(t *testing.T, method, endpoint string) (string, map[string]string) {
+	u, err := url.Parse(endpoint)
+	tassert.CheckFatal(t, err)
+	conn, err := net.DialTimeout("tcp", u.Host, 10*time.Second)
+	tassert.CheckFatal(t, err)
+	defer conn.Close()
+	tassert.CheckFatal(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+
+	req, err := http.NewRequest(method, endpoint, http.NoBody)
+	tassert.CheckFatal(t, err)
+	req.Close = true
+	tassert.CheckFatal(t, req.Write(conn))
+
+	var (
+		reader = textproto.NewReader(bufio.NewReader(conn))
+		hdrs   = make(map[string]string)
+	)
+	status, err := reader.ReadLine()
+	tassert.CheckFatal(t, err)
+	for {
+		line, err := reader.ReadLine()
+		tassert.CheckFatal(t, err)
+		if line == "" {
+			return status, hdrs
+		}
+		k, v, ok := strings.Cut(line, ":")
+		tassert.Fatalf(t, ok, "invalid HTTP header %q", line)
+		hdrs[k] = strings.TrimSpace(v)
+	}
 }

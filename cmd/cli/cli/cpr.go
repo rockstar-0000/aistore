@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -48,7 +49,7 @@ func (cpr *cprCtx) copyBucket(c *cli.Context, bckFrom, bckTo cmn.Bck, msg *apc.T
 		objCached  = !flagIsSet(c, copyAllObjsFlag)
 		bckPresent = apc.IsFltPresent(fltPresence)
 	)
-	debug.Assert(parseStrFlag(c, verbObjPrefixFlag) == msg.Prefix)
+	debug.AssertFunc(func() bool { return parseStrFlag(c, verbObjPrefixFlag) == msg.Prefix })
 	ctx, err := newBsummCtxMsg(c, qbck, msg.Prefix, objCached, bckPresent)
 	if err != nil {
 		return err
@@ -60,9 +61,15 @@ func (cpr *cprCtx) copyBucket(c *cli.Context, bckFrom, bckTo cmn.Bck, msg *apc.T
 	// 2. got bucket summary(ies)
 	summaries := ctx.res
 	for _, res := range summaries {
-		debug.Assertf(res.Bck.Equal(&bckFrom), "%s != %s", res.Bck.String(), bckFrom.String())
-		cpr.totals.size += int64(res.TotalSize.PresentObjs + res.TotalSize.RemoteObjs)
-		cpr.totals.objs += int64(res.ObjCount.Present + res.ObjCount.Remote)
+		debug.Func(func() { debug.Assertf(res.Bck.Equal(&bckFrom), "%s != %s", res.Bck.String(), bckFrom.String()) })
+		if !objCached && bckFrom.IsRemote() {
+			// Remote totals cover the full backend listing, including cached objects.
+			cpr.totals.objs += int64(res.ObjCount.Remote)
+			cpr.totals.size += int64(res.TotalSize.RemoteObjs)
+		} else {
+			cpr.totals.objs += int64(res.ObjCount.Present)
+			cpr.totals.size += int64(res.TotalSize.PresentObjs)
+		}
 	}
 	if cpr.totals.objs == 0 {
 		debug.Assert(cpr.totals.size == 0)
@@ -174,7 +181,7 @@ func (cpr *cprCtx) do(c *cli.Context) {
 					objs += xsnap.Stats.Objs
 					if xsnap.IsRunning() {
 						if xsnap.IsIdle() {
-							debug.Assert(xact.IdlesBeforeFinishing(cpr.xname))
+							debug.AssertFunc(func() bool { return xact.IdlesBeforeFinishing(cpr.xname) })
 						} else {
 							nrun++
 						}

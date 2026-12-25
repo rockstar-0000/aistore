@@ -3,11 +3,8 @@ PYTHON = python3
 GO = go
 PYTEST = $(PYTHON) -m pytest
 PIP ?= pip3
-SDK_DOCFILE := ../docs/python_sdk.md
-TORCH_DOCFILE := ../docs/pytorch.md
 PYAISLOADER_TEST_TYPE ?= short
 
-BOTO_UNIT_TEST_COUNT := $(shell ls -1 tests/unit/botocore_patch/test*py | wc -l)
 export AWS_SESSION_TOKEN := testing
 # will be fetched from CI pipeline secrets
 # export AWS_REGION := us-east-1
@@ -35,9 +32,16 @@ dev_deps:
 botocore_deps:
 	$(PIP) install --upgrade -r aistore/botocore_patch/botocore_requirements $(BOTO_VERSION_ARGS) --quiet
 
+# pylint/astroid are only needed for linting, so they're kept out of
+# common_requirements - common_deps runs under every supported Python version
+# across the test matrix and shouldn't pay for lint-only dependencies.
+.PHONY: lint_deps
+lint_deps:
+	$(PIP) install -r aistore/lint_requirements --quiet
+
 .PHONY: s3_test_deps
 s3_test_deps:
-	$(PIP) install --upgrade -r tests/s3compat/requirements --quiet
+	$(PIP) install --upgrade -r tests/s3compat/requirements.txt --quiet
 
 .PHONY: python_unit_tests_scenario_gen
 python_unit_tests_scenario_gen:
@@ -59,6 +63,14 @@ python_sdk_integration_tests: common_deps
 .PHONY: python_sdk_unit_tests
 python_sdk_unit_tests: common_deps
 	$(PYTEST) -v -n auto tests/unit/sdk
+
+.PHONY: mcp_deps
+mcp_deps:
+	$(PIP) install "mcp[cli]>=2,<3" --quiet
+
+.PHONY: python_mcp_unit_tests
+python_mcp_unit_tests: common_deps mcp_deps
+	$(PYTEST) -v tests/unit/mcp
 
 # Run tests with `extended` marker with `AIS_STRESS_TEST` to control increased object count, size, etc.
 .PHONY: python_sdk_extended_tests
@@ -82,8 +94,12 @@ python_s3_compat_test: s3_test_deps
 python_botocore_tests: common_deps botocore_deps python_botocore_unit_tests python_botocore_integration_tests
 
 .PHONY: python_botocore_unit_tests
+# xdist imports every test file in each worker, including the botocore patches.
+# Use a fresh process per file so unpatched tests keep the original botocore behavior.
 python_botocore_unit_tests: common_deps botocore_deps
-	$(PYTEST) -v -n $(BOTO_UNIT_TEST_COUNT) --dist loadfile  tests/unit/botocore_patch
+	@for test_file in tests/unit/botocore_patch/test*.py; do \
+		$(PYTEST) -v "$$test_file" || exit $$?; \
+	done
 
 .PHONY: python_botocore_integration_tests
 python_botocore_integration_tests: common_deps botocore_deps
@@ -101,38 +117,19 @@ python_pytorch_unit_tests: common_deps dev_deps
 python_pytorch_integration_tests: common_deps dev_deps
 	$(PYTEST) -v tests/integration/pytorch
 
+# Optional override for pylint's `jobs` setting (see .pylintrc / .pylintrc-tests
+# for why auto-detect via jobs=0 can misbehave on some CI runners). Leave unset
+# to use the rcfile's own auto-detection.
+PYLINT_JOBS ?=
+PYLINT_JOBS_FLAG = $(if $(PYLINT_JOBS),--jobs=$(PYLINT_JOBS),)
+
 .PHONY: lint
-lint: common_deps botocore_deps
-	pylint --rcfile=.pylintrc --recursive=y aistore
+lint: common_deps botocore_deps mcp_deps lint_deps
+	pylint --rcfile=.pylintrc --recursive=y $(PYLINT_JOBS_FLAG) aistore
 
 .PHONY: lint-tests
-lint-tests: common_deps botocore_deps
-	pylint --rcfile=.pylintrc-tests --recursive=y tests
-
-.PHONY: generate-sdk-docs
-generate-sdk-docs:
-	@ chmod +x doc_prefixes.sh
-	@ set -e
-	@ [[ $$(pipx --help) ]] || $(PIP) install pipx; $(PYTHON) -m pipx ensurepath --force
-	@ [[ $$(pydoc-markdown --help) ]] || pipx install --force pydoc-markdown[novella]
-	@ source doc_prefixes.sh &&  echo "$$SDK_PREFIX" > $(SDK_DOCFILE)
-	@ pydoc-markdown -I ./aistore/sdk \
-	-m authn.authn_client -m authn.cluster_manager -m authn.role_manager -m authn.token_manager -m authn.user_manager -m authn.access_attr \
-	-m bucket -m client -m cluster -m etl -m job -m retry_config \
-	-m multiobj.object_group -m multiobj.object_names -m multiobj.object_range -m multiobj.object_template \
-	-m obj.object -m obj.object_reader -m obj.obj_file.object_file -m obj.object_props -m obj.object_attributes \
-	'{ renderer: { type: markdown, descriptive_class_title: "Class: ", render_toc: true, render_toc_title: "", render_module_header: false, classdef_with_decorators: true } }' >> $(SDK_DOCFILE)	
-	@ sed -i -e 's/####/###/g' $(SDK_DOCFILE)
-
-.PHONY: generate-pytorch-docs
-generate-pytorch-docs:
-	@ chmod +x doc_prefixes.sh
-	@ set -e
-	@ [[ $$(pipx --help) ]] || $(PIP) install pipx; $(PYTHON) -m pipx ensurepath --force
-	@ [[ $$(pydoc-markdown --help) ]] || pipx install --force pydoc-markdown[novella]
-	@ source doc_prefixes.sh && echo "$$TORCH_PREFIX" > $(TORCH_DOCFILE)
-	@ pydoc-markdown -I ./aistore/pytorch -m base_map_dataset -m base_iter_dataset -m map_dataset -m iter_dataset -m shard_reader -m multishard_dataset '{ renderer: { type: markdown, descriptive_class_title: "Class: ", render_toc: true, render_toc_title: "", render_module_header: false, classdef_with_decorators: true } }' >> $(TORCH_DOCFILE)
-	@ sed -i -e 's/####/###/g' $(TORCH_DOCFILE)
+lint-tests: common_deps botocore_deps lint_deps
+	pylint --rcfile=.pylintrc-tests --recursive=y $(PYLINT_JOBS_FLAG) tests
 
 # Coverage targets (unit, integration, combined)
 COV_PKG := aistore
@@ -174,4 +171,4 @@ python_sdk_coverage: python_sdk_unit_coverage python_sdk_integration_coverage
 	@coverage combine .coverage.unit .coverage.int
 	@coverage html -d htmlcov
 	@coverage xml -o coverage.xml
-	@echo "Overall SDK coverage report: python/htmlcov/index.html
+	@echo "Overall SDK coverage report: python/htmlcov/index.html"

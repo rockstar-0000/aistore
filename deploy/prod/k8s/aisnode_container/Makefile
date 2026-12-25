@@ -1,56 +1,44 @@
 #
 # Usage:
 #  $ env IMAGE_TAG="3.3" make all
-#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/aisnode" IMAGE_TAG="4.0" \
+#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/aisnode" IMAGE_TAG="4.2" \
 #        AIS_BACKEND_PROVIDERS="aws" \
 #        make all
-#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/aisnode" IMAGE_TAG="4.0-devel" \
+#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/aisnode" IMAGE_TAG="4.2" \
 #        AIS_BACKEND_PROVIDERS="aws" BUILD_MODE="debug" BASE_IMAGE="debian:bookworm" \
 #        make all
+#  Docker runtime required:
+#  $ env PLATFORMS=linux/arm64 REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/aisnode" IMAGE_TAG="4.2" \
+#        AIS_BACKEND_PROVIDERS="aws" BUILD_MODE="debug" \
+#        make docker-buildx-multiarch
 #
 
-DOCKER       ?= docker
-REGISTRY_URL ?= docker.io
-IMAGE_REPO   ?= aistorage/aisnode
-IMAGE_TAG    ?= .must_set_in_environment
+IMAGE_REPO    ?= aistorage/aisnode
+BUILD_MODE    ?=
+BUILD_TAGS    ?=
+BUILD_CONTEXT  = "../../../../."
 
-# Image that is used to install necessary packages.
-INSTALLER_IMAGE ?=
-# Image that is used to build `aisnode` binary.
-BUILDER_IMAGE   ?=
-# Image that is used in final stage.
-BASE_IMAGE      ?=
-# By default we build image in "production" mode. It can be set to `debug`
-# to enable extra checks.
-BUILD_MODE      ?=
-# Build tags to build `aisnode` binary.
-BUILD_TAGS      ?=
+BUILD_ARGS = --build-arg "mode=$(BUILD_MODE)" \
+             --build-arg "providers=$(AIS_BACKEND_PROVIDERS)" \
+             --build-arg "tags=$(BUILD_TAGS)"
 
-BUILD_ARGS = --build-arg "mode=$(BUILD_MODE)" --build-arg "providers=$(AIS_BACKEND_PROVIDERS)" --build-arg "tags=$(BUILD_TAGS)"
-ifneq ("$(INSTALLER_IMAGE)","")
-	BUILD_ARGS += --build-arg "INSTALLER_IMAGE=$(INSTALLER_IMAGE)"
-endif
-ifneq ("$(BUILDER_IMAGE)","")
-	BUILD_ARGS += --build-arg "BUILDER_IMAGE=$(BUILDER_IMAGE)"
-endif
-ifneq ("$(BASE_IMAGE)","")
-	BUILD_ARGS += --build-arg "BASE_IMAGE=$(BASE_IMAGE)"
+include ../../docker.mk
+
+GOMODCACHE ?= $(shell go env GOMODCACHE)
+VOLUME_ARGS =
+ifneq ("$(GOMODCACHE)","")
+	VOLUME_ARGS = --volume $(GOMODCACHE):/go/pkg/mod:rw
 endif
 
-
-.PHONY: all all_debug
-all: build push
-
-.PHONY: build
-build:
-	$(DOCKER) build \
-		-f Dockerfile \
-		-t $(REGISTRY_URL)/$(IMAGE_REPO):$(IMAGE_TAG) \
-		$(BUILD_ARGS) \
-		"../../../../."
-
-.PHONY: push
-push:
-	docker push $(REGISTRY_URL)/$(IMAGE_REPO):$(IMAGE_TAG)
-
-
+.PHONY: ci
+ci:
+	buildah build \
+        $(VOLUME_ARGS) \
+        -f Dockerfile \
+        -t $(CI_REGISTRY_IMAGE)/aisnode:$(CI_COMMIT_SHORT_SHA) \
+        --build-arg mode="debug" \
+        --build-arg providers="gcp aws oci" \
+        --build-arg tags="ci $(BUILD_TAGS)" \
+        --build-arg version="$(CI_COMMIT_SHORT_SHA)" \
+        $(BUILD_CONTEXT)
+	buildah push $(CI_REGISTRY_IMAGE)/aisnode:$(CI_COMMIT_SHORT_SHA)

@@ -1,40 +1,29 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
-	"errors"
 	"fmt"
-	"runtime"
 	"time"
 
-	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/cmn/load"
 	"github.com/NVIDIA/aistore/cmn/mono"
-	"github.com/NVIDIA/aistore/cmn/nlog"
-	"github.com/NVIDIA/aistore/cmn/oom"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/stats"
-	"github.com/NVIDIA/aistore/sys"
-	"github.com/NVIDIA/aistore/transport"
+	"github.com/NVIDIA/aistore/xact"
 )
 
-var (
-	errRecvAbort = errors.New("remote target abort") // to avoid duplicated broadcast
-)
-
-func newErrRecvAbort(r core.Xact, hdr *transport.ObjHdr) error {
-	return fmt.Errorf("%s: %w [%s: %s]", r.Name(), errRecvAbort, meta.Tname(hdr.SID), hdr.ObjName /*emsg*/)
-}
-
-func isErrRecvAbort(err error) bool {
-	return errors.Is(err, errRecvAbort)
+// watch the abort channel independently of the data path
+// (normal Finish() closes `abort.ch` as well)
+func bcastOnAbort(base *xact.Base, smap *meta.Smap) {
+	<-base.ChanAbort()
+	base.BcastAbort(smap)
 }
 
 func rgetstats(bp core.Backend, vlabs map[string]string, size, started int64) {
@@ -56,15 +45,17 @@ func rgetstats(bp core.Backend, vlabs map[string]string, size, started int64) {
 // - `nat` with no respect to num-workers, ditto
 
 type tcrate struct {
-	src *cos.BurstRateLim
-	dst *cos.BurstRateLim
+	src     *cos.BurstRateLim
+	dst     *cos.BurstRateLim
+	abortCh <-chan error
 }
 
-func (rate *tcrate) init(src, dst *meta.Bck, nat int) {
+func (rate *tcrate) init(src, dst *meta.Bck, nat int, abortCh <-chan error) {
 	var err error
+	rate.abortCh = abortCh
 	rate.src, err = src.NewFrontendRateLim(nat)
 	if err == nil {
-		if dst.Props != nil { // destination may not exist
+		if dst != nil && dst.Props != nil { // destination may not exist
 			rate.dst, err = dst.NewFrontendRateLim(nat)
 			if err != nil {
 				rate.src = nil
@@ -74,88 +65,20 @@ func (rate *tcrate) init(src, dst *meta.Bck, nat int) {
 	}
 }
 
-func (rate *tcrate) acquire() {
-	if rate.src != nil {
-		rate.src.RetryAcquire(time.Second)
+// return false iff aborted (on max wait proceed without a token)
+func (rate *tcrate) acquire() bool {
+	if rate.src != nil && !rate.src.RetryAcquire(time.Second, rate.abortCh) {
+		return false
 	}
-	if rate.dst != nil {
-		rate.dst.RetryAcquire(time.Second)
-	}
+	return rate.dst == nil || rate.dst.RetryAcquire(time.Second, rate.abortCh)
 }
 
-//
-// num-workers parallelism
-//
-
-const (
-	minTcoWorkChSize  = 256
-	minArchWorkChSize = 256
-)
-
-// workers (tcb and tco, the latter via lrit)
-const (
-	nwpBurstMult = 48 // shared work channel burst multiplier (channel size = burst * num-workers)
-	nwpBurstMax  = 4096
-)
-const (
-	nwpNone = -1 // no workers at all - iterated LOMs get executed by the (iterating) goroutine
-	nwpMin  = 2  // throttled
-	nwpDflt = 0  // (number of mountpaths)
-)
-
-// clamp the requested number of workers based on node load
-// usage: all list-range type jobs and tcb
-// - xname is xaction name
-// - n is the requested number of workers
-func clampNumWorkers(xname string, n, numMpaths int) (int, error) {
-	const memExtremeMsg = "extreme memory pressure"
-	var (
-		ngr     = runtime.NumGoroutine()
-		ngrLoad = load.Gor(ngr)
-	)
-	// 1. goroutine
-	if ngrLoad == load.Critical {
-		nlog.Warningln(xname, stats.NgrPrompt, ngr)
-		return nwpNone, nil
-	}
-
-	n = min(sys.MaxParallelism()+4, n)
-
-	// yellow alert (high)
-	if ngrLoad == load.High {
-		nlog.Warningln(xname, stats.NgrPrompt, ngr)
-		n = min(n, numMpaths)
-	}
-
-	// 2. memory pressure
-	memLoad := load.Mem()
-	switch memLoad {
-	case load.Critical:
-		oom.FreeToOS(true)
-		if !cmn.Rom.TestingEnv() {
-			return 0, errors.New(xname + ": " + memExtremeMsg + " - not starting")
-		}
-		return nwpNone, nil
-	case load.High:
-		if ngrLoad == load.High {
-			return nwpNone, nil
-		}
-		n = min(nwpMin+1, n)
-	}
-
-	// 3. CPU load averages
-	cpuLoad := load.CPU()
-	if cpuLoad >= load.High {
-		if lv, wm := sys.MaxLoad(), sys.HighLoadWM(); lv >= float64(wm) {
-			nlog.Warningln(xname, "high load [", lv, wm, "]")
-		}
-		if ngrLoad == load.High {
-			return nwpNone, nil
-		}
-		n = min(nwpMin, n)
-	}
-
-	return n, nil
+// in-band 'done' from a peer that predates T2T 'done' (v5.3): mixed-version jobs are not supported
+func abortInbandDone(r core.Xact, sid string) error {
+	err := fmt.Errorf("%s: in-band 'done' from %s (older version?): mixed-version jobs are not supported",
+		r.Name(), meta.Tname(sid))
+	r.Abort(err)
+	return err
 }
 
 func abortOpcode(r core.Xact, opcode int) error {

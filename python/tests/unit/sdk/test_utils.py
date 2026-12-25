@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import unittest
 from unittest.mock import Mock, patch, mock_open
@@ -13,6 +14,7 @@ from aistore.sdk.const import (
     MSGPACK_CONTENT_TYPE,
     HEADER_CONTENT_TYPE,
     XX_HASH_SEED,
+    QPARAM_NAMESPACE,
     QPARAM_PROVIDER,
 )
 from aistore.sdk.provider import Provider
@@ -21,6 +23,8 @@ from aistore.sdk.utils import (
     decode_response,
     expand_braces,
     get_file_size,
+    get_logger,
+    get_object_url_components,
     probing_frequency,
     read_file_bytes,
     validate_directory,
@@ -29,6 +33,7 @@ from aistore.sdk.utils import (
     get_digest,
     get_provider_from_request,
     extract_and_parse_url,
+    parse_url,
 )
 from tests.const import PREFIX_NAME
 from tests.utils import cases
@@ -77,6 +82,24 @@ class TestUtils(unittest.TestCase):
         mock_file = Mock()
         mock_file.stat.return_value = Mock(st_size=test_case[0])
         self.assertEqual(test_case[1], get_file_size(mock_file))
+        mock_file.stat.assert_called_once()
+
+    @patch("aistore.sdk.utils.logging.getLogger")
+    def test_get_logger_adds_local_handler_when_only_ancestor_has_one(
+        self, mock_get_logger
+    ):
+        """Verify inherited handlers do not suppress the SDK's local handler."""
+        mock_logger = Mock()
+        mock_logger.handlers = []
+        mock_logger.hasHandlers.return_value = True
+        mock_get_logger.return_value = mock_logger
+
+        result = get_logger("test.logger")
+
+        self.assertIs(result, mock_logger)
+        mock_logger.addHandler.assert_called_once()
+        mock_logger.hasHandlers.assert_not_called()
+        self.assertFalse(mock_logger.propagate)
 
     @cases(
         (PREFIX_NAME, [PREFIX_NAME], None),
@@ -154,9 +177,7 @@ class TestUtils(unittest.TestCase):
         mock_xxhash.return_value.intdigest.return_value = 987654321
         name = "test_object"
         result = get_digest(name)
-        mock_xxhash.assert_called_once_with(
-            seed=XX_HASH_SEED, input=name.encode("utf-8")
-        )
+        mock_xxhash.assert_called_once_with(name.encode("utf-8"), seed=XX_HASH_SEED)
         self.assertEqual(result, 987654321)
 
     def test_get_provider_from_request(self):
@@ -179,6 +200,77 @@ class TestUtils(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_provider_from_request(req)
 
+    @staticmethod
+    def _prepared(url: str) -> PreparedRequest:
+        req = PreparedRequest()
+        req.url = url
+        return req
+
+    def test_get_object_url_components_drops_unrequested_qparams(self):
+        """Only the qparams the caller asks for survive; CSK signing params,
+        feature flags, and any other extras are stripped."""
+        req = self._prepared(
+            "https://target:8081/v1/objects/mybkt/myobj"
+            "?provider=aws&latest=true&pid=p1&hsig=s&hnonce=42&hsmap=7"
+        )
+        path, params = get_object_url_components(req, [QPARAM_PROVIDER])
+        self.assertEqual(path, "objects/mybkt/myobj")
+        # Raw qparam value is preserved as-is
+        self.assertEqual(params, {QPARAM_PROVIDER: "aws"})
+
+    def test_get_object_url_components_preserves_namespace(self):
+        """Namespace qparam (e.g. remote-AIS @uuid#ns) is preserved alongside
+        provider when the caller asks for it."""
+        req = self._prepared(
+            "https://target:8081/v1/objects/mybkt/myobj"
+            f"?provider=aws&{QPARAM_NAMESPACE}=%40uuid123%23ns&latest=true"
+        )
+        path, params = get_object_url_components(
+            req, [QPARAM_PROVIDER, QPARAM_NAMESPACE]
+        )
+        self.assertEqual(path, "objects/mybkt/myobj")
+        self.assertEqual(
+            params,
+            {
+                QPARAM_PROVIDER: "aws",
+                QPARAM_NAMESPACE: "@uuid123#ns",
+            },
+        )
+
+    def test_get_object_url_components_skips_missing_requested_qparams(self):
+        """Requested qparams that aren't on the URL are silently omitted —
+        the caller gets back only what was actually present."""
+        req = self._prepared("https://target:8081/v1/objects/mybkt/myobj?provider=aws")
+        _, params = get_object_url_components(req, [QPARAM_PROVIDER, QPARAM_NAMESPACE])
+        self.assertEqual(params, {QPARAM_PROVIDER: "aws"})
+
+    @cases(
+        # Object name contains "objects/" — split must keep the tail intact.
+        (
+            "https://target:8081/v1/objects/mybkt/path/objects/blob.bin?provider=aws",
+            "objects/mybkt/path/objects/blob.bin",
+        ),
+        # Bucket literally named "objects".
+        (
+            "https://target:8081/v1/objects/objects/foo?provider=aws",
+            "objects/objects/foo",
+        ),
+        # Bucket "objects" AND object starting with "objects/".
+        (
+            "https://target:8081/v1/objects/objects/objects/blob?provider=aws",
+            "objects/objects/objects/blob",
+        ),
+    )
+    def test_get_object_url_components_marker_robustness(self, test_case):
+        url, expected_path = test_case
+        path, _ = get_object_url_components(self._prepared(url), [QPARAM_PROVIDER])
+        self.assertEqual(path, expected_path)
+
+    def test_get_object_url_components_no_marker_raises(self):
+        req = self._prepared("https://target:8081/v1/buckets/mybkt?provider=aws")
+        with self.assertRaises(ValueError):
+            get_object_url_components(req, [QPARAM_PROVIDER])
+
     @cases(
         ("bucket 'ais://bucket' does not exist", ("ais", "bucket", False)),
         ("object 'ais://bucket/object.txt' does not exist", ("ais", "bucket", True)),
@@ -187,13 +279,75 @@ class TestUtils(unittest.TestCase):
         ("bucket 'gcp://bucket' does not exist", ("gcp", "bucket", False)),
         ("object 'gs://bucket/obj' does not exist", ("gs", "bucket", True)),
         ("bucket 'azure://b' does not exist", ("azure", "b", False)),
-        ("object 'ht://b/o' does not exist", ("ht", "b", True)),
+        ("object 'ht://b/o' does not exist", None),
         ("object 'oci://bucket/obj' does not exist", ("oci", "bucket", True)),
         ("bucket 'abc://bucket' does not exist", None),
         ("object 'abc://bucket/obj' does not exist", None),
-        (f"bucket 'ais://{'a'*133}' does not exist", None),
-        (f"object 'ais://{'a'*133}/obj' does not exist", None),
+        (f"bucket 'ais://{'a' * 133}' does not exist", None),
+        (f"object 'ais://{'a' * 133}/obj' does not exist", None),
+        # A namespace is part of the bucket, not an object under it
+        (
+            "bucket 'ais://@uuid#ns/bucket' does not exist",
+            ("ais", "@uuid#ns/bucket", False),
+        ),
+        (
+            "object 'ais://@uuid#ns/bucket/obj.txt' does not exist",
+            ("ais", "@uuid#ns/bucket", True),
+        ),
+        ("bucket 'ais://#ns/bucket' does not exist", ("ais", "#ns/bucket", False)),
+        # A remote cluster with an empty namespace name, which is the default
+        (
+            "bucket 'ais://@remote123/bucket' does not exist",
+            ("ais", "@remote123/bucket", False),
+        ),
+        (
+            "object 'ais://@remote123/bucket/obj' does not exist",
+            ("ais", "@remote123/bucket", True),
+        ),
+        ("bucket 'ais://@#/bucket' does not exist", ("ais", "@#/bucket", False)),
+        ("object 'ais://#ns/bucket/obj' does not exist", ("ais", "#ns/bucket", True)),
+        # A hash inside a bucket name is not a namespace, there is no separator
+        ("object 'ais://a#b/obj' does not exist", ("ais", "a#b", True)),
+        (
+            f"bucket 'ais://@uuid#ns/{'a' * 64}' does not exist",
+            ("ais", f"@uuid#ns/{'a' * 64}", False),
+        ),
+        (
+            f"bucket 'ais://@{'u' * 32}#{'n' * 64}/{'b' * 64}' does not exist",
+            ("ais", f"@{'u' * 32}#{'n' * 64}/{'b' * 64}", False),
+        ),
+        (
+            f"object 'ais://@{'u' * 32}#{'n' * 64}/{'b' * 64}/obj' does not exist",
+            ("ais", f"@{'u' * 32}#{'n' * 64}/{'b' * 64}", True),
+        ),
     )
     def test_extract_and_parse_url(self, test_case):
         url_or_msg, expected = test_case
         self.assertEqual(expected, extract_and_parse_url(url_or_msg))
+
+
+class TestParseUrl(unittest.TestCase):
+    @cases(
+        ("ais://bucket/obj", ("ais", "bucket", "obj")),
+        ("S3://bucket/dir/obj.tar/file.wav", ("s3", "bucket", "dir/obj.tar/file.wav")),
+        ("ais://bucket//obj", ("ais", "bucket", "obj")),
+        ("ais://bucket", ("ais", "bucket", "")),
+        ("ais://bucket/", ("ais", "bucket", "")),
+        ("bucket/obj", ("", "", "bucket/obj")),
+        ("bucket/dir/a://b", ("", "", "bucket/dir/a://b")),
+        ("ais://bucket/dir/a://b", ("ais", "bucket", "dir/a://b")),
+        ("", ("", "", "")),
+        ("ais://bucket/a#b", ("ais", "bucket", "a#b")),
+        ("ais://bucket/a?b=c", ("ais", "bucket", "a?b=c")),
+        ("ais://bucket/a;b", ("ais", "bucket", "a;b")),
+        ("ais://bucket/#a", ("ais", "bucket", "#a")),
+        ("ais://bucket/a%23b", ("ais", "bucket", "a%23b")),
+        ("ais://bucket/a\tb\n", ("ais", "bucket", "a\tb\n")),
+        (
+            "s3://bucket/shard.tar/file_#1.wav",
+            ("s3", "bucket", "shard.tar/file_#1.wav"),
+        ),
+    )
+    def test_parse_url(self, test_case):
+        url, expected = test_case
+        self.assertEqual(expected, parse_url(url))

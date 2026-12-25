@@ -4,7 +4,7 @@
 - **Transform** it into a unified format optimized for compute (e.g., deep learning)
 - **Load** the result into a new destination
 
-The AIStore ETL (**AIS ETL**) subsystem is designed from the ground up to execute all three stages of the ETL process *locally*. AIStore and any of its [supported backends](https://github.com/NVIDIA/aistore/blob/main/docs/images/supported-backends.png) can serve as both the source for extraction and the destination for loading. Unlike traditional ETL pipelines that extract data out of storage, transform it externally, and push it back, AIStore deploys custom transformation logic directly on the nodes that store the data. This drastically **reduces data movement**, **improves performance**, and **eliminates infrastructure overhead**.
+The AIStore ETL (**AIS ETL**) subsystem is designed from the ground up to execute all three stages of the ETL process *locally*. AIStore and any of its [supported backends](https://github.com/NVIDIA/aistore/blob/main/docs/providers.md) can serve as both the source for extraction and the destination for loading. Unlike traditional ETL pipelines that extract data out of storage, transform it externally, and push it back, AIStore deploys custom transformation logic directly on the nodes that store the data. This drastically **reduces data movement**, **improves performance**, and **eliminates infrastructure overhead**.
 
 ## Overview
 
@@ -33,8 +33,7 @@ It supports both **inline transformations** (real-time processing via GET reques
 * [Initializing an ETL](#initializing-an-etl)
   * [Using `init`](#using-init)
     * [Prerequisites](#prerequisites)
-    * [Runtime Specification (Recommended)](#1-runtime-specification-recommended)
-    * [Kubernetes Pod Spec (Advanced Use)](#2-kubernetes-pod-spec-advanced-use)
+    * [Runtime Specification](#runtime-specification)
   * [Using `init_class` (Python SDK Only)](#using-init_class-python-sdk-only)
 * [Configuration Options](#configuration-options)
   * [Communication Mechanisms](#communication-mechanisms)
@@ -53,19 +52,18 @@ It supports both **inline transformations** (real-time processing via GET reques
 
 ## Quick Start
 
-To begin using ETLs in AIStore, you'll need to deploy AIStore on a Kubernetes cluster. There are several ways to achieve this, each suited for different purposes:
+To begin using ETLs in AIStore, deploy AIStore on a Kubernetes cluster using an ETL-enabled `aisnode` build. ETL is excluded from the default build and image.
 
-1. **AIStore Development with Local Kubernetes**:
-   - Folder: [deploy/dev/k8s](https://github.com/NVIDIA/aistore/tree/main/deploy/dev/k8s)
-   - Intended for: AIStore development using local Kubernetes.
-   - How to use: Run a local Kubernetes cluster and deploy an AIS cluster on it using the carefully documented steps available [here](https://github.com/NVIDIA/aistore/tree/main/deploy/dev/k8s).
-   - Documentation: [README](https://github.com/NVIDIA/aistore/tree/main/deploy/dev/k8s)
+Official releases publish both versioned `aistorage/aisnode` images with the `-etl` suffix and `aistorage/aisnode:latest-etl`. Pin the versioned image matching your AIS release for production deployments. When building from source, add `etl` to the build tags, for example:
 
-2. **Production Deployment with Kubernetes**:
-   - Folder: [deploy/prod/k8s](https://github.com/NVIDIA/aistore/tree/main/deploy/prod/k8s)
-   - Intended for: Production use
-   - How to use: Utilize the Dockerfiles in this folder to build AIS images for production deployment. For this purpose, there is a separate dedicated [repository](https://github.com/NVIDIA/ais-k8s) that contains corresponding tools, scripts, and documentation.
-   - Documentation: [AIS/K8s Operator and Deployment Playbooks](https://github.com/NVIDIA/ais-k8s)
+```console
+$ TAGS=etl make node
+```
+
+With the AIS Kubernetes Operator, set `spec.nodeImage` to the ETL image. With the Helm chart, set `nodeImage.tag` to the corresponding `-etl` tag.
+
+* For local development, follow the [KinD or Minikube guide](/deploy/dev/k8s/README.md).
+* For production, follow the [ais-k8s deployment guide](https://github.com/NVIDIA/ais-k8s/blob/main/docs/README.md) and configure the ETL-enabled image as described above.
 
 To verify that your deployment is correctly set up, execute the following [CLI](/docs/cli.md) command:
 
@@ -156,6 +154,39 @@ $ ais etl bucket ffmpeg-etl ais://libre-speech ais://libre-speech-transformed --
 $ ais ls ais://libre-speech-transformed | head -5
 ```
 
+### Object Inspection
+
+Object inspection applies an ETL to a bucket or object group without writing
+transformed results. It is useful for validation jobs where the ETL logic either
+accepts the object or raises an error. After the job completes, use ETL error
+reporting to see exactly which objects failed.
+
+Python SDK:
+
+```python
+from aistore.sdk.etl.webserver.fastapi_server import FastAPIServer
+
+etl = client.etl("validation-etl")
+
+@etl.init_class()
+class ValidationETL(FastAPIServer):
+    def transform(self, data: bytes, _path: str, _etl_args: str) -> bytes:
+        if data == b"invalid":
+            raise ValueError("validation failed")
+        return data
+
+job_id = bucket.objects(obj_names=["obj-1", "obj-2"]).inspect(etl_name=etl.name)
+errors = etl.view(job_id=job_id).obj_errors
+print(errors[0]) # obj_name='ais://test-bucket/obj-1' msg='ETL error: {"detail":"Processing error: validation failed"}'
+```
+
+Go API:
+
+```go
+xid, err := api.ETLInspectBucket(bp, bck, msg)
+xid, err := api.ETLInspectMultiObj(bp, bck, msg)
+```
+
 ### Single-Object Transformation
 
 Single-object Transformation allows you to transform one object at a time between any two buckets. It's similar to a regular copy operation, but with an ETL transformation applied in-flight. This is ideal for quick, ad-hoc conversions where creating an entire new bucket isn’t necessary.
@@ -214,7 +245,7 @@ These SDKs abstract the boilerplate and protocol handling, so you can focus pure
 
 ETL initialization in AIStore defines how your transformation logic is deployed, configured, and executed. This step launches a containerized ETL service that integrates with AIStore targets to handle object transformations.
 
-There are two primary ways to initialize an ETL using the `init` API—via a **runtime spec** or a **Kubernetes pod spec**. Additionally, for Python-only ETLs, a separate `init_class` approach is available through the Python SDK.
+Initialize an ETL using a **runtime spec**. For Python-only ETLs, a separate `init_class` approach is available through the Python SDK.
 
 ---
 
@@ -233,9 +264,13 @@ You can build this server using the [AIS ETL Webserver Framework](#ais-etl-webse
 
 ---
 
-#### 1. Runtime Specification (Recommended)
+#### Runtime Specification
 
-The preferred method of initialization is through a runtime YAML spec, which defines the ETL's configuration, including [communication method](#communication-mechanisms), [timeouts](#timeouts), [support for direct writes](#direct-put-optimization), and [resource limit](#resource-limits).
+The `init` API uses a runtime YAML specification to define the ETL's configuration, including [communication method](#communication-mechanisms), [timeouts](#timeouts), [support for direct writes](#direct-put-optimization), and [resource limits](#resource-limits). AIStore validates the complete specification before initialization. A valid specification must:
+
+* identify the ETL with a valid name, either in the specification or via the CLI `--name` override;
+* select the container image that runs the ETL service; and
+* use a supported communication method; WebSocket communication also requires direct put support.
 
 Example `etl_spec.yaml`:
 
@@ -248,7 +283,6 @@ runtime:
   # command: ["uvicorn", "fastapi_server:fastapi_app", "--host", "0.0.0.0", "--port", "8000"]
 # --Optional Values--
 communication: hpush://      # Options: hpush:// (default), hpull://, ws://
-argument: fqn                # "" (default) or "fqn" to mount host volumes
 init_timeout: 5m             # Max time to initialize ETL container (default: 5m)
 obj_timeout: 45s             # Max time to process a single object (default: 45s)
 support_direct_put: true     # Enable zero-copy bucket-to-bucket optimization (default: false)
@@ -267,25 +301,9 @@ Initialize the ETL:
 ais etl init --spec etl_spec.yaml
 ```
 
----
-
-#### 2. Kubernetes Pod Spec (Advanced Use)
-
-For advanced use cases, you can provide a full Kubernetes Pod specification. This method is useful if you need fine-grained control over pod behavior, health checks, init containers, or you’re not using the AIS ETL framework.
-
-```bash
-curl -O https://raw.githubusercontent.com/NVIDIA/ais-etl/refs/heads/main/transformers/hello_world/pod.yaml
-# Review and edit the pod.yaml as needed
-ais etl init -f pod.yaml --name hello-world-etl
-```
-
-This method is backward-compatible with old AIS ETL transformers and gives full control over deployment configuration.
-
----
-
 ### Using `init_class` (Python SDK Only)
 
-`init_class` is a simplified method to initialize pure Python-based ETLs—no need for container images. It is only available through the Python SDK and is supported on Python 3.9 through 3.13.
+`init_class` is a simplified method to initialize pure Python-based ETLs—no need for container images. It is only available through the Python SDK and is supported on Python 3.10 through 3.15.
 
 This approach is ideal when:
 
@@ -321,7 +339,7 @@ print(obj.get_reader(etl=ETLConfig(etl_upper_case.name)).read_all())
 
 ## Configuration Options
 
-When initializing an ETL using the `init` API (via runtime spec or full Pod spec), several configuration parameters can be set to optimize behavior and performance. These options control how data is passed between AIStore targets and ETL containers, how responses are handled, and how the system reacts to delays or failures. Understanding and tuning these options allows users to better match ETL behavior to their specific workloads.
+When initializing an ETL using the `init` API, several configuration parameters can be set to optimize behavior and performance. These options control how data is passed between AIStore targets and ETL containers, how responses are handled, and how the system reacts to delays or failures. Understanding and tuning these options allows users to better match ETL behavior to their specific workloads.
 
 All the following options can be included in your ETL spec (YAML) during initialization.
 
@@ -461,38 +479,6 @@ The quickstart guide walks through:
 * Deploying it in a Kubernetes environment
 * Initializing the ETL via the AIS CLI or Python SDK
 
-### Specification YAML
-
-Specification of an ETL should be in the form of a YAML file.
-It is required to follow the Kubernetes [Pod template format](https://kubernetes.io/docs/concepts/workloads/pods/#pod-templates)
-and contain all necessary fields to start the Pod.
-
-#### Required or additional fields
-
-| Path | Required | Description | Default |
-| --- | --- | --- | --- |
-| `metadata.annotations.communication_type` | `false` | [Communication type](#communication-mechanisms) of an ETL. | `hpush://` |
-| `metadata.annotations.wait_timeout` | `false` | Timeout on ETL Pods starting on target machines. See [annotations](#annotations) | infinity |
-| `metadata.annotations.support_direct_put` | `false` | Enable [direct put](#direct-put-optimization) optimization of an ETL. | - |
-| `spec.containers` | `true` | Containers running inside a Pod, exactly one required. | - |
-| `spec.containers[0].image` | `true` | Docker image of ETL container. | - |
-| `spec.containers[0].ports` | `true` (except `io://` communication type) | Ports exposed by a container, at least one expected. | - |
-| `spec.containers[0].ports[0].Name` | `true` | Name of the first Pod should be `default`. | - |
-| `spec.containers[0].ports[0].containerPort` | `true` | Port which a cluster will contact containers on. | - |
-| `spec.containers[0].readinessProbe` | `true` (except `io://` communication type) | ReadinessProbe of a container. | - |
-| `spec.containers[0].readinessProbe.timeoutSeconds` | `false` | Timeout for a readiness probe in seconds. | `5` |
-| `spec.containers[0].readinessProbe.periodSeconds` | `false` | Period between readiness probe requests in seconds. | `10` |
-| `spec.containers[0].readinessProbe.httpGet.Path` | `true` | Path for HTTP readiness probes. | - |
-| `spec.containers[0].readinessProbe.httpGet.Port` | `true` | Port for HTTP readiness probes. Required `default`. | - |
-
-#### Forbidden fields
-
-| Path | Reason |
-| --- | --- |
-| `spec.affinity.nodeAffinity` | Used by AIStore to colocate ETL containers with targets. |
-
-
-
 ## API Reference
 
 This section describes how to interact with ETLs via RESTful API.
@@ -501,34 +487,26 @@ This section describes how to interact with ETLs via RESTful API.
 
 | Operation | Description | HTTP action | Example |
 | --- | --- | --- | --- |
-| Init spec ETL | Initializes ETL based on POD `spec` template. Returns `ETL_NAME`. | PUT /v1/etl | `curl -X PUT 'http://G/v1/etl' '{"spec": "...", "id": "..."}'` |
+| Init ETL | Initializes ETL from a runtime specification. Returns its xaction ID. | PUT /v1/etl | `curl -X PUT 'http://G/v1/etl' -d '{"name":"my-etl","runtime":{"image":"repo/transformer:latest"}}'` |
 | List ETLs | Lists all running ETLs. | GET /v1/etl | `curl -L -X GET 'http://G/v1/etl'` |
-| View ETLs | View code/spec of ETL by `ETL_NAME` | GET /v1/etl/ETL_NAME | `curl -L -X GET 'http://G/v1/etl/ETL_NAME'` |
+| View ETLs | View ETL details by `ETL_NAME` | GET /v1/etl/ETL_NAME | `curl -L -X GET 'http://G/v1/etl/ETL_NAME'` |
 | Transform an object | Transforms an object based on ETL with `ETL_NAME`. | GET /v1/objects/<bucket>/<objname>?etl_name=ETL_NAME | `curl -L -X GET 'http://G/v1/objects/shards/shard01.tar?etl_name=ETL_NAME' -o transformed_shard01.tar` |
 | Transform bucket | Transforms all objects in a bucket and puts them to destination bucket. | POST {"action": "etl-bck"} /v1/buckets/SRC_BUCKET | `curl -i -X POST -H 'Content-Type: application/json' -d '{"action": "etl-bck", "name": "to-name", "value":{"id": "ETL_NAME", "ext":{"SRC_EXT": "DEST_EXT"}, "prefix":"PREFIX_FILTER", "prepend":"PREPEND_NAME"}}' 'http://G/v1/buckets/SRC_BUCKET?bck_to=PROVIDER%2FNAMESPACE%2FDEST_BUCKET%2F'` |
 | Transform and synchronize bucket | Synchronize destination bucket with its remote (e.g., Cloud or remote AIS) source. | POST {"action": "etl-bck"} /v1/buckets/SRC_BUCKET | `curl -i -X POST -H 'Content-Type: application/json' -d '{"action": "etl-bck", "name": "to-name", "value":{"id": "ETL_NAME", "synchronize": true}}' 'http://G/v1/buckets/SRC_BUCKET?bck_to=PROVIDER%2FNAMESPACE%2FDEST_BUCKET%2F'` |
 | Dry run transform bucket | Accumulates in xaction stats how many objects and bytes would be created, without actually doing it. | POST {"action": "etl-bck"} /v1/buckets/SRC_BUCKET | `curl -i -X POST -H 'Content-Type: application/json' -d '{"action": "etl-bck", "name": "to-name", "value":{"id": "ETL_NAME", "dry_run": true}}' 'http://G/v1/buckets/SRC_BUCKET?bck_to=PROVIDER%2FNAMESPACE%2FDEST_BUCKET%2F'` |
 | Stop ETL | Stops ETL with given `ETL_NAME`. | POST /v1/etl/ETL_NAME/stop | `curl -X POST 'http://G/v1/etl/ETL_NAME/stop'` |
 | Restart ETL | Restarts ETL with given `ETL_NAME`. | POST /v1/etl/ETL_NAME/start | `curl -X POST 'http://G/v1/etl/ETL_NAME/start'` |
-| Delete ETL | Delete ETL spec/code with given `ETL_NAME` | DELETE /v1/etl/ETL_NAME | `curl -X DELETE 'http://G/v1/etl/ETL_NAME'` |
+| Delete ETL | Delete the ETL with the given `ETL_NAME` | DELETE /v1/etl/ETL_NAME | `curl -X DELETE 'http://G/v1/etl/ETL_NAME'` |
 
 
 ## ETL name specifications
 
 Every initialized ETL has a unique user-defined `ETL_NAME` associated with it, used for running transforms/computation on data or stopping the ETL.
 
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: compute-md5
-(...)
-```
-
-When initializing ETL from spec/code, a valid and unique user-defined `ETL_NAME` should be assigned using the `--name` CLI parameter as shown below.
+When initializing an ETL, assign a valid and unique user-defined `ETL_NAME` in the runtime specification or with the `--name` CLI parameter.
 
 ```console
-$ ais etl init --name=etl-md5 --spec=spec.yaml --comm-type hpull
+$ ais etl init --name=etl-md5 --spec=spec.yaml --comm-type hpull://
 ```
 
 Below are specifications for a valid `ETL_NAME`:
@@ -544,8 +522,6 @@ Below are specifications for a valid `ETL_NAME`:
   - [AIStore SDK & ETL: Transform an image dataset with AIS SDK and load into PyTorch](https://aistore.nvidia.com/blog/2023/04/03/transform-images-with-python-sdk)
   - [Single-Object Copy/Transformation Capability](https://aistore.nvidia.com/blog/2025/07/25/single-object-copy-transformation-capability)
   - [ETL: Using WebDataset to train on a sharded dataset ](https://aistore.nvidia.com/blog/2021/10/29/ais-etl-3)
-* For step-by-step tutorials, see:
-  - [Compute the MD5 of the object](/docs/tutorials/etl/compute_md5.md)
 * For a quick CLI introduction and reference, see [ETL CLI](/docs/cli/etl.md)
 * For initializing ETLs with AIStore Python SDK, see:
   - [Python SDK ETL Usage Docs](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/README.md#etls)

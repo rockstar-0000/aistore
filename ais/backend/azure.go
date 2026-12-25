@@ -2,9 +2,15 @@
 
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
+
+// ETag quoting:
+// - Azure returns quoted ETags ("0x8D..."), on the wire and in azcore.ETag
+// - store unquoted (see cmn.BackendHelpers.Azure.EncodeETag)
+// - quote when sending If-Match (cmn.QuoteETag)
 
 // TODO:
 // - check a variety of az clients instantiated below, and alternatives
@@ -23,8 +29,10 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
@@ -166,7 +174,7 @@ func azureErrorToAISError(azureError error, bck *cmn.Bck, objName string) (int, 
 	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
 		return status, cmn.NewErrTooManyRequests(err, status)
 	}
-	return status, err
+	return backendErrStatus(status), err
 }
 
 // azure error is usually a sizeable multi-line text with items including:
@@ -211,11 +219,12 @@ func _azureErr(azureError error, stgErr *azcore.ResponseError) (int, error) {
 //
 
 func (azbp *azbp) HeadBucket(ctx context.Context, bck *meta.Bck) (cos.StrKVs, int, error) {
+	ctx = azCtx(ctx)
 	var (
 		cloudBck = bck.RemoteBck()
 		cntURL   = azbp.u + "/" + cloudBck.Name
 	)
-	client, err := container.NewClientWithSharedKeyCredential(cntURL, azbp.creds, nil)
+	client, err := container.NewClientWithSharedKeyCredential(cntURL, azbp.creds, (*container.ClientOptions)(azOpts()))
 	if err != nil {
 		status, err := azureErrorToAISError(err, cloudBck, "")
 		return nil, status, err
@@ -246,7 +255,8 @@ func (azbp *azbp) HeadBucket(ctx context.Context, bck *meta.Bck) (cos.StrKVs, in
 // $ az storage blob list -c abc --prefix sub/ --delimiter /
 // TODO: research "hierarchical namespaces"
 // See also: aws.go, gcp.go
-func (azbp *azbp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
+func (azbp *azbp) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
+	ctx = azCtx(ctx)
 	msg.PageSize = calcPageSize(msg.PageSize, bck.MaxPageSize())
 	var (
 		h        = cmn.BackendHelpers.Azure
@@ -255,7 +265,9 @@ func (azbp *azbp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (
 		num      = int32(msg.PageSize)
 		opts     = container.ListBlobsFlatOptions{Prefix: apc.Ptr(msg.Prefix), MaxResults: &num}
 	)
-	client, err := container.NewClientWithSharedKeyCredential(cntURL, azbp.creds, nil)
+	lst.ContinuationToken = ""
+
+	client, err := container.NewClientWithSharedKeyCredential(cntURL, azbp.creds, (*container.ClientOptions)(azOpts()))
 	if err != nil {
 		return azureErrorToAISError(err, cloudBck, "")
 	}
@@ -267,7 +279,7 @@ func (azbp *azbp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (
 	}
 
 	pager := client.NewListBlobsFlatPager(&opts)
-	resp, err := pager.NextPage(context.Background())
+	resp, err := pager.NextPage(ctx)
 	if err != nil {
 		return azureErrorToAISError(err, cloudBck, "")
 	}
@@ -284,7 +296,7 @@ func (azbp *azbp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (
 		en := cmn.LsoEnt{Name: *blob.Name, Size: *blob.Properties.ContentLength}
 
 		// not expecting directories
-		debug.Assert(en.Name != "" && !cos.IsLastB(en.Name, '/'), en.Name)
+		debug.AssertFunc(func() bool { return en.Name != "" && !cos.IsLastB(en.Name, '/') }, en.Name)
 
 		if msg.IsFlagSet(apc.LsNameOnly) || msg.IsFlagSet(apc.LsNameSize) {
 			lst.Entries = append(lst.Entries, &en)
@@ -325,7 +337,7 @@ func (azbp *azbp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (
 //
 
 func (azbp *azbp) ListBuckets(cmn.QueryBcks) (bcks cmn.Bcks, _ int, _ error) {
-	serviceClient, err := service.NewClientWithSharedKeyCredential(azbp.u, azbp.creds, nil)
+	serviceClient, err := service.NewClientWithSharedKeyCredential(azbp.u, azbp.creds, (*service.ClientOptions)(azOpts()))
 	if err != nil {
 		status, err := azureErrorToAISError(err, &cmn.Bck{Provider: apc.Azure}, "")
 		return nil, status, err
@@ -355,12 +367,13 @@ func (azbp *azbp) ListBuckets(cmn.QueryBcks) (bcks cmn.Bcks, _ int, _ error) {
 //
 
 func (azbp *azbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (*cmn.ObjAttrs, int, error) {
+	ctx = azCtx(ctx)
 	var (
 		h        = cmn.BackendHelpers.Azure
 		cloudBck = lom.Bucket().RemoteBck()
 		blURL    = azbp.u + "/" + cloudBck.Name + "/" + lom.ObjName
 	)
-	client, err := blockblob.NewClientWithSharedKeyCredential(blURL, azbp.creds, nil)
+	client, err := blockblob.NewClientWithSharedKeyCredential(blURL, azbp.creds, (*blockblob.ClientOptions)(azOpts()))
 	if err != nil {
 		status, err := azureErrorToAISError(err, cloudBck, lom.ObjName)
 		return nil, status, err
@@ -371,7 +384,8 @@ func (azbp *azbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (
 		return nil, status, err
 	}
 
-	debug.Assert(resp.IsCurrentVersion == nil || *resp.IsCurrentVersion, "expecting current/latest/the-only ver")
+	debug.AssertFunc(func() bool { return resp.IsCurrentVersion == nil || *resp.IsCurrentVersion },
+		"expecting current/latest/the-only ver")
 
 	oa := &cmn.ObjAttrs{}
 	oa.CustomMD = make(cos.StrKVs, 6)
@@ -410,7 +424,7 @@ func (azbp *azbp) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, _ *htt
 	if res.Err != nil {
 		return res.ErrCode, res.Err
 	}
-	params := allocPutParams(res, owt)
+	params := allocPutParams(&res, owt)
 	err := azbp.t.PutObject(lom, params)
 	core.FreePutParams(params)
 	if cmn.Rom.V(5, cos.ModBackend) {
@@ -419,20 +433,17 @@ func (azbp *azbp) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, _ *htt
 	return 0, err
 }
 
-func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64) (res core.GetReaderResult) {
+func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64, pin ...*core.ObjPin) (res core.GetReaderResult) {
+	dl, ctx := newRdl(ctx, &azbp.base, lom.Bck()) // read deadline (see rdl.go)
+	ctx = azCtx(ctx)
+	defer dl.fini(&res)
+
 	var (
 		h        = cmn.BackendHelpers.Azure
 		cloudBck = lom.Bucket().RemoteBck()
 		blURL    = azbp.u + "/" + cloudBck.Name + "/" + lom.ObjName
 	)
-	client, err := blockblob.NewClientWithSharedKeyCredential(blURL, azbp.creds, nil)
-	if err != nil {
-		res.ErrCode, res.Err = azureErrorToAISError(err, cloudBck, lom.ObjName)
-		return res
-	}
-
-	// Get checksum
-	respProps, err := client.GetProperties(ctx, nil)
+	client, err := blockblob.NewClientWithSharedKeyCredential(blURL, azbp.creds, (*blockblob.ClientOptions)(azOpts()))
 	if err != nil {
 		res.ErrCode, res.Err = azureErrorToAISError(err, cloudBck, lom.ObjName)
 		return res
@@ -442,29 +453,55 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 	var opts blob.DownloadStreamOptions
 	opts.Range.Count = length
 	opts.Range.Offset = offset
+	if length > 0 {
+		// (ETag only: version not recorded by cold GET)
+		if p := core.RangePin(pin); p != nil && p.ETag != "" {
+			etag := azcore.ETag(cmn.QuoteETag(p.ETag))
+			opts.AccessConditions = &blob.AccessConditions{
+				ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: &etag},
+			}
+		}
+	}
 	resp, err := client.DownloadStream(ctx, &opts)
 	if err != nil {
 		res.ErrCode, res.Err = azureErrorToAISError(err, cloudBck, lom.ObjName)
-		if res.ErrCode == http.StatusRequestedRangeNotSatisfiable {
-			res.Err = cmn.NewErrRangeNotSatisfiable(res.Err, nil, 0)
+		switch res.ErrCode {
+		case http.StatusRequestedRangeNotSatisfiable:
+			res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, 0)
+		case http.StatusPreconditionFailed:
+			res.Err = cos.NewErrPreconditionFailed(res.Err)
 		}
 		return res
 	}
 
-	debug.Assert(resp.IsCurrentVersion == nil || *resp.IsCurrentVersion, "expecting current/latest/the-only ver")
+	debug.AssertFunc(func() bool { return resp.IsCurrentVersion == nil || *resp.IsCurrentVersion },
+		"expecting current/latest/the-only ver")
 	res.Size = *resp.ContentLength
 
 	if length == 0 {
 		// custom metadata
+		if resp.ContentType != nil {
+			lom.ObjAttrs().SetContentType(*resp.ContentType)
+		}
 		lom.SetCustomKey(cmn.SourceObjMD, apc.Azure)
-		etag, _ := h.EncodeETag(string(*respProps.ETag))
-		lom.SetCustomKey(cmn.ETag, etag)
-
-		lom.SetVersion(etag) // TODO #200224
-
-		if md5, _ := h.EncodeCksum(respProps.ContentMD5); md5 != "" {
-			lom.SetCustomKey(cmn.MD5ObjMD, md5)
-			res.ExpCksum = cos.NewCksum(cos.ChecksumMD5, md5)
+		if resp.ETag != nil {
+			if etag, ok := h.EncodeETag(string(*resp.ETag)); ok {
+				lom.SetCustomKey(cmn.ETag, etag)
+				lom.SetVersion(etag) // TODO #200224
+				res.Pin.Init(apc.Azure, lom.ObjAttrs())
+			}
+		}
+		if mtime := resp.LastModified; mtime != nil {
+			lom.SetCustomKey(cmn.LsoLastModified, fmtLsoTime(*mtime))
+			lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(*mtime))
+		}
+		md5 := resp.BlobContentMD5
+		if len(md5) == 0 {
+			md5 = resp.ContentMD5
+		}
+		if cksum, ok := h.EncodeCksum(md5); ok {
+			lom.SetCustomKey(cmn.MD5ObjMD, cksum)
+			res.ExpCksum = cos.NewCksum(cos.ChecksumMD5, cksum)
 		}
 	}
 
@@ -477,15 +514,19 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 //
 
 func (azbp *azbp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ *http.Request) (int, error) {
+	ctx = azCtx(ctx)
 	defer cos.Close(r)
 
-	client, err := azblob.NewClientWithSharedKeyCredential(azbp.u, azbp.creds, nil)
+	client, err := azblob.NewClientWithSharedKeyCredential(azbp.u, azbp.creds, azOpts())
 	if err != nil {
 		return azureErrorToAISError(err, &cmn.Bck{Provider: apc.Azure}, "")
 	}
 	cloudBck := lom.Bck().RemoteBck()
 
 	opts := azblob.UploadStreamOptions{}
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		opts.HTTPHeaders = &blob.HTTPHeaders{BlobContentType: &v}
+	}
 	if size := lom.Lsize(true); size > cos.MiB {
 		opts.Concurrency = int(min((size+cos.MiB-1)/cos.MiB, 8))
 	}
@@ -516,7 +557,8 @@ func (azbp *azbp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ 
 //
 
 func (azbp *azbp) DeleteObj(ctx context.Context, lom *core.LOM) (int, error) {
-	client, err := azblob.NewClientWithSharedKeyCredential(azbp.u, azbp.creds, nil)
+	ctx = azCtx(ctx)
+	client, err := azblob.NewClientWithSharedKeyCredential(azbp.u, azbp.creds, azOpts())
 	if err != nil {
 		return azureErrorToAISError(err, &cmn.Bck{Provider: apc.Azure}, "")
 	}
@@ -527,4 +569,35 @@ func (azbp *azbp) DeleteObj(ctx context.Context, lom *core.LOM) (int, error) {
 		return azureErrorToAISError(err, cloudBck, lom.ObjName)
 	}
 	return http.StatusOK, nil
+}
+
+//
+// sdkRetry => Azure retry options
+//
+
+// client options: retries per sdkRetryDflt
+func azOpts() *azblob.ClientOptions {
+	o := &azblob.ClientOptions{}
+	o.Retry = sdkRetryDflt.azure()
+	return o
+}
+
+// per call: single attempt (see sdkRetryNone); overrides client options
+func azCtx(ctx context.Context) context.Context {
+	if cmn.IsNoRetry(ctx) {
+		return policy.WithRetryOptions(ctx, sdkRetryNone.azure())
+	}
+	return ctx
+}
+
+func (sr *sdkRetry) azure() policy.RetryOptions {
+	o := policy.RetryOptions{MaxRetries: int32(sr.maxAttempts - 1)}
+	if o.MaxRetries == 0 {
+		o.MaxRetries = -1 // (zero means SDK default)
+	}
+	if sr.noBackoff {
+		// (not -1: zero delay reads as overflow in azcore calcDelay => MaxRetryDelay)
+		o.RetryDelay, o.MaxRetryDelay = time.Nanosecond, time.Nanosecond
+	}
+	return o
 }

@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -88,9 +89,8 @@ const (
 	revsConfTag  = "Conf"
 	revsTokenTag = "token"
 	revsEtlMDTag = "EtlMD"
-	revsCSKTag   = cskTag
 
-	revsMaxTags   = 7         // NOTE
+	revsMaxTags   = 6         // NOTE
 	revsActionTag = "-action" // prefix revs tag
 )
 
@@ -105,8 +105,6 @@ const (
 	retrySyncRefused   = 4
 	retryNotifyRefused = 2
 )
-
-const workChanCap = 32
 
 type (
 	revs interface {
@@ -126,6 +124,7 @@ type (
 		wg        *sync.WaitGroup
 		failedCnt *atomic.Int32
 		pairs     []revsPair
+		selected  meta.Nodes
 		ty        int // enum: { reqSync, reqNotify }
 	}
 	msPayload map[string][]byte     // tag => revs' body
@@ -169,7 +168,7 @@ func newMetasyncer(p *proxy) (y *metasyncer) {
 	y.lastSynced = make(map[string]revs, revsMaxTags)
 
 	y.stopCh = make(chan struct{}, 1)
-	y.workCh = make(chan revsReq, workChanCap)
+	y.workCh = make(chan revsReq, dfltControlChanCap)
 
 	y.retryTimer = time.NewTimer(time.Hour)
 	y.retryTimer.Stop()
@@ -204,7 +203,7 @@ func (y *metasyncer) Run() error {
 				y.tmOff()
 				break
 			}
-			failedCnt := y.do(revsReq.pairs, revsReq.ty)
+			failedCnt := y.do(revsReq.pairs, revsReq.ty, revsReq.selected)
 			if revsReq.wg != nil {
 				if revsReq.failedCnt != nil {
 					revsReq.failedCnt.Store(int32(failedCnt))
@@ -245,15 +244,15 @@ func (y *metasyncer) Stop(err error) {
 	close(y.stopCh)
 }
 
-// notify only targets - see bcastTo below
-func (y *metasyncer) notify(wait bool, pair revsPair) (failedCnt int) {
-	var (
-		failedCntAtomic = atomic.NewInt32(0)
-		req             = revsReq{pairs: []revsPair{pair}, ty: reqNotify}
-	)
-	if y.isPrimary() != nil {
+// notify targets; nil selection means all targets
+func (y *metasyncer) notify(wait bool, pair revsPair, selected meta.Nodes) (failedCnt int) {
+	if (selected != nil && len(selected) == 0) || y.isPrimary() != nil {
 		return
 	}
+	var (
+		failedCntAtomic = atomic.NewInt32(0)
+		req             = revsReq{pairs: []revsPair{pair}, ty: reqNotify, selected: selected}
+	)
 	if wait {
 		req.wg = &sync.WaitGroup{}
 		req.wg.Add(1)
@@ -269,8 +268,12 @@ func (y *metasyncer) notify(wait bool, pair revsPair) (failedCnt int) {
 }
 
 func (y *metasyncer) sync(pairs ...revsPair) *sync.WaitGroup {
+	return y.syncWithCount(nil, pairs...)
+}
+
+func (y *metasyncer) syncWithCount(failed *atomic.Int32, pairs ...revsPair) *sync.WaitGroup {
 	debug.Assert(len(pairs) > 0)
-	req := revsReq{pairs: pairs}
+	req := revsReq{pairs: pairs, failedCnt: failed}
 	req.wg = &sync.WaitGroup{}
 	if err := y.isPrimary(); err != nil {
 		nlog.Errorln(err)
@@ -295,12 +298,17 @@ drain:
 			break drain
 		}
 	}
-	y.workCh <- revsReq{}
+
+	select {
+	case y.workCh <- revsReq{}:
+	default:
+		goto drain
+	}
 	nlog.Infoln(y.p.String(), "becoming non-primary")
 }
 
 // main method; see top of the file; returns number of "sync" failures
-func (y *metasyncer) do(pairs []revsPair, reqT int) (failedCnt int) {
+func (y *metasyncer) do(pairs []revsPair, reqT int, selected meta.Nodes) (failedCnt int) {
 	var (
 		refused meta.NodeMap
 		newTIDs []string
@@ -369,7 +377,15 @@ func (y *metasyncer) do(pairs []revsPair, reqT int) (failedCnt int) {
 	args.timeout = cmn.Rom.MaxKeepalive() // making exception for this critical op
 	args.to = to
 	args.ignoreMaintenance = true
-	results := y.p.bcastGroup(args)
+	var results sliceResults
+	if selected == nil {
+		results = y.p.bcastGroup(args)
+	} else {
+		args.selected = selected
+		args.nodeCount = len(selected)
+		args.network = cmn.NetIntraControl
+		results = y.p.bcastSelected(args)
+	}
 	freeBcArgs(args)
 
 	// step: count failures and fill-in refused
@@ -570,7 +586,7 @@ func (y *metasyncer) handlePending() (failedCnt int) {
 		msgBody = cos.MustMarshal(msg)
 	)
 	for tag, revs := range y.lastSynced {
-		debug.Assert(tag == revs.tag())
+		debug.AssertFunc(func() bool { return tag == revs.tag() })
 		if sgl := revs.sgl(); sgl != nil && !sgl.IsNil() {
 			payload[tag] = sgl.Bytes()
 		} else {
@@ -629,7 +645,7 @@ func (y *metasyncer) remainPrimary(e *errMsync, from *meta.Snode, smap *smapX) b
 	}
 	if e.Cii.Smap.UUID != smap.UUID {
 		// FATAL: cluster integrity error (cie) - TODO: handle rogue nodes
-		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %v from %s", ciError(90), y.p.si, smap.StringEx(),
+		cos.ExitLogf("%s: split-brain uuid [%s %s] vs %v from %s", ciError(cieMetasyncSmap), y.p.si, smap.StringEx(),
 			e.Cii, from)
 	}
 	if e.Cii.Smap.Primary.ID == "" || e.Cii.Smap.Primary.ID == y.p.SID() {
@@ -644,7 +660,7 @@ func (y *metasyncer) remainPrimary(e *errMsync, from *meta.Snode, smap *smapX) b
 	if e.Cii.Smap.Version < smap.Version {
 		return true
 	}
-	nlog.Errorf("%s: [%s %s] vs %v from %s", ciError(90), y.p, smap.StringEx(), e.Cii, from)
+	nlog.Errorf("%s: [%s %s] vs %v from %s", ciError(cieMetasyncSmap), y.p, smap.StringEx(), e.Cii, from)
 	return true
 }
 

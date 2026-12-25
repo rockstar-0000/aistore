@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -38,23 +39,12 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
-const ua = "aisnode"
-
 const unknownDaemonID = "unknown"
 
+// GET(what=bmd) query param: target => primary, to remove renamed bucket (see handlePendingRenamedLB)
 const whatRenamedLB = "renamedlb"
 
-// common error formats
-const (
-	fmtErrInsuffMpaths1 = "%s: not enough mountpaths (%d) to configure %s as %d-way mirror"
-	fmtErrInsuffMpaths2 = "%s: not enough mountpaths (%d) to replicate %s (configured) %d times"
-	fmtErrInvaldAction  = "invalid action %q (expected one of %v)"
-	fmtUnknownQue       = "unexpected query [what=%s]"
-	fmtNested           = "%s: nested (%v): failed to %s %q: %v"
-	fmtOutside          = "%s is present (vs requested 'flt-outside'(%d))"
-	fmtFailedRejoin     = "%s failed to rejoin cluster: %v(%d)"
-	fmtSelfNotPresent   = "%s (self) not present in %s"
-)
+const dfltControlChanCap = 48 // Smap listeners and metasync
 
 // intra-cluster control messages
 type (
@@ -67,9 +57,11 @@ type (
 		EtlMD     *etlMD             `json:"etlMD,omitempty"`
 		Config    *globalConfig      `json:"config"`
 		SI        *meta.Snode        `json:"si"`
-		CSK       []byte             `json:"csk,omitempty"`
 		PrimeTime int64              `json:"prime_time"`
 		Flags     cos.NodeStateFlags `json:"flags"`
+
+		// v5.2
+		JoinWeight int64 `json:"join_weight,string,omitempty"`
 	}
 
 	// extend control msg: ActionMsg with an extra information for node <=> node control plane communications
@@ -77,7 +69,6 @@ type (
 		apc.ActMsg
 		UUID       string `json:"uuid"` // cluster-wide ID of this action (operation, transaction)
 		BMDVersion int64  `json:"bmdversion,string"`
-		RMDVersion int64  `json:"rmdversion,string"`
 	}
 )
 
@@ -130,8 +121,9 @@ type (
 		timeout           time.Duration  // call timeout
 		to                int            // (all targets, all proxies, all nodes) enum
 		nodeCount         int            // m.b. greater or equal destination count
+		allAtOnce         bool           // launch every destination without the intra-cluster broadcast limit
 		ignoreMaintenance bool           // do not skip nodes in maintenance mode
-		async             bool           // ignore results
+		noResults         bool           // ignore results
 	}
 
 	networkHandler struct {
@@ -139,8 +131,6 @@ type (
 		r   string           // resource
 		net netAccess        // handler's network access
 	}
-
-	nodeRegPool []cluMeta
 
 	// what data to omit when sending request/response (join-cluster, kalive)
 	cmetaFillOpt struct {
@@ -152,7 +142,6 @@ type (
 		skipEtlMD     bool
 		fillRebMarker bool
 		skipPrimeTime bool
-		includeCSK    bool
 	}
 
 	getMaxCii struct {
@@ -175,134 +164,18 @@ type (
 		sndRcvBufSize int
 		sync.Mutex
 		lowLatencyToS bool
+		useIPv6       bool
+		reqNet        reqNet // enum { reqNetPub, ... }
+
+		ktlsTx bool // Linux targets' public HTTPS listeners only
 	}
 
 	nlogWriter struct{}
 )
 
-// error types
-type (
-	errTgtBmdUUIDDiffer struct{ detail string } // BMD & its uuid
-	errPrxBmdUUIDDiffer struct{ detail string }
-	errBmdUUIDSplit     struct{ detail string }
-	errSmapUUIDDiffer   struct{ detail string } // ditto Smap
-	errNodeNotFound     struct {
-		si   *meta.Snode // self
-		smap *smapX
-		msg  string
-		id   string
-	}
-	errSelfNotFound struct {
-		si   *meta.Snode
-		smap *smapX
-		act  string
-		tag  string
-	}
-	errNotEnoughTargets struct {
-		si       *meta.Snode
-		smap     *smapX
-		required int // should at least contain
-	}
-	errDowngrade struct {
-		si       *meta.Snode
-		from, to string
-	}
-	errNotPrimary struct {
-		si     *meta.Snode
-		smap   *smapX
-		detail string
-	}
-	errNoUnregister struct {
-		action string
-	}
-)
-
 var htverbs = [...]string{
 	http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
 	http.MethodDelete, http.MethodOptions, http.MethodTrace,
-}
-
-var (
-	errRebalanceDisabled = errors.New("rebalance is disabled")
-	errForwarded         = errors.New("forwarded")
-	errFastKalive        = errors.New("cannot fast-keepalive")
-	errIntraControl      = errors.New("expected intra-control request")
-)
-
-// BMD uuid errs
-var errNoBMD = errors.New("no bucket metadata")
-
-func (e *errTgtBmdUUIDDiffer) Error() string { return e.detail }
-func (e *errBmdUUIDSplit) Error() string     { return e.detail }
-func (e *errPrxBmdUUIDDiffer) Error() string { return e.detail }
-func (e *errSmapUUIDDiffer) Error() string   { return e.detail }
-func (e *errNodeNotFound) Error() string {
-	return fmt.Sprintf("%s: %s node %s not present in the %s", e.si, e.msg, e.id, e.smap)
-}
-func (e *errSelfNotFound) Error() string {
-	return fmt.Sprintf("%s: %s failure: not finding self in the %s %s", e.si, e.act, e.tag, e.smap.StringEx())
-}
-
-/////////////////////
-// errNoUnregister //
-/////////////////////
-
-func (e *errNoUnregister) Error() string { return e.action }
-
-func isErrNoUnregister(err error) (ok bool) {
-	_, ok = err.(*errNoUnregister)
-	return
-}
-
-//////////////////
-// errDowngrade //
-//////////////////
-
-func newErrDowngrade(si *meta.Snode, from, to string) *errDowngrade {
-	return &errDowngrade{si, from, to}
-}
-
-func (e *errDowngrade) Error() string {
-	return fmt.Sprintf("%s: attempt to downgrade %s to %s", e.si, e.from, e.to)
-}
-
-func isErrDowngrade(err error) bool {
-	if _, ok := err.(*errDowngrade); ok {
-		return true
-	}
-	var erd *errDowngrade
-	return errors.As(err, &erd)
-}
-
-/////////////////////////
-// errNotEnoughTargets //
-/////////////////////////
-
-func (e *errNotEnoughTargets) Error() string {
-	return fmt.Sprintf("%s: not enough targets: %s, need %d, have %d",
-		e.si, e.smap, e.required, e.smap.CountActiveTs())
-}
-
-///////////////////
-// errNotPrimary //
-///////////////////
-
-func newErrNotPrimary(si *meta.Snode, smap *smapX, detail ...string) *errNotPrimary {
-	if len(detail) == 0 {
-		return &errNotPrimary{si, smap, ""}
-	}
-	return &errNotPrimary{si, smap, detail[0]}
-}
-
-func (e *errNotPrimary) Error() string {
-	var present, detail string
-	if !e.smap.isPresent(e.si) {
-		present = "not present in the "
-	}
-	if e.detail != "" {
-		detail = ": " + e.detail
-	}
-	return fmt.Sprintf("%s is not primary [%s%s]%s", e.si, present, e.smap.StringEx(), detail)
 }
 
 ///////////////
@@ -396,8 +269,13 @@ func freeBcastRes(results sliceResults) {
 // callResult //
 ////////////////
 
-func (res *callResult) read(body io.Reader, size int64) {
-	res.bytes, res.err = cos.ReadAllN(body, size)
+// intra: size comes from a cluster peer (see htrun.call)
+func (res *callResult) read(body io.Reader, size int64, intra bool) {
+	if intra {
+		res.bytes, res.err = cmn.ReadAllIntra(body, size)
+	} else {
+		res.bytes, res.err = cmn.ReadAllN(body, size)
+	}
 }
 
 func (res *callResult) jread(body io.Reader) {
@@ -430,10 +308,7 @@ func (res *callResult) toErr() error {
 	}
 	// is cmn.ErrHTTP
 	if herr := cmn.AsErrHTTP(res.err); herr != nil {
-		// add status, details
-		if res.status >= http.StatusBadRequest {
-			herr.Status = res.status
-		}
+		debug.Assert(herr.Status == res.status, "herr status: ", herr.Status, " vs http status: ", res.status)
 		if herr.Message == "" {
 			herr.Message = res.details
 		}
@@ -453,11 +328,17 @@ func (res *callResult) toErr() error {
 	return cmn.NewErrFailedTo(nil, "call "+res.si.StringEx(), res.details, res.err)
 }
 
+// (compare w/ cmn.CheckResp())
 func (res *callResult) herr(r *http.Request, msg string) *cmn.ErrHTTP {
 	orig := &cmn.ErrHTTP{}
-	if e := jsoniter.Unmarshal([]byte(msg), orig); e == nil {
-		return orig
+	if err := jsoniter.Unmarshal(cos.UnsafeB(msg), orig); err == nil {
+		if orig.Status >= http.StatusBadRequest {
+			debug.Assert(orig.Status == res.status, "herr status: ", orig.Status, " vs http status: ", res.status)
+			return orig
+		}
+		// valid json w/ bad status - use http status (unlikely)
 	}
+
 	nherr := cmn.NewErrHTTP(r, errors.New(msg), res.status)
 	if res.si != nil {
 		nherr.Node = res.si.StringEx()
@@ -502,8 +383,29 @@ func (*nlogWriter) Write(p []byte) (int, error) {
 // netServer //
 ///////////////
 
+// dispatch request to the handler with the closest matching URL
 func (server *netServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	server.muxers.ServeHTTP(w, r)
+	switch {
+	case server.reqNet != reqNetPub:
+		// intra-cluster listener
+		server.muxers._serveHTTP(w, r)
+
+	case r.Method == http.MethodPost && r.URL.Path == apc.URLPathCluAutoReg.S:
+		// self-join: remove intra-cluster headers
+		delete(r.Header, apc.HdrSenderID)
+		delete(r.Header, apc.HdrSenderName)
+		server.muxers._serveHTTP(w, r)
+
+	default:
+		// pub listener: reject spoofed intra-cluster header
+		// (and note: apc.HdrSenderName cannot stand alone)
+		if v := r.Header.Get(apc.HdrSenderID); v != "" {
+			err := fmt.Errorf("unexpected intra-cluster header on pub: '%s=%s'", apc.HdrSenderID, v)
+			cmn.WriteErr(w, r, err, http.StatusForbidden)
+			return
+		}
+		server.muxers._serveHTTP(w, r)
+	}
 }
 
 const (
@@ -514,40 +416,68 @@ func (server *netServer) listen(addr string, logger *log.Logger, tlsConf *tls.Co
 	server.Lock()
 	server.s = &http.Server{
 		Addr:              addr,
-		Handler:           server.muxers,
+		Handler:           server,
 		ErrorLog:          logger,
 		ReadHeaderTimeout: apc.ReadHeaderTimeout,
 		IdleTimeout:       dfltIdleTimeout,
+		ConnContext:       server.connContext,
 	}
 	if timeout, isSet := cmn.ParseReadHeaderTimeout(); isSet { // optional env var
 		server.s.ReadHeaderTimeout = timeout
 	}
 
-	// set sock options on the server side; NOTE https exclusion
+	// NOTE: socket-level options (SO_RCVBUF / SO_SNDBUF, IP_TOS / IPV6_TCLASS)
+	// are currently applied via http.Server.ConnState at StateNew, which
+	// requires the connection to be a *net.TCPConn - to obtain syscall.RawConn.
+	// When HTTPS is enabled, the connection passed to ConnState is *tls.Conn
+	// (wrapped TCP), making a direct TCP assertion invalid.
+	//
+	// TODO: for HTTPS, consider moving the code to the Accept() path _or_ using
+	// net.ListenConfig.Control before TLS wrapping.
+	// (the kTLS-tx listener already does the former - see _listenAndServeKtls)
+
 	if (server.sndRcvBufSize > 0 || server.lowLatencyToS) && !config.Net.HTTP.UseHTTPS {
 		server.s.ConnState = server.connStateListener
 	}
+
 	server.s.TLSConfig = tlsConf
 	server.Unlock()
 
 	return server._listen(config)
 }
 
+// executes before the TLS handshake (later, the stored kTLS state is
+// updated when the connection is armed)
+func (server *netServer) connContext(ctx context.Context, conn net.Conn) context.Context {
+	ctx = context.WithValue(ctx, keyReqNet, server.reqNet)
+	if state, ok := conn.(ktlsState); ok {
+		ctx = context.WithValue(ctx, keyKtls, state)
+	}
+	return ctx
+}
+
 func (server *netServer) _listen(config *cmn.Config) (err error) {
 	var (
-		tag     = "HTTP"
+		tag     string
 		retried bool
 	)
+
 retry:
-	if config.Net.HTTP.UseHTTPS {
+	switch {
+	case config.Net.HTTP.UseHTTPS && server.ktlsTx:
+		tag = "HTTPS(kTLS-tx)"
+		err = server._listenAndServeKtls()
+
+	case config.Net.HTTP.UseHTTPS:
 		tag = "HTTPS"
-		// Listen and Serve TLS; certificates provided via tlsConf.GetCertificate()
-		// (ie., via certloader.GetCert())
-		err = server.s.ListenAndServeTLS("" /*certFile*/, "" /*keyFile*/)
-	} else {
+		err = server.s.ListenAndServeTLS("", "")
+
+	default:
+		tag = "HTTP"
 		err = server.s.ListenAndServe()
 	}
-	if err == http.ErrServerClosed { // ref: "ListenAndServe always returns a non-nil error"
+
+	if err == http.ErrServerClosed {
 		return nil
 	}
 
@@ -562,7 +492,35 @@ retry:
 	return err
 }
 
-func newTLS(conf *cmn.HTTPConf) (tlsConf *tls.Config, err error) {
+func (server *netServer) _listenAndServeKtls() error {
+	var (
+		lc           net.ListenConfig
+		configureTCP func(*net.TCPConn)
+	)
+	ln, err := lc.Listen(context.Background(), "tcp", server.s.Addr)
+	if err != nil {
+		return err
+	}
+
+	// unlike the non-kTLS HTTPS path, socket options are applied at Accept
+	// (see the note in (*netServer).listen)
+	if server.sndRcvBufSize > 0 || server.lowLatencyToS {
+		configureTCP = server.configureTCP
+	}
+
+	listener, err := newKtlsListener(ln, server.s.TLSConfig, configureTCP)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+
+	return server.s.Serve(listener)
+}
+
+// reuse server.connStateListener (see below)
+func (server *netServer) configureTCP(tcp *net.TCPConn) { server.connStateListener(tcp, http.StateNew) }
+
+func newTLS(conf *cmn.TLSConf, cl *certloader.CertLoader) (tlsConf *tls.Config, err error) {
 	var (
 		pool       *x509.CertPool
 		caCert     []byte
@@ -571,7 +529,7 @@ func newTLS(conf *cmn.HTTPConf) (tlsConf *tls.Config, err error) {
 	tlsConf = &tls.Config{
 		ClientAuth: clientAuth,
 	}
-	if clientAuth > tls.RequestClientCert {
+	if clientAuth >= tls.VerifyClientCertIfGiven {
 		if caCert, err = os.ReadFile(conf.ClientCA); err != nil {
 			return nil, fmt.Errorf("new-tls: failed to read PEM %q, err: %w", conf.ClientCA, err)
 		}
@@ -590,9 +548,7 @@ func newTLS(conf *cmn.HTTPConf) (tlsConf *tls.Config, err error) {
 		}
 		tlsConf.ClientCAs = pool
 	}
-	if conf.Certificate != "" && conf.CertKey != "" {
-		tlsConf.GetCertificate, err = certloader.GetCert()
-	}
+	tlsConf.GetCertificate, err = cl.GetCert()
 	return tlsConf, err
 }
 
@@ -602,12 +558,20 @@ func (server *netServer) connStateListener(c net.Conn, cs http.ConnState) {
 	}
 	tcpconn, ok := c.(*net.TCPConn)
 	debug.Assert(ok)
+
+	// detect actual IP version from the connection
+	// (may differ from config in misconfigurations (or future dual-stack))
+	useIPv6 := server.useIPv6
+	if ra, ok := tcpconn.RemoteAddr().(*net.TCPAddr); ok && ra.IP != nil {
+		useIPv6 = ra.IP.To4() == nil
+	}
+
 	rawconn, err := tcpconn.SyscallConn()
 	if err != nil {
 		nlog.Errorln("FATAL tcpconn.SyscallConn err:", err) // (unlikely)
 		return
 	}
-	args := cmn.TransportArgs{SndRcvBufSize: server.sndRcvBufSize, LowLatencyToS: server.lowLatencyToS}
+	args := cmn.TransportArgs{SndRcvBufSize: server.sndRcvBufSize, LowLatencyToS: server.lowLatencyToS, PreferIPv6: useIPv6}
 	args.ServerControl(rawconn)
 }
 
@@ -629,7 +593,9 @@ func (server *netServer) shutdown(config *cmn.Config) {
 ////////////////
 
 // interface guard
-var _ http.Handler = (*httpMuxers)(nil)
+var (
+	_ http.Handler = (*netServer)(nil)
+)
 
 func newMuxers(enableTracing bool) httpMuxers {
 	m := make(httpMuxers, len(htverbs))
@@ -639,9 +605,7 @@ func newMuxers(enableTracing bool) httpMuxers {
 	return m
 }
 
-// ServeHTTP dispatches the request to the handler whose
-// pattern most closely matches the request URL.
-func (m httpMuxers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (m httpMuxers) _serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if sm, ok := m[r.Method]; ok {
 		sm.ServeHTTP(w, r)
 		return
@@ -740,7 +704,7 @@ func (c *getMaxCii) do(si *meta.Snode, wg cos.WG, smap *smapX) {
 		}
 		if smap.UUID != "" {
 			// FATAL: cluster integrity error (cie)
-			cos.ExitLogf("%s: split-brain uuid [%s %s] vs %+v", ciError(10), c.h, smap.StringEx(), nsti.Smap)
+			cos.ExitLogf("%s: split-brain uuid [%s %s] vs %+v", ciError(cieMetadataUUID), c.h, smap.StringEx(), nsti.Smap)
 		}
 	}
 	c.mu.Lock()
@@ -800,7 +764,7 @@ type apiRequest struct {
 	items  []string // out: URL items after the prefix
 
 	after  int // in: the number of items after the prefix
-	bckIdx int // in: ordinal number of bucket in URL (some paths starts with extra items: EC & ETL)
+	bckIdx int // TODO: used only httpecget() - optimize out
 }
 
 var (
@@ -829,6 +793,19 @@ func apiReqFree(a *apiRequest) {
 	apiReqPool.Put(a)
 }
 
+// validates the POST object name at its action-defined wire location
+func validateObjPostName(msg *apc.ActMsg, apireq *apiRequest) error {
+	switch {
+	case msg.Action == apc.ActBlobDl:
+		debug.Assert(apireq.after == 1)
+		return cos.ValidateOname(msg.Name)
+	case apireq.after == 2:
+		return cos.ValidateOname(apireq.items[1])
+	default:
+		return nil // bucket-only action (promote or unsupported)
+	}
+}
+
 //
 // misc helpers
 //
@@ -850,8 +827,8 @@ func newBckFromQ(bckName string, query url.Values, dpq *dpq) (*meta.Bck, error) 
 	return bck, err
 }
 
-func newQbckFromQ(bckName string, query url.Values, dpq *dpq) (*cmn.QueryBcks, error) {
-	qbck := (*cmn.QueryBcks)(_bckFromQ(bckName, query, dpq))
+func qbckFromDpq(bckName string, dpq *dpq) (*cmn.QueryBcks, error) {
+	qbck := (*cmn.QueryBcks)(_bckFromQ(bckName, nil, dpq))
 	err := qbck.Validate()
 	return qbck, err
 }
@@ -892,6 +869,44 @@ func _reMirror(bprops, nprops *cmn.Bprops) bool {
 		return bprops.Mirror.Copies != nprops.Mirror.Copies
 	}
 	return false
+}
+
+// return true when changing the bucket policy changes object ownership
+func _rePlacement(bprops, nprops *cmn.Bprops, smap *smapX) bool {
+	if _uniformPlacement(bprops) == _uniformPlacement(nprops) {
+		return false
+	}
+	var first int64
+	for _, tsi := range smap.Tmap {
+		if tsi.InMaintOrDecomm() {
+			continue
+		}
+		w := tsi.PlacementWeight()
+		if first == 0 {
+			first = w
+		} else if w != first {
+			return true
+		}
+	}
+	return false
+}
+
+func _uniformPlacement(props *cmn.Bprops) bool {
+	return props.Placement != nil && props.Placement.Weighting == cmn.WeightingUniform
+}
+
+// moving a sliced EC object's owner may displace a slice to a spare target
+func checkECPlacement(bck *meta.Bck, props *cmn.Bprops, smap *smapX) error {
+	ec := &props.EC
+	if !ec.Enabled || ec.ObjSizeLimit == cmn.ObjSizeToAlwaysReplicate {
+		return nil
+	}
+	required, available := ec.DataSlices+ec.ParitySlices+2, smap.CountActiveTs()
+	if available < required {
+		return cmn.NewErrNotEnoughTargets(fmt.Sprintf("changing placement of %s with EC %d:%d requires %d active targets (including a spare), have %d",
+			bck.Cname(""), ec.DataSlices, ec.ParitySlices, required, available))
+	}
+	return nil
 }
 
 func _reEC(bprops, nprops *cmn.Bprops, bck *meta.Bck, smap *smapX) (targetCnt int, yes bool) {

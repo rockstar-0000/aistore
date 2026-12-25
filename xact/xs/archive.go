@@ -1,7 +1,8 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
@@ -14,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -34,10 +34,33 @@ import (
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
 
+// arch work item (WI) lifecycle (DT: designated target - writes the shard, receives from peers)
+//
+// Begin2PC                  Commit2PC                      jogger
+// BeginMsg --> archBegun    DoMsg --> archCommitted        do --> archStarted
+//              (pending.m)            (+pending, workCh)          (lrit.run, lrit.wait)
+//                                                                      |
+//                                      sender <------------------------+------------------------> DT
+// - DT receives while the WI is in pending.m (rxRefs)
+// - normal DT completion: finishWI => publish
+// - after owner release, the last active receive cleans up a detached WI
+
 // TODO:
-// - fix test_archive_objects_without_copy (see comment in the source)
-// - multi-worker list-range iter (see lrit.init)
-// - one source multiple destination buckets (feature)
+// 1. designated target: no time limit while a peer is alive and not 'done' (e.g., a lost work-item 'done'
+//    holds pending and wedges the job)
+// 2. ContinueOnError: not implemented - a sender's list or send failure yields an incomplete shard
+// 3. hold pending from begin to commit - otherwise, idle can stop the job in between and drop the commit
+// 4. begin while stopping: renew and retry (ais/tgttxn.go) rather than fail the request
+// 5. in-place TAR append: support checksum
+// 6. multi-worker list-range iterator (currently, xact.NwpNone)
+
+type archwiState uint8
+
+const (
+	archBegun archwiState = iota
+	archCommitted
+	archStarted
+)
 
 type (
 	archFactory struct {
@@ -45,7 +68,8 @@ type (
 	}
 	// archival work item; implements lrwi
 	archwi struct {
-		wfh       cos.LomWriter // -> workFQN
+		done      map[string]int64 // DT: peer => reported sends (pending.mtx)
+		wfh       cos.LomWriter    // -> workFQN
 		writer    archive.Writer
 		r         *XactArch
 		msg       *cmn.ArchiveBckMsg
@@ -54,11 +78,14 @@ type (
 		j         *jogger
 		fqn       string // workFQN --/--
 		cksum     cos.CksumHashSize
-		appendPos int64 // append to existing (tar only)
-		tarFormat tar.Format
-		lrp       int
-		cnt       atomic.Int32 // num archived
-		refc      atomic.Int32 // finishing
+		appendPos int64        // append to existing (tar only)
+		lrp       int          // (pending.mtx; CtlMsg)
+		state     archwiState  // guarded by pending.mtx until detached
+		cnt       atomic.Int32 // num archived (sender: num sent)
+		peersLeft atomic.Int32 // DT: peers yet to report 'done'
+		nrx       atomic.Int64 // DT: reported sends minus completed receives
+		rxRefs    atomic.Int32 // DT: pending owner + active receives
+		werr      atomic.Bool  // DT: fatal write error
 	}
 	archtask struct {
 		wi   *archwi
@@ -82,9 +109,13 @@ type (
 			mtx sync.RWMutex
 		}
 		pending struct {
-			m   map[string]*archwi
-			mtx sync.Mutex
+			m         map[string]*archwi
+			mtx       sync.Mutex
+			committed bool
 		}
+		// coordinate finish, abort, progress (compare w/ tcb.go, tcobjs.go)
+		sntl sentinel
+		rate tcrate
 		streamingX
 	}
 )
@@ -92,7 +123,7 @@ type (
 // interface guard
 var (
 	_ core.Xact      = (*XactArch)(nil)
-	_ lrxact         = (*XactArch)(nil)
+	_ xact.Peer      = (*XactArch)(nil)
 	_ xreg.Renewable = (*archFactory)(nil)
 	_ lrwi           = (*archwi)(nil)
 )
@@ -106,6 +137,8 @@ func (*archFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
 	return p
 }
 
+// construct, initialize xact.Demand (and reg w/ HK), open streams
+// (the renewal caller does xact.GoRunW)
 func (p *archFactory) Start() (err error) {
 	//
 	// target-local generation of a global UUID
@@ -123,7 +156,7 @@ func (p *archFactory) Start() (err error) {
 	// new x-archive
 	var (
 		config = cmn.GCO.Get()
-		burst  = max(minArchWorkChSize, config.Arch.Burst)
+		burst  = max(cmn.XactBurstDflt, config.Arch.Burst)
 		r      = &XactArch{streamingX: streamingX{p: &p.streamingF, config: config}}
 	)
 	r.pending.m = make(map[string]*archwi, burst)
@@ -134,18 +167,22 @@ func (p *archFactory) Start() (err error) {
 
 	r.DemandBase.Init(p.UUID(), p.kind, p.Bck /*from*/, xact.IdleDefault)
 
-	dmxtra := bundle.Extra{
-		RecvAck:     nil, // no ACKs
-		Config:      r.config,
-		Compression: r.config.Arch.Compression,
-		Multiplier:  r.config.Arch.SbundleMult,
-		SizePDU:     0,
-	}
-	if err := p.newDM(p.Args.UUID /*trname*/, r.recv, r.smap, dmxtra, cmn.OwtPut); err != nil {
-		return err
-	}
+	nat := r.smap.CountActiveTs()
+	r.rate.init(p.Bck, nil /*source only*/, nat, r.ChanAbort())
 
-	xact.GoRunW(r)
+	if nat > 1 {
+		dmxtra := bundle.Extra{
+			RecvAck:  nil, // no ACKs
+			Config:   r.config,
+			Smap:     r.smap,
+			XactConf: r.config.Arch.XactConf,
+			SizePDU:  0,
+		}
+		if err := p.newDM(p.Args.UUID /*trname*/, r.recv, dmxtra, cmn.OwtPut); err != nil {
+			return err
+		}
+	}
+	r.sntl.init(r, &r.Base, r.p.dm, r.config, r.smap, nat)
 	return nil
 }
 
@@ -155,92 +192,39 @@ func (p *archFactory) Start() (err error) {
 
 func (r *XactArch) BeginMsg(msg *cmn.ArchiveBckMsg, archlom *core.LOM) (err error) {
 	if err := archlom.InitCmnBck(&msg.ToBck); err != nil {
-		r.AddErr(err, 4, cos.ModXs)
 		return err
 	}
-	debug.Assert(archlom.Cname() == msg.Cname()) // relying on it
+	debug.AssertFunc(func() bool { return archlom.Cname() == msg.Cname() }) // relying on it
 
-	wi := &archwi{r: r, msg: msg, archlom: archlom, tarFormat: tar.FormatUnknown}
-	wi.fqn = wi.archlom.GenFQN(fs.WorkCT, fs.WorkfileCreateArch)
-	wi.cksum.Init(archlom.CksumType())
+	wi := &archwi{r: r, msg: msg, archlom: archlom}
 
 	// here and elsewhere: an extra check to make sure this target is active (ref: ignoreMaintenance)
 	if err := core.InMaintOrDecomm(r.smap, core.T.Snode(), r); err != nil {
 		return err
 	}
-	nat := r.smap.CountActiveTs()
-	wi.refc.Store(int32(nat - 1))
-
-	wi.tsi, err = r.smap.HrwName2T(msg.ToBck.MakeUname(msg.ArchName))
+	wi.tsi, err = r.smap.HrwObjHash2T(archlom.Bck(), archlom.Digest())
 	if err != nil {
-		r.AddErr(err, 4, cos.ModXs)
 		return err
 	}
 
-	// set archwi jogger based on the archlom's mountpath
-	var (
-		burst = max(minArchWorkChSize, r.config.Arch.Burst)
-		mi    = archlom.Mountpath()
-	)
-	r.joggers.mtx.Lock()
-	if j, ok := r.joggers.m[mi.Path]; ok {
-		wi.j = j
-	} else {
-		// [on demand] create and run just once for this job
-		j = &jogger{
-			r:      r,
-			mi:     mi,
-			workCh: make(chan *archtask, burst),
-		}
-		r.joggers.m[mi.Path] = j
-		wi.j = j
-
-		// and run this one right away
-		r.joggers.wg.Add(1)
-		go func(j *jogger, wg *sync.WaitGroup) {
-			j.run()
-			wg.Done()
-		}(j, &r.joggers.wg)
-	}
-	r.joggers.mtx.Unlock()
-
 	// fcreate at BEGIN time
 	if core.T.SID() == wi.tsi.ID() {
-		var (
-			s    string
-			lmfh cos.LomReader
-		)
-		switch {
-		case !wi.msg.AppendIfExists:
-			wi.wfh, err = wi.archlom.CreateWork(wi.fqn)
-		case wi.archlom.Load(false, false) == nil:
-			s = " append"
-			lmfh, err = wi.beginAppend()
-		default:
-			wi.wfh, err = wi.archlom.CreateWork(wi.fqn)
-		}
-		if err != nil {
+		wi.fqn = archlom.GenFQN(fs.WorkCT, fs.WorkfileCreateArch)
+		wi.cksum.Init(archlom.CksumType())
+		wi.peersLeft.Store(int32(r.sntl.nat - 1))
+		wi.rxRefs.Store(1)
+		if err = wi.initWriter(); err != nil {
 			return err
 		}
-		if cmn.Rom.V(5, cos.ModXs) {
-			nlog.Infof("%s: begin%s %s", r.Base.Name(), s, msg.Cname())
-		}
+	}
 
-		// construct format-specific writer; serialize for multi-target conc. writing
-		opts := archive.Opts{Serialize: true, TarFormat: wi.tarFormat}
-		wi.writer = archive.NewWriter(msg.Mime, wi.wfh, &wi.cksum, &opts)
-
-		// append case (above)
-		if lmfh != nil {
-			err = wi.writer.Copy(lmfh, wi.archlom.Lsize())
-			cos.Close(lmfh)
-			wi.archlom.Unlock(false)
-			if err != nil {
-				wi.writer.Fini()
-				wi.cleanup()
-				return err
-			}
+	r.pending.mtx.Lock()
+	if !r.IsRunning() {
+		r.pending.mtx.Unlock()
+		if wi.writer != nil {
+			wi.cleanup()
 		}
+		return cmn.NewErrAborted(r.Base.Name(), "stopping", nil)
 	}
 
 	// most of the time there'll be a single destination bucket for the lifetime
@@ -250,26 +234,64 @@ func (r *XactArch) BeginMsg(msg *cmn.ArchiveBckMsg, archlom *core.LOM) (err erro
 		}
 	}
 
-	r.pending.mtx.Lock()
+	// register the jogger and work item before stopping can begin
+	mi := archlom.Mountpath()
+	r.joggers.mtx.Lock()
+	wi.j = r.joggers.m[mi.Path]
+	if wi.j == nil {
+		burst := max(cmn.XactBurstDflt, r.config.Arch.Burst)
+		wi.j = &jogger{r: r, mi: mi, workCh: make(chan *archtask, burst)}
+		r.joggers.m[mi.Path] = wi.j
+		r.joggers.wg.Go(wi.j.run)
+	}
+	r.joggers.mtx.Unlock()
+
 	r.pending.m[msg.TxnUUID] = wi
 	r.wiCnt.Inc()
 	r.pending.mtx.Unlock()
 	return nil
 }
 
-func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
-	r.IncPending()
+// abort one txn (finish the x-arch only when no other txn has begun or committed)
+func (r *XactArch) TxnAbort(txnUUID string, err error) {
+	var owned *archwi
 	r.pending.mtx.Lock()
-	wi, ok := r.pending.m[msg.TxnUUID]
+	if wi := r.pending.m[txnUUID]; wi != nil && wi.state == archBegun {
+		delete(r.pending.m, txnUUID)
+		r.wiCnt.Dec()
+		owned = wi
+	}
+	fin := len(r.pending.m) == 0 && !r.pending.committed && r.SetStopping()
 	r.pending.mtx.Unlock()
-	if !ok || wi == nil {
-		// NOTE: unexpected and unlikely - aborting
-		debug.Assert(r.ErrCnt() > 0) // see cleanup
-		r.Abort(r.Err())
-		r.DecPending()
-		r.cleanup()
+
+	if owned != nil {
+		owned.free()
+	}
+	if fin {
+		r.streamingX.TxnAbort(err)
+	}
+}
+
+func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
+	r.pending.mtx.Lock()
+	if !r.IsRunning() {
+		r.pending.mtx.Unlock()
 		return
 	}
+	wi := r.pending.m[msg.TxnUUID]
+	if wi == nil {
+		r.pending.mtx.Unlock()
+		r.Abort(fmt.Errorf("%s: missing archive transaction %s", r.Base.Name(), msg.TxnUUID))
+		return
+	}
+	if wi.state != archBegun {
+		r.pending.mtx.Unlock()
+		return
+	}
+	wi.state = archCommitted
+	r.pending.committed = true
+	r.IncPending()
+	r.pending.mtx.Unlock()
 
 	var (
 		lsflags uint64
@@ -279,16 +301,10 @@ func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
 		lsflags = apc.LsNoRecursion
 	}
 
-	// `nwpNone` since we need a single writer to serialize adding files into an eventual `archlom`
-	err := lrit.init(r, &msg.ListRange, r.Bck(), lsflags, nwpNone, r.config.Arch.Burst)
+	// `NwpNone` since we need a single writer to serialize adding files into an eventual `archlom`
+	err := lrit.init(r, &msg.ListRange, r.Bck(), lsflags, xact.NwpNone, r.config.Arch.Burst)
 	if err != nil {
 		r.Abort(err)
-		r.DecPending()
-		r.cleanup()
-		return
-	}
-
-	if r.IsAborted() {
 		return
 	}
 
@@ -296,22 +312,20 @@ func (r *XactArch) DoMsg(msg *cmn.ArchiveBckMsg) {
 	l, c := len(j.workCh), cap(j.workCh)
 	j.chanFull.Check(l, c)
 
-	j.workCh <- &archtask{wi, lrit}
-	if r.ErrCnt() > 0 {
-		wi.cleanup()
-		r.Abort(r.Err())
-		r.cleanup()
+	select {
+	case j.workCh <- &archtask{wi, lrit}:
+	case <-r.IdleTimer():
 	}
 }
 
 func (r *XactArch) CtlMsg() string {
-	var sb strings.Builder
+	const (
+		maxItems = 8
+	)
+	var sb cos.SB
 	n := r.wiCnt.Load()
-	if n == 0 {
-		sb.Grow(64)
-	} else {
-		sb.Grow(64 + 80*int(n))
-	}
+	sb.Init(64 + 80*min(int(n), maxItems))
+
 	sb.WriteString(r.Bck().Cname(""))
 	if r.bckTo != nil {
 		sb.WriteString("=>")
@@ -321,58 +335,90 @@ func (r *XactArch) CtlMsg() string {
 		return sb.String()
 	}
 
-	// append work items
+	// snapshot work items and their mutable state under lock (see jogger.do)
+	var (
+		wis [maxItems]struct {
+			wi  *archwi
+			lrp int
+		}
+		i    int
+		more bool
+	)
 	r.pending.mtx.Lock()
-	wis := make([]*archwi, 0, len(r.pending.m))
 	for _, wi := range r.pending.m {
-		wis = append(wis, wi)
+		if i == maxItems {
+			more = true
+			break
+		}
+		wis[i].wi, wis[i].lrp = wi, wi.lrp
+		i++
 	}
 	r.pending.mtx.Unlock()
 
 	sb.WriteString(" [")
-	first := true
-	for _, wi := range wis {
-		if !first {
+	for k := range i {
+		if k > 0 {
 			sb.WriteString("; ")
 		}
-		wi.append(&sb)
-		first = false
+		wis[k].wi.str(&sb, wis[k].lrp)
 	}
-	sb.WriteByte(']')
+	if more {
+		sb.WriteString(" ...")
+	}
+	sb.WriteUint8(']')
 
 	return sb.String()
 }
 
 func (r *XactArch) Run(wg *sync.WaitGroup) {
 	nlog.Infoln(r.Name())
+	if r.sntl.nat > 1 {
+		go bcastOnAbort(&r.Base, r.sntl.smap)
+	}
 	wg.Done()
 
 	select {
 	case <-r.IdleTimer():
-		r.cleanup()
 	case <-r.ChanAbort():
-		r.cleanup()
 	}
+	r.pending.mtx.Lock()
+	r.DemandBase.Stop() // prevent new joggers and work items
+	r.pending.mtx.Unlock()
+
+	if r.p.dm != nil {
+		r.sntl.closeDM(r.p.dm)
+	}
+	r.sntl.cleanup()
+	r.Finish()
+
+	r.cleanup()
 }
 
 func (r *XactArch) cleanup() {
-	r.streamingX.fin(true /*unreg Rx*/)
-	if r.ErrCnt() == 0 {
-		return
-	}
+	r.joggers.wg.Wait()
 
-	// [cleanup] close and rm unfinished archives (compare w/ finalize)
+	// started items belong to finishWI; claim only work the joggers left behind
+	var parked []*archwi
 	r.pending.mtx.Lock()
-	for _, wi := range r.pending.m {
-		wi.cleanup()
+	for id, wi := range r.pending.m {
+		if wi.state == archStarted {
+			continue
+		}
+		delete(r.pending.m, id)
+		r.wiCnt.Dec()
+		parked = append(parked, wi)
 	}
-	clear(r.pending.m)
 	r.pending.mtx.Unlock()
 
-	r.joggers.wg.Wait()
+	for _, wi := range parked {
+		wi.free()
+		if wi.state == archCommitted {
+			r.DecPending()
+		}
+	}
 }
 
-func (r *XactArch) doSend(lom *core.LOM, wi *archwi, fh cos.ReadOpenCloser) {
+func (r *XactArch) doSend(lom *core.LOM, wi *archwi, fh cos.ReadOpenCloser) error {
 	debug.Assert(r.p.dm != nil)
 	o := transport.AllocSend()
 	hdr := &o.Hdr
@@ -380,10 +426,10 @@ func (r *XactArch) doSend(lom *core.LOM, wi *archwi, fh cos.ReadOpenCloser) {
 		hdr.Bck = wi.msg.ToBck
 		hdr.ObjName = lom.ObjName
 		hdr.ObjAttrs.CopyFrom(lom.ObjAttrs(), false /*skip cksum*/)
-		hdr.Opaque = []byte(wi.msg.TxnUUID)
+		hdr.Opaque = cos.UnsafeB(wi.msg.TxnUUID)
 	}
 	// o.SentCB nil on purpose (lom is freed by the iterator)
-	r.p.dm.Send(o, fh, wi.tsi)
+	return r.p.dm.Send(o, fh, wi.tsi)
 }
 
 // (note: ObjHdr and its fields must be consumed synchronously)
@@ -393,62 +439,146 @@ func (r *XactArch) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) e
 		return err
 	}
 
-	r.IncPending()
-	err = r._recv(hdr, objReader)
-	r.DecPending()
+	if hdr.Opcode != 0 {
+		err = r.ctrl(hdr)
+	} else {
+		r.IncPending()
+		r._recv(hdr, objReader)
+		r.DecPending()
+	}
 	transport.DrainAndFreeReader(objReader)
 	return err
 }
 
-func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
+// in-band control: none expected - 'done' is T2T (see RecvCtrl; compare w/ tcb.go, tcobjs.go)
+func (r *XactArch) ctrl(hdr *transport.ObjHdr) error {
+	if hdr.Opcode == transport.OpcDone {
+		return abortInbandDone(r, hdr.SID)
+	}
+	return abortOpcode(r, hdr.Opcode)
+}
+
+// data: archive an object
+func (r *XactArch) _recv(hdr *transport.ObjHdr, objReader io.Reader) {
 	r.pending.mtx.Lock()
 	wi, ok := r.pending.m[cos.UnsafeS(hdr.Opaque)] // txnUUID
+	if ok {
+		wi.rxRefs.Inc() // under lock (see finishWI)
+	}
 	r.pending.mtx.Unlock()
 	if !ok {
-		if r.IsDone() || r.IsAborted() {
-			return nil
+		// late data for a work item that is already finished or cleaned up (e.g., werr): drop it, keep the stream
+		// (the designated target accounts for objects sent vs received)
+		if cmn.Rom.V(4, cos.ModXs) {
+			nlog.Infoln(r.Name(), "drop", hdr.ObjName, "from", meta.Tname(hdr.SID), "wid", cos.UnsafeS(hdr.Opaque))
 		}
-		cnt, err := r.JoinErr()
-		if cnt == 0 { // see cleanup
-			err = fmt.Errorf("%s: recv: failed to begin(?)", r.Name())
-			nlog.Errorln(err)
-		}
-		return err
+		return
 	}
-	debug.Assert(wi.tsi.ID() == core.T.SID() && wi.msg.TxnUUID == cos.UnsafeS(hdr.Opaque))
+	debug.AssertFunc(func() bool { return wi.tsi.ID() == core.T.SID() && wi.msg.TxnUUID == cos.UnsafeS(hdr.Opaque) })
 
-	// NOTE: best-effort via ref-counting
-	if hdr.Opcode == transport.OpcDone {
-		refc := wi.refc.Dec()
-		debug.Assert(refc >= 0)
-		return nil
-	}
-
-	debug.Assert(hdr.Opcode == 0)
 	err := wi.writer.Write(wi.nameInArch(hdr.ObjName), &hdr.ObjAttrs, objReader)
 	if err == nil {
 		wi.cnt.Inc()
 	} else {
-		r.AddErr(err, 5, cos.ModXs)
+		wi.wrerr(err) // e.g. the sender crashed in the middle of the object
 	}
-	return nil
+	refs := wi.rxRefs.Dec() // before nrx (see finishWI)
+	wi.nrx.Dec()
+	if refs == 0 {
+		wi.cleanup() // completion or shutdown gave up
+		core.FreeLOM(wi.archlom)
+	}
 }
 
-// NOTE: in goroutine
-func (r *XactArch) finalize(wi *archwi) {
-	q := wi.quiesce()
-	if q == core.QuiTimeout {
-		err := fmt.Errorf("%s: %v", r, cmn.ErrQuiesceTimeout)
-		r.AddErr(err, 4, cos.ModXs)
+// T2T control: 'done' from a peer
+// - xaction-level (NoneWID, no body)
+// - work-item, w/ the number of objects it sent
+func (r *XactArch) RecvCtrl(wid, sid, opcode string, body []byte) error {
+	if opcode != xact.OpcodeDone || r.p.dm == nil {
+		return fmt.Errorf("%s: unexpected T2T control [%q, %q, dm=%t]", r.Name(), wid, opcode, r.p.dm != nil)
+	}
+	if wid == xact.NoneWID {
+		if len(body) != 0 {
+			return fmt.Errorf("%s: unexpected %s body from %q (len %d)", r.Name(), opcode, sid, len(body))
+		}
+		return r.sntl.recvDone(sid)
+	}
+	if !r.sntl.isPeer(sid) {
+		return fmt.Errorf("%s: unexpected %s from %q", r.Name(), opcode, sid)
+	}
+	n, err := strconv.ParseInt(cos.UnsafeS(body), 10, 64)
+	if err != nil || n < 0 {
+		return fmt.Errorf("%s: invalid %s from %s: %q", r.Name(), opcode, meta.Tname(sid), body)
 	}
 
 	r.pending.mtx.Lock()
-	delete(r.pending.m, wi.msg.TxnUUID)
-	r.wiCnt.Dec()
-	r.pending.mtx.Unlock()
+	wi, ok := r.pending.m[wid]
+	if !ok {
+		r.pending.mtx.Unlock()
+		// late: finalized or abandoned
+		if cmn.Rom.V(4, cos.ModXs) {
+			nlog.Infoln(r.Name(), "late", opcode, "from", meta.Tname(sid), "wid", wid)
+		}
+		return nil
+	}
+	if wi.tsi.ID() != core.T.SID() {
+		r.pending.mtx.Unlock()
+		return fmt.Errorf("%s: not the designated target for %s", r.Name(), wid)
+	}
+	if prev, exists := wi.done[sid]; exists {
+		r.pending.mtx.Unlock()
+		if prev != n {
+			return fmt.Errorf("%s: conflicting %s from %s for %s: %d vs %d", r.Name(), opcode, meta.Tname(sid), wid, prev, n)
+		}
+		return nil
+	}
+	if wi.done == nil {
+		wi.done = make(map[string]int64, r.sntl.nat-1)
+	}
+	wi.done[sid] = n
 
-	ecode, err := r._fini(wi)
-	r.DecPending()
+	wi.nrx.Add(n) // before peersLeft (see quiesce)
+	left := wi.peersLeft.Dec()
+	r.pending.mtx.Unlock()
+	debug.Assert(left >= 0)
+	return nil
+}
+
+func (r *XactArch) StatusFlags() xact.StatusFlags { return r.sntl.statusFlags() }
+
+// NOTE: in goroutine
+func (r *XactArch) finishWI(wi *archwi) {
+	defer r.DecPending()
+
+	q := wi.quiesce()
+	r.rmPending(wi.msg.TxnUUID)
+
+	// no new receives (wi is not pending)
+	if n := wi.rxRefs.Dec(); n > 0 {
+		// still receiving (slow or frozen peer)
+		err := fmt.Errorf("%s: %s: %d object(s) from peers still being received", r, wi.msg.Cname(), n)
+		r.AddErr(err, 4, cos.ModXs)
+		return
+	}
+
+	if q == core.QuiTimeout || wi.werr.Load() {
+		var err error
+		switch n := wi.nrx.Load(); {
+		case q == core.QuiTimeout && n < 0:
+			err = fmt.Errorf("%s: %s: received %d object(s) more than peers sent", r, wi.msg.Cname(), -n)
+		case q == core.QuiTimeout:
+			err = fmt.Errorf("%s: %s: %v (%d object(s) sent by peers not received)",
+				r, wi.msg.Cname(), cmn.ErrQuiesceTimeout, n)
+		default:
+			err = fmt.Errorf("%s: %s: failed to archive object(s)", r, wi.msg.Cname())
+		}
+		r.AddErr(err, 4, cos.ModXs)
+		wi.cleanup() // do not publish
+		core.FreeLOM(wi.archlom)
+		return
+	}
+
+	ecode, err := r.publish(wi)
 	if cmn.Rom.V(5, cos.ModXs) {
 		var s string
 		if err != nil {
@@ -459,48 +589,57 @@ func (r *XactArch) finalize(wi *archwi) {
 	if err == nil || r.IsAborted() { // done ok (unless aborted)
 		return
 	}
-	debug.Assert(q != core.QuiAborted)
-
-	wi.cleanup()
 	r.AddErr(err, 5, cos.ModXs)
 }
 
-func (r *XactArch) _fini(wi *archwi) (ecode int, err error) {
-	err = wi.writer.Fini()
-
-	if r.IsAborted() || err != nil {
-		wi.cleanup()
+func (r *XactArch) publish(wi *archwi) (int, error) {
+	defer func() {
+		wi.cleanup() // no-op once published
 		core.FreeLOM(wi.archlom)
+	}()
+
+	err := wi.writer.Fini()
+	wi.writer = nil
+	if err != nil || !r.IsRunning() {
 		return 0, err
 	}
-
-	var size int64
 	if wi.cnt.Load() == 0 {
-		s := "empty"
-		if wi.appendPos > 0 {
-			s = "no new appends to"
-		}
-		if cnt, errs := r.JoinErr(); cnt > 0 {
-			err = fmt.Errorf("%s: %s %s, err: %v (cnt=%d)", r, s, wi.archlom, errs, cnt)
-		} else {
-			err = fmt.Errorf("%s: %s %s", r, s, wi.archlom)
-		}
-	} else {
-		size, err = wi.finalize()
+		return http.StatusInternalServerError, r.errEmpty(wi)
 	}
+	size, err := wi.closeWork()
 	if err != nil {
-		wi.cleanup()
-		core.FreeLOM(wi.archlom)
 		return http.StatusInternalServerError, err
 	}
 	debug.Assert(wi.wfh == nil)
 
+	origSize := wi.archlom.Lsize(true /*may be new*/)
 	wi.archlom.SetSize(size)
-	ecode, err = core.T.FinalizeObj(wi.archlom, wi.fqn, r, cmn.OwtArchive)
-	core.FreeLOM(wi.archlom)
+	ecode, err := core.T.FinalizeObj(wi.archlom, wi.fqn, r, cmn.OwtArchive, false /*rm work*/)
+	if err != nil {
+		wi.archlom.SetSize(origSize) // (rollback truncates to the original size)
+		return ecode, err
+	}
+	wi.fqn = "" // consumed
 	r.ObjsAdd(1, size-wi.appendPos)
+	return ecode, nil
+}
 
-	return ecode, err
+func (r *XactArch) errEmpty(wi *archwi) error {
+	s := "empty"
+	if wi.appendPos > 0 {
+		s = "no new appends to"
+	}
+	if cnt, errs := r.JoinErr(); cnt > 0 {
+		return fmt.Errorf("%s: %s %s, err: %v (cnt=%d)", r, s, wi.archlom, errs, cnt)
+	}
+	return fmt.Errorf("%s: %s %s", r, s, wi.archlom)
+}
+
+func (r *XactArch) rmPending(wid string) {
+	r.pending.mtx.Lock()
+	delete(r.pending.m, wid)
+	r.wiCnt.Dec()
+	r.pending.mtx.Unlock()
 }
 
 func (r *XactArch) Name() (s string) {
@@ -526,19 +665,22 @@ func (r *XactArch) FromTo() (src, dst *meta.Bck) {
 	return
 }
 
-func (r *XactArch) chanFullTotal() (n int64) {
-	r.joggers.mtx.Lock()
+// return the number of joggers and their total chan-full count
+func (r *XactArch) joggersStats() (nj int, n int64) {
+	r.joggers.mtx.RLock()
+	nj = len(r.joggers.m)
 	for _, j := range r.joggers.m {
 		n += j.chanFull.Load()
 	}
-	r.joggers.mtx.Unlock()
-	return n
+	r.joggers.mtx.RUnlock()
+	return nj, n
 }
 
 func (r *XactArch) Snap() (snap *core.Snap) {
 	snap = r.Base.NewSnap(r)
 
-	snap.Pack(len(r.joggers.m), 0 /*currently, always zero*/, r.chanFullTotal())
+	nj, n := r.joggersStats()
+	snap.Pack(nj, 0 /*currently, always zero*/, n)
 
 	if f, t := r.FromTo(); f != nil {
 		snap.SrcBck, snap.DstBck = f.Clone(), t.Clone()
@@ -555,12 +697,14 @@ func (j *jogger) run() {
 outer:
 	for {
 		select {
-		case archtask, ok := <-j.workCh:
-			if !ok {
+		case archtask := <-j.workCh:
+			if !j.r.IsRunning() {
 				break outer
 			}
 			j.do(archtask)
 		case <-j.r.ChanAbort():
+			break outer
+		case <-j.r.IdleTimer():
 			break outer
 		}
 	}
@@ -573,7 +717,12 @@ func (j *jogger) do(archtask *archtask) {
 		lrit, wi = archtask.lrit, archtask.wi
 	)
 	debug.Assert(r == wi.r)
+	r.pending.mtx.Lock()
+	debug.Assert(wi.state == archCommitted)
+	wi.state = archStarted
 	wi.lrp = lrit.lrp
+	r.pending.mtx.Unlock()
+
 	if err := lrit.run(wi, j.r.smap, false /*prealloc buf*/); err != nil {
 		wi.r.AddErr(err)
 	}
@@ -581,14 +730,11 @@ func (j *jogger) do(archtask *archtask) {
 	lrit.wait()
 
 	if core.T.SID() == wi.tsi.ID() {
-		go wi.r.finalize(wi) // TODO -- FIXME: async finalize this shard vs stopping
+		go wi.r.finishWI(wi)
 	} else {
-		wi.r.sendTerm(wi.msg.TxnUUID, wi.tsi, nil)
-		wi.r.pending.mtx.Lock()
-		delete(wi.r.pending.m, wi.msg.TxnUUID)
-		wi.r.wiCnt.Dec()
-		wi.r.pending.mtx.Unlock()
-		wi.r.DecPending()
+		wi.sendDone()
+		r.rmPending(wi.msg.TxnUUID)
+		r.DecPending()
 
 		core.FreeLOM(wi.archlom)
 	}
@@ -598,58 +744,80 @@ func (j *jogger) do(archtask *archtask) {
 // archwi //
 ////////////
 
-// returns one of:
-// 1. (TAR opened for append, lmfh nil, and archlom not locked)
-// 2. (lmfh and archlom locked)
-// 3. error
-func (wi *archwi) beginAppend() (lmfh cos.LomReader, err error) {
-	msg := wi.msg
-	if msg.Mime == archive.ExtTar && !wi.archlom.IsChunked() {
-		// (special)
-		err = wi.openTarForAppend()
-		if err == nil /*can append*/ || err != archive.ErrTarIsEmpty /*fail XactArch.Begin*/ {
-			return nil, err
+func (wi *archwi) initWriter() (err error) {
+	defer func() {
+		if err != nil && wi.writer != nil {
+			wi.cleanup()
+		}
+	}()
+	var (
+		lmfh      cos.LomReader
+		tarFormat tar.Format
+		inPlace   bool
+		appending = wi.msg.AppendIfExists && wi.archlom.Load(false, false) == nil
+	)
+	if appending && wi.msg.Mime == archive.ExtTar && !wi.archlom.IsChunked() {
+		tarFormat, err = wi.openTarForAppend()
+		switch err {
+		case nil:
+			inPlace = true
+		case archive.ErrTarIsEmpty: // copy-append below
+		default:
+			return err
 		}
 	}
+	if !inPlace {
+		if appending {
+			// close the original reader before releasing its lock
+			wi.archlom.Lock(false)
+			defer wi.archlom.Unlock(false)
+			lmfh, err = wi.archlom.Open()
+			if err != nil {
+				return err
+			}
+			defer cos.Close(lmfh)
+		}
+		wi.wfh, err = wi.archlom.CreateWork(wi.fqn)
+		if err != nil {
+			return err
+		}
+	}
+	if cmn.Rom.V(5, cos.ModXs) {
+		s := ""
+		if appending {
+			s = " append"
+		}
+		nlog.Infof("%s: begin%s %s", wi.r.Base.Name(), s, wi.msg.Cname())
+	}
 
-	// <extra copy>
-	// prep to copy `lmfh` --> `wi.fh` with subsequent APPEND-ing
-	// msg.Mime has been already validated (see ais/* for apc.ActArchive)
-	wi.archlom.Lock(false)
-	lmfh, err = wi.archlom.Open()
-	if err != nil {
-		wi.archlom.Unlock(false)
-		return nil, err
+	// serialize concurrent local and peer writes
+	opts := archive.Opts{Serialize: true, TarFormat: tarFormat}
+	wi.writer = archive.NewWriter(wi.msg.Mime, wi.wfh, &wi.cksum, &opts)
+	if lmfh != nil {
+		err = wi.writer.Copy(lmfh, wi.archlom.Lsize())
 	}
-	if wi.wfh, err = wi.archlom.CreateWork(wi.fqn); err != nil {
-		wi.archlom.Unlock(false)
-		cos.Close(lmfh)
-		lmfh = nil
-	}
-	return lmfh, err
+	return err
 }
 
 // [NOTE]
 // - archive.OpenTarForAppend calls os.OpenFile
 // - it therefore requires archlom to be a monolithic file - no chunks
-func (wi *archwi) openTarForAppend() (err error) {
+func (wi *archwi) openTarForAppend() (format tar.Format, err error) {
 	if err = wi.archlom.RenameMainTo(wi.fqn); err != nil {
-		return err
+		return format, err
 	}
 	// open (rw) lom itself
-	wi.wfh, wi.tarFormat, wi.appendPos, err = archive.OpenTarForAppend(wi.archlom.Cname(), wi.fqn)
+	wi.wfh, format, wi.appendPos, err = archive.OpenTarForAppend(wi.archlom.Cname(), wi.fqn)
 	if err == nil {
-		return nil // can append
+		return format, nil // can append
 	}
 
 	// back
 	if errV := wi.archlom.RenameToMain(wi.fqn); errV != nil {
 		nlog.Errorf("%s: nested error: failed to append %s (%v) and rename back from %s (%v)",
 			wi.tsi, wi.archlom, err, wi.fqn, errV)
-	} else {
-		wi.fqn = ""
 	}
-	return err
+	return format, err
 }
 
 // multi-object iterator i/f: "handle work item"
@@ -669,8 +837,13 @@ func (wi *archwi) do(lom *core.LOM, lrit *lrit, _ []byte) {
 		}
 	}
 
+	if !wi.r.rate.acquire() {
+		return
+	}
+
 	if coldGet {
 		// cold
+		// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 		if ecode, err := core.T.GetCold(context.Background(), lom, wi.r.Kind(), cmn.OwtGetLock); err != nil {
 			if lrit.lrp != lrpList && cos.IsNotExist(err, ecode) {
 				return // range or prefix, not found
@@ -688,36 +861,97 @@ func (wi *archwi) do(lom *core.LOM, lrit *lrit, _ []byte) {
 		return
 	}
 	if core.T.SID() != wi.tsi.ID() {
-		wi.r.doSend(lom, wi, lh)
+		if err := wi.r.doSend(lom, wi, lh); err != nil {
+			wi.r.AddErr(err, 5, cos.ModXs)
+		} else {
+			wi.cnt.Inc() // see sendDone
+		}
 		lom.Unlock(false)
 		return
 	}
-	// see Begin
-	if wi.wfh == nil {
-		lom.Unlock(false)
-		// NOTE: unexpected and unlikely - aborting
-		err = fmt.Errorf("%s: destination %q does not exist (not open)", wi.r.Name(), wi.fqn)
-		wi.r.Abort(err)
-		return
-	}
+	debug.Assert(wi.wfh != nil)
 	err = wi.writer.Write(wi.nameInArch(lom.ObjName), lom, lh /*reader*/)
 	cos.Close(lh)
 	lom.Unlock(false)
 	if err == nil {
 		wi.cnt.Inc()
 	} else {
-		wi.r.AddErr(err, 5, cos.ModXs)
+		wi.wrerr(err) // e.g., a read error in the middle of the object
 	}
 }
 
+// a failed entry write that may have left a partial entry is fatal for the shard
+func (wi *archwi) wrerr(err error) {
+	if !archive.IsErrEntryNotWritten(err) {
+		wi.werr.Store(true)
+	}
+	wi.r.AddErr(err, 5, cos.ModXs)
+}
+
+// wait for peers' 'done' and all objects they sent ('done' is out-of-band and may arrive first)
+// once all peers are done, time out after send_file_time w/ no progress on this shard
 func (wi *archwi) quiesce() core.QuiRes {
-	timeout := cmn.Rom.CplaneOperation()
-	return wi.r.Quiesce(timeout, func(total time.Duration) core.QuiRes {
-		if wi.refc.Load() == 0 && wi.r.wiCnt.Load() == 1 /*the last wi (so far) about to `fini`*/ {
-			return core.QuiDone
+	var (
+		lastNrx, lastSize int64
+		lastProgress      time.Duration
+	)
+	return wi.r.Quiesce(cmn.Rom.CplaneOperation(), func(total time.Duration) core.QuiRes {
+		if wi.r.IsDone() || wi.werr.Load() {
+			return core.QuiAborted
 		}
-		return xact.RefcntQuiCB(&wi.refc, wi.r.config.Timeout.SendFile.D()/2, total)
+		left, n := wi.peersLeft.Load(), wi.nrx.Load() // order: see _recv
+		if left == 0 {
+			switch {
+			case n == 0:
+				return core.QuiDone
+			case n < 0:
+				// got more objects than peers reported - won't converge
+				return core.QuiTimeout
+			}
+		}
+		if smap := core.T.Sowner().Get(); !wi.r.smap.CompareTargets(smap) {
+			return wi.qabort(smap)
+		}
+		if left > 0 {
+			return core.QuiActive
+		}
+
+		// track completed receives and writes still in progress
+		size := lastSize
+		if finfo, err := os.Stat(wi.fqn); err == nil {
+			size = finfo.Size()
+		}
+		if n != lastNrx || size != lastSize {
+			lastNrx, lastSize, lastProgress = n, size, total
+		} else if total-lastProgress > wi.r.config.Timeout.SendFile.D() {
+			return core.QuiTimeout
+		}
+		return core.QuiActive
 	})
+}
+
+// owner method from a work item: safe while the work item holds pending
+// (see "Ownership" in xact/README.md)
+func (wi *archwi) qabort(smap *meta.Smap) core.QuiRes {
+	r := wi.r
+	if err := r.sntl.checkSmap(smap); err != nil {
+		r.SetClusterAbort() // each target detects it
+		return r.sntl._qabort(err)
+	}
+	// the same targets but a new incarnation or new endpoints (broadcast the abort)
+	err := fmt.Errorf("%s: targets changed (incarnation or endpoints) [%s => %s]", r.Name(), r.smap.StringEx(), smap.StringEx())
+	return r.sntl._qabort(err)
+}
+
+// T2T 'done' to the designated target, w/ the number of objects sent
+// TODO: recover a lost work-item 'done' without aborting the shared job
+func (wi *archwi) sendDone() {
+	body := strconv.AppendInt(nil, int64(wi.cnt.Load()), 10)
+	if _, err := wi.r.SendCtrl(wi.tsi, wi.msg.TxnUUID, xact.OpcodeDone, body); err != nil {
+		nlog.Warningf("%s: %s wid=%q => %s: %v", wi.r.Name(), xact.OpcodeDone, wi.msg.TxnUUID, wi.tsi.StringEx(), err)
+	} else if cmn.Rom.V(4, cos.ModXs) {
+		nlog.Infoln(wi.r.Name(), xact.OpcodeDone, "=>", wi.tsi.StringEx())
+	}
 }
 
 func (wi *archwi) nameInArch(objName string) string {
@@ -734,20 +968,72 @@ func (wi *archwi) nameInArch(objName string) string {
 	return cos.UnsafeS(buf)
 }
 
+func (wi *archwi) free() {
+	if wi.writer == nil {
+		core.FreeLOM(wi.archlom)
+	} else if wi.rxRefs.Dec() == 0 {
+		wi.cleanup()
+		core.FreeLOM(wi.archlom)
+	}
+}
+
+// close the writer; remove or roll back the work file
+// the caller retains the LOM
 func (wi *archwi) cleanup() {
+	if wi.writer != nil {
+		wi.writer.Fini()
+		wi.writer = nil
+	}
+	if wi.appendPos > 0 && wi.fqn != "" {
+		wi.rollback()
+		return
+	}
 	if wi.wfh != nil {
 		cos.Close(wi.wfh)
 		wi.wfh = nil
 	}
 	if wi.fqn != "" {
-		if wi.archlom == nil || wi.archlom.FQN != wi.fqn {
-			cos.RemoveFile(wi.fqn)
-		}
+		debug.Assert(wi.archlom.FQN != wi.fqn) // (in-place TAR append implies appendPos > 0)
+		cos.RemoveFile(wi.fqn)
 		wi.fqn = ""
 	}
 }
 
-func (wi *archwi) finalize() (int64, error) {
+func (wi *archwi) rollback() {
+	if wi.wfh != nil {
+		if err := wi.wfh.Close(); err != nil {
+			nlog.Warningln(wi.r.Name(), "rollback:", err)
+		}
+		wi.wfh = nil
+	}
+	wi.archlom.Lock(true) // (a PUT publishes under the same lock)
+	err := wi._rollback()
+	wi.archlom.Unlock(true)
+	if err != nil {
+		nlog.Errorln(wi.r.Name(), "failed to roll back append to", wi.archlom.Cname(), "[", wi.fqn, err, "]")
+	}
+	wi.fqn = ""
+}
+
+func (wi *archwi) _rollback() error {
+	if _, err := os.Lstat(wi.archlom.FQN); err == nil {
+		if _, err := os.Lstat(wi.fqn); cos.IsNotExist(err) {
+			return nil // rename already consumed the work file
+		}
+		// a newer object took the name while the append ran (e.g. a PUT) - keep it as before
+		nlog.Warningln(wi.r.Name(), "rollback:", wi.archlom.Cname(), "has a newer object, not restoring the original")
+		return cos.RemoveFile(wi.fqn)
+	}
+	if err := os.Truncate(wi.fqn, wi.appendPos); err != nil {
+		return err
+	}
+	if err := os.Truncate(wi.fqn, wi.archlom.Lsize()); err != nil { // (zero-filled)
+		return err
+	}
+	return wi.archlom.RenameToMain(wi.fqn)
+}
+
+func (wi *archwi) closeWork() (int64, error) {
 	err := wi.wfh.Close()
 	wi.wfh = nil
 	if err != nil {
@@ -761,7 +1047,7 @@ func (wi *archwi) finalize() (int64, error) {
 			debug.AssertNoErr(err)
 			return 0, err
 		}
-		wi.archlom.SetCksum(cos.NewCksum(cos.ChecksumNone, "")) // TODO: checksum NIY
+		wi.archlom.SetCksum(cos.NewCksum(cos.ChecksumNone, "")) // (see TODO)
 		return finfo.Size(), nil
 	}
 	// default
@@ -770,17 +1056,31 @@ func (wi *archwi) finalize() (int64, error) {
 	return wi.cksum.Size, nil
 }
 
-func (wi *archwi) append(sb *strings.Builder) {
+// lrp: snapshot under pending.mtx (CtlMsg)
+func (wi *archwi) str(sb *cos.SB, lrp int) {
 	msg := wi.msg
-	msg.ListRange.Str(sb, wi.lrp == lrpPrefix)
+	msg.ListRange.Str(sb, lrp == lrpPrefix)
 
 	if wi.tsi.ID() != core.T.SID() {
 		sb.WriteString(", target:")
 		sb.WriteString(wi.tsi.ID())
 	}
 	if cnt := wi.cnt.Load(); cnt > 0 {
-		sb.WriteString(", archived:")
-		sb.WriteString(strconv.FormatInt(int64(cnt), 10))
+		if wi.tsi.ID() != core.T.SID() {
+			sb.WriteString(", sent:")
+		} else {
+			sb.WriteString(", archived:")
+		}
+		sb.WriteInt(int(cnt))
+	}
+	if wi.tsi.ID() == core.T.SID() {
+		if left := wi.peersLeft.Load(); left > 0 {
+			sb.WriteString(", peers-not-done:")
+			sb.WriteInt(int(left))
+		} else if n := wi.nrx.Load(); n > 0 {
+			sb.WriteString(", from-peers:")
+			sb.WriteInt(int(n))
+		}
 	}
 
 	sb.WriteString(", flags:")
@@ -791,14 +1091,14 @@ func (wi *archwi) append(sb *strings.Builder) {
 	}
 	if msg.InclSrcBname {
 		if !first {
-			sb.WriteByte(',')
+			sb.WriteUint8(',')
 		}
 		first = false
 		sb.WriteString("incl-src-bname")
 	}
 	if msg.AppendIfExists {
 		if !first {
-			sb.WriteByte(',')
+			sb.WriteUint8(',')
 		}
 		sb.WriteString("append-iff")
 	}

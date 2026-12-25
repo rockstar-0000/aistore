@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles cluster and daemon operations.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -25,6 +26,8 @@ import (
 
 	"github.com/urfave/cli"
 )
+
+const ver4_5 = "4.5" // CLI only: older clusters report load averages instead of system CPU usage
 
 type (
 	cluWarnNodes struct {
@@ -62,7 +65,7 @@ type (
 
 		// Cluster state
 		nodeCount int
-		tmap      teb.StstMap
+		tmap      teb.NodeStatusMap
 		warnNodes *cluWarnNodes
 
 		// Active jobs
@@ -70,15 +73,17 @@ type (
 	}
 )
 
-func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.StstMap, cfg *cmn.ClusterConfig, sid string, withRichAnalytics bool) error {
+func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.NodeStatusMap, cfg *cmn.ClusterConfig, sid string, withRichAnalytics bool) error {
 	var (
 		usejs       = flagIsSet(c, jsonFlag)
+		verbose     = flagIsSet(c, verboseFlag)
 		hideHeader  = flagIsSet(c, noHeaderFlag)
 		units, errU = parseUnitsFlag(c, unitsFlag)
 	)
 	if errU != nil {
 		return errU
 	}
+
 	body := teb.StatusHelper{
 		Smap:      smap,
 		CluConfig: cfg,
@@ -88,24 +93,26 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.St
 		},
 	}
 	if res, ok := pstatusMap[sid]; ok {
-		h := teb.StatsAndStatusHelper{Pmap: teb.StstMap{res.Snode.ID(): res}}
-		table := h.MakeTabP(smap, units)
+		pm := teb.NodeStatusMap{res.Snode.ID(): res}
+		h := teb.StatsAndStatusHelper{Pmap: pm}
+		table := h.MakeTabP(smap, _clusterTabOpts(units, verbose, pm))
 		out := table.Template(hideHeader)
 		return teb.Print(res, out, teb.Jopts(usejs))
 	}
 	if res, ok := tstatusMap[sid]; ok {
-		h := teb.StatsAndStatusHelper{Tmap: teb.StstMap{res.Snode.ID(): res}}
-		table := h.MakeTabT(smap, units)
+		tm := teb.NodeStatusMap{res.Snode.ID(): res}
+		h := teb.StatsAndStatusHelper{Tmap: tm}
+		table := h.MakeTabT(smap, _clusterTabOpts(units, verbose, tm))
 		out := table.Template(hideHeader)
 		return teb.Print(res, out, teb.Jopts(usejs))
 	}
 	if sid == apc.Proxy {
-		table := body.Stst.MakeTabP(smap, units)
+		table := body.Stst.MakeTabP(smap, _clusterTabOpts(units, verbose, pstatusMap))
 		out := table.Template(hideHeader)
 		return teb.Print(body, out, teb.Jopts(usejs))
 	}
 	if sid == apc.Target {
-		table := body.Stst.MakeTabT(smap, units)
+		table := body.Stst.MakeTabT(smap, _clusterTabOpts(units, verbose, tstatusMap))
 		out := table.Template(hideHeader)
 		return teb.Print(body, out, teb.Jopts(usejs))
 	}
@@ -116,8 +123,19 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.St
 	//
 	// `ais show cluster` (two tables and Summary)
 	//
-	tableP := body.Stst.MakeTabP(smap, units)
-	tableT := body.Stst.MakeTabT(smap, units)
+	// Unified opts so both tables agree on SysCPU/Load columns during rolling upgrades
+	var (
+		showSysCPU = supportsAllAtLeast(tstatusMap, ver4_5) &&
+			supportsAllAtLeast(pstatusMap, ver4_5)
+		opts = teb.ClusterTabOpts{
+			Units:      units,
+			Verbose:    verbose,
+			ShowSysCPU: showSysCPU,
+			ShowLoad:   verbose || !showSysCPU,
+		}
+		tableP = body.Stst.MakeTabP(smap, opts)
+		tableT = body.Stst.MakeTabT(smap, opts)
+	)
 
 	// totals: num disks and capacity; software version and build time; backend detection
 	body.NumDisks, body.Capacity = _totals(body.Stst.Tmap, units, cfg)
@@ -166,10 +184,34 @@ func cluDaeStatus(c *cli.Context, smap *meta.Smap, tstatusMap, pstatusMap teb.St
 	out.WriteString(title)
 	out.WriteString("\n")
 	out.WriteString(teb.ClusterSummary)
+
+	// Show Smap-advertised primary endpoint only if it differs from CLI endpoint.
+	// Avoid redundancy; keep it out of JSON mode.
+	if !usejs && smap != nil && smap.Primary != nil {
+		if u := smap.Primary.PubNet.URL; u != "" && !_sameURL(u, body.Endpoint) {
+			out.WriteString("   Primary (Smap):\t")
+			out.WriteString(u)
+			out.WriteString("\n")
+		}
+	}
+
 	return teb.Print(body, out.String(), teb.Jopts(usejs))
 }
 
-func _totals(tmap teb.StstMap, units string, cfg *cmn.ClusterConfig) (num int, cs string) {
+// per-map ClusterTabOpts:
+// - SysCPU shown iff every live node supports it;
+// - LoadAvg - in verbose mode or as a fallback when SysCPU is hidden.
+func _clusterTabOpts(units string, verbose bool, m teb.NodeStatusMap) teb.ClusterTabOpts {
+	showSysCPU := supportsAllAtLeast(m, ver4_5)
+	return teb.ClusterTabOpts{
+		Units:      units,
+		Verbose:    verbose,
+		ShowSysCPU: showSysCPU,
+		ShowLoad:   verbose || !showSysCPU,
+	}
+}
+
+func _totals(tmap teb.NodeStatusMap, units string, cfg *cmn.ClusterConfig) (num int, cs string) {
 	var used, avail int64
 outer:
 	for _, ds := range tmap {
@@ -223,7 +265,7 @@ outer:
 	return num, cs
 }
 
-func _clusoft(nodemaps ...teb.StstMap) (version, build string) {
+func _clusoft(nodemaps ...teb.NodeStatusMap) (version, build string) {
 	var multiver, multibuild bool
 	for _, m := range nodemaps {
 		for _, ds := range m {
@@ -257,7 +299,7 @@ func _getTrackerValue(ds *stats.NodeStatus, key string) int64 {
 }
 
 // _measureThroughput calculates actual throughput by taking two snapshots
-func _measureThroughput(c *cli.Context, initialTmap teb.StstMap, duration time.Duration) (readRate, writeRate int64) {
+func _measureThroughput(c *cli.Context, initialTmap teb.NodeStatusMap, duration time.Duration) (readRate, writeRate int64) {
 	// Get initial byte counts
 	initialRead, initialWrite := _getTotalBytes(initialTmap)
 
@@ -281,7 +323,7 @@ func _measureThroughput(c *cli.Context, initialTmap teb.StstMap, duration time.D
 }
 
 // sum up total bytes read/written across all nodes at that time
-func _getTotalBytes(tmap teb.StstMap) (totalRead, totalWrite int64) {
+func _getTotalBytes(tmap teb.NodeStatusMap) (totalRead, totalWrite int64) {
 	for _, ds := range tmap {
 		totalRead += _getTrackerValue(ds, "get.size")
 		totalWrite += _getTrackerValue(ds, "put.size")
@@ -337,7 +379,7 @@ func (ci *cluWarnNodes) GetDetailedStatus() string {
 		return fgreen("All nodes operational")
 	}
 
-	var b strings.Builder
+	var b = &strings.Builder{}
 	b.Grow(256)
 	b.WriteString(fblue("CLUSTER HEALTH DETAILS:"))
 	b.WriteString("\n")
@@ -348,7 +390,7 @@ func (ci *cluWarnNodes) GetDetailedStatus() string {
 		}
 		nodeList := strings.Join(nodes, ", ")
 		label := fmt.Sprintf("%s (%d/%d):", issueType, len(nodes), ci.totalNodes)
-		b.WriteString(fmt.Sprintf("%-20s %s\n", colorFn(label), nodeList))
+		fmt.Fprintf(b, "%-20s %s\n", colorFn(label), nodeList)
 	}
 
 	addIssue("Alerts", fred, ci.alerts)
@@ -409,7 +451,7 @@ func _calculateStats(values []float64) (minVal, maxVal, avg float64) {
 }
 
 // newAnalytics collects all statistics from the target map
-func newAnalytics(c *cli.Context, tmap teb.StstMap, _ string) *cluAnalytics {
+func newAnalytics(c *cli.Context, tmap teb.NodeStatusMap, _ string) *cluAnalytics {
 	ca := &cluAnalytics{
 		nodeCount:         len(tmap),
 		tmap:              tmap,
@@ -653,7 +695,7 @@ func (ca *cluAnalytics) writeRunningJobs(out *strings.Builder) {
 }
 
 // details: storage, performance, network, error, and throughput
-func _fmtStorageSummary(c *cli.Context, tmap teb.StstMap, units string) string {
+func _fmtStorageSummary(c *cli.Context, tmap teb.NodeStatusMap, units string) string {
 	ca := newAnalytics(c, tmap, units)
 
 	var out strings.Builder
@@ -688,4 +730,18 @@ func _detectBackend() string {
 		return "None"
 	}
 	return strings.Join(cloudBackends, ", ")
+}
+
+// extra check to take care of (the most common) local loopback
+func _sameURL(a, b string) bool {
+	switch {
+	case a == b:
+		return true
+	case strings.Contains(a, "localhost") && strings.Contains(b, "127.0.0.1"):
+		return true
+	case strings.Contains(b, "localhost") && strings.Contains(a, "127.0.0.1"):
+		return true
+	default:
+		return false
+	}
 }

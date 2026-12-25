@@ -1,18 +1,16 @@
 #
-# Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import os
+from collections.abc import Mapping
 from urllib.parse import urljoin, urlencode
-from typing import TypeVar, Type, Any, Dict, Optional, Tuple, Union
+from typing import TypeVar, Type, Any, Callable, Dict, Optional, Tuple, Union
 
 from requests import Response
+from requests.exceptions import UnrewindableBodyError
 
 from aistore.sdk.const import (
-    JSON_CONTENT_TYPE,
-    HEADER_USER_AGENT,
-    USER_AGENT_BASE,
-    HEADER_CONTENT_TYPE,
-    HEADER_AUTHORIZATION,
     HEADER_CONNECTION,
     HTTPS,
     HEADER_LOCATION,
@@ -25,10 +23,12 @@ from aistore.sdk.const import (
     HEADER_CONTENT_LENGTH,
 )
 
+from aistore.sdk.client_state import ClientState
+from aistore.sdk.errors import ClientClosedError
+from aistore.sdk.request_executor import RequestExecutor
 from aistore.sdk.response_handler import ResponseHandler, AISResponseHandler
 from aistore.sdk.retry_manager import RetryManager
 from aistore.sdk.session_manager import SessionManager
-from aistore.version import __version__ as sdk_version
 from aistore.sdk.types import Smap
 from aistore.sdk.utils import decode_response, get_logger
 from aistore.sdk.retry_config import RetryConfig
@@ -49,6 +49,9 @@ class RequestClient:
             or None to disable timeout.
         token (str, optional): Authorization token.
         response_handler (ResponseHandler): Handler for processing HTTP responses. Defaults to AISResponseHandler.
+        retry_config (RetryConfig, optional): Retry settings. None uses RetryConfig.default().
+        client_state (ClientState, optional): Shared client lifecycle state.
+            Defaults to a new state for independently constructed request clients.
     """
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -57,28 +60,33 @@ class RequestClient:
         endpoint: str,
         session_manager: SessionManager,
         timeout: Optional[Union[float, Tuple[float, float]]] = None,
-        token: str = None,
+        token: str = "",
         response_handler: ResponseHandler = AISResponseHandler(),
         retry_config: Optional[RetryConfig] = None,
+        client_state: Optional[ClientState] = None,
     ):
-        self._base_url = urljoin(endpoint, "v1")
-        self._session_manager = session_manager
-        self._token = token
-        self._timeout = timeout
+        self._client_state = client_state if client_state is not None else ClientState()
+        self._executor = RequestExecutor(
+            base_url=urljoin(endpoint, "v1"),
+            session_manager=session_manager,
+            token=token,
+            timeout=timeout,
+            client_state=self._client_state,
+        )
         self._response_handler = response_handler
         # smap is used to calculate the target node for a given object
         self._smap = None
-        self._retry_manager = RetryManager(self._make_session_request, retry_config)
+        self._retry_manager = RetryManager(self._executor, retry_config)
 
     @property
     def base_url(self):
         """Return the base URL."""
-        return self._base_url
+        return self._executor.base_url
 
     @property
     def timeout(self):
         """Return the timeout for requests."""
-        return self._timeout
+        return self._executor.timeout
 
     @timeout.setter
     def timeout(self, timeout: Union[float, Tuple[float, float]]):
@@ -88,25 +96,21 @@ class RequestClient:
         Args:
             timeout: Timeout for requests.
         """
-        self._timeout = timeout
+        self._executor.timeout = timeout
 
     @property
     def session_manager(self) -> SessionManager:
         """
         Return the SessionManager used to create sessions for this client.
         """
-        return self._session_manager
-
-    @session_manager.setter
-    def session_manager(self, session_manager):
-        self._session_manager = session_manager
+        return self._executor.session_manager
 
     @property
     def token(self) -> str:
         """
         Return the token for authorization.
         """
-        return self._token
+        return self._executor.token
 
     @token.setter
     def token(self, token: str):
@@ -116,7 +120,7 @@ class RequestClient:
         Args:
             token (str): Token for authorization.
         """
-        self._token = token
+        self._executor.token = token
 
     def get_smap(self, force_update: bool = False) -> "Smap":
         """Return the smap."""
@@ -129,30 +133,40 @@ class RequestClient:
             )
         return self._smap
 
-    def clone(self, base_url: Optional[str] = None) -> "RequestClient":
+    def clone(
+        self,
+        base_url: Optional[str] = None,
+        response_handler: Optional[ResponseHandler] = None,
+    ) -> "RequestClient":
         """
-        Create a copy of the current RequestClient instance with an optional new base URL.
+        Create a copy with an optional new base URL and a shared closed lifecycle.
 
         Args:
             base_url (Optional[str]): New base URL for the cloned client. Defaults to the existing base URL.
+            response_handler (Optional[ResponseHandler]): Response handler for the cloned client.
+                Defaults to the existing response handler.
 
         Returns:
             RequestClient: A new instance with the same settings but an optional different base URL.
         """
-
         # Default to the existing base URL if none is provided
-        base_url = base_url or self._base_url
+        base_url = base_url or self.base_url
 
         # Ensure the base URL ends with "/v1"
         base_url = base_url if base_url.endswith("/v1") else urljoin(base_url, "v1")
 
         return RequestClient(
             endpoint=base_url,
-            session_manager=self._session_manager,
-            timeout=self._timeout,
-            token=self._token,
-            response_handler=self._response_handler,
+            session_manager=self.session_manager,
+            timeout=self.timeout,
+            token=self.token,
+            response_handler=(
+                response_handler
+                if response_handler is not None
+                else self._response_handler
+            ),
             retry_config=self._retry_manager.retry_config,
+            client_state=self._client_state,
         )
 
     def request_deserialize(
@@ -177,53 +191,151 @@ class RequestClient:
         self,
         method: str,
         path: str,
-        endpoint: str = None,
-        headers: Dict[str, Any] = None,
+        endpoint: Optional[str] = None,
+        headers: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Response:
         """
         Make a request with the request_client's retry manager.
 
-        If the request is an HTTPS request with a payload (`data`), it uses `_request_with_manual_redirect`.
-        Otherwise, it makes a direct call using the current session manager with `_make_session_request`.
+        If the request is an HTTPS request with a payload (`data`), it uses
+        `_request_with_manual_redirect`. Otherwise, it delegates to the
+        `RequestExecutor` for a single send through the configured endpoint.
+
+        Stream replay protection covers SDK network retries only. Use seekable
+        bodies for uploads that can redirect: Requests can consume a non-seekable
+        body before following an HTTP redirect, outside this retry loop.
 
         Args:
             method (str): HTTP method (e.g. POST, GET, PUT, DELETE).
             path (str): URL path to call.
-            endpoint (str): Alternative endpoint for the AIS cluster (e.g. for connecting to a specific proxy).
-            headers (Dict[str, Any]): Extra headers to be passed with the request.
-                Content-Type and User-Agent will be overridden.
+            endpoint (str, optional): Alternative endpoint for the AIS cluster
+                (e.g. for connecting to a specific proxy).
+            headers (Dict[str, Any], optional): Extra headers to be passed with the request.
+                Content-Type and User-Agent will be overridden by the executor.
             **kwargs (optional): Optional keyword arguments to pass with the call to request.
 
         Returns:
             The HTTP response from the server.
-        """
-        base = urljoin(endpoint, "v1") if endpoint else self._base_url
-        url = f"{base}/{path.lstrip('/')}"
-        headers = self._generate_headers(headers)
 
-        def request_op():
+        Raises:
+            ClientClosedError: The client has been closed.
+            requests.exceptions.UnrewindableBodyError: An SDK network retry cannot
+                rewind the request body to its initial position.
+        """
+        return self._request(method, path, endpoint, headers, **kwargs)
+
+    # pylint: disable=too-many-arguments,too-many-positional-arguments
+    def _request(
+        self,
+        method: str,
+        path: str,
+        endpoint: Optional[str],
+        headers: Optional[Dict[str, Any]],
+        response_callback: Optional[Callable[[Response], T]] = None,
+        **kwargs,
+    ) -> Union[Response, T]:
+        """
+        Send a request with retries, as described in `request()`.
+
+        `response_callback`, if given, is called inside each retry attempt with the
+        validated response, and its return value is returned instead of the response.
+        """
+        base = urljoin(endpoint, "v1") if endpoint else self.base_url
+        url = f"{base}/{path.lstrip('/')}"
+
+        def request_op() -> Union[Response, T]:
             if url.startswith(HTTPS) and "data" in kwargs:
-                return self._request_with_manual_redirect(
+                response = self._request_with_manual_redirect(
                     method=method, url=url, headers=headers, **kwargs
                 )
-            return self._make_session_request(
-                method=method, url=url, headers=headers, **kwargs
+            else:
+                response = self._executor.request_absolute(
+                    method=method, url=url, headers=headers, **kwargs
+                )
+            response = self._response_handler.handle_response(response)
+            return response_callback(response) if response_callback else response
+
+        data = kwargs.get("data")
+        if data is not None and (
+            hasattr(data, "read")
+            or (
+                hasattr(data, "__iter__")
+                and not isinstance(
+                    data, (str, bytes, bytearray, memoryview, list, tuple, Mapping)
+                )
             )
+        ):
+            return self._request_with_stream_retry(request_op, data)
+        return self._retry_manager.with_retry(request_op)
 
-        response = self._retry_manager.with_retry(request_op)
-        return self._response_handler.handle_response(response)
+    def request_content(
+        self,
+        method: str,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, Any]] = None,
+    ) -> bytes:
+        """
+        Make a request like `request()` and return the complete response body.
 
-    def _generate_headers(
-        self, headers: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
-        if headers is None:
-            headers = {}
-        headers[HEADER_CONTENT_TYPE] = JSON_CONTENT_TYPE
-        headers[HEADER_USER_AGENT] = f"{USER_AGENT_BASE}/{sdk_version}"
-        if self.token:
-            headers[HEADER_AUTHORIZATION] = f"Bearer {self.token}"
-        return headers
+        Each retry attempt sends the request and reads the whole body, so a connection
+        lost mid-body is retried. A body of known length is read in one call, avoiding
+        the small-chunk reads and joining copy of `Response.content`.
+
+        Args:
+            method (str): HTTP method (e.g. POST, GET, PUT, DELETE).
+            path (str): URL path to call.
+            params (Dict[str, Any], optional): Query parameters for the request.
+            headers (Dict[str, Any], optional): Extra headers to be passed with the request.
+                Content-Type and User-Agent will be overridden by the executor.
+
+        Returns:
+            The decoded response body.
+
+        Raises:
+            ClientClosedError: The client has been closed.
+        """
+
+        def read(response: Response) -> bytes:
+            # Closes the response if the read fails, so a broken connection is not reused
+            with response:
+                return b"".join(response.iter_content(chunk_size=None))
+
+        return self._request(
+            method,
+            path,
+            endpoint=None,
+            headers=headers,
+            response_callback=read,
+            params=params,
+            stream=True,
+        )
+
+    def _request_with_stream_retry(self, request_op: Callable[[], T], body: Any) -> T:
+        """Restore a streamed body before each SDK retry; reject unsafe replay."""
+        body_position = None
+        try:
+            body_position = body.tell()
+        except (AttributeError, OSError, ValueError):
+            pass
+        attempted = False
+
+        def send():
+            nonlocal attempted
+            if attempted:
+                if body_position is None:
+                    raise UnrewindableBodyError("Cannot replay the upload stream")
+                try:
+                    body.seek(body_position)
+                except (AttributeError, OSError, ValueError) as err:
+                    raise UnrewindableBodyError(
+                        "Cannot rewind the upload stream"
+                    ) from err
+            attempted = True
+            return request_op()
+
+        return self._retry_manager.with_retry(send)
 
     def _calculate_content_length(self, data: Union[bytes, str, Any]) -> Optional[int]:
         """
@@ -288,7 +400,7 @@ class RequestClient:
         return None
 
     def _prepare_proxy_request(
-        self, headers: Dict[str, Any], kwargs: Dict[str, Any]
+        self, headers: Optional[Dict[str, Any]], kwargs: Dict[str, Any]
     ) -> Dict[str, Any]:
         """
         Prepare the request parameters for the initial proxy request.
@@ -308,7 +420,7 @@ class RequestClient:
             IOError: If file operations fail during content length calculation
         """
         # Create a copy of headers to avoid mutating the original
-        proxy_headers = {**headers, HEADER_CONNECTION: "close"}
+        proxy_headers = {**(headers or {}), HEADER_CONNECTION: "close"}
 
         if "data" not in kwargs:
             return {
@@ -338,7 +450,7 @@ class RequestClient:
         }
 
     def _request_with_manual_redirect(
-        self, method: str, url: str, headers: Dict[str, Any], **kwargs
+        self, method: str, url: str, headers: Optional[Dict[str, Any]], **kwargs
     ) -> Response:
         """
         Execute a request with manual redirect handling for HTTPS connections with data.
@@ -365,6 +477,7 @@ class RequestClient:
             Response: The HTTP response from the final target server
 
         Raises:
+            ClientClosedError: The client has been closed.
             ValueError: If the proxy does not return a redirect or the redirect URL is missing
             TypeError: If data type is not supported
             IOError: If file operations fail during content length calculation
@@ -378,12 +491,16 @@ class RequestClient:
             )
             raise
 
-        # Send request to proxy to get redirect URL
+        # Send request to proxy to get redirect URL via the executor so the
+        # AIS default headers (Content-Type, User-Agent, Authorization) and
+        # configured timeout are applied consistently with the target leg.
         logger.debug("Sending %s request to proxy: %s", method, url)
         try:
-            proxy_response = self.session_manager.session.request(
+            proxy_response = self._executor.request_absolute(
                 method, url, **proxy_request_kwargs
             )
+        except ClientClosedError:
+            raise
         except Exception as e:
             logger.error("Proxy request failed for %s %s: %s", method, url, str(e))
             raise
@@ -421,9 +538,11 @@ class RequestClient:
         # Send the actual request with data to the target
         logger.debug("Sending %s request to target: %s", method, target_url)
         try:
-            target_response = self._make_session_request(
+            target_response = self._executor.request_absolute(
                 method=method, url=target_url, headers=headers, **kwargs
             )
+        except ClientClosedError:
+            raise
         except Exception as e:
             logger.error(
                 "Target request failed for %s %s: %s", method, target_url, str(e)
@@ -431,14 +550,6 @@ class RequestClient:
             raise
 
         return target_response
-
-    def _make_session_request(
-        self, method: str, url: str, headers: Any, **kwargs
-    ) -> Response:
-        request_kwargs = {"headers": headers, **kwargs}
-        if self._timeout is not None and "timeout" not in request_kwargs:
-            request_kwargs["timeout"] = self._timeout
-        return self.session_manager.session.request(method, url, **request_kwargs)
 
     def get_full_url(self, path: str, params: Dict[str, Any]) -> str:
         """
@@ -452,4 +563,4 @@ class RequestClient:
             URL including cluster base URL and parameters.
 
         """
-        return f"{self._base_url}/{path.lstrip('/')}?{urlencode(params)}"
+        return f"{self.base_url}/{path.lstrip('/')}?{urlencode(params)}"

@@ -1,12 +1,12 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
 import (
 	"errors"
-	"runtime"
 	"sync"
 	"time"
 
@@ -155,7 +155,7 @@ func NewStopCh() *StopCh {
 }
 
 func (sch *StopCh) Init() {
-	debug.Assert(sch.ch == nil && !sch.stopped.Load())
+	debug.AssertFunc(func() bool { return sch.ch == nil && !sch.stopped.Load() })
 	sch.ch = make(chan struct{}, 1)
 }
 
@@ -270,12 +270,27 @@ func (lwg *LimitedWaitGroup) Wait() {
 	lwg.wg.Wait()
 }
 
+// ClusterWaitGroup: parallelism limiter for intra-cluster broadcast
+// (e.g., bcast*, keepalive, rebalance and xaction T2T control paths).
+//
+// Use for one-to-many fanouts across cluster nodes. For CPU- or disk-bound
+// local parallelism, use NewLimitedWaitGroup with sys.MaxParallelism().
+//
+// use at least minClusterWG as the concurrency limit even when cgroup v2
+// reports few CPUs, and allow more on larger hosts.
+const minClusterWG = 128
+
+func NewClusterWaitGroup(ncpu, wanted int) WG {
+	return NewLimitedWaitGroup(max(minClusterWG, ncpu), wanted)
+}
+
 //
 // common channel-full helper
+// where l = len(workCh), c = cap(workCh)
 //
 
 const (
-	chanFullSleep = PollSleepShort
+	chanFullSleep = PollSleepShort // 100ms
 )
 
 type (
@@ -286,28 +301,22 @@ type (
 
 var ErrWorkChanFull = errors.New("work channel full")
 
-func _threshold(c int) int { return c - c>>3 }
-
-// where l = len(workCh), c = cap(workCh)
-// - returns true on error and warning, both
-// - may resched and sleep
-func (u *ChanFull) Check(l, c int) bool {
-	switch {
-	case l < _threshold(c):
-		return false
-	case l == c:
-		cnt := u.Inc()
-		if (cnt > 5 && cnt < 10) || cnt%1000 == 999 {
-			nlog.WarningDepth(1, ErrWorkChanFull, "[ len:", l, "cap:", c, "]")
-		}
-		time.Sleep(chanFullSleep)
-	default:
-		if l == _threshold(c) {
-			nlog.WarningDepth(1, ErrWorkChanFull)
-		} else {
-			runtime.Gosched()
-		}
+func (u *ChanFull) incWarn(l, c, depth int) int64 {
+	cnt := u.Inc()
+	if Sparse(cnt) {
+		nlog.WarningDepth(depth, ErrWorkChanFull, "[ len:", l, "cap:", c, "cnt:", cnt, "]")
 	}
+	return cnt
+}
+
+// when observed full, warn sparsely and briefly sleep
+func (u *ChanFull) Check(l, c int) bool {
+	debug.Assert(c > 0, "expecting non-zero capacity: ", c)
+	if l < c {
+		return false
+	}
+	u.incWarn(l, c, 2 /*nlog-depth*/)
+	time.Sleep(chanFullSleep)
 	return true
 }
 

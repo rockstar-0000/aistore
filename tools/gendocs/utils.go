@@ -1,14 +1,54 @@
 // Package main provides utility functions for the AIStore API documentation generator.
-//
-// Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
 package main
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
+
+// fold +gen: annotations continued with a trailing backslash
+// - clear continuation comments so they cannot become endpoint summaries
+// - insert no separator: whitespace before the backslash is preserved
+func readSourceLines(path string) ([]string, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(content), newlineChar)
+	for i := range lines {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, commentPrefix) {
+			continue
+		}
+		text := strings.TrimSpace(strings.TrimPrefix(line, commentPrefix))
+		if !strings.HasPrefix(text, genPrefix) {
+			continue
+		}
+		line = commentWithSpace + text
+		for j := i + 1; strings.HasSuffix(line, `\`); j++ {
+			if j >= len(lines) {
+				return nil, fmt.Errorf("%s:%d: unterminated annotation continuation", path, i+1)
+			}
+			next := strings.TrimSpace(lines[j])
+			if !strings.HasPrefix(next, commentPrefix) ||
+				strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(next, commentPrefix)), genPrefix) || next == commentPrefix {
+				return nil, fmt.Errorf("%s:%d: expected annotation continuation comment", path, j+1)
+			}
+			line = strings.TrimSuffix(line, `\`) + strings.TrimSpace(strings.TrimPrefix(next, commentPrefix))
+			lines[j] = ""
+		}
+		lines[i] = line
+	}
+	return lines, nil
+}
 
 // Returns the absolute path to the project root directory
 func getProjectRoot() (string, error) {
@@ -44,12 +84,12 @@ func extractFunctionName(line string) string {
 	}
 
 	// Extract function name
-	openParenIndex := strings.Index(withoutFunc, openParen)
-	if openParenIndex == -1 {
+	before, _, ok := strings.Cut(withoutFunc, openParen)
+	if !ok {
 		return ""
 	}
 
-	return strings.TrimSpace(withoutFunc[:openParenIndex])
+	return strings.TrimSpace(before)
 }
 
 // Creates a unique operation ID by combining function name with path segments and method
@@ -86,9 +126,9 @@ func generateUniqueOperationID(functionName, method, path string) string {
 // Determines API Class based on the endpoint path by parsing the first segment
 func determineTag(path string) string {
 	cleanPath := strings.Trim(path, "/")
-	segments := strings.Split(cleanPath, "/")
+	segments := strings.SplitSeq(cleanPath, "/")
 
-	for _, segment := range segments {
+	for segment := range segments {
 		// Skip version segments like "v1"
 		if strings.HasPrefix(segment, "v") && len(segment) <= 3 {
 			continue
@@ -148,19 +188,4 @@ func isFunctionDeclaration(line string) bool {
 		return false
 	}
 	return strings.Contains(trimmed, openParen)
-}
-
-// Checks if a line is a swagger annotation comment
-func isSwaggerComment(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, commentPrefix) {
-		return false
-	}
-	content := strings.TrimSpace(strings.TrimPrefix(trimmed, commentPrefix))
-	for _, prefix := range []string{atSummary, atParam, atSuccess, atRouter} {
-		if strings.HasPrefix(content, prefix) {
-			return true
-		}
-	}
-	return false
 }

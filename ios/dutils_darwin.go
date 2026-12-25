@@ -1,7 +1,8 @@
 // Package ios is a collection of interfaces to the local storage subsystem;
 // the package includes OS-dependent implementations for those interfaces.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ios
 
@@ -14,6 +15,10 @@ import (
 // TODO: NIY
 
 type (
+	DiskInfo struct {
+		Size  uint32
+		Flags uint32
+	}
 	blockDev  struct{}
 	BlockDevs []*blockDev
 )
@@ -28,5 +33,8 @@ func fs2disks(string, string, cos.MountpathLabel, BlockDevs, int, bool) (FsDisks
 		return nil, err
 	}
 	drive := driveStats[0]
-	return FsDisks{drive.Name: drive.BlockSize}, nil
+	info := DiskInfo{
+		Size: uint32(drive.BlockSize),
+	}
+	return FsDisks{drive.Name: info}, nil
 }

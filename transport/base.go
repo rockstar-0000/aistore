@@ -1,10 +1,12 @@
 // Package transport provides long-lived http/tcp connections for intra-cluster communications
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package transport
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -12,8 +14,7 @@ import (
 	"path"
 	"runtime"
 	"strconv"
-	"strings"
-	"sync"
+	ratomic "sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -24,7 +25,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
-	"github.com/NVIDIA/aistore/hk"
 )
 
 // stream TCP/HTTP session: inactive <=> active transitions
@@ -41,24 +41,26 @@ const (
 	inEOB
 )
 
-const maxInReadRetries = 64 // Tx: lz4 stream read; Rx: partial object header
-
-// termination: reasons
 const (
-	reasonError   = "error"
-	endOfStream   = "end-of-stream"
-	reasonStopped = "stopped"
+	maxInReadRetries = 64 // Tx: lz4 stream read; Rx: partial object header
+)
 
-	termErrWait = time.Second
+// Stream termination sentinel errors (not failure conditions).
+// For actual errors, use the error itself.
+var (
+	// errEndOfStream signals normal/graceful stream termination via Fin()
+	errEndOfStream = errors.New(TermEndOfStream)
+	// errStopped signals explicit stream stop request via Stop()
+	errStopped = errors.New(TermStopped)
 )
 
 type (
 	streamer interface {
 		compressed() bool
 		dryrun()
-		terminate(error, string) (string, error)
+		terminate(error) error // returns errEndOfStream, errStopped, or actual error
 		doRequest() error
-		inSend() bool
+		reopen() bool
 		abortPending(error, bool)
 		errCmpl(error)
 		resetCompression()
@@ -75,6 +77,8 @@ type (
 		lastCh   cos.StopCh    // end-of-stream
 		pdu      *spdu         // PDU buffer
 		postCh   chan struct{} // to indicate that workCh has work
+		cmplDone chan struct{} // completion loop finished
+		finCh    chan struct{} // send loop finished, including cleanup
 		trname   string        // http endpoint: (trname, dstURL, dstID)
 		dstURL   string
 		dstID    string
@@ -82,19 +86,15 @@ type (
 		maxhdr   []byte // transport header buf must be large enough to accommodate max-size for this stream
 		header   []byte // object header (slice of the maxhdr with bucket/objName, etc. fields packed/serialized)
 		term     struct {
-			err    error
-			reason string
-			mu     sync.Mutex
-			done   atomic.Bool
-			once   atomic.Bool // term log
+			err  ratomic.Pointer[error] // set once upon termination: errEndOfStream, errStopped, or actual error
+			once atomic.Bool            // log "dropping..." upon termination (once)
 		}
 		time struct {
 			idleTeardown time.Duration // idle timeout
 			inSend       atomic.Bool   // true upon Send() or Read() - info for Collector to delay cleanup
 			ticks        int           // num 1s ticks until idle timeout
-			index        int           // heap stuff
+			reaping      bool          // collector received remove after the final completion was posted
 		}
-		wg       sync.WaitGroup
 		sessST   atomic.Int64 // state of the TCP/HTTP session: active (connected) | inactive (disconnected)
 		sessID   int64        // stream session ID
 		numCur   int64        // gets reset to zero upon each timeout
@@ -106,6 +106,9 @@ type (
 ////////////////
 // base //
 ////////////////
+
+// allow the caller's FIN deadline to expire first when a peer withholds its reply
+func replyTimeout(config *cmn.Config) time.Duration { return 2 * config.Timeout.SendFile.D() }
 
 func (s *Stream) initBase(client Client, dstURL, dstID string, extra *Extra) {
 	var (
@@ -124,6 +127,8 @@ func (s *Stream) initBase(client Client, dstURL, dstID string, extra *Extra) {
 	s.lastCh.Init()
 	s.stopCh.Init()
 	s.postCh = make(chan struct{}, 1)
+	s.cmplDone = make(chan struct{})
+	s.finCh = make(chan struct{})
 
 	// NOTE: PDU-based traffic - a MUST-have for "unsized" transmissions
 	if extra.UsePDU() {
@@ -135,13 +140,10 @@ func (s *Stream) initBase(client Client, dstURL, dstID string, extra *Extra) {
 		s.pdu = newSendPDU(buf)
 	}
 	// idle time
-	if extra.IdleTeardown > 0 {
-		s.time.idleTeardown = extra.IdleTeardown
-	} else {
-		s.time.idleTeardown = cos.NonZero(extra.Config.Transport.IdleTeardown.D(), dfltIdleTeardown)
-	}
-	debug.Assert(s.time.idleTeardown >= dfltTick, s.time.idleTeardown, " vs ", dfltTick)
-	s.time.ticks = int(s.time.idleTeardown / dfltTick)
+	s.time.idleTeardown = cos.NonZero(extra.IdleTeardown, extra.Config.Transport.IdleTeardown.D())
+	debug.Assert(s.time.idleTeardown >= cmn.DfltTransportTick, s.time.idleTeardown, " vs ", cmn.DfltTransportTick)
+
+	s.time.ticks = int(s.time.idleTeardown / cmn.DfltTransportTick)
 
 	sid := core.T.SID()
 	s.loghdr = _loghdr(s.trname, sid, dstID, true, extra.Compressed())
@@ -157,7 +159,8 @@ func _sizeHdr(config *cmn.Config, size int64) int64 {
 		debug.Assert(size <= cmn.MaxTransportHeader, size)
 		size = min(size, cmn.MaxTransportHeader)
 	} else {
-		size = cos.NonZero(int64(config.Transport.MaxHeaderSize), int64(cmn.DfltTransportHeader))
+		debug.Assert(config.Transport.MaxHeaderSize > 0)
+		size = int64(config.Transport.MaxHeaderSize)
 	}
 	return size
 }
@@ -175,7 +178,10 @@ func (s *base) startSend(streamable fmt.Stringer) (err error) {
 	}
 
 	if s.sessST.CAS(inactive, active) {
-		s.postCh <- struct{}{}
+		select {
+		case s.postCh <- struct{}{}:
+		default: // already posted
+		}
 		if cmn.Rom.V(5, cos.ModTransport) {
 			nlog.Infoln(s.String(), "inactive => active")
 		}
@@ -184,12 +190,10 @@ func (s *base) startSend(streamable fmt.Stringer) (err error) {
 }
 
 func (s *base) newErr(ctx string) error {
-	reason, errT := s.TermInfo()
-	return &ErrStreamTerm{
-		err:    errT,
+	return &errStreamTerm{
+		err:    s.TermInfo(), // errEndOfStream, errStopped, or actual error - always non-nil
 		dst:    s.dstID,
 		loghdr: s.loghdr,
-		reason: reason,
 		ctx:    ctx,
 	}
 }
@@ -201,44 +205,52 @@ func (s *base) String() string      { return s.loghdr }
 
 func (s *base) Abort() { s.Stop() } // (DM =>) SB => s.Abort() sequence (e.g. usage see otherXreb.Abort())
 
-func (s *base) IsTerminated() bool { return s.term.done.Load() }
+func (s *base) IsTerminated() bool { return s.term.err.Load() != nil }
 
-func (s *base) TermInfo() (reason string, err error) {
-	// to account for an unlikely delay between done.CAS() and mu.Lock - see terminate()
-	sleep := cos.ProbingFrequency(termErrWait)
-	for elapsed := time.Duration(0); elapsed < termErrWait; elapsed += sleep {
-		s.term.mu.Lock()
-		reason, err = s.term.reason, s.term.err
-		s.term.mu.Unlock()
-		if reason != "" {
-			break
-		}
-		time.Sleep(sleep)
+// call only when terminated (see IsTerminated); returns non-nil:
+//   - errEndOfStream for normal end-of-stream (success via Fin())
+//   - errStopped for explicit stop request (via Stop())
+//   - actual error for failures
+func (s *base) TermInfo() error {
+	if perr := s.term.err.Load(); perr != nil {
+		return *perr
 	}
-	return
+	err := errors.New("not terminated")
+	debug.Assert(false, s.String(), " ", err)
+	return err
 }
 
-func (s *base) isNextReq() (reason string) {
+// isNextReq returns:
+//   - errEndOfStream for normal end-of-stream (graceful termination via Fin())
+//   - errStopped for explicit stop request (via Stop())
+//   - nil to continue processing
+func (s *base) isNextReq() error {
 	for {
 		select {
 		case <-s.lastCh.Listen():
 			if cmn.Rom.V(5, cos.ModTransport) {
 				nlog.Infoln(s.String(), "end-of-stream")
 			}
-			reason = endOfStream
-			return
+			return errEndOfStream // Normal termination
 		case <-s.stopCh.Listen():
 			if cmn.Rom.V(5, cos.ModTransport) {
 				nlog.Infoln(s.String(), "stopped")
 			}
-			reason = reasonStopped
-			return
+			return errStopped // Explicit stop
 		case <-s.postCh:
+			// a delayed post must not reopen a finished or stopped stream
+			select {
+			case <-s.lastCh.Listen():
+				return errEndOfStream
+			case <-s.stopCh.Listen():
+				return errStopped
+			default:
+			}
 			s.sessST.Store(active)
 			if cmn.Rom.V(5, cos.ModTransport) {
 				nlog.Infoln(s.String(), "active <- posted")
 			}
-			return
+			return nil // Continue processing
 		}
 	}
 }
@@ -253,14 +265,18 @@ func (s *base) deactivate() (n int, err error) {
 
 func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 	var (
-		err    error
-		reason string
-		retry  *rtry
+		err   error
+		retry *rtry
 	)
 
 	// main loop
 	for {
-		if s.sessST.Load() == active {
+		if retry != nil || s.sessST.Load() == active {
+			// consume an early post; isNextReq also handles a delayed one
+			select {
+			case <-s.postCh:
+			default:
+			}
 			if dryrun {
 				s.streamer.dryrun()
 			} else {
@@ -272,70 +288,80 @@ func (s *base) sendLoop(config *cmn.Config, dryrun bool) {
 					retry = nil
 				}
 			} else {
-				// the current send failed - complete right away
-				s.streamer.errCmpl(err)
-
 				if !cos.IsErrNetTimeoutConn(err) {
 					if cmn.Rom.V(4, cos.ModTransport) {
 						nlog.Errorln(s.String(), "not retriable:", err)
 					}
-					reason = reasonError
-					break
+					break // err already set to actual error
 				}
 				if retry == nil {
 					retry = newRtry(config, s.String())
 				}
 				if retry.timeout(err) {
-					reason = reasonError
-					break
+					break // err already set to actual error
+				}
+
+				if !s.streamer.reopen() {
+					break // err already set to actual error
 				}
 
 				retry.sleep(err)
-				err = nil
+				if !s.stopCh.Stopped() {
+					// scenario: collector marks the stream inactive
+					// while sendLoop sleeps between retries
+					continue
+				}
 			}
 		}
-		if reason = s.isNextReq(); reason != "" {
+		if termErr := s.isNextReq(); termErr != nil {
+			err = termErr // errEndOfStream or errStopped
 			break
 		}
 	}
 
-	reason, err = s.streamer.terminate(err, reason)
-	s.wg.Done()
+	if err != errEndOfStream {
+		s.streamer.errCmpl(err)
+	}
+	err = s.streamer.terminate(err)
 
-	if reason == endOfStream { // ok (via hdr.Opcode = opcFin => lastCh.Close)
+	if err == errEndOfStream { // ok (via hdr.Opcode = opcFin => lastCh.Close)
+		<-s.cmplDone
+		close(s.finCh)
 		return
 	}
 
 	// termination is caused by anything other than Fin() ---------------
-	// 1) reasonStopped via Stop(), or
+	// 1) errStopped via Stop(), or
 	// 2) broken pipe, connection reset, etc.
 	// steps:
 	// - abort parent xaction if defined AND the parent's TermedCB is nil
 	// - wait and complete
 	// - call parent's TermedCB if defined ---------- (notice "either/OR")
 
-	if reason != reasonStopped {
+	if err != errStopped {
 		if s.parent != nil && s.parent.Xact != nil && s.parent.TermedCB == nil {
 			s.parent.Xact.Abort(s.newErr(""))
 		}
 	}
 
 	// wait for the SCQ/cmplCh to empty
-	s.wg.Wait()
+	<-s.cmplDone
 
-	// cleanup
+	// cleanup; signal FinContext before TermedCB (which may close the bundle)
 	s.streamer.abortPending(err, false /*completions*/)
+	close(s.finCh)
 
-	if reason != reasonStopped {
+	if err != errStopped {
 		if s.parent != nil && s.parent.TermedCB != nil {
 			s.parent.TermedCB(s.dstID, err)
 		}
 	}
 
-	// count and log chanFull
+	// TODO: use cos.ChanFull instead
 	if cnt := s.chanFull.Load(); cnt > 0 {
-		if (cnt >= 10 && cnt <= 20) || cmn.Rom.V(4, cos.ModTransport) {
-			nlog.Errorln(s.String(), cos.ErrWorkChanFull, "cnt:", cnt)
+		verbose := cmn.Rom.V(4, cos.ModTransport)
+		if verbose || (cnt >= 10 && cnt <= 20) || (cnt <= 1000 && cnt%100 == 0) || cnt&(cnt-1) == 0 {
+			nlog.Warningln(s.String(), cos.ErrWorkChanFull, "cnt:", cnt)
 		}
 	}
 }
@@ -370,20 +396,20 @@ func dryrun() (dryrun bool) {
 
 func _loghdr(trname, from, to string, transmit, compressed bool) string {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = len(trname) + len(from) + len(to) + 16
 	)
-	sb.Grow(l)
+	sb.Init(l)
 
 	sb.WriteString(trname)
-	sb.WriteByte('[')
+	sb.WriteUint8('[')
 	if compressed {
 		sb.WriteString("(z)")
 	}
 	sb.WriteString(from)
 	sb.WriteString(cos.Ternary(transmit, "=>", "<="))
 	sb.WriteString(to)
-	sb.WriteByte(']')
+	sb.WriteUint8(']')
 	return sb.String()
 }
 
@@ -419,7 +445,7 @@ func (r *rtry) sleep(err error) {
 	if r.cnt == 1 {
 		nlog.WarningDepth(1, "retry", r.sname, "[", err, r.cnt, r.total, "]")
 	} else {
-		d = hk.Jitter(r.nxtSleep, r.now+int64(r.total))
+		d = cos.Jitter(r.nxtSleep, r.now+int64(r.total))
 		runtime.Gosched()
 	}
 	time.Sleep(d)

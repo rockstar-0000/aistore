@@ -25,6 +25,7 @@ $ ais config cluster log.modules <TAB-TAB>
 
 transport    memsys       fs       ec         ios        backend      mirror     downloader   s3
 ais          cluster      reb      stats      xs         space        dsort      etl          none
+kalive       ktls
 ```
 
 ```commandline
@@ -57,7 +58,7 @@ log.stats_time   1m
 
 **Caution**: `5` is the maximum (super-verbose) level - use for shorter intervals of time and always reset back to the default (`3`).
 
-**NOTE**: for module names, see `cmn/cos/log_modules.go`. Or, type `ais config cluster` or `ais config node`, and press `<TAB-TAB>`.
+**NOTE**: for module names, see `cmn/cos/log_module.go`. Or, type `ais config cluster` or `ais config node`, and press `<TAB-TAB>`. The `ktls` module is reserved for internal use and may be redefined or removed at any time, like the `Disable-KTLS` feature flag.
 
 ## Using CLI to debug
 
@@ -92,7 +93,6 @@ OPTIONS:
   --aws               Build with AWS S3 backend
   --gcp               Build with Google Cloud Storage backend
   --azure             Build with Azure Blob Storage backend
-  --ht                Build with ht:// backend (experimental)
   --loopback          Loopback device size, e.g. 10G, 100M (default: 0). Zero size means emulated mountpaths (with no loopback devices).
   --dir               The root directory of the aistore repository
   --https             Use HTTPS (note: X.509 certificates may be required)
@@ -108,6 +108,29 @@ To make it even more convenient, consider setting up an alias:
 ```bash
 alias cais="bash ${GOPATH}/src/github.com/NVIDIA/aistore/scripts/clean-deploy --aws --gcp"
 ```
+
+#### Transport receive timeout testing
+
+The local deployment generator accepts `AIS_TRANSPORT_RX_TIMEOUT` (default `0s`, the derived window).
+It sets the initial `transport.rx_timeout` in both clusters when deploying with `--deployment all`:
+
+```bash
+export AIS_TRANSPORT_RX_TIMEOUT=16s
+./scripts/clean_deploy.sh --cleanup --target-cnt 6 --proxy-cnt 6 --mountpath-cnt 4 --deployment all --remote-target-cnt 2
+BUCKET=ais://ais-ci make test-long
+```
+
+In GitLab, set the variable when running a manual job (e.g., `test:long`, `test:long:https`, or a cloud-backed
+long job): the job deploys both clusters with it. A pipeline schedule can also set it - note that `test:long`
+and `test:long:https` do not run in scheduled pipelines.
+
+An explicit 16s window gives a blocked read about 10.7–16s; this stress setting can expire before
+`timeout.send_file_time` while a sender relays a stalled backend. EC request/response streams and
+x-moss's shared data mover remain opted out.
+
+Persisted cluster configuration takes precedence when reusing a deployment. For an existing cluster,
+use `ais config cluster transport.rx_timeout=16s` (repeat with the remote cluster's `AIS_ENDPOINT`).
+To restore the derived window, set `transport.rx_timeout=0s` on both clusters and unset the deployment variable.
 
 #### Example: minimal remote cluster
 

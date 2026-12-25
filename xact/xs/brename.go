@@ -1,7 +1,8 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
@@ -10,16 +11,19 @@ import (
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
 
 type (
 	BckRename struct {
 		*XactTCB
+		ctlmsg string
 	}
 	bmvFactory struct {
 		xreg.RenewBase
@@ -71,6 +75,7 @@ func (p *bmvFactory) WhenPrevIsRunning(prevEntry xreg.Renewable) (wpr xreg.WPR, 
 // BckRename //
 ///////////////
 
+// NOTE: `bck` = `bckTo` = (the new name) while `bckFrom` is the existing bucket to be renamed
 func newBckRename(uuid, kind string, tcbArgs *xreg.TCBArgs) (xctn *BckRename, err error) {
 	xctn = &BckRename{}
 	xtcb, err := newXactTCB(uuid, kind, tcbArgs)
@@ -78,8 +83,8 @@ func newBckRename(uuid, kind string, tcbArgs *xreg.TCBArgs) (xctn *BckRename, er
 		return nil, err
 	}
 	xctn.XactTCB = xtcb
-	// NOTE: `bck` = `bckTo` = (the new name) while `bckFrom` is the existing bucket to be renamed
-	return
+	_ = xctn.CtlMsg()
+	return xctn, nil
 }
 
 // BckRename xaction is a wrapper around XactTCB that adds the following:
@@ -88,7 +93,9 @@ func newBckRename(uuid, kind string, tcbArgs *xreg.TCBArgs) (xctn *BckRename, er
 func (r *BckRename) Run(wg *sync.WaitGroup) {
 	r.XactTCB.run(wg)
 	if r.IsAborted() {
-		nlog.Infoln(r.Name(), "aborted", r.AbortErr())
+		if err := r.AbortErr(); xact.ShouldLogAbort(err, cos.ModXs) {
+			nlog.Infoln(r.Name(), "aborted", err)
+		}
 	} else {
 		core.T.BMDVersionFixup(nil, r.XactTCB.args.BckFrom.Clone()) // piggyback bucket renaming (last step) on getting updated BMD
 	}
@@ -102,7 +109,13 @@ func (r *BckRename) FromTo() (*meta.Bck, *meta.Bck) {
 	return r.XactTCB.args.BckFrom, r.XactTCB.args.BckTo
 }
 
-func (r *BckRename) CtlMsg() string { return r.XactTCB.formatCtlMsg(true /*rename*/) }
+func (r *BckRename) CtlMsg() string {
+	if r.ctlmsg != "" {
+		return r.ctlmsg
+	}
+	r.ctlmsg = r.XactTCB.formatCtlMsg(true /*rename*/)
+	return r.ctlmsg
+}
 
 func (r *BckRename) Snap() (snap *core.Snap) {
 	snap = r.Base.NewSnap(r)

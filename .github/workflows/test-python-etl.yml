@@ -1,8 +1,6 @@
 name: Python ETL Tests
 on:
-  push:
-    branches:
-      - main
+  workflow_call:
   pull_request:
     branches:
       - main
@@ -16,10 +14,10 @@ jobs:
   test:
     strategy:
       matrix:
-        python-version: ['3.9','3.10','3.11','3.12','3.13']
+        python-version: ['3.10','3.11','3.12','3.13','3.14','3.15']
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Configure system
         run: |
@@ -27,6 +25,8 @@ jobs:
 
       - name: Create KinD K8s Cluster
         uses: helm/kind-action@v1
+        with:
+          cluster_name: ais-ci
 
       - name: Install kapp
         run: |
@@ -34,13 +34,19 @@ jobs:
           chmod +x kapp-linux-amd64
           sudo mv kapp-linux-amd64 /usr/local/bin/kapp
 
+      # Always build ETL-enabled images; the standard `dev` image excludes ETL.
+      - name: Build and load images into KinD
+        run: |
+          cd $GITHUB_WORKSPACE/deploy/dev/k8s
+          BUILD_TAGS=etl IMAGE_TAG=github-ci CLUSTER_TYPE=kind CLUSTER_NAME=ais-ci ./utils/build_and_load.sh
+
       - name: Run AIStore in KinD
         run: |
           cd $GITHUB_WORKSPACE/deploy/dev/k8s
-          make github-ci
+          make github-ci AIS_IMAGE_TAG=github-ci
 
       - name: Setup Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -49,4 +55,3 @@ jobs:
           cd $GITHUB_WORKSPACE/python/
           source $GITHUB_WORKSPACE/deploy/dev/k8s/export_endpoint.sh
           make python_etl_tests
-

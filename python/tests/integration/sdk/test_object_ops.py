@@ -1,41 +1,43 @@
 #
-# Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 # pylint: disable=duplicate-code
 
+import ntpath
 import random
 import unittest
 import io
 import tarfile
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 import pytest
 import xxhash
 
 from aistore.sdk.blob_download_config import BlobDownloadConfig
 from aistore.sdk.etl import ETLConfig
 from aistore.sdk.errors import AISError
-from aistore.sdk.const import (
-    AIS_CUSTOM_MD,
-    AIS_VERSION,
-    HEADER_CONTENT_LENGTH,
-    UTF_ENCODING,
-)
+from aistore.sdk.const import UTF_ENCODING
 from aistore import Client
 from aistore.sdk.list_object_flag import ListObjectFlag
 from aistore.sdk.archive_config import ArchiveMode, ArchiveConfig
 
 from tests.const import (
-    SMALL_FILE_SIZE,
+    MEDIUM_FILE_SIZE,
     OBJ_READ_TYPE_ALL,
     OBJ_READ_TYPE_CHUNK,
+    KIB,
+    MIB,
 )
 from tests.integration.sdk.parallel_test_base import ParallelTestBase
 from tests.utils import (
     cases,
+    cleanup_local,
     create_archive,
-    string_to_dict,
+    direct_target_access_allowed,
+    promote_test_dir,
     has_targets,
     random_string,
 )
@@ -97,10 +99,10 @@ class TestObjectOps(ParallelTestBase):
     def test_put_head_get(self):
         objects = self._put_objects(5)
         for obj_name, content in objects.items():
-            properties = self.bucket.object(obj_name).head()
+            properties = self.bucket.object(obj_name).head("version")
             if not REMOTE_SET:
-                self.assertEqual(properties[AIS_VERSION], "1")
-            self.assertEqual(properties[HEADER_CONTENT_LENGTH], str(len(content)))
+                self.assertEqual(properties.obj_version, "1")
+            self.assertEqual(properties.size, len(content))
             for option in [OBJ_READ_TYPE_ALL, OBJ_READ_TYPE_CHUNK]:
                 self._test_get_obj(option, obj_name, content)
 
@@ -154,22 +156,35 @@ class TestObjectOps(ParallelTestBase):
     def test_set_custom_props(self):
         obj, _ = self._create_object_with_content()
 
-        obj.get_writer().set_custom_props(
-            custom_metadata={"testkey1": "testval1", "testkey2": "testval2"}
-        )
-        self.assertTrue(
-            {"testkey1": "testval1", "testkey2": "testval2"}.items()
-            <= string_to_dict(obj.head()[AIS_CUSTOM_MD]).items()
-        )
+        metadata = {"testkey1": "one, two=three", "testkey2": "testval2"}
+        obj.get_writer().set_custom_props(custom_metadata=metadata)
+        self.assertTrue(metadata.items() <= obj.head("custom").custom_metadata.items())
+        reader = obj.get_reader()
+        self.assertTrue(metadata.items() <= reader.attributes.custom_metadata.items())
+        with reader.stream():
+            self.assertTrue(
+                metadata.items() <= reader.attributes.custom_metadata.items()
+            )
+        listing = {"prefix": obj.name, "props": "name,custom"}
+        (entry,) = self.bucket.list_objects(
+            **listing, flags=[ListObjectFlag.CACHED]
+        ).entries
+        self.assertTrue(metadata.items() <= entry.custom_metadata.items())
+
+        if REMOTE_SET:
+            # The iterator uses a live backend listing, which can return different metadata.
+            (entry,) = self.bucket.list_objects(**listing).entries
+        (listed_obj,) = self.bucket.list_all_objects_iter(**listing)
+        self.assertEqual(entry.custom_metadata, listed_obj.props_cached.custom_metadata)
 
         obj.get_writer().set_custom_props(custom_metadata={"testkey3": "testval3"})
         self.assertTrue(
             {
-                "testkey1": "testval1",
+                "testkey1": "one, two=three",
                 "testkey2": "testval2",
                 "testkey3": "testval3",
             }.items()
-            <= string_to_dict(obj.head()[AIS_CUSTOM_MD]).items()
+            <= obj.head("custom").custom_metadata.items()
         )
 
         obj.get_writer().set_custom_props(
@@ -177,9 +192,9 @@ class TestObjectOps(ParallelTestBase):
         )
         self.assertTrue(
             {"testkey4": "testval4"}.items()
-            <= string_to_dict(obj.head()[AIS_CUSTOM_MD]).items()
+            <= obj.head("custom").custom_metadata.items()
         )
-        current_metadata = string_to_dict(obj.head()[AIS_CUSTOM_MD])
+        current_metadata = obj.head("custom").custom_metadata
         self.assertNotIn("testkey1", current_metadata)
         self.assertNotIn("testkey2", current_metadata)
         self.assertNotIn("testkey3", current_metadata)
@@ -190,7 +205,8 @@ class TestObjectOps(ParallelTestBase):
     )
     @cases("1mb", "1MiB", "1048576", "128k")
     def test_get_blob_download(self, testcase):
-        objects = self._put_objects(1, SMALL_FILE_SIZE)
+        # (objects smaller than 128KiB are served via regular GET - no blob-download job)
+        objects = self._put_objects(1, MEDIUM_FILE_SIZE)
         obj_names = list(objects.keys())
         evict_job_id = self.bucket.objects(obj_names=obj_names).evict()
         result = self.client.job(evict_job_id).wait(timeout=TEST_TIMEOUT)
@@ -198,7 +214,9 @@ class TestObjectOps(ParallelTestBase):
 
         for obj_name, content in objects.items():
             start_time = datetime.now(timezone.utc) - timedelta(seconds=1)
-            blob_config = BlobDownloadConfig(chunk_size=testcase, num_workers="4")
+            blob_config = BlobDownloadConfig(
+                chunk_size=testcase, num_workers="4", read_timeout="30s"
+            )
             resp = (
                 self.bucket.object(obj_name)
                 .get_reader(blob_download_config=blob_config)
@@ -209,6 +227,33 @@ class TestObjectOps(ParallelTestBase):
                 start_time=start_time
             )
             self.assertTrue(len(jobs_list) > 0)
+
+    @unittest.skipIf(
+        not REMOTE_SET,
+        "Remote bucket is not set",
+    )
+    @cases(
+        {"threshold": MEDIUM_FILE_SIZE - 1, "expect_chunked": True},
+        {"threshold": MEDIUM_FILE_SIZE, "expect_chunked": True},
+        {"threshold": MEDIUM_FILE_SIZE + 1, "expect_chunked": False},
+    )
+    def test_get_blob_threshold(self, case):
+        # Keep this above the server's 128 KiB blob-download minimum; smaller
+        # objects use regular GET regardless of the requested threshold.
+        objects = self._put_objects(1, MEDIUM_FILE_SIZE)
+        obj_names = list(objects.keys())
+        evict_job_id = self.bucket.objects(obj_names=obj_names).evict()
+        result = self.client.job(evict_job_id).wait(timeout=TEST_TIMEOUT)
+        self.assertTrue(result.success)
+
+        for obj_name, content in objects.items():
+            obj = self.bucket.object(obj_name)
+            # (more than one chunk: a single-chunk object is served via regular GET)
+            config = BlobDownloadConfig(threshold=case["threshold"], chunk_size="1MiB")
+            resp = obj.get_reader(blob_download_config=config).read_all()
+            self.assertEqual(content, resp)
+            is_chunked = obj.head(props="chunked").chunks is not None
+            self.assertEqual(case["expect_chunked"], is_chunked)
 
     @unittest.skipUnless(REMOTE_SET, "Remote bucket is not set")
     def test_obj_present(self):
@@ -255,15 +300,16 @@ class TestObjectOps(ParallelTestBase):
     # pylint: disable=too-many-locals
     def test_promote(self):
         self.bucket = self._create_bucket()
-        top_folder = self.local_test_files.joinpath("promote_folder")
         top_item = "test_file_top"
         top_item_contents = "contents in the test file"
         inner_folder_name = "inner_folder/"
         inner_item = "test_file_inner"
         inner_item_contents = "contents of the file in the inner folder"
 
-        # Create a folder in the current directory
-        local_files_path = Path().absolute().joinpath(top_folder)
+        # promote only accepts sources under the promote root
+        promote_dir = promote_test_dir()
+        self.addCleanup(cleanup_local, str(promote_dir))
+        local_files_path = promote_dir.joinpath("promote_folder")
         local_files_path.mkdir()
         with open(
             local_files_path.joinpath(top_item), "w", encoding=UTF_ENCODING
@@ -322,11 +368,7 @@ class TestObjectOps(ParallelTestBase):
         ).get_reader()
         self.assertEqual(inner_item_contents, inner_obj.read_all().decode(UTF_ENCODING))
         # Check source deleted
-        top_level_files = [
-            f
-            for f in Path(top_folder).glob("*")
-            if Path(top_folder).joinpath(f).is_file()
-        ]
+        top_level_files = [f for f in local_files_path.glob("*") if f.is_file()]
         self.assertEqual(0, len(top_level_files))
         self.assertEqual(0, len(list(inner_folder.glob("*"))))
 
@@ -349,18 +391,16 @@ class TestObjectOps(ParallelTestBase):
         "Remote bucket is not set",
     )
     def test_blob_download(self):
-        obj, _ = self._create_object_with_content()
+        obj, _ = self._create_object_with_content(obj_size=MEDIUM_FILE_SIZE)
 
         evict_job_id = self.bucket.objects(obj_names=[obj.name]).evict()
         result = self.client.job(evict_job_id).wait(timeout=TEST_TIMEOUT)
         self.assertTrue(result.success)
         self.assertFalse(obj.props.present)
 
-        blob_download_job_id = obj.blob_download()
+        blob_download_job_id = obj.blob_download(chunk_size=MIB)
         self.assertNotEqual(blob_download_job_id, "")
-        result = self.client.job(job_id=blob_download_job_id).wait_single_node(
-            timeout=TEST_TIMEOUT
-        )
+        result = self.client.job(job_id=blob_download_job_id).wait(timeout=TEST_TIMEOUT)
         self.assertTrue(result.success)
         self.assertTrue(obj.props.present)
 
@@ -417,6 +457,10 @@ class TestObjectOps(ParallelTestBase):
 
     def test_get_object_from_url(self):
         objects = self._put_objects(5)
+        # "#" and "?" are valid in object names, not URL fragment or query delimiters
+        for obj_name in (f"{self.obj_prefix}-a#b.wav", f"{self.obj_prefix}-a?b=c.wav"):
+            objects[obj_name] = obj_name.encode()
+            self.bucket.object(obj_name).get_writer().put_content(objects[obj_name])
         for obj_name, content in objects.items():
             url = f"{self.bucket.provider.value}://{self.bucket.name}/{obj_name}"
             fetched_obj = self.client.get_object_from_url(url)
@@ -424,6 +468,10 @@ class TestObjectOps(ParallelTestBase):
             self.assertEqual(content, fetched_content)
 
     @unittest.skipIf(not has_targets(2), "Test requires more than one target")
+    @unittest.skipUnless(
+        direct_target_access_allowed(),
+        "Direct target access requires AuthN and intra-cluster auth to be disabled",
+    )
     def test_get_object_direct(self):
         """
         Test fetching objects directly from the target node.
@@ -459,6 +507,10 @@ class TestObjectOps(ParallelTestBase):
             )
 
     @unittest.skipIf(not has_targets(2), "Test requires more than one target")
+    @unittest.skipUnless(
+        direct_target_access_allowed(),
+        "Direct target access requires AuthN and intra-cluster auth to be disabled",
+    )
     def test_get_object_direct_all_targets(self):
         """
         Test retrieving an object directly from all targets in the cluster.
@@ -682,6 +734,34 @@ class TestObjectOps(ParallelTestBase):
         self.assertIn(source_obj.name, object_names)
         self.assertIn(new_name, object_names)
 
+    def test_copy_object_with_drive_like_name(self):
+        """Treat a drive-like prefix as part of the destination object name."""
+        source_obj, content = self._create_object_with_content()
+        dest_bucket = self._create_bucket(prefix="copy-dest-bucket")
+        dest_obj = dest_bucket.object("c:folder/object")
+
+        # Emulate Windows path handling without changing the host filesystem API.
+        with patch(
+            "aistore.sdk.obj.object.os", SimpleNamespace(path=ntpath), create=True
+        ):
+            source_obj.copy(dest_obj)
+
+        self.assertEqual(dest_obj.get_reader().read_all(), content)
+
+    def test_copy_rejects_leading_slash_destination(self):
+        """Reject a leading slash without overwriting the existing object."""
+        bucket = self._create_bucket(prefix="copy-dest-bucket")
+        source = bucket.object("source")
+        source.get_writer().put_content(b"source data")
+        existing = bucket.object("existing")
+        existing.get_writer().put_content(b"original data")
+
+        try:
+            with self.assertRaises(AISError):
+                source.copy(bucket.object("/existing"))
+        finally:
+            self.assertEqual(existing.get_reader().read_all(), b"original data")
+
     def test_copy_multiple_objects_sequence(self):
         """Test copying multiple objects in sequence to verify no conflicts."""
         dest_bucket = self._create_bucket(prefix="copy-multi-dest")
@@ -759,3 +839,81 @@ class TestObjectOps(ParallelTestBase):
         # Verify error content from response body
         self.assertIn("bucket", context.exception.message.lower())
         self.assertIn("does not exist", context.exception.message.lower())
+
+    def test_head_basic(self):
+        """Test head() returns selected basic properties."""
+        obj, content = self._create_object_with_content()
+
+        attrs = obj.head("checksum")
+
+        # HEAD always returns size and includes requested attributes.
+        self.assertEqual(len(content), attrs.size)
+        self.assertNotEqual("", attrs.checksum_type)
+        self.assertNotEqual("", attrs.checksum_value)
+
+    def test_head_chunked_props(self):
+        """Test head() with 'chunked' props returns chunk info or None."""
+        obj, _ = self._create_object_with_content()
+
+        attrs = obj.head(props="chunked")
+
+        # For regular (non-chunked) objects, chunks should be None
+        self.assertIsNone(attrs.chunks)
+
+    def test_head_last_modified_and_etag(self):
+        """Test head() returns last_modified and etag only when requested."""
+        obj, _ = self._create_object_with_content()
+
+        # Without requesting, should be empty
+        attrs_default = obj.head()
+        self.assertEqual("", attrs_default.last_modified)
+        self.assertEqual("", attrs_default.etag)
+
+        # With last-modified requested
+        attrs_lm = obj.head(props="last-modified")
+        self.assertNotEqual("", attrs_lm.last_modified)
+
+        # With etag requested
+        attrs_etag = obj.head(props="etag")
+        self.assertNotEqual("", attrs_etag.etag)
+        self.assertNotIn('"', attrs_etag.etag)  # quotes should be stripped
+
+        # With both requested
+        attrs_both = obj.head(props="last-modified,etag")
+        self.assertNotEqual("", attrs_both.last_modified)
+        self.assertNotEqual("", attrs_both.etag)
+
+    def test_head_multipart_chunk_info(self):
+        """Test head() returns correct chunk info for multipart uploaded objects."""
+        obj = self._create_object()
+
+        # Create multipart upload with known part sizes
+        mpu = obj.multipart_upload().create()
+
+        part_size = 5 * MIB  # 5 MiB per part
+        num_parts = 3
+        for i in range(1, num_parts + 1):
+            content = b"x" * part_size
+            mpu.add_part(i).put_content(content)
+
+        mpu.complete()
+
+        # Verify head returns correct chunk info
+        attrs = obj.head(props="chunked")
+
+        self.assertIsNotNone(attrs.chunks)
+        self.assertEqual(num_parts, attrs.chunks.chunk_count)
+        self.assertEqual(part_size, attrs.chunks.max_chunk_size)
+        self.assertEqual(part_size * num_parts, attrs.size)
+
+    @cases(2, 4, 8)
+    def test_parallel_download_various_workers(self, num_workers):
+        """Test parallel download with various worker counts."""
+        content = b"x" * (100 * KIB)
+        obj = self._create_object()
+        obj.get_writer().put_content(content)
+
+        reader = obj.get_reader(num_workers=num_workers)
+        result = b"".join(reader)
+
+        self.assertEqual(content, result)

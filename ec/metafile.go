@@ -1,14 +1,19 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sync"
+	"time"
 
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -20,20 +25,28 @@ import (
 const MDVersionLast = 1 // current version of metadata
 
 // Metadata - EC information stored in metafiles for every encoded object
-type Metadata struct {
-	Size        int64            `json:"obj_size"`      // obj size (after EC'ing sum size of slices differs from the original)
-	Generation  int64            `json:"generation"`    // Timestamp when the object was EC'ed
-	ObjCksum    string           `json:"obj_cksum"`     // checksum of the original object
-	ObjVersion  string           `json:"obj_version"`   // object version
-	CksumType   string           `json:"cksum_type"`    // slice checksum type
-	CksumValue  string           `json:"slice_cksum"`   // slice checksum of the slice if EC is used
-	FullReplica string           `json:"replica_node"`  // daemon ID where full(main) replica is
-	Daemons     cos.MapStrUint16 `json:"nodes"`         // Locations of all slices: DaemonID <-> SliceID
-	Data        int              `json:"data_slices"`   // the number of data slices
-	Parity      int              `json:"parity_slices"` // the number of parity slices
-	SliceID     int              `json:"slice_id"`      // 0 for full replica, 1 to N for slices
-	MDVersion   uint32           `json:"md_version"`    // Metadata format version
-	IsCopy      bool             `json:"is_copy"`       // object is replicated(true) or encoded(false)
+type (
+	Metadata struct {
+		Size        int64            `json:"obj_size"`      // obj size (after EC'ing sum size of slices differs from the original)
+		Generation  int64            `json:"generation"`    // Timestamp when the object was EC'ed
+		ObjCksum    string           `json:"obj_cksum"`     // checksum of the original object
+		ObjVersion  string           `json:"obj_version"`   // object version
+		CksumType   string           `json:"cksum_type"`    // slice checksum type
+		CksumValue  string           `json:"slice_cksum"`   // slice checksum of the slice if EC is used
+		FullReplica string           `json:"replica_node"`  // daemon ID where full(main) replica is
+		Daemons     cos.MapStrUint16 `json:"nodes"`         // Locations of all slices: DaemonID <-> SliceID
+		Data        int              `json:"data_slices"`   // the number of data slices
+		Parity      int              `json:"parity_slices"` // the number of parity slices
+		SliceID     int              `json:"slice_id"`      // 0 for full replica, 1 to N for slices
+		MDVersion   uint32           `json:"md_version"`    // Metadata format version
+		IsCopy      bool             `json:"is_copy"`       // object is replicated(true) or encoded(false)
+	}
+)
+
+// target-wide high-water mark; retained only for this process lifetime
+type generationClock struct {
+	mu   sync.Mutex
+	last int64
 }
 
 // interface guard
@@ -46,8 +59,8 @@ func NewMetadata() *Metadata {
 	return &Metadata{MDVersion: MDVersionLast}
 }
 
-// LoadMetadata loads and parses EC metadata from a file
-func LoadMetadata(fqn string) (*Metadata, error) {
+// read and decode the EC metafile at `fqn` (compare w/ CT.LoadMetafile)
+func LoadMetafile(fqn string) (*Metadata, error) {
 	b, err := os.ReadFile(fqn)
 	if err != nil {
 		return nil, err
@@ -55,15 +68,14 @@ func LoadMetadata(fqn string) (*Metadata, error) {
 	md := &Metadata{}
 	unpacker := cos.NewUnpacker(b)
 	if err := unpacker.ReadAny(md); err != nil {
-		err := fmt.Errorf("damaged metafile %q: %v", fqn, err)
-		return nil, err
+		return nil, fmt.Errorf("%w %q: %v", errDamagedMetafile, fqn, err)
 	}
 
 	return md, nil
 }
 
 func MetaFromReader(reader io.Reader, size int64) (*Metadata, error) {
-	b, err := cos.ReadAllN(reader, size)
+	b, err := cmn.ReadAllN(reader, size)
 	if err != nil {
 		return nil, err
 	}
@@ -112,11 +124,11 @@ func (md *Metadata) Clone() *Metadata {
 
 // ObjectMetadata returns metadata for an object or its slice if any exists
 func ObjectMetadata(bck *meta.Bck, objName string) (*Metadata, error) {
-	fqn, _, err := core.HrwFQN(bck.Bucket(), fs.ECMetaCT, objName)
+	ct, err := core.NewCTFromBO(bck, objName, fs.ECMetaCT)
 	if err != nil {
 		return nil, err
 	}
-	return LoadMetadata(fqn)
+	return CT{ct}.LoadMetafile()
 }
 
 func (md *Metadata) Unpack(unpacker *cos.ByteUnpack) (err error) {
@@ -141,9 +153,30 @@ func (md *Metadata) Unpack(unpacker *cos.ByteUnpack) (err error) {
 	b := unpacker.Bytes()
 	calcCksum := onexxh.Checksum64S(b[:len(b)-cos.SizeofI64], cos.MLCG32)
 	if cksum != calcCksum {
-		err = cos.NewErrMetaCksum(cksum, calcCksum, "EC metadata")
+		return cos.NewErrMetaCksum(cksum, calcCksum, "EC metadata")
 	}
-	return err
+	return md.validate()
+}
+
+func (md *Metadata) validate() error {
+	switch {
+	case md.Generation <= 0:
+		return fmt.Errorf("invalid EC metadata generation %d", md.Generation)
+	case md.Size < 0 || md.Size > int64(cmn.MaxMonolithicSize):
+		return fmt.Errorf("invalid EC metadata size %d", md.Size)
+	case md.Data < cmn.MinSliceCount || md.Data > cmn.MaxSliceCount:
+		return fmt.Errorf("invalid EC metadata data slice count %d", md.Data)
+	case md.Parity < cmn.MinSliceCount || md.Parity > cmn.MaxSliceCount:
+		return fmt.Errorf("invalid EC metadata parity slice count %d", md.Parity)
+	case md.SliceID > md.Data+md.Parity:
+		return fmt.Errorf("invalid EC metadata slice ID %d", md.SliceID)
+	}
+	for daemonID, sliceID := range md.Daemons {
+		if int(sliceID) > md.Data+md.Parity {
+			return fmt.Errorf("invalid EC metadata slice ID %d for daemon %q", sliceID, daemonID)
+		}
+	}
+	return nil
 }
 
 func (md *Metadata) unpackLastVersion(unpacker *cos.ByteUnpack) (err error) {
@@ -215,4 +248,47 @@ func (md *Metadata) PackedSize() int {
 		cos.PackedStrLen(md.ObjCksum) + cos.PackedStrLen(md.ObjVersion) +
 		cos.PackedStrLen(md.CksumType) + cos.PackedStrLen(md.CksumValue) +
 		cos.PackedStrLen(md.FullReplica) + daemonListSz + cos.SizeofI64 /*md cksum*/
+}
+
+// compare the metadata snapshot with the bytes protected by the object rlock
+func (md *Metadata) matchesLOM(lom *core.LOM) bool {
+	if lom.Lsize() != md.Size || (md.ObjVersion != "" && lom.Version() != md.ObjVersion) {
+		return false
+	}
+	return md.ObjCksum == "" || lom.EqCksum(cos.NewCksum(md.CksumType, md.ObjCksum))
+}
+
+/////////////////////
+// generationClock //
+/////////////////////
+
+// diagnostics only: nanoseconds since 2025-01-01 UTC
+func displayGen(gen int64) int64 {
+	const epoch = 1_735_689_600_000_000_000
+	return gen - epoch
+}
+
+func (c *generationClock) next(prevGen, now int64) int64 {
+	c.mu.Lock()
+	c.last = max(now, prevGen+1, c.last+1)
+	gen := c.last
+	c.mu.Unlock()
+	return gen
+}
+
+// decode failure (vs I/O error)
+func IsErrDamagedMetafile(err error) bool { return errors.Is(err, errDamagedMetafile) }
+
+// under the source rlock, propagate I/O errors to avoid reusing a generation
+func nextGeneration(ctMeta *core.CT) (int64, error) {
+	var prevGen int64
+	old, err := CT{ctMeta}.LoadMetafile()
+	switch {
+	case err == nil:
+		prevGen = old.Generation
+	case cos.IsNotExist(err), errors.Is(err, errDamagedMetafile):
+	default:
+		return 0, err
+	}
+	return g.gen.next(prevGen, time.Now().UnixNano()), nil
 }

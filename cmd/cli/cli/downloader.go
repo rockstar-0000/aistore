@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles download jobs in the cluster.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -82,19 +83,19 @@ func (d downloadingResult) String() string {
 	}
 
 	var (
-		sb strings.Builder
+		sb = &strings.Builder{}
 		l  = 1024
 	)
 	sb.Grow(l)
 	if d.totalFiles > 0 {
-		sb.WriteString(fmt.Sprintf("Downloaded %d out of %d files.", d.finishedFiles, d.totalFiles))
+		fmt.Fprintf(sb, "Downloaded %d out of %d files.", d.finishedFiles, d.totalFiles)
 	} else {
-		sb.WriteString(fmt.Sprintf("Downloaded %d files.", d.finishedFiles))
+		fmt.Fprintf(sb, "Downloaded %d files.", d.finishedFiles)
 	}
 	if len(d.downloadingErrors) > 0 {
 		sb.WriteString("\nFollowing files caused downloading errors:")
 		for file, err := range d.downloadingErrors {
-			sb.WriteString(fmt.Sprintf("\n\t%s: %s", file, err))
+			fmt.Fprintf(sb, "\n\t%s: %s", file, err)
 		}
 	}
 
@@ -343,7 +344,7 @@ func downloadJobsList(c *cli.Context, regex string, caption bool) (int, error) {
 		return 0, V(err)
 	}
 	if caption {
-		jobCptn(c, cmdDownload, "" /*xid*/, "" /*ctlmsg*/, onlyActive, false)
+		jobCptn(c, cmdDownload, "" /*xid*/, nil /*ctlmsgs*/, onlyActive, false)
 	}
 	l := len(list)
 	if l == 0 {
@@ -397,7 +398,7 @@ func downloadJobsList(c *cli.Context, regex string, caption bool) (int, error) {
 }
 
 func downloadJobStatus(c *cli.Context, id string) error {
-	debug.Assert(strings.HasPrefix(id, dload.PrefixJobID), id)
+	debug.AssertFunc(func() bool { return strings.HasPrefix(id, xact.PrefixDnlID) }, id)
 
 	// with progress bar
 	if flagIsSet(c, progressFlag) {

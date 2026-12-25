@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file provides commands that remove various entities from the cluster.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -52,9 +53,11 @@ var (
 		commandJob:      {"batch", "async"},
 		commandArch:     {"serialize", "format", "reformat", "compress", "tar", "zip", "gzip"},
 		cmdAuthAdd:      {"register", "create"},
+		cmdAuthWhoami:   {"identity", "current", "logged", "self"},
 		cmdStgCleanup:   {"remove", "delete", "evict"},
 		cmdDownload:     {"load", "populate", "copy", "cp"},
 		commandTLS:      {"x509", "X509", "X.509", "certificate", "https"},
+		commandNBI:      {"inventory", "snapshot"},
 	}
 
 	// app state
@@ -94,10 +97,21 @@ func findCmdByKey(key string) cos.StrSet {
 	result := make(cos.StrSet)
 	_find(key, result)
 
-	// in addition:
+	// match a hyphen-delimited prefix (remove-from) or a whole part (version)
+	prefix := key + "-"
 	for w := range keywordMap {
-		if strings.HasPrefix(w, key+"-") { // e.g., ("reset-stats", "reset")
+		if w == key || !strings.Contains(w, "-") {
+			continue
+		}
+		if strings.HasPrefix(w, prefix) {
 			_find(w, result)
+			continue
+		}
+		for part := range strings.SplitSeq(w, "-") {
+			if part == key {
+				_find(w, result)
+				break
+			}
 		}
 	}
 	return result
@@ -177,8 +191,8 @@ func searchCmdHdlr(c *cli.Context) (err error) {
 				}
 				for _, word2 := range similar {
 					if slices.Contains(c.Args(), word2) {
-						warn := fmt.Sprintf("%q and %q are \"similar\"", word, word2)
-						actionWarn(c, warn+" (search results may include either/or combinations)")
+						actionWarnf(c, "%q and %q are \"similar\" (search results may include either/or combinations)",
+							word, word2)
 					}
 				}
 			}

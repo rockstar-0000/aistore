@@ -1,6 +1,7 @@
 // Package xact provides core functionality for the AIStore eXtended Actions (xactions).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xact
 
@@ -14,7 +15,12 @@ import (
 	"github.com/NVIDIA/aistore/core"
 )
 
-// TODO: (verbose) option to respond with xctn.err.JoinErr()
+// NOTE:
+// CtlMsg() is user-facing (api.QueryXactionSnaps). Keeping `recover() to
+// guard against (extremely) unlikely nil deref accessing old or partially torn-down xactions.
+
+// TODO:
+// - (verbose) option to respond with xctn.err.JoinErr()
 
 func (xctn *Base) NewSnap(self core.Xact) (snap *core.Snap) {
 	snap = &core.Snap{}
@@ -28,7 +34,7 @@ func (xctn *Base) NewSnap(self core.Xact) (snap *core.Snap) {
 		snap.AbortedX = true
 	}
 	snap.Err = xctn.err.Error()
-	if b := xctn.Bck(); b != nil {
+	if b := xctn.Bck(); b != nil && !b.IsEmpty() {
 		snap.Bck = b.Clone()
 	}
 
@@ -37,12 +43,19 @@ func (xctn *Base) NewSnap(self core.Xact) (snap *core.Snap) {
 
 	snap.IdleX = self.IsIdle()
 
-	snap.CtlMsg = self.CtlMsg()
-	if snap.CtlMsg == "" {
-		return snap
-	}
-	if !Table[self.Kind()].QuietBrief || cmn.Rom.V(4, cos.ModXs) {
-		nlog.InfoDepth(1, self.Name(), "run options:", snap.CtlMsg)
+	func() {
+		defer func() {
+			if recover() != nil {
+				snap.CtlMsg = ""
+			}
+		}()
+		snap.CtlMsg = self.CtlMsg()
+	}()
+
+	if snap.CtlMsg != "" {
+		if !Table[self.Kind()].Quiet || cmn.Rom.V(4, cos.ModXs) {
+			nlog.InfoDepth(1, self.Name(), "ctl:", snap.CtlMsg)
+		}
 	}
 
 	return snap
@@ -76,7 +89,7 @@ func (xctn *Base) InObjs() int64  { return ratomic.LoadInt64(&xctn.stats.InObjs)
 func (xctn *Base) InBytes() int64 { return ratomic.LoadInt64(&xctn.stats.InBytes) }
 
 func (xctn *Base) InObjsAdd(cnt int, size int64) {
-	debug.Assert(size >= 0, xctn.String()) // "unsized" is caller's responsibility
+	debug.Func(func() { debug.Assert(size >= 0, xctn.String()) }) // "unsized" is caller's responsibility
 	ratomic.AddInt64(&xctn.stats.InObjs, int64(cnt))
 	ratomic.AddInt64(&xctn.stats.InBytes, size)
 }

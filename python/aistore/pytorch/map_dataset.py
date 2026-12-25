@@ -1,7 +1,9 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 """
 PyTorch Dataset for AIS.
-
-Copyright (c) 2022-2024, NVIDIA CORPORATION. All rights reserved.
 """
 
 from typing import List, Union, Dict

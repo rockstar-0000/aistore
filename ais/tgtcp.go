@@ -1,17 +1,22 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,12 +25,14 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
 	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/fs"
+	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/reb"
 	"github.com/NVIDIA/aistore/xact"
@@ -38,10 +45,7 @@ const (
 	bmdReg   = "register"
 )
 
-type delb struct {
-	obck    *meta.Bck
-	present bool
-}
+const hdbPerItem = 10 * time.Millisecond // head-batch: timeout budget per requested object
 
 func (t *target) joinCluster(action string, primaryURLs ...string) (status int, err error) {
 	var cm *cluMeta
@@ -53,7 +57,8 @@ func (t *target) joinCluster(action string, primaryURLs ...string) (status int, 
 	return
 }
 
-// do not receive RMD: `receiveRMD` runs extra jobs and checks specific for metasync.
+// do not receive RMD: `receiveRMD` runs extra jobs and checks specific for metasync
+// (fast rejoin: adopt the completed RMD - no rebalance)
 func (t *target) recvCluMeta(cm *cluMeta, action, sender string) error {
 	var (
 		errs []error
@@ -112,6 +117,9 @@ func (t *target) recvCluMeta(cm *cluMeta, action, sender string) error {
 	}
 	switch {
 	case errs == nil:
+		if cm.Flags.IsSet(cos.FastRejoin) && action == apc.ActSelfJoinTarget && !t.NodeStarted() {
+			t.fastRejoin(cm)
+		}
 		return nil
 	case len(errs) == 1:
 		return errs[0]
@@ -120,13 +128,56 @@ func (t *target) recvCluMeta(cm *cluMeta, action, sender string) error {
 	}
 }
 
+// best-effort: when invalid, ignore and keep "restarted" state (marker, flag)
+// - metasync PUT is rejected until node-started
+func (t *target) fastRejoin(cm *cluMeta) {
+	if cm.RMD == nil || cm.Smap == nil || cm.RMD.CluID != cm.Smap.UUID || cm.RMD.Version <= 0 {
+		nlog.Warningln(t.String(), "ignoring invalid fast-rejoin response:", cm.RMD, cm.Smap)
+		return
+	}
+	t.owner.rmd.put(cm.RMD)
+	fs.RemoveMarker(fname.NodeRestartedPrev, t.statsT, false /*stopping*/)
+	nlog.Infoln(t.String(), "fast rejoin:", cm.RMD.String(), cm.Smap.StringEx())
+}
+
+//
 // [METHOD] /v1/daemon
-func (t *target) daemonHandler(w http.ResponseWriter, r *http.Request) {
+//
+
+func (t *target) daeCtrlHandler(w http.ResponseWriter, r *http.Request) {
+	t._dae(w, r, false /*isPub*/)
+}
+
+func (t *target) daePubHandler(w http.ResponseWriter, r *http.Request) {
+	t._dae(w, r, true /*isPub*/)
+}
+
+func (t *target) _dae(w http.ResponseWriter, r *http.Request, isPub bool) {
+	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
+
+	var smap *smapX // intra-control only; nil on the public (GET-only) path
+	if isPub {
+		if r.Method != http.MethodGet {
+			t.writeErrStatusf(w, r, http.StatusForbidden, "%s: %s %s is read-only on %s", t, r.Method, r.URL.Path, cmn.NetPublic)
+			return
+		}
+		if cmn.Rom.RequiresProxyMediation() {
+			t.writeErr(w, r, errDirectTargetAccess, http.StatusForbidden)
+			return
+		}
+	} else {
+		smap = t.owner.smap.get()
+		if !t.ensureIntraControl(w, r, smap, false /* from primary */) {
+			return
+		}
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		t.httpdaeget(w, r)
 	case http.MethodPut:
-		t.httpdaeput(w, r)
+		debug.Assert(!isPub && smap != nil) // (isPub is GET-only - above)
+		t.httpdaeput(w, r, smap)
 	case http.MethodPost:
 		t.httpdaepost(w, r)
 	case http.MethodDelete:
@@ -136,19 +187,19 @@ func (t *target) daemonHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (t *target) httpdaeput(w http.ResponseWriter, r *http.Request) {
+func (t *target) httpdaeput(w http.ResponseWriter, r *http.Request, smap *smapX) {
 	apiItems, err := t.parseURL(w, r, apc.URLPathDae.L, 0, true)
 	if err != nil {
 		return
 	}
 	if len(apiItems) == 0 {
-		t.daeputMsg(w, r)
+		t.daeputMsg(w, r, smap)
 	} else {
 		t.daeputItems(w, r, apiItems)
 	}
 }
 
-func (t *target) daeputMsg(w http.ResponseWriter, r *http.Request) {
+func (t *target) daeputMsg(w http.ResponseWriter, r *http.Request, smap *smapX) {
 	msg, err := t.readActionMsg(w, r)
 	if err != nil {
 		return
@@ -202,25 +253,25 @@ func (t *target) daeputMsg(w http.ResponseWriter, r *http.Request) {
 		t.bps[provider] = bp
 		t.rlbps[provider] = &rlbackend{Backend: bp, t: t}
 	case apc.ActStartMaintenance:
-		if !t.ensureIntraControl(w, r, true /* from primary */) {
+		if !t.ensureIntraControl(w, r, smap, true /* from primary */) {
 			return
 		}
 		t.statsT.SetFlag(cos.NodeAlerts, cos.MaintenanceMode)
 		t.termKaliveX(msg.Action, true)
 	case apc.ActShutdownCluster, apc.ActShutdownNode:
-		if !t.ensureIntraControl(w, r, true /* from primary */) {
+		if !t.ensureIntraControl(w, r, smap, true /* from primary */) {
 			return
 		}
 		t.statsT.SetFlag(cos.NodeAlerts, cos.MaintenanceMode)
 		t.termKaliveX(msg.Action, false)
 		t.shutdown(msg.Action)
 	case apc.ActRmNodeUnsafe:
-		if !t.ensureIntraControl(w, r, true /* from primary */) {
+		if !t.ensureIntraControl(w, r, smap, true /* from primary */) {
 			return
 		}
 		t.termKaliveX(msg.Action, true)
 	case apc.ActDecommissionCluster, apc.ActDecommissionNode:
-		if !t.ensureIntraControl(w, r, true /* from primary */) {
+		if !t.ensureIntraControl(w, r, smap, true /* from primary */) {
 			return
 		}
 		var opts apc.ActValRmNode
@@ -240,15 +291,6 @@ func (t *target) daeputItems(w http.ResponseWriter, r *http.Request, apiItems []
 	case apc.Proxy:
 		// PUT /v1/daemon/proxy/newprimaryproxyid
 		t.daeSetPrimary(w, r, apiItems)
-	case apc.SyncSmap:
-		newsmap := &smapX{}
-		if cmn.ReadJSON(w, r, newsmap) != nil {
-			return
-		}
-		if err := t.owner.smap.synchronize(t.si, newsmap, nil /*ms payload*/, t.htrun.smapUpdatedCB); err != nil {
-			t.writeErr(w, r, cmn.NewErrFailedTo(t, "synchronize", newsmap, err))
-		}
-		nlog.Infof("%s: %s %s done", t, apc.SyncSmap, newsmap)
 	case apc.Mountpaths:
 		t.handleMpathReq(w, r)
 	case apc.ActSetConfig: // set-config #1 - via query parameters and "?n1=v1&n2=v2..."
@@ -312,7 +354,6 @@ func (t *target) enableBackend(w http.ResponseWriter, r *http.Request, provider,
 			bp, err = backend.NewOCI(t, t.statsT, false /*starting up*/)
 		}
 		if err != nil {
-			debug.AssertNoErr(err) // (unlikely)
 			t.writeErr(w, r, err)
 			return
 		}
@@ -380,13 +421,14 @@ func (t *target) daeSetPrimary(w http.ResponseWriter, r *http.Request, apiItems 
 	}
 }
 
+// on set-primary commit, record the new primary in the target's local Smap
 func (t *target) _setPrim(ctx *smapModifier, clone *smapX) (err error) {
 	if clone.Primary.ID() == ctx.sid {
 		return
 	}
 	psi := clone.GetProxy(ctx.sid)
 	if psi == nil {
-		return &errNodeNotFound{t.si, clone, "cannot set new primary", ctx.sid}
+		return &errNodeNotFound{si: t.si, smap: clone, msg: "cannot set new primary", id: ctx.sid}
 	}
 	clone.Primary = psi
 	return
@@ -405,12 +447,15 @@ func (t *target) httpdaeget(w http.ResponseWriter, r *http.Request) {
 	case apc.WhatSysInfo:
 		tsysinfo := apc.TSysInfo{MemCPUInfo: apc.GetMemCPU(), CapacityInfo: fs.CapStatusGetWhat()}
 		t.writeJSON(w, r, tsysinfo, httpdaeWhat)
+
 	case apc.WhatNodeStats:
-		ds := t.statsAndStatus()
 		daeStats := t.statsT.GetStats()
-		ds.Tracker = daeStats.Tracker
-		ds.Tcdf = daeStats.Tcdf
-		t.writeJSON(w, r, ds, httpdaeWhat)
+		daeStats.Snode = t.si
+		if cos.AcceptsMsgPack(r.Header) {
+			t.writeMsgPack(w, daeStats, httpdaeWhat)
+		} else {
+			t.writeJSON(w, r, daeStats, httpdaeWhat)
+		}
 	case apc.WhatNodeStatsAndStatus:
 		ds := t.statsAndStatus()
 		ds.RebSnap = _rebSnap()
@@ -418,7 +463,11 @@ func (t *target) httpdaeget(w http.ResponseWriter, r *http.Request) {
 		ds.Tracker = daeStats.Tracker
 		ds.Tcdf = daeStats.Tcdf
 		t.fillNsti(&ds.Cluster)
-		t.writeJSON(w, r, ds, httpdaeWhat)
+		if cos.AcceptsMsgPack(r.Header) {
+			t.writeMsgPack(w, ds, httpdaeWhat)
+		} else {
+			t.writeJSON(w, r, ds, httpdaeWhat)
+		}
 
 	case apc.WhatMountpaths:
 		var (
@@ -444,27 +493,16 @@ func (t *target) httpdaeget(w http.ResponseWriter, r *http.Request) {
 			nlog.Warningln(t.String(), cmn.ErrNoMountpaths)
 		}
 		fs.DiskStats(tcdfExt.AllDiskStats, &tcdfExt.Tcdf, config, true)
-		t.writeJSON(w, r, tcdfExt, httpdaeWhat)
+
+		if cos.AcceptsMsgPack(r.Header) {
+			t.writeMsgPack(w, &tcdfExt, httpdaeWhat)
+		} else {
+			t.writeJSON(w, r, &tcdfExt, httpdaeWhat)
+		}
 
 	case apc.WhatRemoteAIS:
-		var (
-			config  = cmn.GCO.Get()
-			aisbp   = t.aisbp()
-			refresh = cos.IsParseBool(query.Get(apc.QparamClusterInfo))
-		)
-		if !refresh {
-			t.writeJSON(w, r, aisbp.GetInfoInternal(), httpdaeWhat)
-			return
-		}
-		anyConf := config.Backend.Get(apc.AIS)
-		if anyConf == nil {
-			t.writeJSON(w, r, meta.RemAisVec{}, httpdaeWhat)
-			return
-		}
-		aisConf, ok := anyConf.(cmn.BackendConfAIS)
-		debug.Assert(ok)
-
-		t.writeJSON(w, r, aisbp.GetInfo(aisConf), httpdaeWhat)
+		refresh := cos.IsParseBool(query.Get(apc.QparamClusterInfo))
+		t.writeJSON(w, r, t.remaisInfo(refresh), httpdaeWhat)
 	default:
 		t.htrun.httpdaeget(w, r, query, t /*htext*/)
 	}
@@ -480,7 +518,7 @@ func _rebSnap() (rebSnap *core.Snap) {
 	return rebSnap
 }
 
-// admin-join target | enable/disable mountpath
+// admin-join target | force-join | enable/disable mountpath
 func (t *target) httpdaepost(w http.ResponseWriter, r *http.Request) {
 	apiItems, err := t.parseURL(w, r, apc.URLPathDae.L, 0, true)
 	if err != nil {
@@ -504,6 +542,8 @@ func (t *target) httpdaepost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (t *target) adminJoin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(apc.HdrNodeVersion, cmn.VersionAIStore)
+
 	// user request to join cluster (compare with `apc.SelfJoin`)
 	if !t.regstate.disabled.Load() {
 		if t.keepalive.paused() {
@@ -518,7 +558,7 @@ func (t *target) adminJoin(w http.ResponseWriter, r *http.Request) {
 		nlog.Infof("%s: transitioning standby => join", t)
 	}
 	t.keepalive.ctrl(kaResumeMsg)
-	body, err := cmn.ReadBytes(r)
+	body, err := cmn.ReadBytesIntra(r) // (cluster metadata; intra-control only)
 	if err != nil {
 		t.writeErr(w, r, err)
 		return
@@ -583,9 +623,12 @@ func (t *target) handleMpathReq(w http.ResponseWriter, r *http.Request) {
 		t.fshcMpath(w, r, mpath)
 	default:
 		t.writeErrAct(w, r, msg.Action)
+		return
 	}
 
-	fs.ComputeDiskSize()
+	if err := fs.SetVolSizeMedia(); err != nil {
+		nlog.Errorln(err)
+	}
 }
 
 func (t *target) enableMpath(w http.ResponseWriter, r *http.Request, mpath string) {
@@ -779,7 +822,7 @@ func (t *target) applyBMD(newBMD *bucketMD, msg *actMsgExt, payload msPayload, t
 	if err != nil {
 		nlog.Errorln(err)
 	} else if oldVer < newBMD.Version {
-		t.regstate.prevbmd.Store(false)
+		t.boot.prevBMD.Store(false)
 		t._postBMD(newBMD, tag, rmbcks)
 	}
 	if emsg != "" {
@@ -790,6 +833,7 @@ func (t *target) applyBMD(newBMD *bucketMD, msg *actMsgExt, payload msPayload, t
 
 // executes under lock
 // returns: removed buckets, old (ie., prev) version, errmsg(remove buckets), error
+// NOTE: keep in sync with _commitForceJoin -> _forceCreateBdirs
 func (t *target) _syncBMD(newBMD *bucketMD, msg *actMsgExt, payload msPayload, psi *meta.Snode) ([]*meta.Bck, int64, string, error) {
 	var (
 		bmd    = t.owner.bmd.get()
@@ -818,12 +862,13 @@ skip:
 	// 1. create
 	var (
 		createErrs []error
-		nilbmd     = bmd.version() == 0 || t.regstate.prevbmd.Load()
+		nilbmd     = bmd.version() == 0 || t.boot.prevBMD.Load()
 	)
-	newBMD.Range(nil, nil, func(bck *meta.Bck) bool {
-		if _, present := bmd.Get(bck); present {
+	newBMD.RangeProps(func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool {
+		if _, present := bmd.Providers[provider][ns.Uname()][name]; present {
 			return false
 		}
+		bck := meta.NewBck(name, provider, ns, props)
 		errs := fs.CreateBucket(bck.Bucket(), nilbmd)
 		if len(errs) > 0 {
 			createErrs = append(createErrs, errs...)
@@ -848,14 +893,15 @@ skip:
 		rmbcks      []*meta.Bck
 		emsg        string
 	)
-	bmd.Range(nil, nil, func(obck *meta.Bck) bool {
-		f := &delb{obck: obck}
-		newBMD.Range(nil, nil, f.do)
-		if !f.present {
-			rmbcks = append(rmbcks, obck)
-			if errD := fs.DestroyBucket("recv-bmd-"+msg.Action, obck.Bucket(), obck.Props.BID); errD != nil {
-				destroyErrs = append(destroyErrs, errD)
-			}
+	bmd.RangeProps(func(name, provider string, ns cmn.Ns, oprops *cmn.Bprops) bool {
+		if nprops, present := newBMD.Providers[provider][ns.Uname()][name]; present {
+			_abortObsolete(name, provider, ns, oprops, nprops)
+			return false
+		}
+		obck := meta.NewBck(name, provider, ns, oprops)
+		rmbcks = append(rmbcks, obck)
+		if errD := fs.DestroyBucket("recv-bmd-"+msg.Action, obck.Bucket(), obck.Props.BID); errD != nil {
+			destroyErrs = append(destroyErrs, errD)
 		}
 		return false
 	})
@@ -866,33 +912,49 @@ skip:
 	return rmbcks, oldVer, emsg, nil
 }
 
-func (f *delb) do(nbck *meta.Bck) bool {
-	if !f.obck.Equal(nbck, false /*ignore BID*/, false /* ignore backend */) {
-		return false // keep going
-	}
-	f.present = true
-
-	// assorted props changed?
-	if f.obck.Props.Mirror.Enabled && !nbck.Props.Mirror.Enabled {
+// abort affected xactions after publishing updated bucket properties
+func _abortObsolete(name, provider string, ns cmn.Ns, oprops, nprops *cmn.Bprops) {
+	if oprops.Mirror.Enabled && !nprops.Mirror.Enabled {
+		nbck := meta.NewBck(name, provider, ns, nprops)
 		flt := xreg.Flt{Kind: apc.ActPutCopies, Bck: nbck}
 		xreg.DoAbort(&flt, errors.New("apply-bmd"))
 		// NOTE: apc.ActMakeNCopies takes care of itself
 	}
-	if f.obck.Props.EC.Enabled && !nbck.Props.EC.Enabled {
+	if oprops.EC.Enabled && !nprops.EC.Enabled {
+		nbck := meta.NewBck(name, provider, ns, nprops)
 		flt := xreg.Flt{Kind: apc.ActECEncode, Bck: nbck}
 		xreg.DoAbort(&flt, errors.New("apply-bmd"))
 	}
-	return true // break
+	// raised chunking threshold: abort rechunk started with a lower one (compare w/ EC and mirror disabled above);
+	// - lowered threshold: new rechunk replaces the running one (see WhenPrevIsRunning)
+	// - chunk size alone: encoding parameter for subsequent writes - running rechunk continues
+	if threshold := nprops.Chunks.ChunkedFrom(); threshold > oprops.Chunks.ChunkedFrom() {
+		obck := meta.NewBck(name, provider, ns, oprops)
+		flt := xreg.Flt{Kind: apc.ActRechunk, Bck: obck}
+		if entry := xreg.GetRunning(&flt); entry != nil {
+			if xctn := entry.Get(); threshold > xctn.Bck().Props.Chunks.ChunkedFrom() {
+				xctn.SetClusterAbort()
+				xctn.Abort(errors.New("apply-bmd: chunking threshold raised"))
+			}
+		}
+	}
 }
 
 func (t *target) _postBMD(newBMD *bucketMD, tag string, rmbcks []*meta.Bck) {
 	// evict LOM cache
 	if len(rmbcks) > 0 {
 		wg := &sync.WaitGroup{}
-		core.LcacheClearBcks(wg, rmbcks...)
+		bcks := rmbcks
+		if slices.ContainsFunc(rmbcks, (*meta.Bck).IsRemote) {
+			bcks = append(slices.Clip(rmbcks), meta.SysBckNBI()) // inventories (see _gcNBI)
+		}
+		core.LcacheClearBcks(wg, bcks...)
 
 		errV := fmt.Errorf("[post-bmd] %s %s: remove bucket%s", tag, newBMD, cos.Plural(len(rmbcks)))
 		xreg.AbortAllBuckets(errV, rmbcks...)
+
+		// remove bucket inventories
+		_gcNBI(tag, rmbcks)
 
 		defer wg.Wait()
 	}
@@ -909,6 +971,17 @@ func (t *target) _postBMD(newBMD *bucketMD, tag string, rmbcks []*meta.Bck) {
 	}
 }
 
+// TODO: remove is-remote filter when (and if) supporting NBI for in-cluster buckets
+func _gcNBI(tag string, rmbcks []*meta.Bck) {
+	for _, bck := range rmbcks {
+		if bck.IsRemote() {
+			if err := fs.DestroyNBI("post-bmd-"+tag, bck.Bucket(), "" /*invName*/); err != nil {
+				nlog.Warningln(err)
+			}
+		}
+	}
+}
+
 // is called under lock
 func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 	if msg.Action == apc.ActPrimaryForce {
@@ -922,12 +995,20 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 		}
 		return nil
 	}
+	// A bucket placement policy rebalance must use the BMD containing the new policy.
+	// Keep this dependency with RMD: metasync may replace RMD but retain an older msg.
+	if required := newRMD.PlacementBMDVersion; required != 0 {
+		if have := t.owner.bmd.get().version(); have < required {
+			return fmt.Errorf("%s: placement rebalance requires BMD v%d, have v%d", t, required, have)
+		}
+	}
 
 	smap := t.owner.smap.get()
 	if err := smap.validate(); err != nil {
 		return err
 	}
-	if smap.GetNode(t.SID()) == nil {
+	self := smap.GetTarget(t.SID())
+	if self == nil {
 		return fmt.Errorf(fmtSelfNotPresent, t, smap.StringEx())
 	}
 	for _, tsi := range rmd.TargetIDs {
@@ -937,8 +1018,13 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 		}
 	}
 	if !t.regstate.disabled.Load() {
-		oxid := xact.RebID2S(rmd.Version)
-		t._runRe(newRMD, msg, smap, oxid)
+		// already committed cluster-wide (primary persists before metasync)
+		t.owner.rmd.put(newRMD)
+		if self.InMaintPostReb() {
+			// already evacuated; record the generation without starting it
+			return nil
+		}
+		t._runRe(newRMD, msg, smap)
 		return nil
 	}
 
@@ -956,99 +1042,110 @@ func (t *target) receiveRMD(newRMD *rebMD, msg *actMsgExt) error {
 	return nil
 }
 
-func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX, oxid string) {
-	const tag = "rebalance["
+// start rebalance via one of the supported flows; launch only: must NOT fail or block
+// (rmd.put done; metasync won't retry an already recorded RMD)
+func (t *target) _runRe(newRMD *rebMD, msg *actMsgExt, smap *smapX) {
 	var (
 		nxid    = xact.RebID2S(newRMD.Version)
-		tname   = t.String()
-		extArgs = reb.ExtArgs{
+		xname   = "rebalance[" + nxid + "]"
+		extArgs = &reb.ExtArgs{
 			Notif: &xact.NotifXact{
 				Base: nl.Base{When: core.UponTerm, Dsts: []string{equalIC}, F: t.notifyTerm},
 			},
 			Tstats: t.statsT,
-			Oxid:   oxid,
 			NID:    newRMD.Version,
 		}
 	)
 	if msg.UUID != nxid && msg.UUID != "" {
-		nlog.Warningln(tag, msg.UUID, "vs", nxid)
+		nlog.Warningln(t.String(), xname, "vs", msg.UUID)
 	}
 
+	switch msg.Action {
 	// 1. by user aka admin
-	if msg.Action == apc.ActRebalance {
-		xname := tag + msg.UUID + "]"
+	case apc.ActRebalance:
+		t._runReUser(msg, nxid, xname, smap, extArgs)
 
-		if msg.Value != nil {
-			var xargs xact.ArgsMsg
-			if err := cos.MorphMarshal(msg.Value, &xargs); err == nil {
-				extArgs.Bck = (*meta.Bck)(&xargs.Bck)
-				extArgs.Prefix = msg.Name
-				extArgs.Flags = xargs.Flags
-			}
+	// 2. membership action => metasync(newRMD)
+	case apc.ActStartMaintenance, apc.ActDecommissionNode, apc.ActShutdownNode, apc.ActRmNodeUnsafe:
+		var (
+			opts apc.ActValRmNode
+			s    string
+		)
+		err := cos.MorphMarshal(msg.Value, &opts)
+		debug.AssertNoErr(err) // unlikely
+		if sids, errV := opts.GetIDs(); errV == nil && slices.Contains(sids, t.SID()) {
+			s = " (to subsequently deactivate or remove _this_ target)"
 		}
+		nlog.Infoln(t.String(), "starting", msg.String(), "-triggered", xname, s, opts)
+		// (##b)
+		go t.reb.Run(&smap.Smap, extArgs)
 
-		nlog.Infoln(tname, "starting user-requested", xname, nxid)
+	// 3. "pure" metasync(newRMD) w/ no action
+	default:
+		t._runReRMD(xname, smap, extArgs)
+	}
+}
 
+// user-requested rebalance or cleanup
+func (t *target) _runReUser(msg *actMsgExt, nxid, xname string, smap *smapX, extArgs *reb.ExtArgs) {
+	xargs, prefix := msg.rebalanceArgs(nxid)
+	extArgs.Bck = (*meta.Bck)(&xargs.Bck)
+	extArgs.Prefix, extArgs.Flags = prefix, xargs.Flags
+
+	// fork: cleanup mode piggy-backs on rebalance lifecycle but is not a migration
+	if extArgs.Flags&xact.FlagRemoveMisplaced != 0 {
+		nlog.Infoln(t.String(), "starting user-requested cleanup", xname)
+		go t.reb.RunCleanup(&smap.Smap, extArgs, xargs.Force)
+	} else {
+		nlog.Infoln(t.String(), "starting user-requested", xname)
 		// (##a)
-		go t.reb.Run(&smap.Smap, &extArgs)
+		go t.reb.Run(&smap.Smap, extArgs)
+	}
+}
+
+// RMD with no action - double-check with cluster config
+func (t *target) _runReRMD(xname string, smap *smapX, extArgs *reb.ExtArgs) {
+	config := cmn.GCO.Get()
+	debug.Func(func() {
+		debug.Assert(config.Version > 0 && config.UUID == smap.UUID, config.String(), " vs ", smap.StringEx())
+	})
+
+	if config.Rebalance.Enabled {
+		nlog.Infoln(t.String(), "starting", xname)
+		// (##c)
+		go t.reb.Run(&smap.Smap, extArgs)
 		return
 	}
 
-	// 2. by RMD
-	xname := tag + nxid + "]"
-
-	switch msg.Action {
-	// 2.1. action => metasync(newRMD)
-	case apc.ActStartMaintenance, apc.ActDecommissionNode, apc.ActShutdownNode, apc.ActRmNodeUnsafe:
-		var opts apc.ActValRmNode
-		if err := cos.MorphMarshal(msg.Value, &opts); err != nil {
-			debug.AssertNoErr(err) // unlikely
+	runtime.Gosched()
+	go func() {
+		smap := t.owner.smap.get()
+		if smap.GetNode(t.SID()) == nil {
+			nlog.Errorf(fmtSelfNotPresent, t, smap.StringEx())
+			return
+		}
+		config := cmn.GCO.Get()
+		if !config.Rebalance.Enabled {
+			//
+			// NOTE: trusting local copy of the config, _not_ checking with primary via reqHealth()
+			//
+			nlog.Warningln(t.String(), "not starting", xname, "- disabled in the", config.String())
 			return
 		}
 
-		var s string
-		if opts.DaemonID == t.SID() {
-			s = " (to subsequently deactivate or remove _this_ target)"
-		}
-		nlog.Infoln(tname, "starting", msg.String(), "-triggered", xname, s, opts)
-		// (##b)
-		go t.reb.Run(&smap.Smap, &extArgs)
+		// (##d)
+		nlog.Infoln(t.String(), "starting", xname)
+		t.reb.Run(&smap.Smap, extArgs)
+	}()
+}
 
-	// 2.2. "pure" metasync(newRMD) w/ no action - double-check with cluster config
-	default:
-		config := cmn.GCO.Get()
-		debug.Assert(config.Version > 0 && config.UUID == smap.UUID, config.String(), " vs ", smap.StringEx())
-
-		if config.Rebalance.Enabled {
-			nlog.Infoln(tname, "starting", xname)
-			// (##c)
-			go t.reb.Run(&smap.Smap, &extArgs)
-		} else {
-			runtime.Gosched()
-
-			go func() {
-				smap := t.owner.smap.get()
-				if smap.GetNode(t.SID()) == nil {
-					nlog.Errorf(fmtSelfNotPresent, t, smap.StringEx())
-					return
-				}
-				config := cmn.GCO.Get()
-				if !config.Rebalance.Enabled {
-					//
-					// NOTE: trusting local copy of the config, _not_ checking with primary via reqHealth()
-					//
-					nlog.Warningln(tname, "not starting", xname, "- disabled in the", config.String())
-					return
-				}
-
-				// (##d)
-				nlog.Infoln(tname, "starting", xname)
-				t.reb.Run(&smap.Smap, &extArgs)
-			}()
+func (msg *actMsgExt) rebalanceArgs(xid string) (args xact.ArgsMsg, prefix string) {
+	if msg.UUID == xid && msg.Value != nil {
+		if err := cos.MorphMarshal(msg.Value, &args); err == nil {
+			return args, msg.Name
 		}
 	}
-
-	t.owner.rmd.put(newRMD)
+	return xact.ArgsMsg{}, ""
 }
 
 func (t *target) ensureLatestBMD(msg *actMsgExt, r *http.Request) {
@@ -1089,7 +1186,15 @@ func (t *target) getPrimaryBMD(renamed string) (*bucketMD, error) {
 	if res.err != nil {
 		freeCR(res)
 		time.Sleep(timeout / 2)
+		// retry with (possibly) updated Smap and primary - same query
 		smap = t.owner.smap.get()
+		if err := smap.validate(); err != nil {
+			freeCargs(cargs)
+			return nil, cmn.NewErrFailedTo(t, "get-primary-bmd", smap, err)
+		}
+		psi = smap.Primary
+		cargs.si = psi
+		cargs.req.Base = psi.URL(cmn.NetIntraControl)
 		res = t.call(cargs, smap)
 	}
 
@@ -1110,14 +1215,14 @@ func _getbmd(res *callResult, tname, what string) (bmd *bucketMD, err error) {
 
 func (t *target) BMDVersionFixup(r *http.Request, bcks ...cmn.Bck) {
 	var (
-		sender string
-		bck    cmn.Bck
+		sender  string
+		renamed string
 	)
 	if len(bcks) > 0 {
-		bck = bcks[0]
+		renamed = string(bcks[0].MakeUname("")) // (renamed bucket; see whatRenamedLB)
 	}
 	time.Sleep(cos.PollSleepMedium)
-	newBucketMD, err := t.getPrimaryBMD(bck.Name)
+	newBucketMD, err := t.getPrimaryBMD(renamed)
 	if err != nil {
 		nlog.Errorln(err)
 		return
@@ -1142,6 +1247,10 @@ func (t *target) BMDVersionFixup(r *http.Request, bcks ...cmn.Bck) {
 func (t *target) metasyncHandler(w http.ResponseWriter, r *http.Request) {
 	if nlog.Stopping() {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	smap := t.owner.smap.get()
+	if !t.ensureIntraControl(w, r, smap, true /* from primary */) {
 		return
 	}
 	switch r.Method {
@@ -1177,7 +1286,7 @@ func (t *target) metasyncPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t.warnMsync(r, t.owner.smap.get())
+	t.warnMsync(r, t.owner.smap.get()) // (the latest: executes under regstate lock)
 
 	// 1. extract
 	var (
@@ -1187,7 +1296,6 @@ func (t *target) metasyncPut(w http.ResponseWriter, r *http.Request) {
 		newBMD, msgBMD, errBMD       = t.extractBMD(payload, sender)
 		newRMD, msgRMD, errRMD       = t.extractRMD(payload, sender)
 		newEtlMD, msgEtlMD, errEtlMD = t.extractEtlMD(payload, sender)
-		newCSK, msgCSK, errCSK       = t.extractCSK(payload, sender)
 	)
 
 	// 2. apply
@@ -1200,7 +1308,8 @@ func (t *target) metasyncPut(w http.ResponseWriter, r *http.Request) {
 	if errBMD == nil && newBMD != nil {
 		errBMD = t.receiveBMD(newBMD, msgBMD, payload, bmdRecv, sender, false /*silent*/)
 	}
-	if errRMD == nil && newRMD != nil {
+	// skip RMD when Smap from the same payload failed to apply (metasync will retry both)
+	if errRMD == nil && newRMD != nil && (errSmap == nil || isErrDowngrade(errSmap)) {
 		t.owner.rmd.Lock()
 		errRMD = t.receiveRMD(newRMD, msgRMD)
 		t.owner.rmd.Unlock()
@@ -1208,16 +1317,13 @@ func (t *target) metasyncPut(w http.ResponseWriter, r *http.Request) {
 	if errEtlMD == nil && newEtlMD != nil {
 		errEtlMD = t.receiveEtlMD(newEtlMD, msgEtlMD, payload, sender, _stopETLs)
 	}
-	if errCSK == nil && newCSK != nil {
-		errCSK = t.receiveCSK(newCSK, msgCSK, sender)
-	}
 
 	// 3. respond
-	if errConf == nil && errSmap == nil && errBMD == nil && errRMD == nil && errEtlMD == nil && errCSK == nil {
+	if errConf == nil && errSmap == nil && errBMD == nil && errRMD == nil && errEtlMD == nil {
 		return
 	}
 	t.fillNsti(nsti)
-	retErr := err.message(errConf, errSmap, errBMD, errRMD, errEtlMD, errCSK)
+	retErr := err.message(errConf, errSmap, errBMD, errRMD, errEtlMD)
 	t.writeErr(w, r, retErr, http.StatusConflict)
 }
 
@@ -1251,37 +1357,14 @@ func (t *target) receiveConfig(newConfig *globalConfig, msg *actMsgExt, payload 
 		return nil
 	}
 
-	if oldConfig.Space != newConfig.Space {
+	if *oldConfig.Space != *newConfig.Space ||
+		oldConfig.LRU.CapacityUpdTime != newConfig.LRU.CapacityUpdTime ||
+		oldConfig.Periodic.StatsTime != newConfig.Periodic.StatsTime ||
+		oldConfig.Disk.IostatTimeShort != newConfig.Disk.IostatTimeShort {
 		fs.ExpireCapCache()
 	}
 
-	// special: remais update
-	if msg.Action == apc.ActAttachRemAis || msg.Action == apc.ActDetachRemAis {
-		return t.attachDetachRemAis(newConfig, msg)
-	}
-
-	if newConfig.Backend.EqualRemAIS(&oldConfig.Backend, t.String()) {
-		return nil
-	}
-	if aisConf := newConfig.Backend.Get(apc.AIS); aisConf != nil {
-		return t.attachDetachRemAis(newConfig, msg)
-	}
-	aisbp := backend.NewAIS(t, t.statsT, false)
-	t.bps[apc.AIS] = aisbp
-	t.rlbps[apc.AIS] = &rlbackend{Backend: aisbp, t: t}
-
-	return nil
-}
-
-// NOTE: apply the entire config: add new and update existing entries (remote clusters)
-func (t *target) attachDetachRemAis(newConfig *globalConfig, msg *actMsgExt) (err error) {
-	var (
-		aisbp   *backend.AISbp
-		aisConf = newConfig.Backend.Get(apc.AIS)
-	)
-	debug.Assert(aisConf != nil)
-	aisbp = t.aisbp()
-	return aisbp.Apply(aisConf, msg.Action, &newConfig.ClusterConfig)
+	return t.remaisConfig(oldConfig, newConfig, msg)
 }
 
 // POST /v1/metasync
@@ -1297,24 +1380,32 @@ func (t *target) metasyncPost(w http.ResponseWriter, r *http.Request) {
 		t.writeErr(w, r, err)
 		return
 	}
-	ntid := msg.UUID
+	// joining (or reactivated) target, if any
+	var detail string
+	if ntid := msg.UUID; ntid != "" {
+		detail = "join " + meta.Tname(ntid) + " "
+	}
+	detail += newSmap.String()
 	if cmn.Rom.V(4, cos.ModAIS) {
-		nlog.Infoln(t.String(), msg.String(), newSmap.String(), "join", meta.Tname(ntid)) // "start-gfn" | "stop-gfn"
+		nlog.Infoln(t.String(), msg.String(), detail) // "start-gfn" | "stop-gfn"
 	}
 	switch msg.Action {
 	case apc.ActStartGFN:
 		reb.OnTimedGFN()
 	case apc.ActStopGFN:
-		detail := meta.Tname(ntid) + " " + newSmap.String()
 		reb.OffTimedGFN(detail)
 	default:
-		debug.Assert(false, msg.String())
+		debug.Func(func() { debug.Assert(false, msg.String()) })
 		t.writeErrAct(w, r, msg.Action)
 	}
 }
 
+//
 // GET /v1/health (apc.Health)
-func (t *target) healthHandler(w http.ResponseWriter, r *http.Request) {
+//
+
+// pub-net: external watchdog and bootstrap cluster-info
+func (t *target) healthPubHandler(w http.ResponseWriter, r *http.Request) {
 	if t.regstate.disabled.Load() && daemon.cli.target.standby {
 		if cmn.Rom.V(4, cos.ModAIS) {
 			nlog.Warningln("[health]", t.String(), "standing by...")
@@ -1323,50 +1414,100 @@ func (t *target) healthHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if responded := t.externalWD(w, r); responded {
+
+	// Bootstrap/join callers may have no verifiable identity.
+	if r.URL.RawQuery != "" && cos.IsParseBool(r.URL.Query().Get(apc.QparamClusterInfo)) {
+		t.uptime2hdr(w.Header())
+
+		nsti := &cos.NodeStateInfo{}
+		t.fillNsti(nsti)
+		t.writeJSON(w, r, nsti, "cluster-info")
+		return
+	}
+
+	// External watchdog:
+	// - liveness: process is alive
+	// - readiness: node and cluster started and not in maintenance/decommission
+	isReadiness := strings.Contains(r.URL.RawQuery, apc.QparamHealthReady)
+	if cmn.Rom.V(5, cos.ModKalive) {
+		nlog.Infoln(t.String(), "external health-probe:", r.RemoteAddr,
+			isReadiness, "[", r.URL.RawQuery, "]")
+	}
+
+	if isReadiness && !t.isReady() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// intra-control: admission failure still reports target liveness;
+// only admitted peers may:
+// retrieve rebalance status, update heard-from, or trigger rebalance abort.
+//
+// note: periodic node-to-primary slow keepalive uses regTo => httpclupost
+// (not this endpoint)
+func (t *target) healthCtrlHandler(w http.ResponseWriter, r *http.Request) {
+	if t.regstate.disabled.Load() && daemon.cli.target.standby {
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Warningln("[health]", t.String(), "standing by...")
+		}
+	} else if !t.NodeStarted() {
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 
 	t.uptime2hdr(w.Header())
 
-	var (
-		getCii, getRebStatus bool
-	)
+	var getCii, getRebStatus bool
 	if r.URL.RawQuery != "" {
 		query := r.URL.Query()
 		getCii = cos.IsParseBool(query.Get(apc.QparamClusterInfo))
 		getRebStatus = cos.IsParseBool(query.Get(apc.QparamRebStatus))
 	}
 
-	// piggyback [cluster info]
+	// Bootstrap/join callers may have no verifiable identity.
 	if getCii {
 		nsti := &cos.NodeStateInfo{}
 		t.fillNsti(nsti)
 		t.writeJSON(w, r, nsti, "cluster-info")
 		return
 	}
-	// valid?
+
 	smap := t.owner.smap.get()
 	if !smap.isValid() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 
-	// return ok plus optional reb info
+	if _, err := t.checkIntra(r, smap, false /*only primary*/); err != nil {
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Warningln("[health]", t.String(),
+				"rejected intra-control request:", err)
+		}
+		w.WriteHeader(http.StatusOK) // liveness only
+		return
+	}
+
 	var (
 		err              error
 		senderID         = r.Header.Get(apc.HdrSenderID)
 		senderName       = r.Header.Get(apc.HdrSenderName)
-		senderSmapVer, _ = strconv.ParseInt(r.Header.Get(apc.HdrSenderSmapVer), 10, 64)
+		senderSmapVer, _ = strconv.ParseInt(
+			r.Header.Get(apc.HdrSenderSmapVer), 10, 64,
+		)
 	)
+
 	if smap.version() != senderSmapVer {
 		s := "older"
 		if smap.version() < senderSmapVer {
 			s = "newer"
 		}
-		err = fmt.Errorf("health-ping from (%s, %s) with %s Smap v%d", senderID, senderName, s, senderSmapVer)
+		err = fmt.Errorf("health-ping from (%s, %s) with %s Smap v%d",
+			senderID, senderName, s, senderSmapVer)
 		nlog.Warningf("%s[%s]: %v", t, smap.StringEx(), err)
 	}
+
 	if getRebStatus {
 		status := &reb.Status{}
 		t.reb.RebStatus(status)
@@ -1374,21 +1515,29 @@ func (t *target) healthHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if smap.version() < senderSmapVer && status.Running {
-			// NOTE: abort right away but don't broadcast
 			t.reb.AbortLocal(smap.version(), err)
 		}
 	}
+
 	if smap.GetProxy(senderID) != nil {
 		t.keepalive.heardFrom(senderID)
 	}
 }
 
-// checks with a given target to see if it has the object.
-// target acts as a client - compare with api.HeadObject
-func (t *target) headt2t(lom *core.LOM, tsi *meta.Snode, smap *smapX) (ok bool) {
+// perform intra-cluster HEAD(object) against the given target:
+// - if reqProps is empty, we only probe presence and return nil props.
+// - otherwise, request and parse the specified ObjectPropsV2 fields
+func (t *target) headt2t(lom *core.LOM, tsi *meta.Snode, smap *smapX, reqProps []string) (op *cmn.ObjectPropsV2, err error) {
 	q := lom.Bck().NewQuery()
 	q.Set(apc.QparamSilent, "true")
 	q.Set(apc.QparamFltPresence, strconv.Itoa(apc.FltPresent))
+
+	var parseProps string
+	if len(reqProps) > 0 {
+		parseProps = apc.JoinProps(reqProps...)
+		q.Set(apc.QparamProps, parseProps)
+	}
+
 	cargs := allocCargs()
 	{
 		cargs.si = tsi
@@ -1400,11 +1549,127 @@ func (t *target) headt2t(lom *core.LOM, tsi *meta.Snode, smap *smapX) (ok bool) 
 		}
 		cargs.timeout = cmn.Rom.CplaneOperation()
 	}
-	res := t.call(cargs, smap)
-	ok = res.err == nil
+	res := t.call(cargs, smap) // note canonical h.call => setIntraHdrs path
 	freeCargs(cargs)
+
+	if err = res.err; err == nil && parseProps != "" {
+		op = &cmn.ObjectPropsV2{}
+		err = op.FromHeaders(res.header, parseProps)
+		debug.AssertNoErr(err) // (unlikely)
+	}
 	freeCR(res)
-	return
+
+	return op, err
+}
+
+// intra-cluster batch HEAD(object) against the given target (see cmn/headbatch)
+func (t *target) headBatcht2t(req *cmn.HdbReq, tsi *meta.Snode, smap *smapX) (*apc.HdbResp, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	q := url.Values{apc.QparamSilent: []string{"true"}}
+	body, bodyR := hdbPack(t.gmm, req)
+
+	cargs := allocCargs()
+	{
+		cargs.si = tsi
+		cargs.req = cmn.HreqArgs{
+			Method: http.MethodPost,
+			Base:   tsi.URL(cmn.NetIntraControl),
+			Path:   apc.URLPathObjects.S, // no bucket in the URL
+			Query:  q,
+			Header: http.Header{cos.HdrContentType: []string{cos.ContentBinary}},
+			Body:   body,
+		}
+		if bodyR != nil {
+			cargs.req.BodyR = bodyR
+		}
+		cargs.timeout = hdbTimeout(len(req.In))
+	}
+	res := t.call(cargs, smap)
+	freeCargs(cargs)
+
+	err, status := res.err, res.status
+	resp := &apc.HdbResp{}
+	if err == nil {
+		err = resp.Unpack(cos.NewUnpacker(res.bytes))
+	}
+	freeCR(res)
+
+	if err != nil {
+		return nil, _hdbErr(err, status, tsi)
+	}
+	if err := resp.Validate(len(req.In)); err != nil {
+		return nil, fmt.Errorf("%s: %s: %w", t, tsi.StringEx(), err)
+	}
+	return resp, nil
+}
+
+// pack the request into a buffer from the allocator
+func hdbPack(mm *memsys.MMSA, req *cmn.HdbReq) (body []byte, bodyR io.ReadCloser) {
+	size := req.PackedSize()
+	if size > memsys.MaxPageSlabSize {
+		return req.NewPack(), nil
+	}
+	buf, slab := mm.AllocSize(int64(size))
+	body = buf[:size]
+	req.PackTo(body)
+
+	b := &hdbBody{buf: body, slab: slab}
+	b.r.Reset(body)
+	return body, b
+}
+
+// TODO: consolidate into a reusable slab-backed reader in memsys
+// (compare GuardReader for SGL)
+type hdbBody struct {
+	mu   sync.Mutex
+	r    bytes.Reader
+	buf  []byte // nil after Close
+	slab *memsys.Slab
+}
+
+func (b *hdbBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return b.r.Read(p)
+}
+
+func (b *hdbBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf != nil {
+		b.slab.Free(b.buf)
+		b.buf = nil
+	}
+	return nil
+}
+
+// NOTE:
+// - pre-5.2 peer will return 400 => fall back to per-object HEADs
+// - peer under critical load will return 429 (see objHeadBatch) => no fallback, count peer-busy
+// - generally, intra-cluster protocols across nodes running incompatible software versions -
+//   and the respective deployments - are not supported
+
+func _hdbErr(err error, status int, tsi *meta.Snode) error {
+	switch status {
+	case http.StatusBadRequest:
+		return fmt.Errorf("%s: %w (%v)", tsi.StringEx(), cmn.ErrHdbUnsupported, err)
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("%s: %w", tsi.StringEx(), cmn.NewErrTooManyRequests(err, status))
+	}
+	return fmt.Errorf("%s: %w", tsi.StringEx(), err)
+}
+
+func hdbTimeout(num int) time.Duration {
+	tout := cmn.Rom.MaxKeepalive()
+	if scaled := time.Duration(num) * hdbPerItem; scaled > tout {
+		return scaled
+	}
+	return tout
 }
 
 // headObjBcast broadcasts to all targets to find out if anyone has the specified object.
@@ -1478,12 +1743,20 @@ func (t *target) decommission(action string, opts *apc.ActValRmNode) {
 func (t *target) disable() {
 	t.regstate.mu.Lock()
 
-	if t.regstate.disabled.Load() {
+	if t.regstate.disabled.Load() || nlog.Stopping() {
 		t.regstate.mu.Unlock()
 		return // nothing to do
 	}
 	smap := t.owner.smap.get()
+	startedUp := t.statsT.StartedUp()
+	suspend := startedUp && !t.keepalive.paused() // termKaliveX may have paused it
+	if suspend {
+		t.keepalive.ctrl(kaSuspendMsg)
+	}
 	if err := t.rmSelf(smap, false); err != nil {
+		if suspend {
+			t.keepalive.ctrl(kaResumeMsg)
+		}
 		t.regstate.mu.Unlock()
 		return
 	}
@@ -1496,7 +1769,7 @@ func (t *target) disable() {
 func (t *target) enable() error {
 	t.regstate.mu.Lock()
 
-	if !t.regstate.disabled.Load() {
+	if !t.regstate.disabled.Load() || nlog.Stopping() {
 		t.regstate.mu.Unlock()
 		return nil
 	}
@@ -1506,6 +1779,10 @@ func (t *target) enable() error {
 		return err
 	}
 	t.regstate.disabled.Store(false)
+	startedUp := t.statsT.StartedUp()
+	if startedUp {
+		t.keepalive.ctrl(kaResumeMsg)
+	}
 	t.regstate.mu.Unlock()
 	nlog.Infoln(t.String(), "is now active")
 	return nil

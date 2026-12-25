@@ -1,6 +1,7 @@
 // Package webserver provides a framework to impelemnt etl transformation webserver in golang.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package webserver
 
@@ -16,7 +17,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
-const GetContentType = "binary/octet-stream"
+const GetContentType = cos.ContentBinary // (same default as Python base_etl_server)
 
 func setResponseHeaders(header http.Header, size int64) {
 	if size > 0 {
@@ -36,6 +37,7 @@ func wrapHTTPError(resp *http.Response, err error) (*http.Response, error) {
 			return resp, errors.New(resp.Status)
 		}
 		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		if err != nil {
 			return resp, err
 		}

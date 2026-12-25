@@ -1,6 +1,7 @@
-import aistore.sdk.etl.etl_templates as etl_templates
-from aistore.sdk.etl.etl_const import ETL_COMM_HPUSH
-
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 from pyaisloader.utils.random_utils import generate_random_str
 
 etls_created = []
@@ -9,12 +10,8 @@ etls_created = []
 def init_etl(client, spec_type):
     if spec_type == None:
         return None
-    if not hasattr(etl_templates, spec_type):
-        raise ValueError(f"ETL spec {spec_type} is not built-in")
     etl = client.etl(f"etl-{spec_type.lower()}-{generate_random_str()}")
-    template = getattr(etl_templates, spec_type)
-    spec = template.format(communication_type=ETL_COMM_HPUSH)
-    etl.init_spec(template=spec)
+    etl.init(image=f"aistorage/transformer_{spec_type.lower()}:latest")
     etl.spec_type = spec_type
     etls_created.append(etl)
     return etl

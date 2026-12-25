@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from __future__ import annotations
@@ -8,7 +9,6 @@ from pydantic import BaseModel, Field, RootModel
 from aistore.sdk.authn.access_attr import AccessAttr
 from aistore.sdk.const import NANOSECONDS_IN_SECOND
 from aistore.sdk.types import BucketModel
-
 
 # pylint: disable=missing-class-docstring, missing-function-docstring
 

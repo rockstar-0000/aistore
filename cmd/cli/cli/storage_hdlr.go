@@ -1,7 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
-// This file handles commands that interact with the cluster.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -79,7 +79,8 @@ const (
 		indent1 + "\t- 'ais storage mountpath disable t[abc]=/mnt/disk1 t[abc]=/mnt/disk2'\t- disable multiple.\n" +
 		indent1 + "\n" +
 		indent1 + "To reactivate, use 'ais storage mountpath enable'.\n" +
-		indent1 + "For permanent removal, use 'ais storage mountpath detach' instead."
+		indent1 + "For permanent removal, use 'ais storage mountpath detach' instead.\n" +
+		nvUsageRef
 
 	mpathDetachUsage = "Detach mountpath from a target (disable and remove from target's volume).\n" +
 		indent1 + "\n" +
@@ -97,7 +98,8 @@ const (
 		indent1 + "\t- 'ais storage mountpath detach t[abc]=/mnt/disk1 t[abc]=/mnt/disk2'\t- detach multiple.\n" +
 		indent1 + "\n" +
 		indent1 + "Unlike 'disable', detached mountpaths must be re-attached (not re-enabled).\n" +
-		indent1 + "To add back, use 'ais storage mountpath attach'."
+		indent1 + "To add back, use 'ais storage mountpath attach'.\n" +
+		nvUsageRef
 
 	mpathEnableUsage = "Re-enable a previously disabled mountpath.\n" +
 		indent1 + "\n" +
@@ -109,7 +111,8 @@ const (
 		indent1 + "\t- 'ais storage mountpath enable t[abc]=/mnt/disk1 t[abc]=/mnt/disk2'\t- enable multiple.\n" +
 		indent1 + "\n" +
 		indent1 + "Note: only works for mountpaths that were previously disabled.\n" +
-		indent1 + "For newly attached disks, use 'ais storage mountpath attach'."
+		indent1 + "For newly attached disks, use 'ais storage mountpath attach'.\n" +
+		nvUsageRef
 
 	mpathAttachUsage = "Attach a new mountpath to a target node.\n" +
 		indent1 + "\n" +
@@ -126,7 +129,8 @@ const (
 		indent1 + "\t- 'ais storage mountpath attach t[abc]=/mnt/disk1 --label ssd'\t- attach with label;\n" +
 		indent1 + "\t- 'ais storage mountpath attach t[abc]=/mnt/disk1 t[abc]=/mnt/disk2'\t- attach multiple.\n" +
 		indent1 + "\n" +
-		indent1 + "The mountpath must be a valid mounted filesystem accessible by the target."
+		indent1 + "The mountpath must be a valid mounted filesystem accessible by the target.\n" +
+		nvUsageRef
 )
 
 var (
@@ -234,6 +238,8 @@ var (
 		verboseFlag,
 		dontWaitFlag,
 		noHeaderFlag,
+		bsummPerTargetFlag,
+		jsonFlag,
 	)
 	storageFlags = map[string][]cli.Flag{
 		commandStorage: append(
@@ -265,9 +271,12 @@ var (
 		BashComplete: suggestTargets,
 	}
 	showCmdStgSummary = cli.Command{
-		Name:         cmdSummary,
-		Usage:        "Show bucket sizes and %% of used capacity on a per-bucket basis",
-		ArgsUsage:    lsAnyCommandArgument,
+		Name: cmdSummary,
+		Usage: "Show bucket object counts, sizes, and used capacity; optionally, break down by target.\n" +
+			indent1 + "e.g.:\n" +
+			indent1 + "\t- 'ais storage summary ais://bucket --per-target'\t- show content distribution across targets;\n" +
+			indent1 + "\t- 'ais storage summary ais://bucket/prefix --per-target --json'\t- summarize a prefix as JSON;",
+		ArgsUsage:    "[BUCKET[/PREFIX] | PROVIDER] [JOB_ID]",
 		Flags:        sortFlags(storageSummFlags),
 		Action:       summaryStorageHandler,
 		BashComplete: bucketCompletions(bcmplop{}),
@@ -347,9 +356,8 @@ func cleanupStorageHandler(c *cli.Context) error {
 	}
 
 	if force {
-		warn := fmt.Sprintf("running with %s: will remove misplaced objects despite (possibly) ongoing or interrupted rebalance/resilver...\n",
+		actionWarnf(c, "running with %s: will remove misplaced objects despite (possibly) ongoing or interrupted rebalance/resilver...\n",
 			qflprn(forceClnFlag))
-		actionWarn(c, warn)
 	}
 
 	xargs.ID = xid
@@ -420,7 +428,7 @@ func showDiskStats(c *cli.Context, tid string) error {
 		numTs = 1
 	}
 	if regexStr != "" {
-		regex, err = regexp.Compile(regexStr)
+		regex, err = compileColsRegex(regexStr)
 		if err != nil {
 			return err
 		}
@@ -470,6 +478,17 @@ func showDiskStats(c *cli.Context, tid string) error {
 // - currently, only in-cluster buckets - TODO
 
 func summaryStorageHandler(c *cli.Context) error {
+	if c.NArg() > 2 {
+		return incorrectUsageMsg(c, "", c.Args()[2:])
+	}
+	if xid := c.Args().Get(1); xid != "" {
+		if !cos.IsValidUUID(xid) {
+			return incorrectUsageMsg(c, "invalid job ID %q", xid)
+		}
+		if !flagIsSet(c, dontWaitFlag) {
+			return incorrectUsageMsg(c, "JOB_ID requires %s", qflprn(dontWaitFlag))
+		}
+	}
 	uri := preparseBckObjURI(c.Args().Get(0))
 	qbck, pref, errV := parseQueryBckURI(uri)
 	if errV != nil {
@@ -490,14 +509,20 @@ func summaryStorageHandler(c *cli.Context) error {
 	}
 
 	bckPresent := true // TODO: currently, only in-cluster buckets
-	ctx, err := newBsummCtxMsg(c, qbck, prefix, flagIsSet(c, listCachedFlag), bckPresent)
+	perTarget := flagIsSet(c, bsummPerTargetFlag)
+	ctx, err := newBsummCtxMsg(c, qbck, prefix, perTarget || flagIsSet(c, listCachedFlag), bckPresent)
 	if err != nil {
 		return err
 	}
+	usejs := flagIsSet(c, jsonFlag)
+	ctx.msg.PerTarget = perTarget
 	setLongRunParams(c)
+	if params := getLongRunParams(c); params != nil && (usejs || flagIsSet(c, noHeaderFlag)) {
+		params.lfooter = 0
+	}
 
 	var news = true
-	if xid := c.Args().Get(1); xid != "" && cos.IsValidUUID(xid) {
+	if xid := c.Args().Get(1); xid != "" {
 		ctx.msg.UUID = xid
 		news = false
 	}
@@ -511,12 +536,26 @@ func summaryStorageHandler(c *cli.Context) error {
 		if !news {
 			verb = "is running"
 		}
-		return fmt.Sprintf("Job %s[%s] %s. To monitor, run 'ais storage summary %s %s %s' or 'ais show job %s';\n"+
+		flags := flprn(dontWaitFlag)
+		if perTarget {
+			flags += " " + flprn(bsummPerTargetFlag)
+		}
+		if ctx.msg.ObjCached && !perTarget {
+			flags += " " + flprn(listCachedFlag)
+		}
+		if prefix != "" {
+			flags += " " + flprn(bsummPrefixFlag) + " '" + strings.ReplaceAll(prefix, "'", "'\\''") + "'"
+		}
+		bucket := "'" + strings.ReplaceAll(qbck.String(), "'", "'\\''") + "'"
+		return fmt.Sprintf("Job %s[%s] %s. To monitor, run:\n  ais storage summary %s %s %s\nor 'ais show job %s';\n"+
 			"see %s for more options",
-			cmdSummary, xid, verb, uri, xid, flprn(dontWaitFlag), xid, qflprn(cli.HelpFlag))
+			cmdSummary, xid, verb, bucket, xid, flags, xid, qflprn(cli.HelpFlag))
 	}
 	dontWait := flagIsSet(c, dontWaitFlag)
 	if err == nil && dontWait && len(summaries) == 0 {
+		if usejs {
+			return teb.Print(xid, "", teb.Jopts(true))
+		}
 		actionDone(c, f())
 		return nil
 	}
@@ -527,6 +566,9 @@ func summaryStorageHandler(c *cli.Context) error {
 			status = herr.Status
 		}
 		if dontWait && status == http.StatusAccepted {
+			if usejs {
+				return teb.Print(xid, "", teb.Jopts(true))
+			}
 			actionDone(c, f())
 			return nil
 		}
@@ -537,16 +579,42 @@ func summaryStorageHandler(c *cli.Context) error {
 		}
 	}
 	if err != nil {
+		// failure path only: a pre-5.2 proxy rejects the unknown field
+		if perTarget && proxiesOlderThan(c, cmn.Ver5_2) {
+			return fmt.Errorf("%s requires v%s or later: %v", qflprn(bsummPerTargetFlag), cmn.Ver5_2, err)
+		}
 		return err
 	}
 
+	sort.Sort(summaries)
+	if usejs {
+		return teb.Print(summaries, "", teb.Jopts(true))
+	}
 	altMap := teb.FuncMapUnits(ctx.units, false /*incl. calendar date*/)
 	opts := teb.Opts{AltMap: altMap}
 	hideHeader := flagIsSet(c, noHeaderFlag)
-	if hideHeader {
+	switch {
+	case perTarget && hideHeader: // one row shape: per-target only
+		return printBsummPerTarget(summaries, opts, true)
+	case hideHeader:
 		return teb.Print(summaries, teb.BucketsSummariesBody, opts)
 	}
-	return teb.Print(summaries, teb.BucketsSummariesTmpl, opts)
+	if err := teb.Print(summaries, teb.BucketsSummariesTmpl, opts); err != nil || !perTarget {
+		return err
+	}
+	fmt.Fprintln(c.App.Writer)
+	return printBsummPerTarget(summaries, opts, false)
+}
+
+func printBsummPerTarget(summaries cmn.AllBsummResults, opts teb.Opts, hideHeader bool) error {
+	rows := teb.NewBsummPerTarget(summaries)
+	if len(rows) == 0 {
+		return nil
+	}
+	if hideHeader {
+		return teb.Print(rows, teb.BsummPerTargetBody, opts)
+	}
+	return teb.Print(rows, teb.BsummPerTargetTmpl, opts)
 }
 
 func newBsummCtxMsg(c *cli.Context, qbck cmn.QueryBcks, prefix string, objCached, bckPresent bool) (*bsummCtx, error) {
@@ -571,9 +639,11 @@ func newBsummCtxMsg(c *cli.Context, qbck cmn.QueryBcks, prefix string, objCached
 		return ctx, nil
 	}
 
-	// otherwise, call back periodically
-	ctx.args.CallAfter = _refreshRate(c)
-	ctx.args.Callback = ctx.progress
+	// keep structured and headerless output free of progress text
+	if !flagIsSet(c, jsonFlag) && !flagIsSet(c, noHeaderFlag) {
+		ctx.args.CallAfter = _refreshRate(c)
+		ctx.args.Callback = ctx.progress
+	}
 	return ctx, nil
 }
 
@@ -738,7 +808,8 @@ func mpathAction(c *cli.Context, action string) error {
 	if err != nil {
 		return err
 	}
-	kvs, err := makePairs(c.Args())
+	// ordered pairs: a target may repeat with different mountpaths
+	pairs, err := parseNVPairs(c.Args(), nil)
 	if err != nil {
 		// check whether user typed target ID with no mountpath
 		var (
@@ -756,12 +827,13 @@ func mpathAction(c *cli.Context, action string) error {
 		}
 		return err
 	}
-	for nodeID, mountpath := range kvs {
+	for _, pair := range pairs {
 		var (
-			err   error
-			acted string
+			err       error
+			acted     string
+			nodeID    = meta.N2ID(pair.Name)
+			mountpath = pair.Value
 		)
-		nodeID = meta.N2ID(nodeID)
 		si := smap.GetTarget(nodeID)
 		if si == nil {
 			si = smap.GetProxy(nodeID)

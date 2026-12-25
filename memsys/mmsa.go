@@ -1,7 +1,8 @@
 // Package memsys provides memory management and slab/SGL allocation with io.Reader and io.Writer interfaces
 // on top of scatter-gather lists of reusable buffers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package memsys
 
@@ -9,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -116,7 +116,7 @@ const NumStats = NumPageSlabs // NOTE: must be >= NumSmallSlabs
 const (
 	optDepth = 128  // ring "depth", i.e., num free bufs we trend to (see grow())
 	minDepth = 4    // depth when idle or under OOM
-	maxDepth = 4096 // exceeding warrants reallocation (see related `clipSGL`)
+	maxDepth = 4096 // exceeding warrants reallocation (see related `maxPooledSGLCap`)
 )
 
 const countThreshold = 16 // exceeding this scatter-gather count warrants selecting a larger-(buffer)-size Slab
@@ -162,6 +162,10 @@ type (
 // MMSA //
 //////////
 
+// low watermark: the PressureLow boundary
+// (compare with MinFree for PressureExtreme)
+func (r *MMSA) LowWM() uint64 { return r.lowWM }
+
 func (r *MMSA) String() string {
 	var (
 		mem sys.MemStat
@@ -178,14 +182,14 @@ func (r *MMSA) Str(mem *sys.MemStat) string {
 	}
 
 	var (
-		sb strings.Builder
+		sb cos.SB
 	)
-	sb.Grow(80)
+	sb.Init(80)
 	sb.WriteString(r.Name)
 	sb.WriteString("[(")
 	mem.Str(&sb)
 	sb.WriteString("), ")
-	r._p2s(&sb, mem)
+	r.pressure2s(&sb, mem)
 	sb.WriteString(", ")
 	sb.WriteString(r.info)
 	sb.WriteString("]")
@@ -254,6 +258,8 @@ func (r *MMSA) GetSlab(bufSize int64) (s *Slab, err error) {
 }
 
 // uses SelectMemAndSlab to select both MMSA (page or small) and its Slab
+// return:
+// - fixed-size buffer from the slab (>= requested buffer size)
 func (r *MMSA) AllocSize(size int64) (buf []byte, slab *Slab) {
 	_, slab = r.SelectMemAndSlab(size)
 	buf = slab.Alloc()

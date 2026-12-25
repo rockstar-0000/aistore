@@ -1,6 +1,7 @@
 // Package res provides local volume resilvering upon mountpath-attach and similar
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package res
 
@@ -8,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,17 +31,23 @@ import (
 	"github.com/NVIDIA/aistore/xact/xs"
 )
 
+// TODO:
+// - revisit EC bits and check for OOS preemptively
+// - not deleting extra copies - delegating to `storage cleanup`
+// - skipping _busy_ objects w/ TryLock + retries
+// - non-immediate write policy (lom.WritePolicy().IsImmediate())
+
 const (
 	ivalInactive = 4 * time.Second
+	busySleep    = 10 * time.Millisecond
+	busyRetries  = 5
 )
 
 type (
 	Res struct {
-		xres   *xs.Resilver
-		jgroup *mpather.Jgroup
-		end    atomic.Int64
-		nbusy  atomic.Int64
-		mu     sync.Mutex
+		xres *xs.Resilver
+		end  atomic.Int64
+		mu   sync.Mutex
 	}
 	Args struct {
 		UUID            string
@@ -49,10 +58,14 @@ type (
 		PostDD          func(rmi *fs.Mountpath, action string, xres *xs.Resilver, err error)
 		Custom          xreg.ResArgs
 		SingleRmiJogger bool
+		AdminAPI        bool
 	}
 	jogger struct {
-		p    *Res
-		xres *xs.Resilver
+		p     *Res
+		xres  *xs.Resilver
+		avail fs.MPI
+		// work
+		sentinel string
 	}
 )
 
@@ -85,23 +98,11 @@ func (res *Res) GetXact() *xs.Resilver {
 func (res *Res) Abort(err error) (aborted bool) {
 	res.mu.Lock()
 	xres := res.xres
-	jgroup := res.jgroup
-	if xres != nil {
-		res.jgroup = nil
-	}
 	res.mu.Unlock()
 	if xres == nil {
 		return false
 	}
-	aborted = xres.Abort(err)
-	if !aborted {
-		return false
-	}
-
-	if jgroup != nil {
-		_ = jgroup.Stop()
-	}
-	return true
+	return xres.Abort(err)
 }
 
 func (res *Res) Run(args *Args, tstats cos.StatsUpdater) {
@@ -122,12 +123,17 @@ func (res *Res) Run(args *Args, tstats cos.StatsUpdater) {
 		return
 	}
 
+	// starting a new resilver: set Resilvering and clear a stale ResilverInterrupted
+	// left over from a previously aborted/interrupted run (or a node restart)
+	tstats.SetClrFlag(cos.NodeAlerts, cos.Resilvering, cos.ResilverInterrupted)
+
 	// jgroup
 	var (
 		jgroup    *mpather.Jgroup
 		slab, err = core.T.PageMM().GetSlab(memsys.MaxPageSlabSize)
-		j         = &jogger{p: res, xres: xres}
+		j         = &jogger{p: res, xres: xres, avail: avail}
 		opts      = &mpather.JgroupOpts{
+			Parent:   xres,
 			CTs:      []string{fs.ObjCT, fs.ECSliceCT},
 			VisitObj: j.visitObj,
 			VisitCT:  j.visitECSlice,
@@ -158,12 +164,12 @@ func (res *Res) Run(args *Args, tstats cos.StatsUpdater) {
 		return
 	}
 	res.end.Store(0)
-	res.jgroup = jgroup
 	res.mu.Unlock() //  --------------------------------------
 
 	// run and block waiting
+	xres.SetJgroup(jgroup)
 	jgroup.Run()
-	res.wait(jgroup, xres, tstats)
+	wait(jgroup, xres, tstats)
 
 	// callback to, finally, detach-disable
 	if args.PostDD != nil {
@@ -172,23 +178,29 @@ func (res *Res) Run(args *Args, tstats cos.StatsUpdater) {
 
 	xres.Finish()
 
+	tstats.ClrFlag(cos.NodeAlerts, cos.Resilvering)
+
 	res.mu.Lock()
 	if xres == res.xres {
 		res.end.Store(mono.NanoTime())
 		res.xres = nil
-		res.jgroup = nil
 	}
 	res.mu.Unlock()
 
-	if n := res.nbusy.Load(); n > 0 {
-		nlog.Warningf("%s done (skipped %d busy)", xres.Name(), n)
+	s := "num objects visited: " + strconv.FormatInt(jgroup.NumVisits(), 10)
+	if n := xres.Nbusy.Load(); n > 0 {
+		nlog.Warningf("%s done [%s, skipped busy: %d]", xres.Name(), s, n)
+	} else {
+		nlog.Infof("%s done [%s]", xres.Name(), s)
 	}
+
+	xres.SetJgroup(nil)
 }
 
 func (res *Res) initRenew(args *Args) *xs.Resilver {
 	rns := xreg.RenewResilver(args.UUID, &args.Custom)
 	if rns.Err != nil {
-		debug.Assertf(!cmn.IsErrXactUsePrev(rns.Err), "not expecting %v(%T)", rns.Err, rns.Err)
+		debug.Func(func() { debug.Assertf(!cmn.IsErrXactUsePrev(rns.Err), "not expecting %v(%T)", rns.Err, rns.Err) })
 		nlog.Errorln("failed to start", args.Action, "renewal err:", rns.Err)
 		return nil
 	}
@@ -204,7 +216,7 @@ func (res *Res) initRenew(args *Args) *xs.Resilver {
 			debug.Assertf(r.IsDone() || r.IsAborted(), "%s: (done=%t, aborted=%t)", r, r.IsDone(), r.IsAborted())
 		}
 	})
-	debug.Assertf(xres.ID() == args.UUID, "res-id mismatch: %q vs %q", xres.Name(), args.UUID)
+	debug.Func(func() { debug.Assertf(xres.ID() == args.UUID, "res-id mismatch: %q vs %q", xres.Name(), args.UUID) })
 
 	res.mu.Lock() // 1st --------------------------------------
 
@@ -229,26 +241,20 @@ func (res *Res) initRenew(args *Args) *xs.Resilver {
 }
 
 // Wait for an abort or for resilvering joggers to finish.
-func (res *Res) wait(jgroup *mpather.Jgroup, xres *xs.Resilver, tstats cos.StatsUpdater) {
+func wait(jgroup *mpather.Jgroup, xres *xs.Resilver, tstats cos.StatsUpdater) {
 	for {
 		select {
-		case errCause := <-xres.ChanAbort():
-			err := jgroup.Stop()
-			res.mu.Lock()
-			if res.jgroup == jgroup {
-				res.jgroup = nil
-			}
-			res.mu.Unlock()
-			if !xres.IsAborted() {
-				e := cos.Ternary(errCause == nil, err, errCause)
-				xres.Abort(e)
-				nlog.Warningln(xres.Name(), "stopped: [", errCause, err, "]")
-			}
-			return
 		case <-jgroup.ListenFinished():
+			// TODO: there's a potential race condition if a "stop" request is received after this function call but
+			// before xres.Finish(). In this case, the marker and Prometheus flag indicate success, while Finish()
+			// records the resilver as aborted.
 			if fs.RemoveMarker(fname.ResilverMarker, tstats, false /*stopping*/) {
 				nlog.Infoln(core.T.String()+":", xres.Name(), "removed marker ok")
 			}
+			return
+		case <-xres.ChanAbort():
+			_ = jgroup.Stop()
+			tstats.SetFlag(cos.NodeAlerts, cos.ResilverInterrupted)
 			return
 		}
 	}
@@ -257,15 +263,18 @@ func (res *Res) wait(jgroup *mpather.Jgroup, xres *xs.Resilver, tstats cos.Stats
 // Copies EC metafile to correct mpath. It returns FQNs of the source and
 // destination for a caller to do proper cleanup. Empty values means: either
 // the source FQN does not exist(err==nil), or copying failed
-func _cpECMeta(ct *core.CT, srcMpath, dstMpath *fs.Mountpath, buf []byte) (string, string, error) {
-	src := srcMpath.MakePathFQN(ct.Bucket(), fs.ECMetaCT, ct.ObjectName())
+func _cpECMeta(lom *core.LOM, srcMpath, dstMpath *fs.Mountpath, buf []byte) (string, string, error) {
+	src := lom.PathOn(srcMpath, fs.ECMetaCT)
 	// If metafile does not exist it may mean that EC has not processed the
 	// object yet (e.g, EC was enabled after the bucket was filled), or
 	// the metafile has gone
 	if err := cos.Stat(src); cos.IsNotExist(err) {
 		return "", "", nil
 	}
-	dst := dstMpath.MakePathFQN(ct.Bucket(), fs.ECMetaCT, ct.ObjectName())
+	dst := lom.PathOn(dstMpath, fs.ECMetaCT)
+	if lom.IsFntl() && lom.IsChunked() {
+		dst = fs.CSM.Gen(lom.ObjName, fs.ECMetaCT, lom.Bucket(), dstMpath)
+	}
 	_, _, err := cos.CopyFile(src, dst, buf, cos.ChecksumNone)
 	if err == nil {
 		return src, dst, nil
@@ -276,29 +285,52 @@ func _cpECMeta(ct *core.CT, srcMpath, dstMpath *fs.Mountpath, buf []byte) (strin
 	return "", "", err
 }
 
-// TODO: revisit EC bits and check for OOS preemptively
-// NOTE: not deleting extra copies - delegating to `storage cleanup`
+func (j *jogger) lock(lom *core.LOM) (locked bool) {
+	if lom.TryLock(true) {
+		return true
+	}
+
+	shouldRetry := lom.IsHRW()
+	if !shouldRetry {
+		mirror := lom.MirrorConf()
+		shouldRetry = mirror.Enabled && mirror.Copies >= 2
+	}
+	if !shouldRetry {
+		goto busy
+	}
+
+	for range busyRetries {
+		if j.xres.IsAborted() {
+			return false
+		}
+		time.Sleep(busySleep)
+		if lom.TryLock(true) {
+			return true
+		}
+	}
+busy:
+	if lom.IsHRW() {
+		j.xres.Nbusy.Inc()
+		if cmn.Rom.V(4, cos.ModReb) {
+			nlog.Warningln("skipping busy:", lom.Cname())
+		}
+	}
+	return false
+}
+
 func (j *jogger) visitObj(lom *core.LOM, buf []byte) (errHrw error) {
-	const (
-		maxRetries = 3
-	)
 	var (
-		orig   = lom
-		hlom   *core.LOM
-		xname  = j.xres.Name()
-		size   int64
-		copied bool
+		orig  = lom
+		hlom  *core.LOM
+		xname = j.xres.Name()
+		size  int64
 	)
 
 	if j.xres.IsAborted() {
 		return nil
 	}
 
-	if !lom.TryLock(true) { // NOTE: skipping busy
-		j.p.nbusy.Inc()
-		if cmn.Rom.V(4, cos.ModReb) {
-			nlog.Warningln("skipping busy:", lom.Cname())
-		}
+	if !j.lock(lom) {
 		return nil
 	}
 
@@ -306,49 +338,45 @@ func (j *jogger) visitObj(lom *core.LOM, buf []byte) (errHrw error) {
 	defer func() {
 		lom = orig
 		lom.Unlock(true)
-		if copied && errHrw == nil {
-			j.xres.ObjsAdd(1, size)
-		}
 	}()
-
-	// 1. fix EC metafile
-	var metaOldPath, metaNewPath string
-	if !lom.IsHRW() && lom.ECEnabled() {
-		var parsed fs.ParsedFQN
-		_, err := core.ResolveFQN(*lom.HrwFQN, &parsed)
-		if err != nil {
-			nlog.Warningf("%s: %s %v", xname, lom, err)
-			return nil
-		}
-		ct := core.NewCTFromLOM(lom, fs.ObjCT)
-		// copy metafile
-		metaOldPath, metaNewPath, err = _cpECMeta(ct, lom.Mountpath(), parsed.Mountpath, buf)
-		if err != nil {
-			nlog.Warningf("%s: failed to copy EC metafile %s %q -> %q: %v", xname, lom, lom.Mountpath().Path,
-				parsed.Mountpath.Path, err)
-			return nil
-		}
-	}
 
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
 		return nil
 	}
 
+	// fix EC metafile
+	var metaOldPath, metaNewPath string
+	if lom.ECEnabled() {
+		if hrwMi, ok := lom.Hrw(j.avail); !ok {
+			// copy metafile
+			var err error
+			metaOldPath, metaNewPath, err = _cpECMeta(lom, lom.Mountpath(), hrwMi, buf)
+			if err != nil {
+				j.xres.AddErr(err)
+				return nil
+			}
+		}
+	}
+
+	if lom.IsCopy() {
+		if j.sentinel == "" {
+			const (
+				maxRune = "\U0010FFFF" // max Unicode value
+			)
+			j.sentinel = strings.Repeat(maxRune, 4)
+		}
+		return j.visitCopy(lom, buf)
+	}
+
 	size = lom.Lsize()
-	// 2. fix hrw location; fail and subsequently abort if unsuccessful
-	var (
-		retries int
-	)
-redo:
-	mi, fixHrw := lom.ToMpath()
+	mi, ok := lom.HrwWithChunks(j.avail)
 	if mi == nil {
 		goto ret
 	}
-
-	if fixHrw {
+	if !ok {
 		hlom, errHrw = j.fixHrw(lom, mi, buf)
 		if errHrw != nil {
-			if !cos.IsNotExist(errHrw) && !cos.IsErrNotFound(errHrw) {
+			if !cos.IsNotExist(errHrw) {
 				errV := fmt.Errorf("%s: failed to restore %s, errHrw: %v", xname, lom, errHrw)
 				j.xres.AddErr(errV, 0)
 			}
@@ -363,54 +391,15 @@ redo:
 			return errHrw
 		}
 		lom = hlom
-		copied = true
+		j.xres.ObjsAdd(1, size)
+	} else {
+		hlom = lom
 	}
 
-	// 3. fix copies
-outer:
-	for {
-		// NOTE: do NOT shadow mi/fixHrw; they are re-used at 'redo:'.
-		mi, fixHrw = lom.ToMpath()
-		if mi == nil {
-			break
-		}
-		if fixHrw {
-			// redo hlom in an unlikely event
-			retries++
-			if retries > maxRetries {
-				hmi := "???"
-				if hlom != nil && hlom.Mountpath() != nil {
-					hmi = hlom.Mountpath().String()
-				}
-				errHrw = fmt.Errorf("%s: hrw mountpaths keep changing (%s(%s) => %s => %s ...)",
-					xname, orig, orig.Mountpath(), hmi, mi)
-				j.xres.AddErr(errHrw, 0)
-				return errHrw
-			}
-			copied = false
-			lom, hlom = orig, nil
-			time.Sleep(cmn.Rom.CplaneOperation() / 2)
-			goto redo
-		}
-		err := lom.Copy(mi, buf)
-		switch {
-		case err == nil:
-			copied = true
-		case cos.IsErrOOS(err):
-			errV := fmt.Errorf("%s: %s OOS, err: %w", core.T, mi, err)
-			err = cmn.NewErrAborted(xname, "", errV)
-			j.xres.Abort(err)
-			break outer
-		case !cos.IsNotExist(err) && !cos.IsErrNotFound(err):
-			errV := fmt.Errorf("%s: failed to copy %s to %s, err: %w", xname, lom, mi, err)
-			nlog.Infoln("Warning:", errV)
-			j.xres.AddErr(errV)
-			break outer
-		default:
-			errV := fmt.Errorf("%s: failed to copy %s to %s, err: %w", xname, lom, mi, err)
-			j.xres.AddErr(errV)
-		}
+	if err := j.fixCopies(hlom, buf); err != nil {
+		return err
 	}
+
 ret:
 	// EC: remove old metafile
 	if metaOldPath != "" {
@@ -421,8 +410,11 @@ ret:
 	return nil
 }
 
-func (*jogger) fixHrw(lom *core.LOM, mi *fs.Mountpath, buf []byte) (hlom *core.LOM, err error) {
-	debug.Assertf(lom.IsLocked() == apc.LockWrite, "%s must be w-locked (have %d)", lom.Cname(), lom.IsLocked())
+// 'mi' here is HRW mountpath (and the copying destination) under current (avail) volume
+func (*jogger) fixHrw(lom *core.LOM, mi *fs.Mountpath, buf []byte) (hlom *core.LOM, _ error) {
+	debug.Func(func() {
+		debug.Assertf(lom.IsLocked() == apc.LockWrite, "%s must be w-locked (have %d)", lom.Cname(), lom.IsLocked())
+	})
 
 	if lom.IsChunked() {
 		u, err := core.NewUfest("", lom, true)
@@ -432,27 +424,93 @@ func (*jogger) fixHrw(lom *core.LOM, mi *fs.Mountpath, buf []byte) (hlom *core.L
 		if err := u.LoadCompleted(lom); err != nil {
 			return nil, err
 		}
+
+		/* NOTE: alternatively, copy all chunks instead of relocating
+		   hlom = <LOM initialized at lom.PathOn(mi, fs.ObjCT)>
+		   if err := lom.CopyTo(hlom, buf); err != nil {
+		           return nil, err
+		   }
+		   return hlom, nil
+		*/
+
 		return u.Relocate(mi, buf)
 	}
 
 	// regular objects use the regular Copy method
-	if err = lom.Copy(mi, buf); err != nil {
+	if err := lom.Copy(mi, buf); err != nil {
 		return nil, err
 	}
-	hrwFQN := mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
+
+	return _loadHlom(lom, mi)
+}
+
+func _loadHlom(lom *core.LOM, mi *fs.Mountpath) (hlom *core.LOM, err error) {
+	hrwFQN := lom.PathOn(mi, fs.ObjCT)
 	hlom = &core.LOM{}
 	if err = hlom.InitFQN(hrwFQN, lom.Bucket()); err != nil {
 		return nil, err
 	}
-	debug.Assert(hlom.Mountpath().Path == mi.Path)
+	debug.AssertFunc(func() bool { return hlom.Mountpath().Path == mi.Path })
 
 	// reload; cache iff write-policy != immediate
-	err = hlom.Load(!hlom.WritePolicy().IsImmediate() /*cache it*/, true /*locked*/)
+	err = hlom.Load(false, true /*locked*/)
 	return hlom, err
 }
 
+func (j *jogger) visitCopy(lom *core.LOM, buf []byte) error {
+	mi, ok := lom.HrwWithChunks(j.avail)
+	if mi == nil || ok {
+		return nil // nothing to do
+	}
+	isPrimary, mainExists := lom.IsPrimaryCopy(j.avail, mi, j.sentinel)
+	if !isPrimary || mainExists {
+		return nil
+	}
+
+	// this jogger owns canonical copy - use it to restore main replica
+	hlom, err := j.fixHrw(lom, mi, buf)
+	if err != nil {
+		j.xres.AddErr(err)
+		return err
+	}
+	debug.AssertFunc(func() bool { return hlom.Mountpath().Path == mi.Path })
+	j.xres.ObjsAdd(1, lom.Lsize())
+
+	// this same designated jogger goes ahead to restore copies
+	return j.fixCopies(hlom, buf)
+}
+
+func (j *jogger) fixCopies(hlom *core.LOM, buf []byte) (abortErr error) {
+	const (
+		fmterr = "failed to copy %s to %s, err: %v"
+	)
+	exp, got := hlom.CleanupCopies(j.avail)
+	for got < exp {
+		mi := hlom.LeastUtilNoCopy()
+		if mi == nil {
+			return nil // not enough mountpaths
+		}
+		err := hlom.Copy(mi, buf)
+		switch {
+		case err == nil:
+			got++
+		case cos.IsErrOOS(err):
+			j.xres.Abort(err)
+			return err
+		case !cos.IsNotExist(err):
+			errV := fmt.Errorf(fmterr, hlom.Cname(), mi, err)
+			nlog.Infoln("Warning:", errV)
+			j.xres.AddErr(errV)
+		default:
+			errV := fmt.Errorf(fmterr, hlom.Cname(), mi, err)
+			j.xres.AddErr(errV)
+		}
+	}
+	return nil
+}
+
 func (j *jogger) visitECSlice(ct *core.CT, buf []byte) (err error) {
-	debug.Assert(ct.ContentType() == fs.ECSliceCT)
+	debug.AssertFunc(func() bool { return ct.ContentType() == fs.ECSliceCT })
 	if !ct.Bck().Props.EC.Enabled {
 		return filepath.SkipDir
 	}
@@ -470,38 +528,28 @@ func (j *jogger) _mvSlice(ct *core.CT, buf []byte) {
 	uname := ct.Bck().MakeUname(ct.ObjectName())
 	destMpath, _, err := fs.Hrw(uname)
 	if err != nil {
-		j.xres.AddErr(err)
-		nlog.Infoln("Warning:", err)
+		j.xres.AddErr(err, 0)
 		return
 	}
 	if destMpath.Path == ct.Mountpath().Path {
 		return
 	}
+	dstMeta := destMpath.MakePathFQN(ct.Bucket(), fs.ECMetaCT, ct.ObjectName())
+	// Slice without metafile - skip it as unusable, let LRU clean it up
+	if err := cos.Stat(dstMeta); err != nil {
+		if !cos.IsNotExist(err) {
+			j.xres.AddErr(err)
+		}
+		return
+	}
 
 	destFQN := destMpath.MakePathFQN(ct.Bucket(), fs.ECSliceCT, ct.ObjectName())
-	srcMetaFQN, destMetaFQN, err := _cpECMeta(ct, ct.Mountpath(), destMpath, buf)
-	if err != nil {
-		j.xres.AddErr(err)
-		return
-	}
-	// Slice without metafile - skip it as unusable, let LRU clean it up
-	if srcMetaFQN == "" {
-		return
-	}
 	if cmn.Rom.V(4, cos.ModReb) {
 		nlog.Infof("%s: moving %q -> %q", core.T, ct.FQN(), destFQN)
 	}
 	if _, _, err = cos.CopyFile(ct.FQN(), destFQN, buf, cos.ChecksumNone); err != nil {
 		errV := fmt.Errorf("failed to copy %q -> %q: %v. Rolling back", ct.FQN(), destFQN, err)
 		j.xres.AddErr(errV, 0)
-		if err = cos.RemoveFile(destMetaFQN); err != nil {
-			errV := fmt.Errorf("failed to cleanup metafile %q: %v", destMetaFQN, err)
-			nlog.Infoln("Warning:", errV)
-			j.xres.AddErr(errV)
-		}
-	}
-	if errMeta := cos.RemoveFile(srcMetaFQN); errMeta != nil {
-		nlog.Warningln("failed to cleanup meta", srcMetaFQN, "[", errMeta, "]")
 	}
 	if errSlice := cos.RemoveFile(ct.FQN()); errSlice != nil {
 		nlog.Warningln("failed to cleanup slice", ct.FQN(), "[", errSlice, "]")

@@ -1,6 +1,7 @@
 export LOCAL_DEVELOPMENT ?= false
 export CLUSTER_TYPE ?= kind
 export CLUSTER_NAME ?= ais-local-deployment
+export AIS_IMAGE_TAG ?=
 
 .PHONY: try
 try: create-cluster minimal
@@ -11,7 +12,7 @@ minimal:
 	./utils/deploy.sh base
 
 # Sample overlay targets
-.PHONY: https cloud multi-node local-dev external-access
+.PHONY: https cloud multi-node etl local-dev external-access
 https:
 	./utils/deploy.sh overlays/samples/https
 
@@ -21,8 +22,11 @@ cloud:
 multi-node:
 	./utils/deploy.sh overlays/samples/multi-node
 
+etl:
+	./utils/deploy.sh overlays/samples/etl
+
 local-dev:
-	./utils/local-development/build_and_load.sh
+	IMAGE_TAG=local-development ./utils/build_and_load.sh
 	./utils/deploy.sh overlays/samples/local-dev
 
 external-access:

@@ -6,7 +6,9 @@ In this document:
 - [Testing with self-signed certificates](#testing-with-self-signed-certificates)
 - [Observability: TLS related alerts](#observability-tls-related-alerts)
 - [Updating and reloading X.509 certificates](#updating-and-reloading-x509-certificates)
-- [Switching cluster between HTTP and HTTPS](#switching-cluster-between-http-and-https)
+- [Public and intra-cluster TLS configuration](#public-and-intra-cluster-tls-configuration)
+- [kTLS transmit offload](#ktls-transmit-offload)
+- [Further references](#further-references)
 
 ## Generating self-signed certificates
 
@@ -28,48 +30,33 @@ openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out s
 
 ## Deploying: 4 targets, 1 gateway, 6 mountpaths, AWS backend
 
-This is still a so-called _local playground_ type deployment _from scratch_, whereby we are not trying to switch an existing cluster from HTTP to HTTPS, or vice versa. All we do here is deploying a brand new HTTPS-based aistore.
+For a **new** Local Playground cluster, use a certificate whose Subject Alternative Names cover the proxy and target addresses used by clients and other AIS nodes. The certificates above cover `localhost` and `127.0.0.1`. To change an existing cluster's protocol, see [Switching a cluster to HTTPS](switch_https.md).
 
-> Note: If you need to switch an existing AIS cluster to HTTPS, please refer to [these steps](switch_https.md).
+From the repository root, after confirming there is no existing Local Playground instance using the same paths, start a new cluster with certificate verification enabled for AIS-initiated TLS connections and the AWS backend built in:
 
-```console
-## shutdown previous running AIS cluster
-$ make kill
-
-## cleanup
-$ make clean
-
-## run cluster: 4 targets, 1 gateway, 6 mountpaths, AWS backend, HTTPS
-$ TAGS=aws AIS_USE_HTTPS=true AIS_SKIP_VERIFY_CRT=true AIS_SERVER_CRT=<path-to-cert>/server.crt AIS_SERVER_KEY=<path-to-key>/server.key make deploy <<< $'4\n1\n6'
+```sh
+TAGS=aws AIS_USE_HTTPS=true AIS_SKIP_VERIFY_CRT=false \
+  AIS_SERVER_CRT="$PWD/server.crt" AIS_SERVER_KEY="$PWD/server.key" \
+  AIS_CLIENT_CA_TLS="$PWD/ca.crt" AIS_CLIENT_AUTH_TLS=0 \
+  make deploy <<< $'4\n1\n6'
 ```
-> Notice environment variables above: **AIS_USE_HTTPS**, **AIS_SKIP_VERIFY_CRT**, **AIS_SERVER_CRT** and **AIS_SERVER_KEY**.
 
-> Also note that `<path-to-cert>` (above) must not necessarily be absolute. Assuming, you have `server.*` certs in your **local directory**, the following will work as well:
-
-```console
-$ TAGS=aws AIS_USE_HTTPS=true AIS_SKIP_VERIFY_CRT=true AIS_SERVER_CRT=server.crt AIS_SERVER_KEY=server.key make deploy <<< $'4\n1\n6'
-```
+This starts four targets and one gateway with six mountpaths per target, using the `server.crt` and `server.key` created in the current directory. `TAGS=aws` builds the AWS-backend variant; omit it if you do not need that backend. Configure AWS credentials on the AIS targets before accessing S3; refer to [AWS environment variables](/docs/environment-vars.md#aws-s3). `AIS_CLIENT_CA_TLS` supplies the CA for AIS-initiated outbound TLS verification and also supplies server-side `ClientCAs` when client authentication verifies certificates. This non-mTLS example explicitly sets `AIS_CLIENT_AUTH_TLS=0` (no client certificate requested). The CLI uses a separate `AIS_CLIENT_CA` setting for its trust.
 
 ## Accessing HTTPS-based cluster
 
-To use CLI, try first any command with HTTPS-based cluster endpoint, for instance:
+For the new Local Playground cluster above, supply the CA that signed `server.crt` to the CLI and verify the hostname or IP address against the certificate:
 
-```console
-$ AIS_ENDPOINT=https://127.0.0.1:8080 ais show cluster
+```sh
+AIS_ENDPOINT=https://127.0.0.1:8080 AIS_CLIENT_CA="$PWD/ca.crt" \
+  AIS_SKIP_VERIFY_CRT=false ais show cluster
 ```
 
-But if it fails with "failed to verify certificate" message, perform a simple step to configufre CLI to skip HTTPS cert validation:
-
-```console
-$ ais config cli set cluster.skip_verify_crt true
-"cluster.skip_verify_crt" set to: "true" (was: "false")
-```
-
-And then try again.
+`AIS_CLIENT_CA` overrides the CLI's `cluster.client_ca_tls` setting and augments system-trusted roots. If verification fails, check the certificate's Subject Alternative Names, CA file, validity, and endpoint address. For mutual TLS, configure server-side `AIS_CLIENT_CA_TLS` and `AIS_CLIENT_AUTH_TLS` as well as CLI-side `AIS_CRT` and `AIS_CRT_KEY`; see [Public and intra-cluster TLS configuration](#public-and-intra-cluster-tls-configuration).
 
 ## Testing with self-signed certificates
 
-In the previous example, the cluster is simply ignoring SSL certificate verification due to `AIS_SKIP_VERIFY_CRT` being `true`. For a more secure setup, consider validating certificates by configuring the necessary environment variables as shown in the table below:
+The previous example verifies the server certificate. The following variables control different sides of the TLS connection:
 
 | var name | description | the corresponding cluster configuration |
 | -- | -- | -- |
@@ -77,29 +64,15 @@ In the previous example, the cluster is simply ignoring SSL certificate verifica
 | `AIS_SERVER_CRT`         | aistore cluster X.509 certificate | "net.http.server_crt" |
 | `AIS_SERVER_KEY`         | certificate's private key | "net.http.server_key"|
 | `AIS_DOMAIN_TLS`         | NOTE: not supported, must be empty (domain, hostname, or SAN registered with the certificate) | "net.http.domain_tls"|
-| `AIS_CLIENT_CA_TLS`      | Certificate authority that authorized (signed) the certificate | "net.http.client_ca_tls" |
+| `AIS_CLIENT_CA_TLS`      | CA file for AIS-initiated TLS verification and, when enabled, server-side client-certificate validation; not the CLI's trusted CA | "net.http.client_ca_tls" |
 | `AIS_CLIENT_AUTH_TLS`    | Client authentication during TLS handshake: a range from 0 (no authentication) to 4 (request and validate client's certificate) | "net.http.client_auth_tls" |
-| `AIS_SKIP_VERIFY_CRT`    | when true: skip X.509 cert verification (usually enabled to circumvent limitations of self-signed certs) | "net.http.skip_verify" |
+| `AIS_SKIP_VERIFY_CRT`    | when true: skip certificate verification for AIS-initiated TLS clients and, when set for the CLI, the CLI's server check; use only for isolated tests | "net.http.skip_verify" (server-side setting) / "cluster.skip_verify_crt" (CLI setting) |
 
 > More info on [`AIS_CLIENT_AUTH_TLS`](https://pkg.go.dev/crypto/tls#ClientAuthType).
 
-In the following example, we run https based deployment where `AIS_SKIP_VERIFY_CRT` is `false`.
+For a test deployment that requires mutual TLS, `ais/test/tls-env/server.conf` illustrates the server certificate, key, client CA, and `AIS_CLIENT_AUTH_TLS=4`; `ais/test/tls-env/client.conf` illustrates the CLI client certificate, key, and trusted CA. Replace the test file paths with your actual files. Do not source test settings into an existing deployment or delete Smap files as a generic TLS setup step.
 
-```console
-$ make kill
-$ # delete smaps
-$ find ~/.ais* -type f -name ".ais.smap" | xargs rm
-$ # substitute variables in below files to point to correct certificates
-$ source ais/test/tls-env/server.conf
-$ source ais/test/tls-env/client.conf
-$ AIS_USE_HTTPS=true make deploy <<< $'6\n6\n4\ny\ny\nn\n\n'
-```
-
-Notice that when the cluster is first time deployed `server.conf` environment (above) overrides aistore cluster configuration.
-
-> Environment is ignored upon cluster restarts and upgrades.
-
-On the other hand, `ais/test/tls-env/client.conf` contains environment variables to override CLI config. The correspondence between environment and config names is easy to see as well.
+`AIS_SKIP_VERIFY_CRT=true` on the CLI bypasses server certificate verification; reserve it for isolated tests. For verified TLS, provide the CA as shown above.
 
 > See also: [Client-side TLS environment](/docs/cli.md#environment-variables)
 
@@ -109,11 +82,9 @@ HTTPS deployment implies (and requires) that each AIS node has a valid TLS (a.k.
 
 The latter has a number of interesting properties ultimately intended to authenticate clients to the server (AIS node, in this case), and vice versa.
 
-In addition, TLS certfificates tend to expire from time to time. In fact, each TLS certificate has expiration date with the standard-defined maximum being 13 months (397 days).
+TLS certificates have expiration dates. Their lifetime depends on the issuer and deployment policy, so check and renew them before they expire. AIS monitors certificate validity and reloads updated certificates; check node alerts and logs for renewal failures.
 
-> Some sources claim 398 days but the (much) larger point remains: TLS certificates do expire. Which means, they must be periodically updated and timely reloaded.
-
-Starting v3.24, AIStore:
+AIStore (AIS) always:
 
 * tracks certificate expiration times;
 * automatically - upon update - reloads updated certificates;
@@ -148,11 +119,11 @@ Quoting WWW:
 
 > "The validity periods for digital certificates are determined by their accepting organizations ...", at [https://www.sectigo.com/resource-library/how-long-are-digital-certificates-valid](https://www.sectigo.com/resource-library/how-long-are-digital-certificates-valid)
 
-Long story short, there is any number of reasons to update or replace X.509 certificate that AIStore uses to authenticate API calls.
+Long story short, there are many reasons to update or replace the X.509 certificates AIS cluster uses to authenticate API calls.
 
 But maybe the most common one is - expiration time. TLS certificates, also often referred to as [X.509](https://www.itu.int/rec/T-REC-X.509) certificates, do periodically expire. And the immediate implication is that the system must be able to (periodically) reload updated ones.
 
-In AIStore, related functionality consists of two pieces:
+In AIS, related functionality consists of two pieces:
 
 1. AIS nodes automatically reload updated certs while simultaneously adjusting the interval to check for the update.
 2. Separately, there's an administrative [API](https://github.com/NVIDIA/aistore/blob/main/api/cluster.go) and CLI (shown below) to reload certificate.
@@ -195,83 +166,112 @@ Overall, supported alerts include:
 | `tls-cert-expired` | X.509 expired (red alert, as the name implies) |
 | `tls-cert-invalid` | e.g., invalid PEM format; further details at [OpenSSL: X.509 errors](https://x509errors.org/)  |
 
-Finally, to view (existing) and/or reload (new) TLS certificates, see the following CLI reference:
+To view existing or reload new TLS certificates, see the following CLI reference:
 
 * [Managing TLS Certificates](/docs/cli/x509.md)
 
-When aistore is deployed with aithentication (enabled), the API (and CLI) to reload certificates will require administrative permissions.
+When AIS is deployed with authentication enabled, the API (and CLI) to reload certificates will require administrative permissions.
 
-> See `ais config cluster` command and related `auth.enabled` knob.
+> See `ais config cluster` command and related `auth.client_auth_required` knob.
 
-### Further references
+## Public and intra-cluster TLS configuration
 
-* [HTTPS-related environment variables](environment-vars.md#https)
-- [Managing TLS certificates](/docs/cli/x509.md)
+AIS uses one cluster-wide HTTP/HTTPS mode (`net.http.use_https`) but may use different TLS configurations on its public and intra-cluster listeners.
 
-## Switching cluster between HTTP and HTTPS
+| Listener | TLS configuration |
+|---|---|
+| Intra-control | `net.http` |
+| Intra-data | `net.http` |
+| Public and additional public interfaces | `net.http.pub`, when configured |
+| Public without `net.http.pub` | Inherits the complete `net.http` TLS configuration |
 
-### From HTTP to HTTPS
+The optional `net.http.pub` section is an independent TLS configuration, not a field-by-field overlay.
 
-This assumes that [X.509 certificate already exists](getting_started.md#setting-up-https-locally) and the (HTTP-based) cluster is up and running. All we need to do at this point is switch it to HTTPS.
+When `net.http.pub` is absent, public listeners reuse the default `net.http` TLS configuration, including its certificate and client-authentication policy.
+
+When `net.http.pub` is configured:
+
+- `server_crt` and `server_key` must both be specified;
+- public listeners use the public certificate and key;
+- `client_auth_tls` and `client_ca_tls` are independent of their `net.http` counterparts;
+- when the public TLS section is first configured, an omitted `client_auth_tls`
+  defaults to `NoClientCert`; it is not inherited from `net.http`;
+- the default and public certificates are loaded, reloaded, monitored, and reported independently.
+
+> **All public listeners share one TLS configuration.** The primary public address and all additional
+> [multi-home interfaces](/docs/networking.md) use the same certificate: `net.http.pub` when configured,
+> or the default `net.http` certificate otherwise. AIS currently provides no per-address or
+> SNI-based certificate selection.
+>
+> The certificate's Subject Alternative Name (**SAN**) extension must cover every DNS name or IP address
+> clients use to reach these listeners. Otherwise, client-side certificate verification fails with a
+> name mismatch when the cluster is accessed through an uncovered name or address.
+
+`client_auth_tls` uses Go standard library `tls.ClientAuthType` values:
+
+| Value | Mode | Client certificate | Verification | `client_ca_tls` required |
+|---:|---|---|---|---|
+| 0 | `NoClientCert` | Not requested | No | No |
+| 1 | `RequestClientCert` | Requested, optional | No | No |
+| 2 | `RequireAnyClientCert` | Required | No | No |
+| 3 | `VerifyClientCertIfGiven` | Requested, optional | Yes, when provided | Yes |
+| 4 | `RequireAndVerifyClientCert` | Required | Yes | Yes |
+
+In particular, `RequireAnyClientCert` requires a client certificate but does not verify its chain. AIS therefore loads `client_ca_tls` only for `VerifyClientCertIfGiven` and `RequireAndVerifyClientCert`.
+
+### Alternative DNS name
+
+Node-to-node requests verify the peer's advertised hostname or IP address.
+Some of these requests use a peer's public URL.
+For example, non-primary proxies forward admin requests to the primary.
+A public certificate that covers only external names, such as a load balancer name, fails that check.
+
+To accept such a certificate, set `net.http.alt_tls_dns_name` to a DNS name that the certificate covers.
+The control-plane clients and same-cluster relays then accept a peer certificate valid for either the advertised hostname or IP address, or `alt_tls_dns_name`.
+Direct intra-data clients (GFN, target-to-target GET/PUT, EC metadata) and object streams use ordinary hostname/IP verification. Same-cluster relays use their own transport, which accepts the alternative name even when relaying to an intra-data URL.
+Therefore, the default (`net.http`) certificate must still cover the nodes' advertised intra-cluster hostnames or IP addresses; a certificate valid only for an external name belongs under `net.http.pub`.
+For the rationale, the full list of node-to-node requests, and supported deployment cases, see [Node-to-Node TLS](/docs/networking.md#node-to-node-tls).
+The certificate must chain to the system roots or to `net.http.client_ca_tls`.
+Certificates that already include the advertised hostnames or IP addresses need no changes.
+
+Set `alt_tls_dns_name` only after all nodes run a version that supports it.
+Changes take effect after restart.
+
+`net.http.alt_tls_dns_name` is unrelated to `net.http.domain_tls`, which must remain empty.
+
+Certificate status and reload operations are described in [TLS certificate management](/docs/cli/x509.md).
+
+## kTLS transmit offload
+
+On Linux, HTTPS targets use best-effort kernel TLS transmit (`kTLS_TX`) on their public listeners. Once a connection is armed, AIS gives plaintext response bytes to the TCP socket and the kernel emits encrypted TLS records. Eligible warm, monolithic object GETs can then use `sendfile(2)` without copying the object through userspace.
+
+Starting v5.2, this capability is on by default. To disable it, set the `Disable-KTLS` feature flag (reserved for internal use) and restart the targets:
 
 ```console
-# step 1: reconfigure cluster to use HTTPS
-$ ais config cluster net.http.use_https true
-
-# step 2: add information related to certs
-$ ais config cluster net.http.skip_verify true
-$ ais config cluster net.http.server_key <path-to-cert>/cert.key
-$ ais config cluster net.http.server_crt <path-to-cert>/cert.crt
-
-# step 3: shutdown
-$ ais cluster shutdown
-
-# step 4: remove cluster map - all copies at all possible locations, for example:
-$ find ~/.ais* -type f -name ".ais.smap" | xargs rm
-
-# step 5: restart
-$ make kill cli deploy <<< $'6\n6\n4\ny\ny\nn\n'
-
-# step 6: optionally, run aisloader
-$ AIS_ENDPOINT=https://localhost:8080 aisloader -bucket=ais://nnn -cleanup=false -numworkers=8 -pctput=0 -randomproxy
-
-# step 7: optionally, reconfigure CLI to skip X.509 verification:
-$ ais config cli set cluster.skip_verify_crt true
-
-# step 8: run CLI
-$ AIS_ENDPOINT=https://127.0.0.1:8080 ais show cluster
-
-$ AIS_ENDPOINT=https://127.0.0.1:8080 ais archive gen-shards "ais://abc/shard-{001..999}.tar.lz4"
-Shards created: 999/999 [==============================================================] 100 %
-
-$ export AIS_ENDPOINT=https://localhost:8080
-
-$ ais ls ais://abc --summary
-NAME           PRESENT         OBJECTS         SIZE (apparent, objects, remote)        USAGE(%)
-ais://abc      yes             999 0           5.86MiB 5.20MiB 0B                      0%
-...
-...
+$ ais config cluster features Disable-KTLS
 ```
 
-Goes without saying that `localhost` etc. are used here (and elsewhere) for purely illustrative purposes.
+Feature configuration is a complete list: include any other enabled feature names in the same command. The flag's name and meaning may change in a later release; do not depend on it in deployment automation.
 
-Instead of `localhost`, `127.0.0.1`, port `8080`, and the `make` command above one must use their respective correct endpoints and proper deployment operations.
+> In v5.1, the same bit was named `System-Reserved-KTLS` and _enabled_ kTLS. A cluster that had it set runs with kTLS disabled after upgrading to v5.2; to re-enable, remove `Disable-KTLS` from the feature list and restart the targets.
 
-### From HTTPS back to HTTP
+The current scope and compatibility constraints are:
 
-```console
-# step 1: disable HTTPS
-$ AIS_ENDPOINT=https://127.0.0.1:8080 ais config cluster net.http.use_https false
+- Linux target public listeners only; proxies and intra-cluster listeners are unchanged.
+- TLS 1.2 and TLS 1.3 AES-GCM cipher suites are supported. Unsupported kernels, TLS versions, and cipher suites continue with Go userspace TLS.
+- Public target connections use HTTP/1.1 and have TLS session tickets disabled unless kTLS is disabled. These constraints apply even when a particular connection cannot arm kTLS and falls back to userspace TLS.
+- kTLS applies to the entire transmit side of an armed connection. `sendfile(2)` remains limited to eligible local-file object responses; transformed, chunked, and other generated responses keep their normal userspace read path.
+- AIS retires long-lived connections near the per-key transmit limit; clients must tolerate normal HTTP connection closure and reconnection.
+- Fixed-size socket buffers limit transmit throughput. Any `net.l4.sndrcv_buf_size` other than `-1` (kernel auto-tuning) pins the buffers, including `0` (the 128KiB default). See [Socket Buffers](/docs/relnotes/5.1.md#socket-buffers).
 
-# step 2: shutdown (notice that we are still using HTTPS endpoint)
-$ AIS_ENDPOINT=https://127.0.0.1:8080 ais cluster shutdown -y
+Arming is lazy and decided once per connection. A first response serving a monolithic object GET of at least 1 MiB can arm kTLS before writing response headers. A smaller or ineligible first response leaves that connection in userspace TLS for its lifetime; a later large GET on the same connection does not retry arming. When checking offload, use a fresh connection whose first request is an eligible large-object GET, rather than a HEAD or small-object probe followed by GET on a reused connection.
 
-# step 3: remove cluster maps
-$ find ~/.ais* -type f -name ".ais.smap" | xargs rm
+As a quick host check, run [scripts/check-ktls.sh](https://github.com/NVIDIA/aistore/blob/main/scripts/check-ktls.sh). This is necessary but not sufficient: the kernel must also support the negotiated TLS version and AES-GCM cipher. At AIS verbosity level 5, target logs report whether connections were armed, unsupported, skipped, not established, or failed.
 
-# step 4: restart
-$ make kill cli deploy <<< $'6\n6\n4\ny\ny\nn\n'
+With a NIC that supports TLS transmit offload (for instance, NVIDIA ConnectX-6 Dx and later), the kernel can further pass record encryption to the device. AIS needs no additional configuration: when arming a connection, the kernel uses device offload if the NIC's `tls-hw-tx-offload` feature is on (`ethtool -k <iface>`), and software kTLS otherwise. In `/proc/net/tls_stat` (and in the `check-ktls.sh` output), `TlsTxDevice` counts device-offloaded connections and `TlsTxSw` counts software ones. Device offload has not yet been measured with AIS.
 
-# step 5: and use
-$ ais show cluster
+## Further references
 
+- [HTTPS-related environment variables](/docs/environment-vars.md#https)
+- [Managing TLS certificates](/docs/cli/x509.md)
+- [Switching cluster between HTTP and HTTPS](/docs/switch_https.md)

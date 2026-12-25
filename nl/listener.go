@@ -1,13 +1,13 @@
 // Package nl provides interfaces for AIStore notifications
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package nl
 
 import (
-	"strconv"
-	"strings"
 	"sync"
+	ratomic "sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -35,8 +35,9 @@ type Listener interface {
 	Err() error
 	ErrCnt() int
 	UUID() string
-	SetAborted()
+	SetAborted(err error)
 	IsAborted() bool
+	AbortErr() error
 	Status() *Status
 	SetStats(daeID string, stats any)
 	NodeStats() *NodeStats
@@ -92,7 +93,8 @@ type (
 		// runtime
 		EndTimeX atomic.Int64 // timestamp when finished
 		mu       sync.RWMutex
-		AbortedX atomic.Bool // sets if the xaction is Aborted
+		AbortedX atomic.Bool            // sets if the xaction is Aborted
+		abortErr ratomic.Pointer[error] // the cause
 	}
 
 	Status struct {
@@ -101,6 +103,8 @@ type (
 		ErrMsg   string `json:"err"`      // error
 		EndTimeX int64  `json:"end_time"` // time xaction ended
 		AbortedX bool   `json:"aborted"`  // true if aborted
+		// added in 4.6
+		IsIdleX bool `json:"is_idle,omitempty"` // listener-aggregated idle (TODO: wire from NotifMsg)
 	}
 	StatusVec []Status
 )
@@ -133,7 +137,6 @@ func (nlb *ListenerBase) RUnlock() { nlb.mu.RUnlock() }
 func (nlb *ListenerBase) Notifiers() meta.NodeMap         { return nlb.Srcs }
 func (nlb *ListenerBase) UUID() string                    { return nlb.Common.UUID }
 func (nlb *ListenerBase) IsAborted() bool                 { return nlb.AbortedX.Load() }
-func (nlb *ListenerBase) SetAborted()                     { nlb.AbortedX.CAS(false, true) }
 func (nlb *ListenerBase) EndTime() int64                  { return nlb.EndTimeX.Load() }
 func (nlb *ListenerBase) IsFinished() bool                { return nlb.EndTime() > 0 }
 func (nlb *ListenerBase) ProgressInterval() time.Duration { return nlb.progress }
@@ -172,10 +175,26 @@ func (nlb *ListenerBase) AddErr(err error) { nlb.errs.Add(err) }
 func (nlb *ListenerBase) ErrCnt() int      { return nlb.errs.Cnt() }
 
 func (nlb *ListenerBase) Err() error {
+	if err := nlb.AbortErr(); err != nil {
+		return err
+	}
 	if nlb.ErrCnt() == 0 {
 		return nil
 	}
 	return &nlb.errs
+}
+
+func (nlb *ListenerBase) SetAborted(err error) {
+	if nlb.abortErr.CompareAndSwap(nil, &err) {
+		nlb.AbortedX.Store(true)
+	}
+}
+
+func (nlb *ListenerBase) AbortErr() error {
+	if perr := nlb.abortErr.Load(); perr != nil {
+		return *perr
+	}
+	return nil
 }
 
 func (nlb *ListenerBase) SetStats(daeID string, stats any) {
@@ -218,16 +237,16 @@ func (nlb *ListenerBase) Status() *Status {
 	return &Status{Kind: nlb.Kind(), UUID: nlb.UUID(), EndTimeX: nlb.EndTimeX.Load(), AbortedX: nlb.IsAborted()}
 }
 
-func (nlb *ListenerBase) _name(l int) *strings.Builder {
-	var sb strings.Builder
+func (nlb *ListenerBase) _name(l int) *cos.SB {
+	var sb cos.SB
 	l += 3 + len(nlb.Kind()) + 1 + len(nlb.UUID()) + 1
-	sb.Grow(l)
+	sb.Init(l)
 
 	sb.WriteString("nl-")
 	sb.WriteString(nlb.Kind())
-	sb.WriteByte('[')
+	sb.WriteUint8('[')
 	sb.WriteString(nlb.UUID())
-	sb.WriteByte(']')
+	sb.WriteUint8(']')
 	return &sb
 }
 
@@ -247,10 +266,10 @@ func (nlb *ListenerBase) String() string {
 		sb.WriteString(nlb.Cause())
 	}
 	if bcks := nlb.Bcks(); len(bcks) > 0 {
-		sb.WriteByte('-')
+		sb.WriteUint8('-')
 		sb.WriteString(bcks[0].String())
 		if len(bcks) > 1 {
-			sb.WriteByte('-')
+			sb.WriteUint8('-')
 			sb.WriteString(bcks[1].String())
 		}
 	}
@@ -261,17 +280,17 @@ func (nlb *ListenerBase) String() string {
 			res = "-done"
 		}
 		tm = cos.FormatNanoTime(tfin, cos.StampMicro)
-		sb.WriteByte('-')
+		sb.WriteUint8('-')
 		sb.WriteString(tm)
 		sb.WriteString(res)
 		return sb.String()
 	}
 	if finCount > 0 {
 		sb.WriteString("(cnt=")
-		sb.WriteString(strconv.Itoa(finCount))
-		sb.WriteByte('/')
-		sb.WriteString(strconv.Itoa(len(nlb.Srcs)))
-		sb.WriteByte(')')
+		sb.WriteInt(finCount)
+		sb.WriteUint8('/')
+		sb.WriteInt(len(nlb.Srcs))
+		sb.WriteUint8(')')
 	}
 	return sb.String()
 }

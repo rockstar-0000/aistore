@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -21,43 +22,10 @@ import (
 )
 
 // instead of os.ReadAll
-func ReadAllN(r io.Reader, size int64) (b []byte, err error) {
-	if size == 0 {
-		debug.Func(func() {
-			n, _ := io.Copy(io.Discard, r)
-			debug.Assert(n == 0, "expected zero, got ", n)
-		})
-		return nil, nil
-	}
-	buf := &bytes.Buffer{}
-	if size != ContentLengthUnknown {
-		buf = bytes.NewBuffer(make([]byte, 0, size))
-	}
-	_, err = io.Copy(buf, r)
-	debug.Func(func() {
-		if err == nil && size != ContentLengthUnknown {
-			debug.Assert(buf.Len() == int(size), buf.Len(), " vs ", size)
-		}
-	})
-	return buf.Bytes(), err
-}
-
 func ReadAll(r io.Reader) ([]byte, error) {
 	buf := &bytes.Buffer{}
 	_, err := io.Copy(buf, r)
 	return buf.Bytes(), err
-}
-
-// including "unexpecting EOF" to accommodate unsized streaming and
-// early termination of the other side (prior to sending the first byte)
-func IsAnyEOF(err error) bool {
-	return err == io.EOF || err == io.ErrUnexpectedEOF ||
-		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
-}
-
-// graceful
-func IsOkEOF(err error) bool {
-	return err == io.EOF || errors.Is(err, io.EOF)
 }
 
 // ExpandPath replaces common abbreviations in file path (eg. `~` with absolute
@@ -126,18 +94,23 @@ func RemoveFile(path string) (err error) {
 
 // and computes checksum, if requested
 func CopyFile(src, dst string, buf []byte, cksumType string) (written int64, cksum *CksumHash, err error) {
-	const tag = "copy-file:"
-	var srcfh, dstfh *os.File
-	if srcfh, err = os.Open(src); err != nil {
+	srcfh, err := os.Open(src)
+	if err != nil {
 		return 0, nil, err
 	}
+	defer Close(srcfh)
+	return CopyReader(srcfh, dst, buf, cksumType)
+}
+
+// copy an already-open reader to a file and compute its checksum; caller closes the reader
+func CopyReader(src io.Reader, dst string, buf []byte, cksumType string) (written int64, cksum *CksumHash, err error) {
+	const tag = "copy-file:"
+	var dstfh *os.File
 	if dstfh, err = CreateFile(dst); err != nil {
 		nlog.Errorln(tag, err)
-		Close(srcfh)
 		return 0, nil, err
 	}
-	written, cksum, err = CopyAndChecksum(dstfh, srcfh, buf, cksumType)
-	Close(srcfh)
+	written, cksum, err = CopyAndChecksum(dstfh, src, buf, cksumType)
 	if err != nil {
 		Close(dstfh)
 		goto eret
@@ -189,7 +162,9 @@ func _save(fqn string, w io.Writer, r io.Reader, buf []byte, cksumType string, s
 // a slightly modified excerpt from https://github.com/golang/go/blob/master/src/io/io.go#L407
 // - regular streaming copy with `io.WriteTo` and `io.ReaderFrom` not checked and not used
 // - buffer _must_ be provided
-// - see also: WriterOnly comment (above)
+// - see also:
+//   - WriterOnly comment (above)
+//   - CopySendfile (below)
 func CopyBuffer(dst io.Writer, src io.Reader, buf []byte) (written int64, err error) {
 	for {
 		nr, er := src.Read(buf)
@@ -222,6 +197,19 @@ func CopyBuffer(dst io.Writer, src io.Reader, buf []byte) (written int64, err er
 	return written, err
 }
 
+// NOTE:
+// caller must guarantee that this path is eligible for the stdlib/net sendfile
+// fast path: plain HTTP or armed kTLS TX, stdlib response writer, and file-backed source.
+func CopySendfile(dst io.Writer, src io.Reader) (written int64, err error) {
+	rf, ok := dst.(io.ReaderFrom)
+	if !ok {
+		err = fmt.Errorf("destination does not implement io.ReaderFrom (%T)", dst)
+		debug.AssertNoErr(err)
+		return 0, err
+	}
+	return rf.ReadFrom(src)
+}
+
 // Read only the first line of a file.
 // Do not use for big files: it reads all the content and then extracts the first
 // line. Use for files that may contains a few lines with trailing EOL
@@ -242,8 +230,7 @@ func ReadOneUint64(filename string) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	val, err := strconv.ParseUint(line, 10, 64)
-	return val, err
+	return strconv.ParseUint(line, 10, 64)
 }
 
 // Read only the first line of a file and return it as int64
@@ -254,8 +241,7 @@ func ReadOneInt64(filename string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	val, err := strconv.ParseInt(line, 10, 64)
-	return val, err
+	return strconv.ParseInt(line, 10, 64)
 }
 
 // Read a file line by line and call a callback for each line until the file
@@ -305,19 +291,29 @@ func CopyAndChecksum(w io.Writer, r io.Reader, buf []byte, cksumType string) (n 
 	return n, cksum, err
 }
 
-// ChecksumBytes computes checksum of given bytes using additional buffer.
+// computes checksum of given bytes
 func ChecksumBytes(b []byte, cksumType string) (cksum *Cksum, err error) {
-	_, hash, err := CopyAndChecksum(io.Discard, bytes.NewReader(b), nil, cksumType)
+	_, hash, err := ChecksumReader(bytes.NewReader(b), cksumType)
 	if err != nil {
 		return nil, err
 	}
 	return &hash.Cksum, nil
 }
 
-// DrainReader reads and discards all the data from a reader.
-// No need for `io.CopyBuffer` as `io.Discard` has efficient `io.ReaderFrom` implementation.
-func DrainReader(r io.Reader) {
-	io.Copy(io.Discard, r)
+// NOTE: cksumType must be a valid checksum, not empty and not ChecksumNone
+func ChecksumReader(r io.Reader, cksumType string) (n int64, cksum *CksumHash, err error) {
+	debug.Assert(cksumType != ChecksumNone && cksumType != "")
+	cksum = NewCksumHash(cksumType)
+	n, err = io.Copy(cksum.H, r)
+	cksum.Finalize()
+	return n, cksum, err
+}
+
+// read and discard all the data from a reader; return read error, if any
+// - no need for `io.CopyBuffer` as `io.Discard` has efficient `io.ReaderFrom` implementation
+func DrainReader(r io.Reader) error {
+	_, err := io.Copy(io.Discard, r)
+	return err
 }
 
 // FloodWriter writes `n` random bytes to provided writer.

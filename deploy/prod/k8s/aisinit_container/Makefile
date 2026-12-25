@@ -1,33 +1,28 @@
 #
 # Usage:
-#  $ env IMAGE_TAG="v3.25" make all
-#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/ais-init" IMAGE_TAG="v3.25" \
-#        make all
-#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/ais-init" IMAGE_TAG="v3.25-beta" \
-#        make all
+#  $ env IMAGE_TAG="v4.2" make all
+#  $ env REGISTRY_URL="docker.io" IMAGE_REPO="aistorage/ais-init" IMAGE_TAG="v4.2" make all
+#
+#  Docker runtime required:
+#  $ env IMAGE_REPO="aistorage/ais-init" IMAGE_TAG="4.2" make docker-buildx-multiarch
 #
 
-DOCKER       ?= docker
-REGISTRY_URL ?= docker.io
-IMAGE_REPO   ?= aistorage/ais-init
-IMAGE_TAG    ?= .must_set_in_environment
+IMAGE_REPO    ?= aistorage/ais-init
+BUILD_CONTEXT  = "../../../../."
 
-# Image that is used to build `aisinit` binary.
-BUILDER_IMAGE   ?=
-# Image that is used in final stage.
-BASE_IMAGE      ?=
+include ../../docker.mk
 
-.PHONY: all
-all: build push
+GOMODCACHE ?= $(shell go env GOMODCACHE)
+VOLUME_ARGS =
+ifneq ("$(GOMODCACHE)","")
+    VOLUME_ARGS = --volume $(GOMODCACHE):/go/pkg/mod:rw
+endif
 
-.PHONY: build
-build:
-	$(DOCKER) build \
+.PHONY: ci
+ci:
+	buildah build \
+		$(VOLUME_ARGS) \
 		-f Dockerfile \
-		-t $(REGISTRY_URL)/$(IMAGE_REPO):$(IMAGE_TAG) \
-		$(BUILD_ARGS) \
-		"../../../../."
-
-.PHONY: push
-push:
-	docker push $(REGISTRY_URL)/$(IMAGE_REPO):$(IMAGE_TAG)
+		-t $(CI_REGISTRY_IMAGE)/ais-init:$(CI_COMMIT_SHORT_SHA) \
+		$(BUILD_CONTEXT)
+	buildah push $(CI_REGISTRY_IMAGE)/ais-init:$(CI_COMMIT_SHORT_SHA)

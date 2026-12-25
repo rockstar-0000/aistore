@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -10,8 +11,13 @@ const (
 
 type (
 	DiskStats struct {
-		RBps, Ravg, WBps, Wavg, Util int64
+		RBps int64 `msg:"r"`
+		Ravg int64 `msg:"s"`
+		WBps int64 `msg:"w"`
+		Wavg int64 `msg:"x"`
+		Util int64 `msg:"u"`
 	}
+	//msgp:ignore AllDiskStats
 	AllDiskStats map[string]DiskStats
 )
 

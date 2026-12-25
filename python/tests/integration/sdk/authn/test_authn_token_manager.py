@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 import pytest
 
@@ -25,4 +26,5 @@ class TestAuthNTokenManager(AuthNTestBase):
         self.authn_client.token_manager().revoke(token)
 
         # Attempt to use the token after revoking it
-        self._assert_unauthorized(client.cluster().list_buckets)
+        # Token revocation reaches the cluster asynchronously
+        self._assert_unauthorized(client.cluster().list_buckets, retry=True)

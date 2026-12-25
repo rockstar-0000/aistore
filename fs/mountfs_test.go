@@ -1,10 +1,13 @@
 // Package fs_test provides tests for fs package
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs_test
 
 import (
+	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -16,12 +19,14 @@ import (
 	"github.com/NVIDIA/aistore/tools"
 	"github.com/NVIDIA/aistore/tools/tassert"
 	"github.com/NVIDIA/aistore/tools/trand"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMountpathAddNonExisting(t *testing.T) {
 	initFS()
 
-	_, err := fs.Add("/nonexistingpath", "")
+	_, err := fs.AddTestMpath("/nonexistingpath", "")
 	tassert.Errorf(t, err != nil, "adding non-existing mountpath succeeded")
 
 	tools.AssertMountpathCount(t, 0, 0)
@@ -54,7 +59,7 @@ func TestMountpathAddValid(t *testing.T) {
 func TestMountpathAddIncorrect(t *testing.T) {
 	initFS()
 
-	_, err := fs.Add("tmp/not/absolute/path", "")
+	_, err := fs.AddTestMpath("tmp/not/absolute/path", "")
 	tassert.Errorf(t, err != nil, "expected adding incorrect mountpath to fail")
 
 	tools.AssertMountpathCount(t, 0, 0)
@@ -67,7 +72,7 @@ func TestMountpathAddAlreadyAdded(t *testing.T) {
 	tools.AddMpath(t, mpath)
 	tools.AssertMountpathCount(t, 1, 0)
 
-	_, err := fs.Add(mpath, "daeID")
+	_, err := fs.AddTestMpath(mpath, "daeID")
 	tassert.Errorf(t, err != nil, "adding already added mountpath succeeded")
 
 	tools.AssertMountpathCount(t, 1, 0)
@@ -153,7 +158,7 @@ func TestMountpathDisableAlreadyDisabled(t *testing.T) {
 }
 
 func TestMountpathEnableNonExisting(t *testing.T) {
-	fs.TestNew(nil)
+	fs.NewTestMFS(nil)
 	_, err := fs.Enable("/tmp")
 	tassert.Errorf(t, err != nil, "enabling nonexisting mountpath should end with error")
 
@@ -208,18 +213,6 @@ func TestMountpathEnableAlreadyEnabled(t *testing.T) {
 	enabledMP, err = fs.Enable(mpath)
 	tassert.CheckFatal(t, err)
 	tassert.Errorf(t, enabledMP == nil, "enabling already enabled mountpath should not be successful")
-
-	tools.AssertMountpathCount(t, 1, 0)
-}
-
-func TestMountpathsAddMultipleWithSameFSID(t *testing.T) {
-	fs.TestNew(mock.NewIOS())
-
-	mpath := "/tmp/abc"
-	tools.AddMpath(t, mpath)
-
-	_, err := fs.Add("/", "")
-	tassert.Errorf(t, err != nil, "expected adding path with same FSID to be unsuccessful")
 
 	tools.AssertMountpathCount(t, 1, 0)
 }
@@ -305,8 +298,65 @@ func TestMoveMarkers(t *testing.T) {
 	}
 }
 
+func TestMountpathAddNested(t *testing.T) {
+	initFS()
+
+	parent := t.TempDir()
+	child := filepath.Join(parent, "child")
+	tassert.CheckFatal(t, cos.CreateDir(child))
+
+	// enabled child
+	tools.AddMpath(t, child)
+	_, err := fs.AddTestMpath(parent, "")
+	tassert.Errorf(t, err != nil, "expected adding parent of an enabled mountpath to fail")
+	tools.AssertMountpathCount(t, 1, 0)
+
+	// disabled child
+	_, err = fs.Disable(child)
+	tassert.CheckFatal(t, err)
+	_, err = fs.AddTestMpath(parent, "")
+	tassert.Errorf(t, err != nil, "expected adding parent of a disabled mountpath to fail")
+	tools.AssertMountpathCount(t, 0, 1)
+}
+
+// startup: fs.New followed by AddEnabled, with no MPI stored yet (see volume/vinit)
+func TestMountpathAddEnabledInit(t *testing.T) {
+	fs.New(nil, 1)
+	t.Cleanup(initFS)
+
+	mi, err := fs.NewMountpath(t.TempDir(), cos.TestMpathLabel)
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, mi.AddEnabled("", make(fs.MPI), make(fs.MPI), cmn.GCO.Get(), nil))
+}
+
+// reject another target's mountpath, then attach and stamp it after removing the foreign ID
+func TestMountpathAttachOtherTarget(t *testing.T) {
+	const (
+		tid      = "target01"
+		xattrTID = "user.ais.daemon_id"
+	)
+	initFS()
+	t.Cleanup(initFS)
+
+	mpath := t.TempDir()
+	tassert.CheckFatal(t, fs.SetXattr(mpath, xattrTID, []byte("target02")))
+	_, err := fs.AddMpath(tid, mpath, cos.TestMpathLabel, func() {})
+	sie, ok := errors.AsType[*fs.ErrStorageIntegrity](err)
+	tassert.Fatalf(t, ok && sie.Code == fs.SieMpathIDMismatch, "expected sie#%d, got %v", fs.SieMpathIDMismatch, err)
+	tools.AssertMountpathCount(t, 0, 0)
+
+	// same mountpath, now unstamped: attach and stamp
+	tassert.CheckFatal(t, unix.Removexattr(mpath, xattrTID))
+	_, err = fs.AddMpath(tid, mpath, cos.TestMpathLabel, func() {})
+	tassert.CheckFatal(t, err)
+	tools.AssertMountpathCount(t, 1, 0)
+	b, err := fs.GetXattr(mpath, xattrTID)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, string(b) == tid, "expected %q stamp, got %q", tid, b)
+}
+
 func initFS() {
-	fs.TestNew(mock.NewIOS())
+	fs.NewTestMFS(mock.NewIOS())
 }
 
 func createMountpath(t *testing.T) *fs.Mountpath {

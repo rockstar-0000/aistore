@@ -1,12 +1,95 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 from unittest import TestCase
 from unittest.mock import patch, create_autospec
 
+import msgspec
+
 from aistore.sdk.errors import NoTargetError
-from aistore.sdk.types import Smap, Snode
+from aistore.sdk.types import BucketEntry, Smap, Snode
+
+
+class TestBucketEntry(TestCase):
+    def test_entry_releases_listing_page(self):
+        page = bytearray(
+            msgspec.msgpack.encode([{"n": "obj", "m": "[k:v]"}, {"n": "other"}])
+        )
+        entry = msgspec.msgpack.decode(page, type=list[BucketEntry])[0]
+        # Resizing the page fails if the retained entry still references its buffer.
+        page.clear()
+        self.assertEqual(entry.custom_metadata, {"k": "v"})
+
+    def test_non_utf8_metadata(self):
+        # Exercise fixstr, str8, str16 and str32 headers.
+        for size in (0, 32, 256, 65536):
+            with self.subTest(padding=size):
+                padding = "x" * size
+                wire = msgspec.msgpack.encode(
+                    {"n": "obj", "m": f"[:key:lastX%20byte :mixed:%C3Y{padding}]"}
+                )
+                entry = msgspec.msgpack.decode(
+                    wire.replace(b"lastX", b"last\xff").replace(b"%C3Y", b"%C3\xa9"),
+                    type=BucketEntry,
+                )
+                metadata = entry.custom_metadata
+                self.assertEqual(metadata["mixed"], "é" + padding)
+                self.assertEqual(
+                    metadata["key"].encode("utf-8", "surrogateescape"), b"last\xff byte"
+                )
+
+    def test_invalid_metadata_wire_value(self):
+        for raw in (msgspec.msgpack.encode(42), b"\xd9\x02\xff", b"\xa1\xff\x00"):
+            with self.subTest(raw=raw):
+                entry = BucketEntry(n="obj", m=msgspec.Raw(raw))
+                with self.assertRaises(msgspec.DecodeError):
+                    _ = entry.custom_metadata
+
+    def test_custom_metadata(self):
+        date = "Fri, 20 Nov 2026 12:34:56 GMT"
+        for custom, expected in (
+            (None, {}),
+            ("[]", {}),
+            (
+                "[:x%20y%3Az:one%20two%2B%2520 raw:%20+%zz empty:]",
+                {
+                    "x y:z": "one two+%20",
+                    "raw": "%20+%zz",
+                    "empty": "",
+                    "version": "42",
+                },
+            ),
+            (
+                f"[Last-Modified:{date} Content-Type:text/plain; charset=utf-8 note:a,b=c note:later version:7]",
+                {
+                    "Last-Modified": date,
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "note": "a,b=c",
+                    "version": "7",
+                },
+            ),
+            # Go's legacy date heuristic examines the first 29 bytes.
+            (
+                "[Last-Modified:Fré 20 Nov 2026 12:34:56 GMT]",
+                {"Last-Modified": "Fré 20 Nov 2026 12:34:56 GMT", "version": "42"},
+            ),
+            ("[ok:a :bad:%zz later:b]", {"ok": "a", "version": "42"}),
+        ):
+            with self.subTest(custom=custom):
+                fields = {"n": "obj", "v": "42"}
+                if custom is not None:
+                    fields["m"] = custom
+                entry = msgspec.msgpack.decode(
+                    msgspec.msgpack.encode(fields), type=BucketEntry
+                )
+                self.assertEqual(entry.custom_metadata, expected)
+                self.assertEqual(
+                    entry.generate_object_props().custom_metadata, expected
+                )
 
 
 class TestSmap(TestCase):
-
     def setUp(self):
         """Set up reusable test variables to avoid redundant code."""
         self.mock_proxy = create_autospec(Snode, instance=True)

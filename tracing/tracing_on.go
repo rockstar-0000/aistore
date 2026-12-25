@@ -2,12 +2,15 @@
 
 // Package tracing offers support for distributed tracing utilizing OpenTelemetry (OTEL).
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tracing
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -27,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.4.0"
+	"google.golang.org/grpc/credentials"
 )
 
 // Init() enables OpenTelemetry tracing for an AIS node.
@@ -97,17 +101,22 @@ func Init(conf *cmn.TracingConf, snode *meta.Snode, exp any /* trace.SpanExporte
 	otel.SetTracerProvider(tp)
 }
 
-func loadAccessToken(tokenFilePath string) string {
+func loadAccessToken(tokenFilePath string) (string, error) {
 	debug.Assert(tokenFilePath != "", "token filepath cannot be empty")
 	data, err := os.ReadFile(tokenFilePath)
-	debug.AssertNoErr(err)
-	return strings.TrimSpace(string(data))
+	if err != nil {
+		return "", fmt.Errorf("failed to load access token: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 func newExporter(conf *cmn.TracingConf) (trace.SpanExporter, error) {
 	var headers map[string]string
 	if conf.ExporterAuth.IsEnabled() {
-		token := loadAccessToken(conf.ExporterAuth.TokenFile)
+		token, err := loadAccessToken(conf.ExporterAuth.TokenFile)
+		if err != nil {
+			return nil, err
+		}
 		headers = map[string]string{conf.ExporterAuth.TokenHeader: token}
 	}
 
@@ -116,7 +125,9 @@ func newExporter(conf *cmn.TracingConf) (trace.SpanExporter, error) {
 		otlptracegrpc.WithEndpoint(conf.ExporterEndpoint),
 	}
 	if conf.SkipVerify {
-		options = append(options, otlptracegrpc.WithInsecure())
+		options = append(options, otlptracegrpc.WithTLSCredentials(
+			credentials.NewTLS(&tls.Config{InsecureSkipVerify: true}),
+		))
 	}
 
 	return otlptracegrpc.New(context.Background(), options...)
@@ -129,12 +140,13 @@ func newResource(conf *cmn.TracingConf, snode *meta.Snode, version string) *reso
 		servicePrefix = "aistore" // TODO -- constant
 	}
 	serviceName := servicePrefix + "-" + snode.DaeType
-	attrs := []attribute.KeyValue{
+	attrs := make([]attribute.KeyValue, 0, 4+len(conf.ExtraAttributes))
+	attrs = append(attrs,
 		semconv.ServiceNameKey.String(serviceName),
 		attribute.String("version", version),
 		attribute.String("daemonID", snode.DaeID),
 		attribute.String("pod", os.Getenv(env.AisK8sPod)),
-	}
+	)
 	for k, v := range conf.ExtraAttributes {
 		attrs = append(attrs, attribute.String(k, v))
 	}

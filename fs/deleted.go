@@ -1,6 +1,7 @@
 // Package fs provides mountpath and FQN abstractions and methods to resolve/map stored content
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package fs
 
@@ -36,7 +37,7 @@ func (mi *Mountpath) TempDir(dir string) string {
 	return filepath.Join(mi.Path, deletedRoot, dir)
 }
 
-func (mi *Mountpath) RemoveDeleted(who string) (rerr error) {
+func (mi *Mountpath) RemoveDeleted(tag string) (rerr error) {
 	delroot := mi.DeletedRoot()
 	dentries, err := os.ReadDir(delroot)
 	if err != nil {
@@ -49,7 +50,7 @@ func (mi *Mountpath) RemoveDeleted(who string) (rerr error) {
 	for _, dent := range dentries {
 		fqn := filepath.Join(delroot, dent.Name())
 		if !dent.IsDir() {
-			err := fmt.Errorf("%s: unexpected non-directory item %q in 'deleted'", who, fqn)
+			err := fmt.Errorf("%s: unexpected non-directory item %q in 'deleted'", tag, fqn)
 			debug.AssertNoErr(err)
 			nlog.Errorln(err)
 			continue
@@ -58,7 +59,7 @@ func (mi *Mountpath) RemoveDeleted(who string) (rerr error) {
 			continue
 		}
 		if !cos.IsNotExist(err) {
-			nlog.Errorf("%s: failed to remove %q from 'deleted', err %v", who, fqn, err)
+			nlog.Errorf("%s: failed to remove %q from 'deleted', err %v", tag, fqn, err)
 			if rerr == nil {
 				rerr = err
 			}
@@ -165,7 +166,7 @@ func demd(allmpi []MPI) (rerr error) {
 				rerr = err
 			}
 			// node ID (SID)
-			if err := removeXattr(mi.Path, nodeXattrID); err != nil {
+			if err := removeXattr(mi.Path, xattrNodeID); err != nil {
 				debug.AssertNoErr(err)
 				rerr = err
 			}
@@ -179,7 +180,7 @@ func deworld(allmpi []MPI) (rerr error) {
 	for _, mpi := range allmpi {
 		for _, mi := range mpi {
 			if err := os.RemoveAll(mi.Path); err != nil {
-				debug.Assert(!cos.IsNotExist(err))
+				debug.AssertFunc(func() bool { return !cos.IsNotExist(err) })
 				// retry ENOTEMPTY in place
 				if errors.Is(err, syscall.ENOTEMPTY) {
 					time.Sleep(desleep)
@@ -202,7 +203,7 @@ func RemoveAll(dir string) (err error) {
 		if err == nil {
 			break
 		}
-		debug.Assert(!cos.IsNotExist(err), err)
+		debug.AssertFunc(func() bool { return !cos.IsNotExist(err) }, err)
 		nlog.ErrorDepth(1, err)
 		if !errors.Is(err, syscall.ENOTEMPTY) {
 			break

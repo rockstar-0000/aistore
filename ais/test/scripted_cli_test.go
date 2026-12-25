@@ -1,6 +1,7 @@
 // Package integration_test.
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -20,6 +21,31 @@ import (
 	"github.com/NVIDIA/aistore/tools/tlog"
 	"github.com/NVIDIA/aistore/tools/trand"
 )
+
+func TestBucketSummaryPerTargetUsingScript(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 2})
+	cmd := exec.Command("bash", "./scripts/bucket-summary-per-target.sh")
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		tlog.Logln(string(out))
+	}
+	tassert.Fatalf(t, err == nil, "%v\n%s", err, out)
+}
+
+func TestPlacementWeightsUsingScript(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, Long: true})
+	smap := tools.GetClusterMap(t, proxyURL)
+	if smap.IsWeighted() || smap.CountActiveTs() != smap.CountTargets() {
+		t.Skipf("requires an unweighted cluster with all targets active: %s", smap)
+	}
+	enableRebalance(t, tools.BaseAPIParams(proxyURL))
+	cmd := exec.Command("bash", "./scripts/placement-weights.sh")
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		tlog.Logln(string(out))
+	}
+	tassert.Fatalf(t, err == nil, "%v\n%s", err, out)
+}
 
 func TestGetWarmValidateS3UsingScript(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{
@@ -176,6 +202,9 @@ func TestMPU_2_UsingScript(t *testing.T) {
 	bck := cmn.Bck{Name: trand.String(10), Provider: apc.AIS}
 	cmd := exec.Command("./scripts/multipart-smoke.sh", "--bucket", bck.Cname(""))
 
+	// check feat.S3ReverseProxy and maybe set feat.S3RedirectRebuild
+	tools.PrepForS3RebuildClientOrSkip(t)
+
 	tlog.Logfln("Running '%s'...)", cmd.String())
 	out, err := cmd.CombinedOutput()
 	if len(out) > 0 {
@@ -254,9 +283,9 @@ func TestRemaisDeleteUsingScript(t *testing.T) {
 		num   int64
 	)
 	for _, ln := range lines {
-		i := strings.Index(ln, lpiGenPrefix)
-		if i >= 0 {
-			s := ln[i+len(lpiGenPrefix):]
+		_, after, ok := strings.Cut(ln, lpiGenPrefix)
+		if ok {
+			s := after
 			num, err = strconv.ParseInt(s, 10, 64)
 			tassert.CheckFatal(t, err)
 		}
@@ -371,6 +400,39 @@ func TestLhotseManifestBatch(t *testing.T) {
 func TestSpecialSymbols(t *testing.T) {
 	cmd := exec.Command("./scripts/special-symbols.sh")
 
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		tlog.Logln(string(out))
+	}
+	tassert.CheckFatal(t, err)
+}
+
+// 'ais start rebalance --cleanup' against a cluster with rejoin-induced misplacements
+func TestRebalanceCleanupUsingScript(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{MinTargets: 3, Long: true})
+	cmd := exec.Command("./scripts/reb-cleanup-mode.sh")
+
+	out, err := cmd.CombinedOutput()
+	if len(out) > 0 {
+		tlog.Logln(string(out))
+	}
+	tassert.CheckFatal(t, err)
+}
+
+// concurrent prefetch of overlapping object names, stressing the respective collision paths
+// tip: use a cloud bucket, optionally with a prefix, with up to 10K small objects
+func TestPrefetchCollisionsUsingScript(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{
+		Long:     true, // ROUNDS x PAR concurrent prefetch jobs
+		CloudBck: true,
+		Bck:      cliBck,
+	})
+	var (
+		bucketName = cliBck.Cname("")
+		cmd        = exec.Command("./scripts/prefetch-collisions-stress.sh",
+			"--bucket", bucketName, "--rounds", "5", "--par", "12", "--workers", "64")
+	)
+	tlog.Logfln("Running '%s'", cmd.String())
 	out, err := cmd.CombinedOutput()
 	if len(out) > 0 {
 		tlog.Logln(string(out))

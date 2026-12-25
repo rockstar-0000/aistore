@@ -2,21 +2,21 @@
 
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
-// Outstanding [TODO] items:
-//   1) Resolve if ais/test/mp_tuning.env is *not* the way to do this
-//   2) Avoid per MPU Child make([]byte) invocation (see e.g. memsys/)
-//   3) Resolve proper place/way to stress/bench test in pipeline(s)
-//   4) Add MPU stress (and benchmarking?)
-//   5) Add MPD stress (and benchmarking?)
-//   6) Add support for object versioning
-//   7) Resolve test:long:oci CI Pipeline failure in TestMultiProxy
-//   8) Support "bucket props" that also avoids ENV OCI_COMPARTMENT_OCID
-//   9) Define our own "rcFile" equivalent if desired (preferably in something like JSON)
-//  10) Add in support for OCI SDK's rcFile if desired (perhaps in lieu of 9)
+// ETag quoting:
+// - native OCI returns bare ETags and requires bare If-Match values.
+// - ociWriteConditions strips client-supplied quotes before forwarding.
+
+// TODO:
+// - add an OCI backend config file for transfer tuning and compartment defaults
+//   - reduce/remove most of the existing "OCI_*" environment variables
+// - reuse automatic MPU part buffers after each part finishes
+// - include the largest object size in concurrent MPU/MPD tests
+// - support OCI object versioning
 
 import (
 	"container/list"
@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,10 +42,15 @@ import (
 	"github.com/NVIDIA/aistore/stats"
 
 	ocicmn "github.com/oracle/oci-go-sdk/v65/common"
+	ociauth "github.com/oracle/oci-go-sdk/v65/common/auth"
 	ocios "github.com/oracle/oci-go-sdk/v65/objectstorage"
 )
 
 const (
+	// OCI user metadata keys for AIS checksums (stored via Opc-Meta- prefix)
+	ociChecksumType = "ais-cksum-type"
+	ociChecksumVal  = "ais-cksum-val"
+
 	compartmentOCIDDefault   = ""            // This will trigger a failure on ListBuckets() calls
 	configFilePathDefault    = ".oci/config" // relative to ${HOME}
 	profileDefault           = "DEFAULT"
@@ -82,6 +88,8 @@ type ocibp struct {
 	sync.Mutex            // serializes access to .mpChildPendingList & .mpChildActiveCount
 	t                     core.TargetPut
 	configurationProvider ocicmn.ConfigurationProvider
+	clientsMu             sync.Mutex
+	defaultRegion         string
 	compartmentOCID       string
 	maxPageSize           int64
 	mpdSegmentMaxSize     int64
@@ -93,13 +101,20 @@ type ocibp struct {
 	mpThreadPoolSize      int64
 	mpChildPendingList    *list.List
 	mpChildActiveCount    int64
-	client                ocios.ObjectStorageClient
+	clients               sync.Map // map[string]*ocios.ObjectStorageClient, keyed by region
 	namespace             string
 	base
 }
 
 // interface guard
 var _ core.Backend = (*ocibp)(nil)
+
+var newOCIInstancePrincipalProvider = func(region string) (ocicmn.ConfigurationProvider, error) {
+	if region == "" {
+		return ociauth.InstancePrincipalConfigurationProvider()
+	}
+	return ociauth.InstancePrincipalConfigurationProviderForRegion(ocicmn.StringToRegion(region))
+}
 
 func NewOCI(t core.TargetPut, tstats stats.Tracker, startingUp bool) (core.Backend, error) {
 	bp := &ocibp{
@@ -117,13 +132,12 @@ func NewOCI(t core.TargetPut, tstats stats.Tracker, startingUp bool) (core.Backe
 		return nil, err
 	}
 
-	client, err := ocios.NewObjectStorageClientWithConfigurationProvider(bp.configurationProvider)
+	client, _, err := bp.ociClient(nil)
 	if err != nil {
 		_, err = ociErrorToAISError("NewOCI(client create)", "", "", "", err, nil)
 		return nil, err
 	}
-	bp.client = client
-	resp, err := bp.client.GetNamespace(context.Background(), ocios.GetNamespaceRequest{})
+	resp, err := client.GetNamespace(context.Background(), ocios.GetNamespaceRequest{})
 	if err != nil {
 		_, err = ociErrorToAISError("NewOCI(GetNamespace)", "", "", "", err, resp)
 		return nil, err
@@ -137,8 +151,10 @@ func NewOCI(t core.TargetPut, tstats stats.Tracker, startingUp bool) (core.Backe
 }
 
 // fetchCliConfig populates bp with configurationProvider and compartmentOCID fetched
-// from ENVs while defaulting to their corresponding key values from the configFile
-// (selected via the optional OCI_CLI_CONFIG_FILE ENV or default ~/.oci/config).
+// from ENVs. By default, it resolves user-principal auth via an OCI CLI config file
+// (selected via the optional OCI_CLI_CONFIG_FILE ENV or default ~/.oci/config). When
+// OCI_INSTANCE_PRINCIPAL_AUTH is set to a true value, it instead uses OCI's instance
+// principal provider and skips CLI config loading entirely.
 //
 // OCI's CLI also supports configuration of a default Profile and a CompartmentOCID
 // in an rcFile, but we will not support that here. The Profile may already be selected
@@ -159,6 +175,7 @@ func (bp *ocibp) fetchCliConfig() (err error) {
 	var (
 		configFileProvider ocicmn.ConfigurationProvider
 		fingerprint        string
+		instancePrincipal  bool
 		privateKey         string
 		profile            string
 		region             string
@@ -166,11 +183,32 @@ func (bp *ocibp) fetchCliConfig() (err error) {
 		userOCID           string
 	)
 
+	if instancePrincipal, err = bp.useInstancePrincipalAuth(); err != nil {
+		return err
+	}
+
 	if profile = os.Getenv(env.OCIProfile); profile == "" {
 		profile = profileDefault
 	}
 
 	bp.compartmentOCID = os.Getenv(env.OCICompartmentOCID)
+	region = os.Getenv(env.OCIRegion)
+
+	if instancePrincipal {
+		if bp.configurationProvider, err = newOCIInstancePrincipalProvider(region); err != nil {
+			return err
+		}
+		if region == "" {
+			if region, err = bp.configurationProvider.Region(); err != nil {
+				return err
+			}
+		}
+		if region == "" {
+			return fmt.Errorf("missing OCI region: set %s or ensure instance principal resolves a default region", env.OCIRegion)
+		}
+		bp.defaultRegion = region
+		return nil
+	}
 
 	configFilePath := os.Getenv(env.OCIConfigFilePath)
 	if configFilePath == "" {
@@ -192,7 +230,7 @@ func (bp *ocibp) fetchCliConfig() (err error) {
 			userOCID = valueFromConfigFile
 		}
 	}
-	if region = os.Getenv(env.OCIRegion); region == "" {
+	if region == "" {
 		valueFromConfigFile, err := configFileProvider.Region()
 		if err == nil {
 			region = valueFromConfigFile
@@ -225,8 +263,24 @@ func (bp *ocibp) fetchCliConfig() (err error) {
 		privateKey,
 		nil,
 	)
+	if region == "" {
+		return fmt.Errorf("missing OCI region: set %s or configure region in %s", env.OCIRegion, configFilePath)
+	}
+	bp.defaultRegion = region
 
 	return nil
+}
+
+func (*ocibp) useInstancePrincipalAuth() (bool, error) {
+	s := os.Getenv(env.OCIInstancePrincipalAuth)
+	if s == "" {
+		return false, nil
+	}
+	enabled, err := cos.ParseBool(s)
+	if err != nil {
+		return false, fmt.Errorf("env '%s=%s' not parse-able: %v", env.OCIInstancePrincipalAuth, s, err)
+	}
+	return enabled, nil
 }
 
 func (bp *ocibp) fetchTuningENVs() error {
@@ -299,6 +353,8 @@ func ociErrorToAISError(op, bucketName, objectPath, byteRange string, errIn erro
 		statusCode, ok = respOrStatus.(int)
 		if !ok {
 			switch resp := respOrStatus.(type) {
+			case *http.Response:
+				rawResponse = resp
 			case ocios.AbortMultipartUploadResponse:
 				rawResponse = resp.RawResponse
 			case ocios.CommitMultipartUploadResponse:
@@ -337,9 +393,11 @@ func ociErrorToAISError(op, bucketName, objectPath, byteRange string, errIn erro
 
 	switch statusCode {
 	case http.StatusRequestedRangeNotSatisfiable:
-		errOut = cmn.NewErrRangeNotSatisfiable(errIn, []string{byteRange}, 0)
-	case http.StatusTooManyRequests:
-		errOut = cmn.NewErrTooManyRequests(nil, statusCode)
+		errOut = cos.NewErrRangeNotSatisfiable(errIn, []string{byteRange}, 0)
+	case http.StatusPreconditionFailed:
+		errOut = cos.NewErrPreconditionFailed(errIn)
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		errOut = cmn.NewErrTooManyRequests(errIn, statusCode)
 	default:
 		if bucketName == "" {
 			path = objectPath // possibly itself also ""
@@ -359,10 +417,18 @@ func ociErrorToAISError(op, bucketName, objectPath, byteRange string, errIn erro
 		nlog.InfoDepth(1, "end "+ociErrPrefix+" ===========================")
 	}
 
-	return statusCode, errOut
+	return backendErrStatus(statusCode), errOut
 }
 
-func (bp *ocibp) pooledLauchChild(mpChild mpChildIf) {
+func ociClientToAISError(op, bucketName, objectPath string, err error) (int, error) {
+	ecode, err := ociErrorToAISError(op+"(client create)", bucketName, objectPath, "", err, nil)
+	if ecode == 0 {
+		ecode = http.StatusInternalServerError
+	}
+	return ecode, err
+}
+
+func (bp *ocibp) pooledLaunchChild(mpChild mpChildIf) {
 	bp.Lock()
 	if bp.mpChildActiveCount < bp.mpThreadPoolSize {
 		bp.mpChildActiveCount++
@@ -390,9 +456,45 @@ func (bp *ocibp) pooledLaunchChildRunner(mpChild mpChildIf) {
 	}
 }
 
+func (bp *ocibp) regionForBck(bck *cmn.Bck) string {
+	if bck != nil && bck.Props != nil && bck.Props.Extra.OCI.Region != "" {
+		return bck.Props.Extra.OCI.Region
+	}
+	return bp.defaultRegion
+}
+
+func (bp *ocibp) ociClient(bck *cmn.Bck) (*ocios.ObjectStorageClient, string, error) {
+	region := bp.regionForBck(bck)
+	if v, ok := bp.clients.Load(region); ok {
+		return v.(*ocios.ObjectStorageClient), region, nil
+	}
+
+	bp.clientsMu.Lock()
+	defer bp.clientsMu.Unlock()
+
+	if v, ok := bp.clients.Load(region); ok {
+		return v.(*ocios.ObjectStorageClient), region, nil
+	}
+
+	client, err := ocios.NewObjectStorageClientWithConfigurationProvider(bp.configurationProvider)
+	if err != nil {
+		return nil, region, err
+	}
+	if region != "" {
+		client.SetRegion(region)
+	}
+	// operator setting (OCI_SDK_DEFAULT_RETRY_ENABLED or GlobalRetry) takes precedence
+	if client.RetryPolicy() == nil {
+		rp := sdkRetryDflt.oci()
+		client.Configuration.RetryPolicy = &rp
+	}
+	bp.clients.Store(region, &client)
+	return &client, region, nil
+}
+
 // as core.Backend --------------------------------------------------------------
 
-func (bp *ocibp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
+func (bp *ocibp) ListObjects(ctx context.Context, bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (int, error) {
 	var (
 		cloudBck            = bck.RemoteBck()
 		continuationToken   string
@@ -405,12 +507,19 @@ func (bp *ocibp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (i
 		limitAsInt          int
 		noDirsFlag          = msg.IsFlagSet(apc.LsNoDirs)
 		req                 = ocios.ListObjectsRequest{
-			NamespaceName: &bp.namespace,
-			BucketName:    &cloudBck.Name,
-			Limit:         &limitAsInt,
-			Fields:        &fields,
+			RequestMetadata: ociReqMeta(ctx),
+			NamespaceName:   &bp.namespace,
+			BucketName:      &cloudBck.Name,
+			Limit:           &limitAsInt,
+			Fields:          &fields,
 		}
 	)
+	lst.ContinuationToken = ""
+
+	client, _, err := bp.ociClient(cloudBck)
+	if err != nil {
+		return ociClientToAISError("ListObjects", cloudBck.Name, msg.Prefix, err)
+	}
 
 	if msg.Prefix != "" {
 		req.Prefix = &msg.Prefix
@@ -446,7 +555,7 @@ func (bp *ocibp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (i
 	// Initialize internal continuationToken to msg.ContinuationToken but adjusted during loop below
 	continuationToken = msg.ContinuationToken
 
-	lst.Entries = make(cmn.LsoEntries, 0, limitAsInt)
+	lst.Entries = lst.Entries[:0]
 
 	// Loop until end of list and/or limitAsInt has decremented to zero (based on len(lst.Entries))
 
@@ -457,7 +566,7 @@ func (bp *ocibp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (i
 			req.Start = &continuationToken
 		}
 
-		resp, err := bp.client.ListObjects(context.Background(), req)
+		resp, err := client.ListObjects(ctx, req)
 		if err != nil {
 			return ociErrorToAISError("ListObjects", cloudBck.Name, msg.Prefix, "", err, resp)
 		}
@@ -535,11 +644,16 @@ func (bp *ocibp) ListObjects(bck *meta.Bck, msg *apc.LsoMsg, lst *cmn.LsoRes) (i
 }
 
 func (bp *ocibp) ListBuckets(_ cmn.QueryBcks) (cmn.Bcks, int, error) {
+	client, _, err := bp.ociClient(nil)
+	if err != nil {
+		ecode, err := ociClientToAISError("ListBuckets", "", "", err)
+		return nil, ecode, err
+	}
 	req := ocios.ListBucketsRequest{
 		NamespaceName: &bp.namespace,
 		CompartmentId: &bp.compartmentOCID,
 	}
-	resp, err := bp.client.ListBuckets(context.Background(), req)
+	resp, err := client.ListBuckets(context.Background(), req)
 	if err != nil {
 		ecode, err := ociErrorToAISError("ListBuckets", "", "", "", err, resp)
 		return nil, ecode, err
@@ -554,7 +668,7 @@ func (bp *ocibp) ListBuckets(_ cmn.QueryBcks) (cmn.Bcks, int, error) {
 	return bcks, 0, nil
 }
 
-func (bp *ocibp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ *http.Request) (int, error) {
+func (bp *ocibp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, oreq *http.Request) (int, error) {
 	var (
 		avoidingMPU bool // true if object size is not known or known to be <= bp.mpuThreshold
 		cloudBck    = lom.Bck().RemoteBck()
@@ -562,6 +676,15 @@ func (bp *ocibp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ *
 		objectAttrs = lom.ObjAttrs()
 		objectSize  int64
 	)
+	ifMatch, ifNoneMatch, err := ociWriteConditions(oreq)
+	if err != nil {
+		_ = r.Close()
+		return http.StatusBadRequest, err
+	}
+	client, _, err := bp.ociClient(cloudBck)
+	if err != nil {
+		return ociClientToAISError("PutObject", cloudBck.Name, lom.ObjName, err)
+	}
 
 	if objectAttrs == nil {
 		avoidingMPU = true
@@ -570,22 +693,28 @@ func (bp *ocibp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ *
 		avoidingMPU = (objectSize <= bp.mpuThreshold)
 	}
 
+	ociSetMetadata(lom.ObjAttrs(), ociPutMetadata(lom, oreq), ociPutContentType(lom, oreq))
 	if !avoidingMPU {
-		return bp.putObjViaMPU(r, lom, objectSize)
+		return bp.putObjViaMPU(r, lom, objectSize, oreq, ifMatch, ifNoneMatch, ociReqMeta(ctx))
 	}
 
 	req := ocios.PutObjectRequest{
-		NamespaceName: &bp.namespace,
-		BucketName:    &cloudBck.Name,
-		ObjectName:    &lom.ObjName,
-		PutObjectBody: r,
+		RequestMetadata: ociReqMeta(ctx),
+		NamespaceName:   &bp.namespace,
+		BucketName:      &cloudBck.Name,
+		ObjectName:      &lom.ObjName,
+		PutObjectBody:   r,
+		IfMatch:         ifMatch,
+		IfNoneMatch:     ifNoneMatch,
+		OpcMeta:         ociPutMetadata(lom, oreq),
+		ContentType:     ociPutContentType(lom, oreq),
 	}
 
-	resp, err := bp.client.PutObject(ctx, req)
+	resp, err := client.PutObject(ctx, req)
 	// Note: in case PutObject() failed to close r...
 	_ = r.Close()
 	if err != nil {
-		return ociErrorToAISError("PutObject", cloudBck.Name, lom.ObjName, "", err, resp)
+		return ociWriteError("PutObject", cloudBck.Name, lom.ObjName, err, resp, ifMatch, ifNoneMatch)
 	}
 
 	h := cmn.BackendHelpers.OCI
@@ -603,13 +732,18 @@ func (bp *ocibp) PutObj(ctx context.Context, r io.ReadCloser, lom *core.LOM, _ *
 
 func (bp *ocibp) DeleteObj(ctx context.Context, lom *core.LOM) (int, error) {
 	cloudBck := lom.Bck().RemoteBck()
+	client, _, err := bp.ociClient(cloudBck)
+	if err != nil {
+		return ociClientToAISError("DeleteObject", cloudBck.Name, lom.ObjName, err)
+	}
 	req := ocios.DeleteObjectRequest{
-		NamespaceName: &bp.namespace,
-		BucketName:    &cloudBck.Name,
-		ObjectName:    &lom.ObjName,
+		RequestMetadata: ociReqMeta(ctx),
+		NamespaceName:   &bp.namespace,
+		BucketName:      &cloudBck.Name,
+		ObjectName:      &lom.ObjName,
 	}
 
-	resp, err := bp.client.DeleteObject(ctx, req)
+	resp, err := client.DeleteObject(ctx, req)
 	if err != nil {
 		return ociErrorToAISError("DeleteObject", cloudBck.Name, lom.ObjName, "", err, resp)
 	}
@@ -618,19 +752,28 @@ func (bp *ocibp) DeleteObj(ctx context.Context, lom *core.LOM) (int, error) {
 
 func (bp *ocibp) HeadBucket(ctx context.Context, bck *meta.Bck) (cos.StrKVs, int, error) {
 	cloudBck := bck.RemoteBck()
+	client, region, err := bp.ociClient(cloudBck)
+	if err != nil {
+		ecode, err := ociClientToAISError("HeadBucket", cloudBck.Name, "", err)
+		return nil, ecode, err
+	}
 	req := ocios.HeadBucketRequest{
-		NamespaceName: &bp.namespace,
-		BucketName:    &cloudBck.Name,
+		RequestMetadata: ociReqMeta(ctx),
+		NamespaceName:   &bp.namespace,
+		BucketName:      &cloudBck.Name,
 	}
 
-	resp, err := bp.client.HeadBucket(ctx, req)
+	resp, err := client.HeadBucket(ctx, req)
 	if err != nil {
 		ecode, err := ociErrorToAISError("HeadBucket", cloudBck.Name, "", "", err, resp)
 		return nil, ecode, err
 	}
 
-	bckProps := make(cos.StrKVs, 2)
+	bckProps := make(cos.StrKVs, 3)
 	bckProps[apc.HdrBackendProvider] = apc.OCI
+	if cloudBck.Props != nil && cloudBck.Props.Extra.OCI.Region != "" {
+		bckProps[apc.HdrOCIRegion] = region
+	}
 	bckProps[apc.HdrBucketVerEnabled] = "false" // [TODO] At some point, if needed, add support for bucket versioning
 
 	return bckProps, 0, nil
@@ -639,31 +782,153 @@ func (bp *ocibp) HeadBucket(ctx context.Context, bck *meta.Bck) (cos.StrKVs, int
 func (bp *ocibp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (*cmn.ObjAttrs, int, error) {
 	h := cmn.BackendHelpers.OCI
 	cloudBck := lom.Bck().RemoteBck()
+	client, _, err := bp.ociClient(cloudBck)
+	if err != nil {
+		ecode, err := ociClientToAISError("HeadObject", cloudBck.Name, lom.ObjName, err)
+		return nil, ecode, err
+	}
 	req := ocios.HeadObjectRequest{
-		NamespaceName: &bp.namespace,
-		BucketName:    &cloudBck.Name,
-		ObjectName:    &lom.ObjName,
+		RequestMetadata: ociReqMeta(ctx),
+		NamespaceName:   &bp.namespace,
+		BucketName:      &cloudBck.Name,
+		ObjectName:      &lom.ObjName,
 	}
 
-	resp, err := bp.client.HeadObject(ctx, req)
+	resp, err := client.HeadObject(ctx, req)
 	if err != nil {
 		ecode, err := ociErrorToAISError("HeadObject", cloudBck.Name, lom.ObjName, "", err, resp)
 		return nil, ecode, err
 	}
 
-	objAttrs := &cmn.ObjAttrs{
-		CustomMD: make(cos.StrKVs, 3),
+	oa := &cmn.ObjAttrs{
+		CustomMD: make(cos.StrKVs, 8),
 		Size:     resp.RawResponse.ContentLength,
 	}
-	objAttrs.CustomMD[cmn.SourceObjMD] = apc.OCI
+	oa.SetCustomKey(cmn.SourceObjMD, apc.OCI)
 	if v, ok := h.EncodeETag(resp.ETag); ok {
-		objAttrs.CustomMD[cmn.ETag] = v
+		oa.SetCustomKey(cmn.ETag, v)
 	}
 	if v, ok := h.EncodeCksum(resp.ContentMd5); ok {
-		objAttrs.CustomMD[cmn.MD5ObjMD] = v
+		oa.SetCustomKey(cmn.MD5ObjMD, v)
+	}
+	if mtime := resp.LastModified; mtime != nil {
+		oa.SetCustomKey(cos.HdrLastModified, fmtHdrTime(mtime.Time))
 	}
 
-	return objAttrs, 0, nil
+	oa.Cksum = ociSetMetadata(oa, resp.OpcMeta, resp.ContentType)
+
+	return oa, 0, nil
+}
+
+// Preserve user metadata when uploads originate from a request or cached LOM.
+func ociPutMetadata(lom *core.LOM, oreq *http.Request) map[string]string {
+	md := ociDecodeUserMetadata(ociPutHeaders(lom, oreq))
+	if md == nil {
+		md = make(map[string]string, 2)
+	}
+	// User input must never replace the checksum written by AIStore.
+	md[ociChecksumType], md[ociChecksumVal] = lom.Checksum().Get()
+	return md
+}
+
+// Forwarded copies carry serialized object attributes; their Content-Type describes the transport.
+func ociPutHeaders(lom *core.LOM, oreq *http.Request) http.Header {
+	if oreq == nil {
+		header := make(http.Header)
+		for k, v := range lom.GetCustomMD() {
+			header.Set(k, v)
+		}
+		return header
+	}
+	header := oreq.Header.Clone()
+	if header == nil {
+		header = make(http.Header)
+	}
+	for _, kv := range oreq.Header.Values(apc.HdrObjCustomMD) {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue // Already validated by ObjAttrs.FromHeader before the backend PUT.
+		}
+		k = http.CanonicalHeaderKey(k)
+		_, present := header[k]
+		if !present || k == cos.HdrContentType && cmn.IsDefaultContentType(header.Get(k)) {
+			header.Set(k, v)
+		}
+	}
+	return header
+}
+
+// Keep regular PUT/GET normalization local: shared OCI helpers also serve explicit S3 multipart uploads.
+func ociDecodeUserMetadata(header http.Header) map[string]string {
+	md := cmn.BackendHelpers.OCI.DecodeMetadata(header)
+	for k, v := range cmn.BackendHelpers.Amazon.DecodeMetadata(header) {
+		if md == nil {
+			md = make(map[string]string)
+		}
+		md[k] = v // S3 headers take precedence over native OCI headers.
+	}
+	for k := range md {
+		if ociIsInternalMetadata(k) {
+			delete(md, k)
+		}
+	}
+	return md
+}
+
+func ociEncodeUserMetadata(md map[string]string) map[string]string {
+	userMD := make(map[string]string, len(md))
+	for k, v := range md {
+		if !ociIsInternalMetadata(k) {
+			userMD[k] = v
+		}
+	}
+	return cmn.BackendHelpers.Amazon.EncodeMetadata(userMD)
+}
+
+func ociIsInternalMetadata(k string) bool {
+	k = strings.ToLower(k)
+	k = strings.TrimPrefix(k, strings.ToLower(cmn.OCIHeaderMetaPrefix))
+	k = strings.TrimPrefix(k, strings.ToLower(cmn.AwsHeaderMetaPrefix))
+	return strings.HasPrefix(k, strings.ToLower(apc.HdrPrefixAIS))
+}
+
+// Unlike PutObject's header map, multipart creation requires prefixed JSON keys.
+func ociMptMetadata(md map[string]string) map[string]string {
+	metadata := make(map[string]string, len(md))
+	for k, v := range md {
+		metadata[strings.ToLower(cmn.OCIHeaderMetaPrefix+k)] = v
+	}
+	return metadata
+}
+
+func ociPutContentType(lom *core.LOM, oreq *http.Request) *string {
+	if v := ociPutHeaders(lom, oreq).Get(cos.HdrContentType); v != "" {
+		return &v
+	}
+	return nil
+}
+
+func ociSetMetadata(oa *cmn.ObjAttrs, md map[string]string, contentType *string) *cos.Cksum {
+	for k := range oa.CustomMD {
+		key := http.CanonicalHeaderKey(k)
+		if strings.HasPrefix(key, cmn.AwsHeaderMetaPrefix) || strings.HasPrefix(key, cmn.OCIHeaderMetaPrefix) {
+			oa.DelCustomKey(k)
+		}
+	}
+	for k, v := range ociEncodeUserMetadata(md) {
+		oa.SetCustomKey(k, v)
+	}
+	if contentType == nil {
+		oa.SetContentType("")
+	} else {
+		oa.SetContentType(*contentType)
+	}
+	if ty, ok := md[ociChecksumType]; ok {
+		if value, ok := md[ociChecksumVal]; ok {
+			return cos.NewCksum(ty, value)
+		}
+	}
+	return nil
 }
 
 func (bp *ocibp) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, _ *http.Request) (int, error) {
@@ -672,26 +937,34 @@ func (bp *ocibp) GetObj(ctx context.Context, lom *core.LOM, owt cmn.OWT, _ *http
 		return res.ErrCode, res.Err
 	}
 
-	putParams := allocPutParams(res, owt)
+	putParams := allocPutParams(&res, owt)
 	err := bp.t.PutObject(lom, putParams)
 	core.FreePutParams(putParams)
 
 	return 0, err
 }
 
-// [TODO] Consider setting req.IfMatch to lom.GetCustomKey(cmn.ETag) if present
-func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64) (res core.GetReaderResult) {
+func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length int64, pin ...*core.ObjPin) (res core.GetReaderResult) {
+	dl, ctx := newRdl(ctx, &bp.base, lom.Bck()) // read deadline (see rdl.go)
+	defer dl.fini(&res)
+
 	var (
 		attemptingMPD = (length == 0)
 		cloudBck      = lom.Bck().RemoteBck()
 		err           error
 		rangeHeader   string
 	)
+	client, _, err := bp.ociClient(cloudBck)
+	if err != nil {
+		res.ErrCode, res.Err = ociClientToAISError("GetObject", cloudBck.Name, lom.ObjName, err)
+		return res
+	}
 
 	req := ocios.GetObjectRequest{
-		NamespaceName: &bp.namespace,
-		BucketName:    &cloudBck.Name,
-		ObjectName:    &lom.ObjName,
+		RequestMetadata: ociReqMeta(ctx),
+		NamespaceName:   &bp.namespace,
+		BucketName:      &cloudBck.Name,
+		ObjectName:      &lom.ObjName,
 	}
 	if attemptingMPD {
 		rangeHeader = cmn.MakeRangeHdr(0, bp.mpdThreshold)
@@ -699,19 +972,80 @@ func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length
 	} else {
 		rangeHeader = cmn.MakeRangeHdr(offset, length)
 		req.Range = &rangeHeader
+		if p := core.RangePin(pin); p != nil && p.ETag != "" {
+			req.IfMatch = &p.ETag
+		}
 	}
 
-	resp, err := bp.client.GetObject(ctx, req)
+	var cancel context.CancelFunc
+	if attemptingMPD {
+		ctx, cancel = context.WithCancel(ctx) // includes the initial part, before MPD exists
+		defer func() {
+			if res.Err != nil {
+				cancel()
+			}
+		}()
+	}
+	resp, err := client.GetObject(ctx, req)
 	if err != nil {
 		res.ErrCode, res.Err = ociErrorToAISError("GetObject", cloudBck.Name, lom.ObjName, rangeHeader, err, resp)
 		return res
 	}
 
 	if attemptingMPD {
-		return bp.getObjReaderViaMPD(lom, &resp)
+		h := cmn.BackendHelpers.OCI
+		lom.SetCustomKey(cmn.SourceObjMD, apc.OCI)
+		if v, ok := h.EncodeETag(resp.ETag); ok {
+			lom.SetCustomKey(cmn.ETag, v)
+		}
+		if v, ok := h.EncodeCksum(resp.ContentMd5); ok {
+			lom.SetCustomKey(cmn.MD5ObjMD, v)
+		}
+		if mtime := resp.LastModified; mtime != nil {
+			lom.SetCustomKey(cmn.LsoLastModified, fmtLsoTime(mtime.Time))
+			lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(mtime.Time))
+		}
+		expCksum := ociSetMetadata(lom.ObjAttrs(), resp.OpcMeta, resp.ContentType)
+
+		res = bp.getObjReaderViaMPD(ctx, cancel, lom, client, &resp)
+		res.ExpCksum = expCksum
+		if res.Err != nil {
+			cancel()
+			cmn.CloseRemote(resp.Content, lom, 4, cos.ModBackend)
+		}
+		return res
 	}
 
 	res.R = resp.Content
 	res.Size = *resp.ContentLength
 	return res
+}
+
+//
+// sdkRetry => OCI retry policy
+//
+
+// per call: single attempt (see sdkRetryNone); takes precedence over client policy
+var ociNoRetry = sdkRetryNone.oci()
+
+func ociReqMeta(ctx context.Context) (md ocicmn.RequestMetadata) {
+	if cmn.IsNoRetry(ctx) {
+		md.RetryPolicy = &ociNoRetry
+	}
+	return md
+}
+
+// SDK default backoff (no eventual-consistency retries)
+func (sr *sdkRetry) oci() ocicmn.RetryPolicy {
+	if sr.maxAttempts <= 1 {
+		return ocicmn.NoRetryPolicy()
+	}
+	opts := []ocicmn.RetryPolicyOption{
+		ocicmn.ReplaceWithValuesFromRetryPolicy(ocicmn.DefaultRetryPolicyWithoutEventualConsistency()),
+		ocicmn.WithMaximumNumberAttempts(uint(sr.maxAttempts)),
+	}
+	if sr.noBackoff {
+		opts = append(opts, ocicmn.WithFixedBackoff(0))
+	}
+	return ocicmn.NewRetryPolicyWithOptions(opts...)
 }

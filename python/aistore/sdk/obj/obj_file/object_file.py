@@ -1,17 +1,18 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
+from io import BufferedIOBase
 from sys import maxsize as sys_maxsize
-from requests.exceptions import ChunkedEncodingError, ConnectionError, ReadTimeout
-from urllib3.exceptions import ProtocolError, ReadTimeoutError
-from io import BufferedIOBase, BufferedWriter
-from typing import Optional, Generator
-from overrides import override
-from aistore.sdk.obj.content_iterator import BaseContentIterProvider
-from aistore.sdk.obj.obj_file.errors import ObjectFileReaderMaxResumeError
-from aistore.sdk.utils import get_logger
+from typing import Optional
+from warnings import warn
 
+from overrides import override
+
+from aistore.sdk.obj.content_iterator import BaseContentIterProvider
+from aistore.sdk.obj.obj_file.stream import ResumableStream
+from aistore.sdk.utils import get_logger
 
 logger = get_logger(__name__)
 
@@ -27,30 +28,36 @@ class ObjectFileReader(BufferedIOBase):
 
     In case of unexpected stream interruptions (e.g. `ChunkedEncodingError`, `ConnectionError`) or timeouts (e.g.
     `ReadTimeout`), the `read()` method automatically retries and resumes fetching data from the last successfully
-    retrieved chunk. The `max_resume` parameter controls how many retry attempts are made before an error is raised.
+    retrieved chunk. The `max_resume` parameter limits consecutive retry attempts without forward progress.
+    Total retry count is unlimited as long as reads continue to fetch new bytes.
+
+    Entering a context restarts the reader from the beginning, even after `close()`.
 
     Args:
-        content_provider (BaseContentIterProvider): A provider that creates iterators which can fetch object data from AIS in chunks.
-        max_resume (int): Maximum number of resumes allowed for an ObjectFileReader instance.
+        content_provider (BaseContentIterProvider): A provider that creates iterators which
+            can fetch object data from AIS in chunks.
+        max_resume (int): Maximum consecutive retry attempts without forward progress.
     """
 
     def __init__(self, content_provider: BaseContentIterProvider, max_resume: int):
-        self._content_provider = content_provider
-        self._max_resume = max_resume  # Maximum number of resume attempts allowed
-        self._reset()
-
-    def _reset(self, retain_resumes: bool = False) -> None:
-        self._content_iter = self._content_provider.create_iter()
-        self._remainder = None
-        self._resume_position = 0
+        self._stream = ResumableStream(content_provider, max_resume)
+        self._remainder: Optional[memoryview] = None
         self._closed = False
-        if not retain_resumes:
-            self._resume_total = 0
+
+    def _reset(self) -> None:
+        self._stream.restart()
+        self._remainder = None
+        self._closed = False
 
     @override
     def __enter__(self):
         self._reset()
         return self
+
+    @property
+    def closed(self) -> bool:
+        """Return whether the file is closed."""
+        return self._closed
 
     @override
     def readable(self) -> bool:
@@ -78,140 +85,85 @@ class ObjectFileReader(BufferedIOBase):
             raise ValueError("I/O operation on closed file.")
         if size == 0:
             return b""
-        if size is None:
-            size = -1
-
-        # Cache original requested size in case of reset
-        original_size = size
-
-        # Compute initial size of loop using given size
-        # Maximum possible size if size is negative
-        size = sys_maxsize if original_size < 0 else original_size
-
-        result = []
+        if size is None or size < 0:
+            size = sys_maxsize
 
         try:
-            # Consume any remaining data from a previous chunk before fetching new data
-            if self._remainder:
-                if size < len(self._remainder):
-                    result.append(self._remainder[:size])
-                    self._remainder = self._remainder[size:]
-                    size = 0
-                else:
-                    result.append(self._remainder)
-                    size -= len(self._remainder)
-                    self._remainder = None
+            chunk = self._remainder
+            if not chunk:
+                chunk = next(self._stream, None)
+                if chunk is None:
+                    return b""
 
-            # Fetch new chunks from the stream as needed
-            while size:
-                try:
-                    chunk = memoryview(next(self._content_iter))
-                except (
-                    ConnectionError,
-                    ChunkedEncodingError,
-                    ProtocolError,
-                    ReadTimeout,
-                    ReadTimeoutError,
-                ) as err:
-                    # If the stream is broken (e.g. TCP reset, dropped connection, malformed or incomplete chunk)
-                    # or there is a timeout, retry with a new iterator from the last known position
-                    self._content_iter = self._handle_broken_stream(err)
+            chunk_size = len(chunk)
+            if size < chunk_size:
+                self._remainder = chunk[size:]
+                return bytes(chunk[:size])
 
-                    # If the object is remote and not cached, reset the iterator and restart the read operation
-                    # to avoid timeouts when streaming non-cached remote objects with byte ranges (must wait for
-                    # entire object to be cached in-cluster).
-                    if not self._content_iter:
-                        self._reset(retain_resumes=True)
+            self._remainder = None
+            if size == chunk_size:
+                # A full view of plain bytes needs no additional copy.
+                data = chunk.obj
+                if (
+                    type(data) is bytes  # pylint: disable=unidiomatic-typecheck
+                    and chunk_size == len(data)
+                    and chunk.c_contiguous
+                ):
+                    return data
+                return bytes(chunk)
 
-                        # Compute new size of loop using given size
-                        # Maximum possible size if size is negative
-                        size = sys_maxsize if original_size < 0 else original_size
-
-                    continue
-
-                except StopIteration:
-                    # End of stream, exit loop
-                    break
-
-                # Track the position of the stream by adding the length of each fetched chunk
-                self._resume_position += len(chunk)
-
-                # Add the part of the chunk that fits within the requested size and
-                # store any leftover data for the next read
-                if size < len(chunk):
-                    result.append(chunk[:size])
-                    self._remainder = chunk[size:]
-                    size = 0
-                else:
-                    result.append(chunk)
-                    self._remainder = None
-                    size -= len(chunk)
+            size -= chunk_size
+            result = self._read_chunks(chunk, size)
 
         except Exception as err:
-            obj_path = self._content_provider.client.path
-            # Handle any unexpected errors, log them with context, close the file, and re-raise
             logger.error(
                 "Error while reading object at '%s': %s. Closing file.",
-                obj_path,
+                self._stream.path,
                 err,
                 exc_info=True,
             )
             self.close()
             raise err
 
-        # Assemble the final bytes object with a single data copy
         return b"".join(result)
+
+    def _read_chunks(self, first_chunk: memoryview, size: int) -> list[memoryview]:
+        """Collect the first chunk and up to size additional bytes, buffering any excess."""
+        result = [first_chunk]
+        while size:
+            chunk = next(self._stream, None)
+            if chunk is None:
+                break
+
+            chunk_size = len(chunk)
+            if size < chunk_size:
+                result.append(chunk[:size])
+                self._remainder = chunk[size:]
+                break
+            result.append(chunk)
+            size -= chunk_size
+        return result
 
     @override
     def close(self) -> None:
         """Close the file."""
         self._closed = True
-        if self._content_iter:
-            self._content_iter.close()
-
-    def _handle_broken_stream(
-        self, err: Exception
-    ) -> Optional[Generator[bytes, None, None]]:
-        """
-        Handle the broken stream/iterator by incrementing the resume count, logging a warning,
-        and returning a newly instantiated iterator from the last known position.
-
-        Args:
-            err (Exception): The error that caused the resume attempt.
-
-        Returns:
-            Optional[Generator[bytes, None, None]]: The new generator. None if the object is not cached.
-
-        Raises:
-            ObjectFileReaderMaxResumeError: If the maximum number of resume attempts is exceeded.
-        """
-
-        # Increment the number of resume attempts
-        # Error if exceed max resume count
-        self._resume_total += 1
-        if self._resume_total > self._max_resume:
-            raise ObjectFileReaderMaxResumeError(err, self._resume_total) from err
-
-        obj_path = self._content_provider.client.path
-        logger.warning(
-            "Error while reading '%s', retrying %d/%d",
-            obj_path,
-            self._resume_total,
-            self._max_resume,
-            exc_info=err,
-        )
-
-        # If remote object is not cached, start over
-        if not self._content_provider.client.head().present:
-            return None
-
-        # Otherwise, resume from last known position
-        return self._content_provider.create_iter(offset=self._resume_position)
+        self._remainder = None
+        self._stream.close()
 
 
-class ObjectFileWriter(BufferedWriter):
+class ObjectFileWriter(BufferedIOBase):
     """
-    A file-like writer object for AIStore, extending `BufferedWriter`.
+    A file-like writer object for AIStore, extending `BufferedIOBase`.
+
+    Writes go directly to AIStore; no local write buffer is added. Use a context
+    manager or call `close()` to finalize the object. Finalization only warns
+    if the writer is left open; it does not send requests to the cluster.
+
+    Write mode truncates the object when the writer is created. Entering a
+    context preserves any data already written by the open writer. Entering a
+    context with a closed writer raises `ValueError`. Create a new writer with
+    `ObjectWriter.as_file()` to write again.
 
     Args:
         obj_writer (ObjectWriter): The ObjectWriter instance for handling write operations.
@@ -226,23 +178,33 @@ class ObjectFileWriter(BufferedWriter):
         self._obj_writer = obj_writer
         self._mode = mode
         self._handle = ""
+        self._closed = True
+        if self._mode == "w":
+            self._obj_writer.put_content(b"")
         self._closed = False
-        if self._mode == "w":
-            self._obj_writer.put_content(b"")
+
+    @property
+    def closed(self) -> bool:
+        """Return whether the file is closed."""
+        return self._closed
+
+    def __del__(self) -> None:
+        # The inherited finalizer calls close(), which can send a remote flush.
+        if not getattr(self, "_closed", True):
+            warn(f"unclosed {self!r}", ResourceWarning, source=self)
 
     @override
-    def __enter__(self, *args, **kwargs):
-        if self._mode == "w":
-            self._obj_writer.put_content(b"")
-        return self
+    def writable(self) -> bool:
+        """Return whether the file is writable."""
+        return not self.closed
 
-    @override
+    @override(check_signature=False)  # Preserve the public buffer keyword.
     def write(self, buffer: bytes) -> int:
         """
         Write data to the object.
 
         Args:
-            data (bytes): The data to write.
+            buffer (bytes): The data to write.
 
         Returns:
             int: Number of bytes written.

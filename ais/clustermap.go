@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"sync"
 	ratomic "sync/atomic"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -22,12 +24,15 @@ import (
 	"github.com/NVIDIA/aistore/cmn/k8s"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/memsys"
 
 	jsoniter "github.com/json-iterator/go"
 )
 
 const clusterMap = "Smap"
+
+const metasyncWaitForever time.Duration = -1
 
 // NOTE: to access Snode, Smap and related structures, external
 //       packages and HTTP clients must import aistore/cluster (and not ais)
@@ -51,16 +56,20 @@ const clusterMap = "Smap"
 
 type (
 	smapX struct {
-		_sgl *memsys.SGL // jsp-formatted
-		vstr string      // itoa(Version)
+		_sgl     *memsys.SGL // jsp-formatted
+		vstr     string      // itoa(Version)
+		weighted bool        // published Smap only (joinReq)
 		meta.Smap
 	}
 	smapOwner struct {
 		smap    ratomic.Pointer[smapX]
 		sls     *sls
 		fpath   string
+		mpath   string // target's 2nd copy
 		immSize int64
 		mu      sync.Mutex
+		// ditto
+		isTarget bool
 	}
 	sls struct {
 		listeners map[string]meta.Slistener
@@ -74,13 +83,19 @@ type (
 		post  func(ctx *smapModifier, clone *smapX)
 		final func(ctx *smapModifier, clone *smapX)
 
-		smap   *smapX       // pre-modification smap that the modifier clones (and modifies)
-		rmdCtx *rmdModifier // in particular, rmd prev and cur (below)
+		smap     *smapX        // pre-modification smap that the modifier clones (and modifies)
+		rmdCtx   *rmdModifier  // in particular, rmd prev and cur (below)
+		waitTout time.Duration // metasync wait after enqueueing: <0 unbounded, >0 bounded, 0 none (RMD wait takes precedence)
 
 		msg         *apc.ActMsg  // action modifying smap (apc.Act*)
 		nsi         *meta.Snode  // new node to be added
+		osi         *meta.Snode  // node with the same ID that nsi replaced (see putNode)
+		nversStr    string       // joining node's software version
+		voteUUID    string       // cluster UUID for voteVer
+		voteVer     string       // highest published software version reported during the election
 		nid         string       // node ID of the candidate primary
 		sid         string       // ID of the node to modify
+		sids        []string     // IDs of nodes to modify as one operation
 		flags       cos.BitFlags // enum cmn.Snode* to set or clear
 		nver        int64        // new Smap version (cloned and modified `smap` - see above)
 		status      int          // resulting http.Status*
@@ -99,6 +114,17 @@ var (
 	_ meta.Sowner        = (*smapOwner)(nil)
 	_ meta.SmapListeners = (*sls)(nil)
 )
+
+func (ctx *smapModifier) nodeIDs() []string {
+	if len(ctx.sids) > 0 {
+		debug.Assert(ctx.sid == "")
+		return ctx.sids
+	}
+	if ctx.sid != "" {
+		return []string{ctx.sid}
+	}
+	return nil
+}
 
 // as revs
 func (*smapX) tag() string       { return revsSmapTag }
@@ -150,48 +176,30 @@ func (m *smapX) init(tsize, psize int) {
 //
 
 // executed only by primary
-func (m *smapX) staffIC() (count int) {
-	_ = m._setIC(m.Primary)
-	m.Primary = m.GetNode(m.Primary.ID())
-
-	count = m.ICCount()
-	if count < meta.DfltCountIC {
-		// assign additional IC members, if available
-		for _, psi := range m.Pmap {
-			if psi.Flags.IsSet(meta.SnodeNonElectable) || !m._setIC(psi) {
-				continue
-			}
-			count++
-			if count >= meta.DfltCountIC {
-				return count
-			}
+func (m *smapX) staffIC() (changed bool) {
+	members := meta.NodeMap{m.Primary.ID(): m.Primary}
+	for len(members) < meta.DfltCountIC {
+		psi := m.HrwICMember(members)
+		if psi == nil {
+			break
 		}
-	} else if count > meta.DfltCountIC {
-		if m.unstaffIC() {
-			count--
-		}
+		members[psi.ID()] = psi
 	}
-	return count
-}
-
-// remove one
-func (m *smapX) unstaffIC() bool {
+	// apply only membership changes, without clearing and re-adding retained members
 	for pid, psi := range m.Pmap {
-		if pid == m.Primary.ID() || !m.IsIC(psi) {
+		_, selected := members[pid]
+		if selected == psi.IsIC() {
 			continue
 		}
-		m.clearNodeFlags(pid, meta.SnodeIC)
-		return true
+		if selected {
+			m.setNodeFlags(pid, meta.SnodeIC)
+		} else {
+			m.clearNodeFlags(pid, meta.SnodeIC)
+		}
+		changed = true
 	}
-	return false
-}
-
-func (m *smapX) _setIC(psi *meta.Snode) (ok bool) {
-	if !m.IsIC(psi) {
-		m.setNodeFlags(psi.ID(), meta.SnodeIC)
-		ok = true
-	}
-	return ok
+	m.Primary = m.GetProxy(m.Primary.ID())
+	return changed
 }
 
 // check configured "original" and "discovery" URLs vs IC members' control,
@@ -204,7 +212,7 @@ func (m *smapX) configURLsIC(original, discovery string) (orig, disc string) {
 
 	// extra effort to avoid changing existing URLs if they work
 	for _, psi := range m.Pmap {
-		if !m.IsIC(psi) {
+		if !m.IsIC(psi) || psi.InMaintOrDecomm() {
 			continue
 		}
 		if orig == "" && original != "" && psi.URL(cmn.NetIntraControl) == original {
@@ -219,7 +227,7 @@ func (m *smapX) configURLsIC(original, discovery string) (orig, disc string) {
 	// pick alternatives
 outer:
 	for _, psi := range m.Pmap {
-		if !m.IsIC(psi) {
+		if !m.IsIC(psi) || psi.InMaintOrDecomm() {
 			continue
 		}
 		switch {
@@ -247,8 +255,8 @@ func (m *smapX) isValid() bool {
 		return false
 	}
 	if m.isPresent(m.Primary) {
-		cos.Assert(m.Primary.ID() != "")
-		return true
+		debug.Assert(m.Primary.ID() != "")
+		return m.Primary.ID() != ""
 	}
 	return false
 }
@@ -266,14 +274,16 @@ func (m *smapX) validate() error {
 	if m.Primary == nil {
 		return errors.New(clusterMap + ": primary <nil>")
 	}
+	if m.Primary.ID() == "" { // (received Smap may be malformed - see clupost.verify)
+		return errors.New(clusterMap + ": primary with empty ID")
+	}
 	if !m.isPresent(m.Primary) {
 		return errors.New(clusterMap + ": primary not present")
 	}
-	cos.Assert(m.Primary.ID() != "")
 	if !cos.IsValidUUID(m.UUID) {
 		return fmt.Errorf(clusterMap+": invalid UUID %q", m.UUID)
 	}
-	return nil
+	return m.checkSoftVersion()
 }
 
 func (m *smapX) isPrimary(self *meta.Snode) bool {
@@ -327,32 +337,26 @@ func (m *smapX) delProxy(pid string) {
 	m.Version++
 }
 
-func (m *smapX) putNode(nsi *meta.Snode, flags cos.BitFlags, silent bool) {
-	var (
-		id  = nsi.ID()
-		old *meta.Snode
-	)
+// add or replace the node; return the replaced one (same ID), if any
+func (m *smapX) putNode(nsi *meta.Snode, flags cos.BitFlags) (old *meta.Snode) {
+	id := nsi.ID()
 	nsi.Flags = flags
 	if nsi.IsProxy() {
 		if old = m.GetProxy(id); old != nil {
 			m.delProxy(id)
 		}
 		m.addProxy(nsi)
-		if flags.IsSet(meta.SnodeNonElectable) {
-			nlog.Warningln(nsi.String(), "won't be electable")
-		}
 	} else {
-		debug.Assert(nsi.IsTarget())
+		debug.AssertFunc(func() bool { return nsi.IsTarget() })
 		if old = m.GetTarget(id); old != nil { // ditto
+			nsi.Placement = old.Placement // primary-assigned
 			m.delTarget(id)
+		} else {
+			nsi.Placement = nil // new target: the caller assigns (see clupost.placementWeight)
 		}
 		m.addTarget(nsi)
 	}
-	if old != nil {
-		nlog.Warningln("same ID", old.StringEx(), "vs (joining)", nsi.StringEx(), "->", m.StringEx())
-	} else if !silent {
-		nlog.Infoln("joined", nsi.String(), "->", m.StringEx())
-	}
+	return old
 }
 
 func (m *smapX) clone() *smapX {
@@ -410,7 +414,6 @@ func (m *smapX) handleDuplicateNode(nsi *meta.Snode, del bool) (err error) {
 	if osi, err = m.IsDupNet(nsi); err == nil {
 		return
 	}
-	nlog.Errorln(err)
 	if !del {
 		return
 	}
@@ -425,7 +428,7 @@ func (m *smapX) handleDuplicateNode(nsi *meta.Snode, del bool) (err error) {
 	return
 }
 
-func (m *smapX) validateUUID(si *meta.Snode, newSmap *smapX, sender string, cieNum int) (err error) {
+func (m *smapX) validateUUID(si *meta.Snode, newSmap *smapX, sender string, code cieCode) (err error) {
 	if m == nil || newSmap == nil || newSmap.Version == 0 {
 		return
 	}
@@ -440,7 +443,7 @@ func (m *smapX) validateUUID(si *meta.Snode, newSmap *smapX, sender string, cieN
 		sender = "???"
 	}
 	s := fmt.Sprintf("%s: Smaps have different UUIDs: local [%s, %s] vs from [%s, %s]",
-		ciError(cieNum), si, m.StringEx(), sender, newSmap.StringEx())
+		ciError(code), si, m.StringEx(), sender, newSmap.StringEx())
 	err = &errSmapUUIDDiffer{s}
 	return
 }
@@ -476,7 +479,9 @@ func (m *smapX) clearNodeFlags(id string, flags cos.BitFlags) {
 	m._applyFlags(si, si.Flags.Clear(flags))
 }
 
-func (m *smapX) mergeFlags(from *smapX) (clone *smapX) {
+// restore primary-assigned flags and weights; keep fresh endpoints and keys
+func (m *smapX) mergeNodeProps(from *smapX) (clone *smapX) {
+	clone = m
 	all := []meta.NodeMap{from.Tmap, from.Pmap}
 	for _, mm := range all {
 		for _, osi := range mm {
@@ -484,14 +489,18 @@ func (m *smapX) mergeFlags(from *smapX) (clone *smapX) {
 			if nsi == nil {
 				continue
 			}
-			if osi.Flags == nsi.Flags {
+			weighted := osi.PlacementWeight() > 0 // otherwise, keep the requested weight (if any)
+			if osi.Flags == nsi.Flags && (!weighted || osi.PlacementWeight() == nsi.PlacementWeight()) {
 				continue
 			}
-			if clone == nil {
+			if clone == m {
 				clone = m.clone()
 			}
 			nsi = clone.GetNode(osi.ID())
 			nsi.Flags = osi.Flags
+			if weighted {
+				nsi.Placement = osi.Placement
+			}
 			if nsi.IsTarget() {
 				clone.Tmap[nsi.ID()] = nsi
 			} else {
@@ -506,25 +515,103 @@ func (m *smapX) mergeFlags(from *smapX) (clone *smapX) {
 // smapOwner //
 ///////////////
 
-func newSmapOwner(config *cmn.Config) *smapOwner {
+func newSmapOwner(config *cmn.Config, isTarget bool) *smapOwner {
 	return &smapOwner{
-		sls:   newSmapListeners(),
-		fpath: filepath.Join(config.ConfigDir, fname.Smap),
+		sls:      newSmapListeners(),
+		fpath:    filepath.Join(config.ConfigDir, fname.Smap),
+		isTarget: isTarget,
 	}
 }
 
-func (r *smapOwner) load(smap *smapX) (loaded bool, err error) {
+// Load the main (ConfigDir) replica.
+// NOTE:
+// - when the main replica loads we ignore the backup outright - not compared, not merged;
+// - this is intentional; compare with the respective BMD logic
+func (r *smapOwner) load(smap *smapX) (fromPath string, err error) {
 	_, err = jsp.LoadMeta(r.fpath, smap)
-	if err != nil {
-		if cos.IsNotExist(err) {
-			return false, nil
+	if err == nil {
+		if smap.version() != 0 && smap.isValid() && cos.IsValidUUID(smap.UUID) {
+			return r.fpath, nil
 		}
-		return false, err
+		err = fmt.Errorf("unexpected: persistent %s is invalid", smap)
 	}
-	if smap.version() == 0 || !smap.isValid() {
-		return false, fmt.Errorf("unexpected: persistent %s is invalid", smap)
+
+	// try backup
+	if fromPath = r.loadBackup(smap, err); fromPath != "" {
+		return fromPath, nil
 	}
-	return true, nil
+	if cos.IsNotExist(err) {
+		return "", nil // likely: keep starting up with no Smap
+	}
+	return "", err
+}
+
+// (target only) recover from the mountpath backup when the ConfigDir copy cannot be loaded:
+// - scan all available mountpaths: the HRW-selected location may have changed since the last write
+// - missing, unreadable, and invalid copies are tolerated
+// - among valid copies with the same cluster UUID, the highest version wins
+// - conflicting UUIDs constitute a fatal cluster-integrity error
+func (r *smapOwner) loadBackup(smap *smapX, prevErr error) (fromPath string) {
+	if !r.isTarget {
+		return ""
+	}
+	var (
+		maxv   *smapX
+		mpath  string
+		cnt    int
+		anyErr bool
+	)
+	for _, mi := range fs.GetAvail() {
+		fpath := filepath.Join(mi.Path, fname.Smap)
+		cand, err := _loadSmap(fpath)
+		if err != nil {
+			if !cos.IsNotExist(err) {
+				nlog.Errorln("failed to load Smap backup from", fpath, "err:", err)
+				anyErr = true
+			}
+			continue
+		}
+		cnt++
+		if maxv == nil {
+			maxv, mpath = cand, mi.Path
+			continue
+		}
+		if cand.UUID != maxv.UUID {
+			if cand.UUID != maxv.UUID {
+				cos.ExitLogf("%s: Smap backups have different UUIDs: [%s from %q] vs [%s from %q]",
+					ciError(cieSmapBackupUUID), maxv.StringEx(), filepath.Join(mpath, fname.Smap), cand.StringEx(), fpath)
+			}
+			return ""
+		}
+		if cand.version() > maxv.version() {
+			maxv, mpath = cand, mi.Path
+		}
+	}
+	if maxv == nil {
+		return ""
+	}
+	if cnt > 1 {
+		nlog.Warningln("multiple Smap backups:", cnt, "- taking", maxv.String(), "from", mpath)
+	} else if !anyErr {
+		// remember the location iff it is the sole copy;
+		// otherwise, leave r.mpath empty so the next store performs a full sweep
+		r.mpath = mpath
+	}
+	*smap = *maxv
+	nlog.Warningln("loaded Smap backup copy:", smap.StringEx(),
+		"from", mpath, "after failing to load it from", r.fpath, "[", prevErr, "]")
+	return filepath.Join(mpath, fname.Smap)
+}
+
+func _loadSmap(fpath string) (*smapX, error) {
+	smap := newSmap()
+	if _, err := jsp.LoadMeta(fpath, smap); err != nil {
+		return nil, err
+	}
+	if smap.version() == 0 || !smap.isValid() || !cos.IsValidUUID(smap.UUID) {
+		return nil, fmt.Errorf("invalid %s", smap)
+	}
+	return smap, nil
 }
 
 func (r *smapOwner) Get() *meta.Smap               { return &r.get().Smap }
@@ -543,7 +630,11 @@ func (r *smapOwner) put(smap *smapX) {
 	for _, psi := range smap.Pmap {
 		psi.SetName()
 	}
+	smap.weighted = false
 	for _, tsi := range smap.Tmap {
+		if tsi.Placement != nil {
+			smap.weighted = true
+		}
 		tsi.SetName()
 		tsi.InitNetNamer()
 	}
@@ -567,6 +658,10 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 	)
 	r.mu.Lock()
 	smap := r.get()
+	if smap != nil && smap.UUID == newSmap.UUID && newSmap.Version >= smap.Version && smap.higherSoftVersion(newSmap) {
+		r.mu.Unlock()
+		return fmt.Errorf("%s: cannot lower cluster software version from %q to %q", si, smap.SoftVersion, newSmap.SoftVersion)
+	}
 	if nsi := newSmap.GetNode(si.ID()); nsi != nil && si.Flags != nsi.Flags {
 		ofl, nfl = si.Flags, nsi.Flags
 		ofs, nfs = si.Fl2S(), nsi.Fl2S()
@@ -575,6 +670,10 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 	if smap != nil {
 		curVer, newVer := smap.Version, newSmap.version()
 		if newVer <= curVer {
+			if newSmap.UUID == smap.UUID && newSmap.higherSoftVersion(smap) {
+				r.mu.Unlock()
+				return fmt.Errorf("%s: cannot install software level %s from %s over %s", si, newSmap.SoftVersion, newSmap, smap)
+			}
 			var err error
 			if newVer < curVer {
 				// considered benign in most cases
@@ -585,12 +684,11 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 		}
 	}
 
-	if !r.persistBytes(payload) {
-		if err := r.persist(newSmap); err != nil {
-			r.mu.Unlock()
-			return err
-		}
+	if err := r.save(r.fpath, newSmap, payload); err != nil {
+		r.mu.Unlock()
+		return err
 	}
+	r.storeBackup(newSmap, payload) // best-effort 2nd copy
 	r.put(newSmap)
 
 	r.mu.Unlock()
@@ -603,33 +701,24 @@ func (r *smapOwner) synchronize(si *meta.Snode, newSmap *smapX, payload msPayloa
 	return nil
 }
 
-// write metasync-sent bytes directly (no json)
-func (r *smapOwner) persistBytes(payload msPayload) (done bool) {
-	if payload == nil {
-		return
-	}
-	smapValue := payload[revsSmapTag]
-	if smapValue == nil {
-		return
-	}
-	var (
-		smap *meta.Smap
-		wto  = cos.NewBuffer(smapValue)
-		err  = jsp.SaveMeta(r.fpath, smap, wto)
-	)
-	done = err == nil
-	return
+func (r *smapOwner) persist(newSmap *smapX) error {
+	return r.save(r.fpath, newSmap, nil)
 }
 
-// Must be called under lock
-func (r *smapOwner) persist(newSmap *smapX) error {
+// reuse the metasync bytes for both copies (under the Smap lock)
+func (r *smapOwner) save(fpath string, newSmap *smapX, payload msPayload) error {
+	if b := payload[revsSmapTag]; b != nil {
+		if err := jsp.SaveMeta(fpath, newSmap, cos.NewBuffer(b)); err == nil {
+			return nil
+		}
+	}
 	sgl := newSmap._sgl
 	if sgl == nil {
 		sgl = newSmap._encode(r.immSize)
 		r.immSize = max(r.immSize, sgl.Len())
 		defer sgl.Free()
 	}
-	return jsp.SaveMeta(r.fpath, newSmap, sgl)
+	return jsp.SaveMeta(fpath, newSmap, sgl)
 }
 
 // executes under lock
@@ -669,6 +758,37 @@ func (r *smapOwner) modify(ctx *smapModifier) error {
 	return nil
 }
 
+// (target only) second copy on a single HRW-selected mountpath
+// - best-effort: no error propagation, never fatal
+// - seed, not a replica: contributes UUID + peer URLs at startup, never authoritative
+// - caller must hold r.mu
+func (r *smapOwner) storeBackup(smap *smapX, payload msPayload) {
+	if !r.isTarget {
+		return
+	}
+	mi, _, err := fs.Hrw(cos.UnsafeB(fname.Smap))
+	if err != nil {
+		return // no mountpaths
+	}
+	if err := r.save(filepath.Join(mi.Path, fname.Smap), smap, payload); err != nil {
+		nlog.Errorln("failed to backup", smap.String(), "=>", mi.String(), "err:", err)
+		return
+	}
+
+	// track last-used mpath <= smap
+	if r.mpath == "" {
+		// first backup(?)
+		for _, omi := range fs.GetAvail() {
+			if omi.Path != mi.Path {
+				cos.RemoveFile(filepath.Join(omi.Path, fname.Smap))
+			}
+		}
+	} else if r.mpath != mi.Path { // moved
+		cos.RemoveFile(filepath.Join(r.mpath, fname.Smap))
+	}
+	r.mpath = mi.Path
+}
+
 /////////
 // sls //
 /////////
@@ -676,7 +796,7 @@ func (r *smapOwner) modify(ctx *smapModifier) error {
 func newSmapListeners() *sls {
 	sls := &sls{
 		listeners: make(map[string]meta.Slistener, 16),
-		postCh:    make(chan int64, 32),
+		postCh:    make(chan int64, dfltControlChanCap),
 	}
 	return sls
 }

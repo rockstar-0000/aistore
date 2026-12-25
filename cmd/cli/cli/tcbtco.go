@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -17,7 +18,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/xact"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/urfave/cli"
 )
 
@@ -73,7 +73,7 @@ func copyBucketHandler(c *cli.Context) (err error) {
 		}
 		err := copyObject(c, bckFrom, objFrom, bckTo, objTo)
 		if err != nil {
-			if cos.IsErrNotFound(err) && strings.Contains(err.Error(), bckFrom.Cname(objFrom)) {
+			if cos.IsNotExist(err) && strings.Contains(err.Error(), bckFrom.Cname(objFrom)) {
 				err = fmt.Errorf("source object %q not found (did you mean to copy multiple objects with prefix %q?)", bckFrom.Cname(objFrom), objFrom)
 			}
 		}
@@ -101,7 +101,9 @@ func copyTransform(c *cli.Context, etlName, objNameOrTmpl string, bckFrom, bckTo
 
 	allIncludingRemote := flagIsSet(c, copyAllObjsFlag)
 	empty, err := isBucketEmpty(bckFrom, !bckFrom.IsRemote() || !allIncludingRemote /*cached*/)
-	debug.AssertNoErr(err)
+	if err != nil {
+		return err
+	}
 	if empty {
 		if bckFrom.IsRemote() && !allIncludingRemote {
 			hint := "(tip: use option %s to " + text1 + " remote objects from the backend store)\n"
@@ -132,9 +134,8 @@ func copyTransform(c *cli.Context, etlName, objNameOrTmpl string, bckFrom, bckTo
 		if herr, ok := err.(*cmn.ErrHTTP); !ok || herr.Status != http.StatusNotFound {
 			return err
 		}
-		warn := fmt.Sprintf("destination %s doesn't exist and will be created with configuration copied from the source (%s))",
+		actionWarnf(c, "destination %s doesn't exist and will be created with configuration copied from the source (%s)",
 			bckTo.Cname(""), bckFrom.Cname(""))
-		actionWarn(c, warn)
 	}
 
 	dryRun := flagIsSet(c, copyDryRunFlag)
@@ -208,8 +209,7 @@ func copyBucket(c *cli.Context, bckFrom, bckTo cmn.Bck) error {
 		from, to     = bckFrom.Cname(""), bckTo.Cname("")
 	)
 	if showProgress && flagIsSet(c, copyDryRunFlag) {
-		warn := fmt.Sprintf("dry-run option is incompatible with %s - "+NIY, qflprn(progressFlag))
-		actionWarn(c, warn)
+		actionWarnf(c, "dry-run option is incompatible with %s - "+NIY, qflprn(progressFlag))
 		showProgress = false
 	}
 	// copy: with/wo progress/wait
@@ -229,8 +229,7 @@ func copyBucket(c *cli.Context, bckFrom, bckTo cmn.Bck) error {
 
 	if flagIsSet(c, copyAllObjsFlag) && (bckFrom.Provider != apc.AIS || !bckFrom.Ns.IsGlobal()) {
 		const s = "copying remote (ie, not in-cluster) objects may take considerable time"
-		warn := fmt.Sprintf("%s (tip: use %s to show progress, '--help' for details)", s, qflprn(progressFlag))
-		actionWarn(c, warn)
+		actionWarnf(c, "%s (tip: use %s to show progress, '--help' for details)", s, qflprn(progressFlag))
 	}
 
 	xid, err := api.CopyBucket(apiBP, bckFrom, bckTo, &msg, fltPresence)
@@ -296,46 +295,33 @@ func etlBucketHandler(c *cli.Context) error {
 	return copyTransform(c, etlNameOrPipeline, objFrom, bckFrom, bckTo)
 }
 
-func etlBucket(c *cli.Context, etlNameOrPipeline string, bckFrom, bckTo cmn.Bck) error {
-	// Parse pipeline or single ETL name
-	var transform apc.Transform
+func parseETLTransform(etlNameOrPipeline string) (apc.Transform, error) {
 	etlNames, err := parseETLNames(etlNameOrPipeline)
 	if err != nil {
-		return err
+		return apc.Transform{}, err
 	}
-	transform = apc.Transform{
+	transform := apc.Transform{
 		Name: etlNames[0], // First ETL in the pipeline
 	}
 	if len(etlNames) > 1 {
 		transform.Pipeline = etlNames[1:] // Only populate pipeline if more than one ETL
 	}
+	return transform, nil
+}
 
+func etlBucket(c *cli.Context, etlNameOrPipeline string, bckFrom, bckTo cmn.Bck) error {
+	transform, err := parseETLTransform(etlNameOrPipeline)
+	if err != nil {
+		return err
+	}
 	var msg = apc.TCBMsg{
 		Transform: transform,
 	}
 	if err := _iniTCBMsg(c, &msg); err != nil {
 		return err
 	}
-	if flagIsSet(c, etlExtFlag) {
-		mapStr := parseStrFlag(c, etlExtFlag)
-		extMap := make(cos.StrKVs, 1)
-		err := jsoniter.UnmarshalFromString(mapStr, &extMap)
-		if err != nil {
-			// add quotation marks and reparse
-			tmp := strings.ReplaceAll(mapStr, " ", "")
-			tmp = strings.ReplaceAll(tmp, "{", "{\"")
-			tmp = strings.ReplaceAll(tmp, "}", "\"}")
-			tmp = strings.ReplaceAll(tmp, ":", "\":\"")
-			tmp = strings.ReplaceAll(tmp, ",", "\",\"")
-			if jsoniter.UnmarshalFromString(tmp, &extMap) == nil {
-				err = nil
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("invalid format --%s=%q. Usage examples: {jpg:txt}, \"{in1:out1,in2:out2}\"",
-				etlExtFlag.GetName(), mapStr)
-		}
-		msg.Ext = extMap
+	if err := parseExtFlag(c, &msg.Ext); err != nil {
+		return err
 	}
 
 	// by default, copying objects in the cluster, with an option to override
@@ -379,4 +365,103 @@ func etlBucket(c *cli.Context, etlNameOrPipeline string, bckFrom, bckTo cmn.Bck)
 	locBytes, outBytes, inBytes := snaps.ByteCounts(xid)
 	fmt.Fprintf(c.App.Writer, "ETL byte stats:\t transformed=%d, sent=%d, received=%d", locBytes, outBytes, inBytes)
 	return nil
+}
+
+func etlInspectHandler(c *cli.Context) error {
+	if c.NArg() < 2 {
+		return missingArgumentsError(c, c.Command.ArgsUsage)
+	}
+	if c.NArg() > 2 {
+		return incorrectUsageMsg(c, "too many arguments")
+	}
+	etlNameOrPipeline := c.Args().Get(0)
+	bckFrom, objNameOrTmpl, err := parseBckObjURI(c, c.Args().Get(1), true /*emptyObjnameOK*/)
+	if err != nil {
+		return err
+	}
+	return etlInspect(c, etlNameOrPipeline, objNameOrTmpl, bckFrom)
+}
+
+func etlInspect(c *cli.Context, etlNameOrPipeline, objNameOrTmpl string, bckFrom cmn.Bck) error {
+	// Resolve the user input into one of:
+	// - no object/list/template: inspect the entire bucket via x-tcb
+	// - object/list/template: inspect selected objects via x-tco
+	oltp, err := dopOLTP(c, bckFrom, objNameOrTmpl)
+	if err != nil {
+		return err
+	}
+	transform, err := parseETLTransform(etlNameOrPipeline)
+	if err != nil {
+		return err
+	}
+	fltPresence := cos.Ternary(flagIsSet(c, etlAllObjsFlag), apc.FltExists, apc.FltPresent)
+
+	//
+	// (1) inspect bucket (x-tcb)
+	//
+	if oltp.objName == "" && oltp.list == "" && oltp.tmpl == "" {
+		msg := apc.TCBMsg{Transform: transform}
+		if err := _iniTCBMsg(c, &msg); err != nil {
+			return err
+		}
+		xid, err := api.ETLInspectBucket(apiBP, bckFrom, &msg, fltPresence)
+		if errV := handleETLHTTPError(err, transform.Name); errV != nil {
+			return errV
+		}
+		return etlInspectDone(c, xid, apc.ActETLBck, transform.Name, bckFrom)
+	}
+
+	//
+	// (2) inspect selected objects (x-tco)
+	//
+	if oltp.list == "" && oltp.tmpl == "" {
+		oltp.list = oltp.objName
+	}
+	msg := cmn.TCOMsg{}
+	{
+		msg.Transform = transform
+		msg.LatestVer = flagIsSet(c, latestVerFlag)
+		if flagIsSet(c, numWorkersFlag) {
+			msg.NumWorkers = parseIntFlag(c, numWorkersFlag)
+		}
+		if oltp.list != "" {
+			msg.ObjNames = splitCsv(oltp.list)
+		} else {
+			if _, err := cos.NewParsedTemplate(oltp.tmpl); err != nil && err != cos.ErrEmptyTemplate {
+				return err
+			}
+			msg.Template = oltp.tmpl
+		}
+	}
+	xid, err := api.ETLInspectMultiObj(apiBP, bckFrom, &msg, fltPresence)
+	if errV := handleETLHTTPError(err, transform.Name); errV != nil {
+		return errV
+	}
+	return etlInspectDone(c, xid, apc.ActETLObjects, transform.Name, bckFrom)
+}
+
+func etlInspectDone(c *cli.Context, xid, kind, etlName string, bckFrom cmn.Bck) error {
+	_, xname := xact.GetKindName(kind)
+	text := fmt.Sprintf("%s %s", xact.Cname(xname, xid), bckFrom.String())
+	if !flagIsSet(c, waitFlag) && !flagIsSet(c, waitJobXactFinishedFlag) {
+		fmt.Fprintln(c.App.Writer, text)
+		fmt.Fprintln(c.App.Writer, etlInspectErrorsMsg(etlName, xid))
+		return nil
+	}
+
+	var timeout time.Duration
+	if flagIsSet(c, waitJobXactFinishedFlag) {
+		timeout = parseDurationFlag(c, waitJobXactFinishedFlag)
+	}
+	fmt.Fprintln(c.App.Writer, text+" ...")
+	// print the failed-objects hint in both cases - it matters the most
+	// when the (validating) job finishes with errors
+	err := waitXact(&xact.ArgsMsg{ID: xid, Kind: kind, Timeout: timeout})
+	fmt.Fprintln(c.App.Writer, etlInspectErrorsMsg(etlName, xid))
+	return err
+}
+
+func etlInspectErrorsMsg(etlName, xid string) string {
+	cmd := cliName + " " + commandETL + " " + commandShow + " " + cmdErrors
+	return fmt.Sprintf("To view failed objects, run '%s %s %s'", cmd, etlName, xid)
 }

@@ -1,14 +1,12 @@
 #
-# Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
-import warnings
-
 from dataclasses import dataclass
-from io import BufferedWriter
-from pathlib import Path
+from io import BufferedIOBase
 from typing import Dict, Optional
-import os
+import posixpath
 from urllib.parse import quote
 
 from requests import Response
@@ -17,16 +15,17 @@ from aistore.sdk.archive_config import ArchiveConfig
 from aistore.sdk.blob_download_config import BlobDownloadConfig
 from aistore.sdk.etl import ETLConfig
 from aistore.sdk.const import (
+    AIS_BCK_NAME,
+    AIS_BCK_PROVIDER,
+    AIS_OBJ_NAME,
     BYTE_RANGE_PREFIX_LENGTH,
-    DEFAULT_CHUNK_SIZE,
     HTTP_METHOD_DELETE,
     HTTP_METHOD_HEAD,
     QPARAM_ARCHPATH,
     QPARAM_ARCHREGX,
     QPARAM_ARCHMODE,
-    QPARAM_ETL_NAME,
-    QPARAM_ETL_ARGS,
     QPARAM_LATEST,
+    QPARAM_PROPS,
     QPARAM_SYNC,
     QPARAM_OBJ_TO,
     ACT_PROMOTE,
@@ -35,9 +34,6 @@ from aistore.sdk.const import (
     URL_PATH_OBJECTS,
     HEADER_RANGE,
     ACT_BLOB_DOWNLOAD,
-    HEADER_OBJECT_BLOB_DOWNLOAD,
-    HEADER_OBJECT_BLOB_WORKERS,
-    HEADER_OBJECT_BLOB_CHUNK_SIZE,
 )
 from aistore.sdk.provider import Provider
 from aistore.sdk.obj.object_client import ObjectClient
@@ -51,6 +47,7 @@ from aistore.sdk.types import (
     BlobMsg,
 )
 from aistore.sdk.obj.object_props import ObjectProps
+from aistore.sdk.obj.object_attributes import ObjectAttributes, get_object_headers
 
 
 @dataclass
@@ -68,13 +65,14 @@ class BucketDetails:
 # pylint: disable=too-many-public-methods
 class Object:
     """
-    Provides methods for interacting with an object in AIS.
+    Represents an object in AIS and provides operations for interacting with it.
 
     Args:
         client (RequestClient): Client used for all http requests.
         bck_details (BucketDetails): Metadata about the bucket to which this object belongs.
         name (str): Name of the object.
-        props (ObjectProps, optional): Properties of the object, as updated by head(), optionally pre-initialized.
+        props (ObjectProps, optional): Properties of the object, as updated by
+            `head()` or the `props` property, optionally pre-initialized.
     """
 
     def __init__(
@@ -86,7 +84,7 @@ class Object:
     ):
         self._client = client
         self._bck_details = bck_details
-        self._bck_path = f"{URL_PATH_OBJECTS}/{ bck_details.name}"
+        self._bck_path = f"{URL_PATH_OBJECTS}/{bck_details.name}"
         self._name = name
         self._props = props
         self._object_path = f"{self._bck_path}/{quote(name)}"
@@ -119,23 +117,23 @@ class Object:
         Returns:
             str: The unified name in the format bucket_path/object_name
         """
-        return os.path.join(self._bck_details.path, self.name)
+        # Keep leading-slash names unqualified so the server rejects them as copy destinations.
+        return posixpath.join(self._bck_details.path, self.name)
 
     @property
     def props(self) -> ObjectProps:
         """
-        Get the latest properties of the object.
+        Get the latest object metadata from AIS.
 
         This will make a HEAD request to the AIStore cluster to fetch up-to-date object headers
         and refresh the internal `_props` cache. Use this when you want to ensure you're accessing
         the most recent metadata for the object.
 
         Returns:
-            ObjectProps: The latest object properties from the server.
+            ObjectProps: The latest object metadata from the server. The
+                `Object` stores the name, bucket, and provider.
         """
-        self.head()
-        # Head must always set _props
-        assert self._props is not None
+        self.head("checksum,atime,version,copies,custom,location")
         return self._props
 
     @property
@@ -145,43 +143,56 @@ class Object:
 
         This is useful when:
         - You want to avoid a network request.
-        - You're sure the cached `_props` was already set via a previous call to `head()` or during object construction.
+        - You're sure the cached `_props` was already set via `head()`, the
+          `props` property, or during object construction.
 
         Returns:
             ObjectProps or None: Cached object properties, or None if not set.
         """
         return self._props
 
-    def head(self) -> CaseInsensitiveDict:
+    def head(self, props: str = "") -> ObjectAttributes:
         """
-        Requests object properties and returns headers. Updates props.
+        Fetch selected object attributes and refresh the internal properties cache.
+
+        Args:
+            props: Comma-separated list of properties to retrieve.
+                   Available values: name, size, version, checksum, atime, copies,
+                   ec, custom, location, chunked, last-modified, etag. Object
+                   presence is returned automatically.
+                   See: https://github.com/NVIDIA/aistore/blob/main/api/apc/lsmsg.go
+                   If empty, returns default properties (name, size).
 
         Returns:
-            Response header with the object properties.
-
-        Raises:
-            requests.RequestException: "There was an ambiguous exception that occurred while handling..."
-            requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
-            requests.ReadTimeout: Timed out waiting response from AIStore
-            requests.exceptions.HTTPError(404): The object does not exist
+            ObjectAttributes: Parsed object attributes.
         """
-        headers = self._client.request(
-            HTTP_METHOD_HEAD,
-            path=self._object_path,
-            params=self.query_params,
-        ).headers
+        headers = self._head_headers(props)
+        headers.setdefault(AIS_BCK_NAME, self.bucket_name)
+        headers.setdefault(
+            AIS_BCK_PROVIDER,
+            getattr(self.bucket_provider, "value", self.bucket_provider),
+        )
+        headers.setdefault(AIS_OBJ_NAME, self.name)
         self._props = ObjectProps(headers)
-        return headers
+        return self._props
 
-    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
+    def _head_headers(self, props: str) -> CaseInsensitiveDict:
+        params = self.query_params.copy()
+        params[QPARAM_PROPS] = props if props else "name,size"
+        response = self._client.request(
+            HTTP_METHOD_HEAD, path=self._object_path, params=params
+        )
+        return get_object_headers(response)
+
+    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals, too-many-branches
+    # TODO: consolidate validation rules to reduce branch count
     def get_reader(
         self,
         archive_config: Optional[ArchiveConfig] = None,
         blob_download_config: Optional[BlobDownloadConfig] = None,
-        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        chunk_size: Optional[int] = None,
         etl: Optional[ETLConfig] = None,
-        writer: Optional[BufferedWriter] = None,
+        writer: Optional[BufferedIOBase] = None,
         latest: bool = False,
         byte_range: Optional[str] = None,
         direct: bool = False,
@@ -193,28 +204,33 @@ class Object:
 
         Args:
             archive_config (Optional[ArchiveConfig]): Settings for archive extraction.
-            blob_download_config (Optional[BlobDownloadConfig]): Settings for using blob download.
-            chunk_size (int, optional): Chunk size to use while reading from stream.
+            blob_download_config (Optional[BlobDownloadConfig]): Settings for selecting and tuning
+                server-side blob download.
+            chunk_size (Optional[int]): Chunk size in bytes. For parallel downloads (num_workers
+                set), defaults to the server-provided optimal size. For sequential reads,
+                defaults to DEFAULT_CHUNK_SIZE.
             etl (Optional[ETLConfig]): Settings for ETL-specific operations (name, args).
-            writer (Optional[BufferedWriter]): User-provided writer for writing content output.
+            writer (Optional[BufferedIOBase]): User-provided writer for writing content output.
                 The user is responsible for closing the writer.
             latest (bool, optional): GET the latest object version from the associated remote bucket.
             byte_range (Optional[str]): Byte range in RFC 7233 format for single-range requests
                 (e.g., "bytes=0-499", "bytes=500-", "bytes=-500").
                 See: https://www.rfc-editor.org/rfc/rfc7233#section-2.1.
             direct (bool, optional): If True, the object content is read directly from the target node,
-                bypassing the proxy.
-            num_workers (Optional[int]): If provided, use concurrent range-reads with this many
-                workers for faster downloads.
+                bypassing the proxy. Client-side target selection uses uniform HRW and does not
+                support weighted bucket placement; keep False (the default) for weighted buckets.
+            num_workers (Optional[int]): Number of client-side workers for parallel range reads.
+                To configure server-side blob-download workers, set
+                `BlobDownloadConfig.num_workers`.
 
         Returns:
             ObjectReader: An iterator for streaming object content.
 
         Raises:
-            ValueError: If `byte_range` is used with `blob_download_config`.
+            ValueError: If reader options are invalid or incompatible.
             requests.RequestException: If an error occurs during the request.
             requests.ConnectionError: If there is a connection error.
-            requests.ConnectionTimeout: If the connection times out.
+            requests.ConnectTimeout: If the connection times out.
             requests.ReadTimeout: If the read operation times out.
         """
 
@@ -235,13 +251,7 @@ class Object:
 
         # Blob Download Configuration
         if blob_download_config:
-            headers.update(
-                {
-                    HEADER_OBJECT_BLOB_DOWNLOAD: "true",
-                    HEADER_OBJECT_BLOB_CHUNK_SIZE: blob_download_config.chunk_size,
-                    HEADER_OBJECT_BLOB_WORKERS: blob_download_config.num_workers,
-                }
-            )
+            headers.update(blob_download_config.as_headers())
 
         # ETL Configuration
         if etl:
@@ -266,7 +276,19 @@ class Object:
                 )
             if blob_download_config:
                 raise ValueError(
-                    "Cannot use `num_workers` with `blob_download_config`."
+                    "Cannot use client-side `num_workers` with `blob_download_config`; "
+                    "set `BlobDownloadConfig.num_workers` to configure blob-download workers."
+                )
+            if etl:
+                raise ValueError(
+                    "Cannot use `num_workers` with `etl`. "
+                    "Parallel download issues raw range reads that bypass ETL."
+                )
+            if archive_config:
+                raise ValueError(
+                    "Cannot use `num_workers` with `archive_config`. "
+                    "Parallel download issues raw range reads, and the target "
+                    "rejects a range read of archived content."
                 )
 
         if byte_range:
@@ -304,61 +326,6 @@ class Object:
 
         return obj_reader
 
-    # pylint: disable=too-many-arguments,too-many-positional-arguments
-    def get(
-        self,
-        archive_config: Optional[ArchiveConfig] = None,
-        blob_download_config: Optional[BlobDownloadConfig] = None,
-        chunk_size: int = DEFAULT_CHUNK_SIZE,
-        etl: Optional[ETLConfig] = None,
-        writer: Optional[BufferedWriter] = None,
-        latest: bool = False,
-        byte_range: Optional[str] = None,
-    ) -> ObjectReader:
-        """
-        Deprecated: Use 'get_reader' instead.
-
-        Creates and returns an ObjectReader with access to object contents and optionally writes to a provided writer.
-
-        Args:
-            archive_config (ArchiveConfig, optional): Settings for archive extraction.
-            blob_download_config (BlobDownloadConfig, optional): Settings for using blob download.
-            chunk_size (int, optional): Chunk size to use while reading from stream.
-            etl (ETLConfig, optional): Settings for ETL-specific operations (name, meta).
-            writer (BufferedWriter, optional): User-provided writer for writing content output.
-                The user is responsible for closing the writer.
-            latest (bool, optional): GET the latest object version from the associated remote bucket.
-            byte_range (str, optional): Byte range in RFC 7233 format for single-range requests
-                (e.g., "bytes=0-499", "bytes=500-", "bytes=-500").
-                See: https://www.rfc-editor.org/rfc/rfc7233#section-2.1.
-
-        Returns:
-            ObjectReader: An ObjectReader that can be iterated over to stream chunks of object content
-            or used to read all content directly.
-
-        Raises:
-            ValueError: If `byte_range` is used with `blob_download_config`.
-            requests.RequestException: If an error occurs during the request.
-            requests.ConnectionError: If there is a connection error.
-            requests.ConnectionTimeout: If the connection times out.
-            requests.ReadTimeout: If the read operation times out.
-        """
-        warnings.warn(
-            "The `Object.get(...)` method is deprecated and will be removed in a future release."
-            "Please replace it with `Object.get_reader()` using the new `ObjectReader` API.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.get_reader(
-            archive_config=archive_config,
-            blob_download_config=blob_download_config,
-            chunk_size=chunk_size,
-            etl=etl,
-            writer=writer,
-            latest=latest,
-            byte_range=byte_range,
-        )
-
     def get_semantic_url(self) -> str:
         """
         Get the semantic URL to the object
@@ -386,60 +353,12 @@ class Object:
         if archpath:
             params[QPARAM_ARCHPATH] = archpath
 
-        # ETL Configuration
+        # ETL Configuration. The same call get_reader() and copy() make, so a
+        # pipeline keeps its stages and dict args keep their JSON encoding.
         if etl:
-            params[QPARAM_ETL_NAME] = etl.name
-            if etl.args:
-                params[QPARAM_ETL_ARGS] = etl.args
+            etl.update_qparams(params)
 
         return self._client.get_full_url(self._object_path, params)
-
-    def put_content(self, content: bytes) -> Response:
-        """
-        Deprecated: Use 'ObjectWriter.put_content' instead.
-
-        Puts bytes as an object to a bucket in AIS storage.
-
-        Args:
-            content (bytes): Bytes to put as an object.
-
-        Raises:
-            requests.RequestException: "There was an ambiguous exception that occurred while handling..."
-            requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
-            requests.ReadTimeout: Timed out waiting response from AIStore
-        """
-        warnings.warn(
-            "The `Object.put_content(...)` method is deprecated and will be removed in a future release."
-            "Please replace it with `Object.get_writer().put_content(...)` using the new `ObjectWriter` API.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.get_writer().put_content(content)
-
-    def put_file(self, path: str or Path) -> Response:
-        """
-        Deprecated: Use 'ObjectWriter.put_file' instead.
-
-        Puts a local file as an object to a bucket in AIS storage.
-
-        Args:
-            path (str or Path): Path to local file
-
-        Raises:
-            requests.RequestException: "There was an ambiguous exception that occurred while handling..."
-            requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
-            requests.ReadTimeout: Timed out waiting response from AIStore
-            ValueError: The path provided is not a valid file
-        """
-        warnings.warn(
-            "The `Object.put_file(...)` method is deprecated and will be removed in a future release."
-            "Please replace it with `Object.get_writer().put_file(...)` using the new `ObjectWriter` API.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.get_writer().put_file(path)
 
     def get_writer(self) -> ObjectWriter:
         """
@@ -470,17 +389,17 @@ class Object:
         src_not_file_share: bool = False,
     ) -> str:
         """
-        Promotes a file or folder an AIS target can access to a bucket in AIS storage.
-        These files can be either on the physical disk of an AIS target itself or on a network file system
-        the cluster can access.
+        Promotes a file or folder under /var/lib/ais/promote to a bucket in AIS storage.
+        That path is the only source tree promote accepts; a host administrator may place
+        local directories there or mount file shares beneath it. Symbolic links are not supported.
         See more info here: https://aiatscale.org/blog/2022/03/17/promote
 
         Args:
-            path (str): Path to file or folder the AIS cluster can reach
+            path (str): Path to file or folder under /var/lib/ais/promote on the target
             target_id (str, optional): Promote files from a specific target node
             recursive (bool, optional): Recursively promote objects from files in directories inside the path
             overwrite_dest (bool, optional): Overwrite objects already on AIS
-            delete_source (bool, optional): Delete the source files when done promoting
+            delete_source (bool, optional): Delete source files after successful processing
             src_not_file_share (bool, optional): Optimize if the source is guaranteed to not be on a file share
 
         Returns:
@@ -489,7 +408,7 @@ class Object:
         Raises:
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.ReadTimeout: Timed out waiting response from AIStore
             AISError: Path does not exist on the AIS cluster storage
         """
@@ -516,12 +435,12 @@ class Object:
         Delete an object from a bucket.
 
         Returns:
-            None
+            requests.Response: Response from the delete request.
 
         Raises:
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.ReadTimeout: Timed out waiting response from AIStore
             requests.exceptions.HTTPError(404): The object does not exist
         """
@@ -554,7 +473,7 @@ class Object:
         Raises:
             requests.RequestException: "There's an ambiguous exception that occurred while handling..."
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.ReadTimeout: Timed out waiting response from AIStore
             requests.exceptions.HTTPError: Service unavailable
 
@@ -588,8 +507,9 @@ class Object:
         Returns job ID that for the blob download operation.
 
         Args:
-            chunk_size (int): chunk size in bytes
-            num_workers (int): number of concurrent blob-downloading workers (readers)
+            chunk_size (int): chunk size in bytes; the object must be larger than one chunk
+            num_workers (int): number of concurrent blob-downloading workers (readers):
+                zero (default) or at least two
             latest (bool): GET the latest object version from the associated remote bucket
 
         Returns:
@@ -598,7 +518,7 @@ class Object:
         Raises:
             aistore.sdk.errors.AISError: All other types of errors with AIStore
             requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
+            requests.ConnectTimeout: Timed out connecting to AIStore
             requests.exceptions.HTTPError: Service unavailable
             requests.RequestException: "There was an ambiguous exception that occurred while handling..."
         """
@@ -614,54 +534,3 @@ class Object:
         return self._client.request(
             HTTP_METHOD_POST, path=self._bck_path, params=params, json=json_val
         ).text
-
-    def append_content(
-        self, content: bytes, handle: str = "", flush: bool = False
-    ) -> str:
-        """
-        Deprecated: Use 'ObjectWriter.append_content' instead.
-
-        Append bytes as an object to a bucket in AIS storage.
-
-        Args:
-            content (bytes): Bytes to append to the object.
-            handle (str): Handle string to use for subsequent appends or flush (empty for the first append).
-            flush (bool): Whether to flush and finalize the append operation, making the object accessible.
-
-        Returns:
-            handle (str): Handle string to pass for subsequent appends or flush.
-
-        Raises:
-            requests.RequestException: "There was an ambiguous exception that occurred while handling..."
-            requests.ConnectionError: Connection error
-            requests.ConnectionTimeout: Timed out connecting to AIStore
-            requests.ReadTimeout: Timed out waiting response from AIStore
-            requests.exceptions.HTTPError(404): The object does not exist
-        """
-        warnings.warn(
-            "The `Object.append_content(...)` method is deprecated and will be removed in a future release."
-            "Please replace it with `Object.get_writer().append_content(...)` using the new `ObjectWriter` API.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.get_writer().append_content(content, handle, flush)
-
-    def set_custom_props(
-        self, custom_metadata: Dict[str, str], replace_existing: bool = False
-    ) -> Response:
-        """
-        Deprecated: Use 'ObjectWriter.set_custom_props' instead.
-
-        Set custom properties for the object.
-
-        Args:
-            custom_metadata (Dict[str, str]): Custom metadata key-value pairs.
-            replace_existing (bool, optional): Whether to replace existing metadata. Defaults to False.
-        """
-        warnings.warn(
-            "The `Object.set_custom_props(...)` method is deprecated and will be removed in a future release."
-            "Please replace it with `Object.get_writer().set_custom_props(...)` using the new `ObjectWriter` API.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.get_writer().set_custom_props(custom_metadata, replace_existing)

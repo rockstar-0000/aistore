@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -32,25 +34,35 @@ import (
 const (
 	stackTracePrefix = "stack: ["
 
-	fmtErrBckName   = "bucket name %q is invalid: " + cos.OnlyPlus
 	fmtErrNamespace = "bucket namespace (uuid: %q, name: %q) " + cos.OnlyNice
 
 	FmtErrIntegrity      = "[%s%d, for troubleshooting see %s/blob/main/docs/troubleshooting.md]"
 	FmtErrUnmarshal      = "%s: failed to unmarshal %s (%s), err: %w"
 	FmtErrMorphUnmarshal = "%s: failed to unmarshal %s (%T), err: %w"
-	FmtErrBackwardCompat = "%v (backward compatibility is supported only one version back, e.g. 3.9 => 3.10)"
+	FmtErrBackwardCompat = "%v (upgrade through a supported intermediate release or restore matching metadata)"
 
 	fmtErrFailedTo = "%s: failed to %s %s, err: %v" // (ErrFailedTo)
 
 	BadSmapPrefix = "[bad cluster map]"
 
 	StartupMayTimeout = "cluster startup is taking unusually long time..." // related ErrStartupTimeout
+
+	FmtErrNewHTTPReq = "failed to create HTTP request %s %s: %v"
+
+	TcodeChunkTruncated = "ErrChunkTruncated" // type code (tcode) of ErrChunkTruncated in the error reply
 )
 
-// API error structure
-// is returned to aistore client and carries one of the specific errors enumerated below
+// ErrHTTP is the wire error type crossing HTTP boundaries. Its Status field
+// is serialized alongside TypeCode and Message, and must match the HTTP response
+// status line. Invariants:
+// - Status >= 400 always (zero or <400 indicates incomplete/malformed - using HTTP response instead)
+// - Status is preserved as-is when forwarding; callers must not reclassify from TypeCode/Message
+// - TypeCode is a stable API, e.g.:
+//   - ErrTooManyRequests is 1-to-1 with 429
+//   - ErrBckNotFound is a specific 404
 type (
 	ErrHTTP struct {
+		err        error  // original cause (not serialized); via Unwrap
 		TypeCode   string `json:"tcode,omitempty"`
 		Message    string `json:"message"`
 		Method     string `json:"method"`
@@ -69,8 +81,15 @@ type (
 	ErrRemoteBucketOffline struct{ bck Bck }
 	ErrBckNotFound         struct{ bck Bck }
 	ErrRemoteBckNotFound   struct {
-		bck Bck
-		ctx string
+		bck          Bck
+		detail       string
+		cannotCreate bool
+	}
+
+	ErrBckNameConflict struct {
+		Name     string
+		Matches  []string
+		Creating bool
 	}
 
 	ErrBusy struct {
@@ -169,6 +188,9 @@ type (
 	ErrXactNotFound struct {
 		cause string
 	}
+	ErrChunkTruncated struct {
+		detail string
+	}
 	ErrObjDefunct struct {
 		name   string // object's name
 		d1, d2 uint64 // lom.md.(bucket-ID) and lom.bck.(bucket-ID), respectively
@@ -198,16 +220,15 @@ type (
 		SvcName          string
 		k8s.PodStatus
 	}
-	ErrWarning struct {
-		what string
-	}
-
 	ErrLmetaCorrupted struct {
 		err error
 	}
 	ErrLmetaNotFound struct {
 		err  error
 		name string
+	}
+	ErrFntlUnresolved struct {
+		fqn string
 	}
 
 	ErrLimitedCoexistence struct {
@@ -216,12 +237,15 @@ type (
 		action  string
 		detail  string
 	}
-	ErrXactUsePrev struct { // equivalent to xreg.WprUse
+	ErrXactUsePrev struct { // (equivalent to xreg.WprUse; internal use)
 		xaction string
 	}
 	ErrXactTgtInMaint struct {
 		xaction string
 		tname   string
+	}
+	ErrXactNonIC struct {
+		xaction string
 	}
 	ErrStreamTerminated struct {
 		err    error
@@ -233,10 +257,10 @@ type (
 		bck *Bck
 		act string
 	}
-	ErrRangeNotSatisfiable struct {
-		err    error    // original (backend reported) error
-		ranges []string // RFC 7233
-		size   int64    // [0, size)
+
+	ErrXactAdmission struct {
+		Xact   string
+		Reason string
 	}
 
 	ErrTooManyRequests struct {
@@ -248,22 +272,61 @@ type (
 	ErrCreateHreq struct {
 		err error // original
 	}
-	ErrMembershipChanges struct {
-		info string
+	ErrMembershipChange struct {
+		tag      string
+		from, to string
+	}
+
+	ErrBackendRetry struct {
+		err     error
+		retries int
+		total   time.Duration
+	}
+
+	ErrNotEnoughTargets struct {
+		detail string
+	}
+)
+
+// protection from stalled GET transfers in both directions
+// see docs/configuration.md, section "Minimum transfer rate"
+type (
+	// backend GET (timeout.send_file_time; terminology: see XferRenewSize)
+	// - must not match net.Error or context.DeadlineExceeded
+	// - must not be mistaken for a (benign) client timeout
+	ErrRemoteGetTimeout struct {
+		tout      time.Duration
+		renewSize int64
+	}
+
+	// GET response => client reading slowly or not at all
+	ErrSlowReadingClient struct {
+		err       error // (os.ErrDeadlineExceeded)
+		tout      time.Duration
+		renewSize int64
+	}
+	ErrSlowSendingPeer struct {
+		err       error // (os.ErrDeadlineExceeded)
+		tout      time.Duration
+		renewSize int64
+	}
+
+	// control request body exceeds MaxCtrlBodySize or MaxLargeCtrlBodySize
+	ErrReqBodyTooLarge struct {
+		size  int64 // -1: chunked (unknown size)
+		limit int64
 	}
 )
 
 var (
-	ErrSkip             = errors.New("skip")
-	ErrStartupTimeout   = errors.New("startup timeout") // related StartupMayTimeout
-	ErrQuiesceTimeout   = errors.New("timed out waiting for quiescence")
-	ErrNotEnoughTargets = errors.New("not enough target nodes")
-	ErrNoMountpaths     = errors.New("no mountpaths")
+	ErrSkip           = errors.New("skip")
+	ErrStartupTimeout = errors.New("startup timeout") // related StartupMayTimeout
+	ErrQuiesceTimeout = errors.New("timed out waiting for quiescence")
+	ErrNoMountpaths   = errors.New("no mountpaths")
 
 	// aborts
-	ErrXactRenewAbort   = errors.New("renewal abort")
-	ErrXactUserAbort    = errors.New("user abort")              // via apc.ActXactStop
-	ErrXactICNotifAbort = errors.New("IC(notifications) abort") // ditto
+	ErrXactRenewAbort = errors.New("renewal abort")
+	ErrXactUserAbort  = errors.New("user abort") // via apc.ActXactStop
 
 	ErrGetTxBenign = errors.New("Warning: failed to transmit GET response") //nolint:staticcheck // making an exception for Warning
 )
@@ -273,6 +336,9 @@ var (
 func NewErrFailedTo(actor fmt.Stringer, action string, what any, err error, ecode ...int) *ErrFailedTo {
 	if e, ok := err.(*ErrFailedTo); ok {
 		return e
+	}
+	if cos.IsTypedNil(err) {
+		err = nil
 	}
 
 	e := &ErrFailedTo{action: action, what: what, err: err}
@@ -303,6 +369,7 @@ func IsErrFailedTo(err error) bool {
 // ErrStreamTerminated
 
 func NewErrStreamTerminated(stream string, err error, reason, detail string) *ErrStreamTerminated {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
 	return &ErrStreamTerminated{stream: stream, err: err, reason: reason, detail: detail}
 }
 
@@ -320,7 +387,11 @@ func IsErrStreamTerminated(err error) bool {
 // ErrUnsupp & ErrNotImpl
 
 func NewErrUnsupp(action, what string) *ErrUnsupp { return &ErrUnsupp{action: action, what: what} }
-func NewErrUnsuppErr(err error) *ErrUnsupp        { return &ErrUnsupp{err: err} }
+
+func NewErrUnsuppErr(err error) *ErrUnsupp {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
+	return &ErrUnsupp{err: err}
+}
 
 func (e *ErrUnsupp) Error() string {
 	if e.err != nil {
@@ -329,8 +400,12 @@ func (e *ErrUnsupp) Error() string {
 	return fmt.Sprintf("cannot %s %s - operation not supported", e.action, e.what)
 }
 
-func isErrUnsupp(err error) bool {
-	_, ok := err.(*ErrUnsupp)
+func IsErrUnsupp(err error) bool {
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrUnsupp); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrUnsupp](err)
 	return ok
 }
 
@@ -341,7 +416,11 @@ func (e *ErrNotImpl) Error() string {
 }
 
 func isErrNotImpl(err error) bool {
-	_, ok := err.(*ErrNotImpl)
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrNotImpl); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrNotImpl](err)
 	return ok
 }
 
@@ -362,8 +441,15 @@ func IsErrBucketAlreadyExists(err error) bool {
 
 // bucket--not--found -------------------------------
 
-func NewErrRemBckNotFound(bck *Bck) *ErrRemoteBckNotFound { return &ErrRemoteBckNotFound{bck: *bck} }
-func NewErrAisBckNotFound(bck *Bck) *ErrBckNotFound       { return &ErrBckNotFound{bck: *bck} }
+func NewErrRemBckNotFound(bck *Bck, detail ...string) *ErrRemoteBckNotFound {
+	e := &ErrRemoteBckNotFound{bck: *bck}
+	if len(detail) > 0 {
+		e.detail = detail[0]
+	}
+	return e
+}
+
+func NewErrAisBckNotFound(bck *Bck) *ErrBckNotFound { return &ErrBckNotFound{bck: *bck} }
 
 // [for convenience]
 func NewErrBckNotFound(bck *Bck) error {
@@ -373,14 +459,23 @@ func NewErrBckNotFound(bck *Bck) error {
 	return NewErrAisBckNotFound(bck)
 }
 
-func (e *ErrRemoteBckNotFound) Set(ctx string) { e.ctx = ctx }
+func (e *ErrRemoteBckNotFound) CannotCreate() { e.cannotCreate = true }
 
 func (e *ErrRemoteBckNotFound) Error() string {
+	var s string
 	if e.bck.IsCloud() {
 		np := apc.NormalizeProvider(e.bck.Provider)
-		return fmt.Sprintf("%s bucket %q does not exist%s", np, e.bck.Cname(""), e.ctx)
+		s = fmt.Sprintf("%s bucket %q does not exist", np, e.bck.Cname(""))
+	} else {
+		s = fmt.Sprintf("remote bucket %q does not exist", e.bck.String())
 	}
-	return fmt.Sprintf("remote bucket %q does not exist%s", e.bck.String(), e.ctx)
+	if e.detail != "" {
+		s += " (" + e.detail + ")"
+	}
+	if e.cannotCreate {
+		s += " (further details at " + GitHubHome + "/blob/main/docs/bucket.md#bucket-lifecycle)"
+	}
+	return s
 }
 
 func IsErrRemoteBckNotFound(err error) bool {
@@ -427,6 +522,30 @@ func (*ErrInvalidBackendProvider) Is(err error) bool {
 	return ok
 }
 
+// ErrBckNameConflict
+
+func NewErrBckNameConflict(name string, matches []string, creating bool) *ErrBckNameConflict {
+	return &ErrBckNameConflict{Name: name, Matches: matches, Creating: creating}
+}
+
+func (e *ErrBckNameConflict) Error() string {
+	if e.Creating {
+		return fmt.Sprintf("cannot create bucket %q via S3 API: name already in use by %s",
+			e.Name, strings.Join(e.Matches, ", "))
+	}
+	return fmt.Sprintf("ambiguous bucket name %q: matches %s; "+
+		"S3 clients cannot disambiguate AIS bucket identities - use AIS URI syntax or expose a unique bucket name",
+		e.Name, strings.Join(e.Matches, ", "))
+}
+
+func IsErrBckNameConflict(err error) bool {
+	if _, ok := err.(*ErrBckNameConflict); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrBckNameConflict](err)
+	return ok
+}
+
 // ErrRemoteMetadataMismatch
 
 func NewErrRemoteMetadataMismatch(cause error) error {
@@ -451,7 +570,11 @@ func (e *ErrBusy) Error() string {
 }
 
 func IsErrBusy(err error) bool {
-	_, ok := err.(*ErrBusy)
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrBusy); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrBusy](err)
 	return ok
 }
 
@@ -509,13 +632,18 @@ func (e *ErrCapExceeded) Error() string {
 }
 
 func IsErrCapExceeded(err error) bool {
-	_, ok := err.(*ErrCapExceeded)
-	return ok || cos.IsErrOOS(err) // NOTE: a superset
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrCapExceeded); ok || cos.IsErrOOS(err) /*syscall.ENOSPC*/ {
+		return true
+	}
+	_, ok := errors.AsType[*ErrCapExceeded](err)
+	return ok
 }
 
 // ErrGetCap
 
 func NewErrGetCap(err error) *ErrGetCap {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
 	return &ErrGetCap{err: err}
 }
 
@@ -575,13 +703,14 @@ func (e *ErrInvalidMountpath) Error() string {
 	return "invalid mountpath [" + e.mpath + "]; " + e.cause
 }
 
-func NewErrInvalidaMountpath(mpath, cause string) *ErrInvalidMountpath {
+func NewErrInvalidMountpath(mpath, cause string) *ErrInvalidMountpath {
 	return &ErrInvalidMountpath{mpath: mpath, cause: cause}
 }
 
 // ErrMpathNoDisks
 
 func NewErrMpathNoDisks(mpath, fsname string, err error) *ErrMpathNoDisks {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
 	return &ErrMpathNoDisks{mpath: mpath, fs: fsname, err: err}
 }
 
@@ -619,6 +748,7 @@ func IsErrMpathNewDisk(err error) bool {
 // ErrMpathCheck
 
 func NewErrMpathCheck(err error) *ErrMpathCheck {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
 	return &ErrMpathCheck{err: err}
 }
 
@@ -634,6 +764,7 @@ func IsErrMpathCheck(err error) bool {
 // ErrInvalidFSPathsConf
 
 func NewErrInvalidFSPathsConf(err error) *ErrInvalidFSPathsConf {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
 	return &ErrInvalidFSPathsConf{err}
 }
 
@@ -681,6 +812,14 @@ func IsErrXactNotFound(err error) bool {
 	return ok
 }
 
+// ErrChunkTruncated
+
+func NewErrChunkTruncated(detail string) *ErrChunkTruncated {
+	return &ErrChunkTruncated{detail: detail}
+}
+
+func (e *ErrChunkTruncated) Error() string { return e.detail }
+
 // ErrObjDefunct
 
 func (e *ErrObjDefunct) Error() string {
@@ -692,8 +831,8 @@ func NewErrObjDefunct(name string, d1, d2 uint64) *ErrObjDefunct {
 }
 
 func IsErrObjDefunct(err error) bool {
-	var wrapped *ErrObjDefunct
-	return errors.As(err, &wrapped)
+	_, ok := errors.AsType[*ErrObjDefunct](err)
+	return ok
 }
 
 // ErrAborted
@@ -701,6 +840,9 @@ func IsErrObjDefunct(err error) bool {
 func NewErrAborted(what, ctx string, err error) *ErrAborted {
 	if e, ok := err.(*ErrAborted); ok {
 		return e
+	}
+	if cos.IsTypedNil(err) {
+		err = nil
 	}
 	return &ErrAborted{what: what, ctx: ctx, err: err}
 }
@@ -720,13 +862,14 @@ func (e *ErrAborted) Unwrap() (err error) { return e.err }
 
 func IsErrAborted(err error) bool { return AsErrAborted(err) != nil }
 
+func IsUserAbort(err error) bool { return errors.Is(err, ErrXactUserAbort) }
+
 func AsErrAborted(err error) (errAborted *ErrAborted) {
 	var ok bool
 	if errAborted, ok = err.(*ErrAborted); ok {
 		return
 	}
-	var wrapped *ErrAborted
-	if errors.As(err, &wrapped) {
+	if wrapped, ok := errors.AsType[*ErrAborted](err); ok {
 		errAborted = wrapped
 	}
 	return
@@ -841,34 +984,23 @@ func (e *ErrETL) WithContext(ctx *ETLErrCtx) *ErrETL {
 		withPodStatus(ctx.PodStatus)
 }
 
-// ErrWarning
-// non-critical errors that can be ignored e.g, when `--force`-ed
-
-func NewErrWarning(what string) *ErrWarning {
-	return &ErrWarning{what}
-}
-
-func (e *ErrWarning) Error() string {
-	return e.what
-}
-
-func IsErrWarning(err error) bool {
-	var wrapped *ErrWarning
-	return errors.As(err, &wrapped)
-}
-
 // ErrLmetaCorrupted & ErrLmetaNotFound
 
-func NewErrLmetaCorrupted(err error) *ErrLmetaCorrupted { return &ErrLmetaCorrupted{err} }
-func (e *ErrLmetaCorrupted) Error() string              { return e.err.Error() }
-func (e *ErrLmetaCorrupted) Unwrap() (err error)        { return e.err }
+func NewErrLmetaCorrupted(err error) *ErrLmetaCorrupted {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
+	return &ErrLmetaCorrupted{err}
+}
+
+func (e *ErrLmetaCorrupted) Error() string       { return e.err.Error() }
+func (e *ErrLmetaCorrupted) Unwrap() (err error) { return e.err }
 
 func IsErrLmetaCorrupted(err error) bool {
-	_, ok := err.(*ErrLmetaCorrupted)
+	_, ok := errors.AsType[*ErrLmetaCorrupted](err)
 	return ok
 }
 
 func NewErrLmetaNotFound(name string, err error) *ErrLmetaNotFound {
+	debug.AssertFunc(func() bool { return !cos.IsTypedNil(err) })
 	return &ErrLmetaNotFound{name: name, err: err}
 }
 
@@ -876,8 +1008,16 @@ func (e *ErrLmetaNotFound) Error() string       { return e.name + ", err: " + e.
 func (e *ErrLmetaNotFound) Unwrap() (err error) { return e.err }
 
 func IsErrLmetaNotFound(err error) bool {
-	var wrapped *ErrLmetaNotFound
-	return errors.As(err, &wrapped)
+	_, ok := errors.AsType[*ErrLmetaNotFound](err)
+	return ok
+}
+
+// ErrFntlUnresolved
+
+func NewErrFntlUnresolved(fqn string) *ErrFntlUnresolved { return &ErrFntlUnresolved{fqn} }
+
+func (e *ErrFntlUnresolved) Error() string {
+	return "unresolved FNTL identity (" + e.fqn + ")"
 }
 
 // ErrLimitedCoexistence
@@ -891,6 +1031,15 @@ func (e *ErrLimitedCoexistence) Error() string {
 		e.node, e.xaction, e.action, e.detail)
 }
 
+func isErrLimitedCoexistence(err error) bool {
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrLimitedCoexistence); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrLimitedCoexistence](err)
+	return ok
+}
+
 // ErrXactUsePrev
 
 func NewErrXactUsePrev(xaction string) *ErrXactUsePrev {
@@ -898,7 +1047,7 @@ func NewErrXactUsePrev(xaction string) *ErrXactUsePrev {
 }
 
 func (e *ErrXactUsePrev) Error() string {
-	return e.xaction + "is already running - not starting"
+	return e.xaction + " is already running - not starting"
 }
 
 func IsErrXactUsePrev(err error) bool {
@@ -930,29 +1079,35 @@ func (e *ErrXactTgtInMaint) Error() string {
 		e.tname, e.xaction)
 }
 
-// ErrRangeNotSatisfiable
-// http.StatusRequestedRangeNotSatisfiable = 416 // RFC 9110, 15.5.17
+// ErrXactNonIC
 
-func NewErrRangeNotSatisfiable(err error, ranges []string, size int64) *ErrRangeNotSatisfiable {
-	return &ErrRangeNotSatisfiable{err, ranges, size}
+func NewErrXactNonIC(xaction string) *ErrXactNonIC {
+	return &ErrXactNonIC{xaction: xaction}
 }
 
-func (e *ErrRangeNotSatisfiable) Error() string {
-	if e.err == nil {
-		s := "object size = " + strconv.FormatInt(e.size, 10)
-		return fmt.Sprintf("%s, range%s %v not satisfiable", s, cos.Plural(len(e.ranges)), e.ranges)
-	}
-	return e.err.Error()
+func (e *ErrXactNonIC) Error() string {
+	return e.xaction + " does not report status to IC; use snaps-based status\n" +
+		"(further details at " + GitHubHome + "/blob/main/xact/README.md)"
 }
 
-func IsErrRangeNotSatisfiable(err error) bool {
-	_, ok := err.(*ErrRangeNotSatisfiable)
+func IsErrXactNonIC(err error) bool {
+	_, ok := err.(*ErrXactNonIC)
+	return ok
+}
+
+// ErrXactAdmission
+
+func (e *ErrXactAdmission) Error() string { return e.Xact + ": " + e.Reason }
+
+func IsErrXactAdmission(err error) bool {
+	_, ok := errors.AsType[*ErrXactAdmission](err)
 	return ok
 }
 
 // ErrTooManyRequests (429, 503)
 
 func NewErrTooManyRequests(err error, status int) *ErrTooManyRequests {
+	debug.AssertFunc(func() bool { return err != nil && !cos.IsTypedNil(err) }) // Error() derefs it; IsTypedNil alone lets untyped nil through
 	return &ErrTooManyRequests{err, status}
 }
 
@@ -961,7 +1116,11 @@ func (e *ErrTooManyRequests) Error() string {
 }
 
 func IsErrTooManyRequests(err error) bool {
-	_, ok := err.(*ErrTooManyRequests)
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrTooManyRequests); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrTooManyRequests](err)
 	return ok
 }
 
@@ -977,27 +1136,69 @@ func (e *ErrRateLimitFrontend) Error() string { return e.err.Error() }
 // ErrCreateHreq
 
 func NewErrCreateHreq(err error) *ErrCreateHreq {
+	debug.Assert(err != nil)
 	return &ErrCreateHreq{err}
 }
 
 func (e *ErrCreateHreq) Error() string {
-	return fmt.Sprintf("%v (cannot create http request)", e.err)
+	return fmt.Sprintf("cannot create HTTP request: %v", e.err)
 }
 
 func (e *ErrCreateHreq) Unwrap() (err error) { return e.err }
 
-// ErrMembershipChanges
+// ErrMembershipChange
 
-func NewErrMembershipChanges(info string) *ErrMembershipChanges {
-	return &ErrMembershipChanges{info}
+func NewErrMembershipChange(tag, from, to string) *ErrMembershipChange {
+	return &ErrMembershipChange{tag, from, to}
 }
 
-func (e *ErrMembershipChanges) Error() string {
-	return fmt.Sprint("encountered membership changes [", e.info, "]")
+func (e *ErrMembershipChange) Error() string {
+	return fmt.Sprintf("%s: detected cluster membership change from %s to %s", e.tag, e.from, e.to)
+}
+
+func IsErrMembershipChange(err error) bool {
+	debug.Assert(err != nil)
+	if _, ok := err.(*ErrMembershipChange); ok {
+		return true
+	}
+	_, ok := errors.AsType[*ErrMembershipChange](err)
+	return ok
+}
+
+// ErrBackendRetry
+
+func NewErrBackendRetry(err error, retries int, total time.Duration) *ErrBackendRetry {
+	return &ErrBackendRetry{err: err, retries: retries, total: total}
+}
+
+func (e *ErrBackendRetry) Error() string {
+	return fmt.Sprintf("backend rate limiter: request still throttled after %d retry attempt%s and %v total backoff: %v",
+		e.retries, cos.Plural(e.retries), e.total, e.err)
+}
+
+func (e *ErrBackendRetry) Unwrap() error { return e.err }
+
+// ErrNotEnoughTargets
+
+func NewErrNotEnoughTargets(detail string) *ErrNotEnoughTargets {
+	return &ErrNotEnoughTargets{detail}
+}
+
+func (e *ErrNotEnoughTargets) Error() string {
+	const msg = "not enough target nodes"
+	if e.detail == "" {
+		return msg
+	}
+	return msg + ": " + e.detail
+}
+
+func IsErrNotEnoughTargets(err error) bool {
+	_, ok := errors.AsType[*ErrNotEnoughTargets](err)
+	return ok
 }
 
 //
-// more is-error helpers
+// more is-error helpers --------------------------------------
 //
 
 // nought: not a thing
@@ -1018,7 +1219,7 @@ func isErrNotFoundExtended(err error, status int) bool {
 		IsErrObjDefunct(err) || IsErrLmetaNotFound(err)
 }
 
-func IsFileAlreadyClosed(err error) bool {
+func IsReaderClosed(err error) bool {
 	return errors.Is(err, fs.ErrClosed)
 }
 
@@ -1031,7 +1232,7 @@ func IsErrObjLevel(err error) bool    { return IsErrObjNought(err) }
 
 func Str2HTTPErr(msg string) *ErrHTTP {
 	var herr ErrHTTP
-	if err := jsoniter.UnmarshalFromString(msg, &herr); err == nil {
+	if err := jsoniter.UnmarshalFromString(msg, &herr); err == nil && herr.Status >= http.StatusBadRequest {
 		return &herr
 	}
 	return nil
@@ -1041,11 +1242,17 @@ func AsErrHTTP(err error) *ErrHTTP {
 	if e, ok := err.(*ErrHTTP); ok {
 		return e
 	}
-	var e *ErrHTTP
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*ErrHTTP](err); ok {
 		return e
 	}
 	return nil
+}
+
+func IsErrHTTPNotFound(err error) bool {
+	if herr := AsErrHTTP(err); herr != nil {
+		return herr.Status == http.StatusNotFound
+	}
+	return false
 }
 
 const maxTypeCodeLen = 30
@@ -1082,18 +1289,23 @@ func InitErrHTTP(r *http.Request, err error, ecode int) (e *ErrHTTP) {
 
 func (e *ErrHTTP) init(r *http.Request, err error, ecode int) {
 	const maxlen = 100
+	debug.Assert(err != nil, "nil error, status ", ecode)
 	e.Status = http.StatusBadRequest
 	if ecode != 0 {
 		e.Status = ecode
 	}
-	tcode := fmt.Sprintf("%T", err)
-	if i := strings.Index(tcode, "."); i > 0 && i < maxlen && len(tcode)-i < maxlen {
-		if pkg := tcode[:i]; pkg != "*errors" && pkg != "errors" {
-			e.TypeCode = tcode[i+1:]
+	if err == nil {
+		e.Message = http.StatusText(e.Status) // (see assert above)
+	} else {
+		tcode := fmt.Sprintf("%T", err)
+		if i := strings.Index(tcode, "."); i > 0 && i < maxlen && len(tcode)-i < maxlen {
+			if pkg := tcode[:i]; pkg != "*errors" && pkg != "errors" && pkg != "*fmt" && pkg != "fmt" {
+				e.TypeCode = tcode[i+1:]
+			}
 		}
+		_clean(err)
+		e.Message = err.Error()
 	}
-	_clean(err)
-	e.Message = err.Error()
 	if r != nil {
 		e.Method, e.URLPath = r.Method, r.URL.Path
 		e.RemoteAddr = r.RemoteAddr
@@ -1101,6 +1313,11 @@ func (e *ErrHTTP) init(r *http.Request, err error, ecode int) {
 	}
 	e.Node = thisNodeName
 }
+
+// keep the original error, e.g. *url.Error from http.Client.Do,
+// for errors.Is/As: connection refused, client timeout, etc.
+func (e *ErrHTTP) SetCause(err error) { e.err = err }
+func (e *ErrHTTP) Unwrap() error      { return e.err }
 
 func (e *ErrHTTP) Error() (s string) {
 	if e.TypeCode != "" && e.TypeCode != "ErrFailedTo" {
@@ -1154,7 +1371,19 @@ func (e *ErrHTTP) _jsonError(buf *bytes.Buffer) {
 }
 
 func (e *ErrHTTP) write(w http.ResponseWriter, r *http.Request, silent bool) {
-	if !silent {
+	// to log or not to log (TODO: only ErrBusy so far - consider other type codes)
+	var (
+		suffix string
+		logErr = !silent
+	)
+	if logErr && e.TypeCode == "ErrBusy" {
+		cnt := errLog.nbusy.Add(1)
+		logErr = Rom.V(4, cos.ModAIS) || cos.Sparse(cnt)
+		if logErr && cnt > cos.SparseFirst {
+			suffix = " [busy: " + strconv.FormatInt(cnt, 10) + "]"
+		}
+	}
+	if logErr {
 		s := e.StringEx()
 		if thisNodeName != "" && !strings.Contains(e.Message, thisNodeName) {
 			// node name instead of generic stack:
@@ -1166,8 +1395,9 @@ func (e *ErrHTTP) write(w http.ResponseWriter, r *http.Request, silent bool) {
 				}
 			}
 		}
-		nlog.Errorln(s)
+		nlog.Errorln(s + suffix)
 	}
+
 	hdr := w.Header()
 	hdr.Set(cos.HdrContentType, cos.ContentJSON)
 	hdr.Set(cos.HdrContentTypeOptions, "nosniff")
@@ -1234,17 +1464,24 @@ func IsStatusGone(err error) (yes bool) {
 
 // sends HTTP response header with the provided status (alloc/free via mem-pool)
 func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[status[, silent]]*/) {
-	if herr, allocated := err2HTTP(err); herr != nil {
-		herr.Status = http.StatusBadRequest
-		if len(opts) > 0 && opts[0] > http.StatusBadRequest {
+	// 1. err is ErrHTTP
+	if herr := _err2HTTP(err); herr != nil {
+		// status precedence:
+		// 1) explicit ecode via opts[0] (if it's a real error status)
+		// 2) preserve existing herr.Status when it's already set to an error (>= 400);
+		//    this matters on the proxy side, where a target's 429/404/etc.
+		//    decoded into *ErrHTTP must not be silently rewritten to 400
+		// 3) default to 400
+		if len(opts) > 0 && opts[0] >= http.StatusBadRequest {
 			herr.Status = opts[0]
+		} else if herr.Status < http.StatusBadRequest {
+			herr.Status = http.StatusBadRequest
 		}
 		herr.write(w, r, len(opts) > 1 /*silent*/)
-		if allocated {
-			FreeHterr(herr)
-		}
 		return
 	}
+
+	// 2. regular error (not ErrHTTP)
 	var (
 		herr   = allocHterr()
 		l      = len(opts)
@@ -1252,8 +1489,8 @@ func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[
 	)
 
 	// assign status (in order of priority)
-	if cos.IsErrNotFound(err) {
-		// NOTE: override opts[0] status, e.g.: "remote cluster "uuid" does not exist, status=500"
+	if cos.IsNotExist(err) {
+		// override opts[0] status, e.g.: "remote cluster "uuid" does not exist, status=500"
 		status = http.StatusNotFound
 	} else if l > 0 {
 		status = opts[0]
@@ -1265,14 +1502,18 @@ func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[
 			status = http.StatusNotFound
 		case IsErrCapExceeded(err):
 			status = http.StatusInsufficientStorage
-		case IsErrRangeNotSatisfiable(err):
+		case cos.IsErrRangeNotSatisfiable(err):
 			status = http.StatusRequestedRangeNotSatisfiable
-		case isErrUnsupp(err), isErrNotImpl(err):
+		case cos.IsErrPreconditionFailed(err):
+			status = http.StatusPreconditionFailed
+		case IsErrUnsupp(err), isErrNotImpl(err):
 			status = http.StatusNotImplemented
-		case IsErrBusy(err):
+		case IsErrBusy(err) || isErrLimitedCoexistence(err):
 			status = http.StatusConflict
-		case IsErrTooManyRequests(err):
+		case IsErrTooManyRequests(err), IsErrXactAdmission(err):
 			status = http.StatusTooManyRequests
+		case IsErrReqBodyTooLarge(err):
+			status = http.StatusRequestEntityTooLarge
 		}
 	}
 
@@ -1281,17 +1522,17 @@ func WriteErr(w http.ResponseWriter, r *http.Request, err error, opts ...int /*[
 	FreeHterr(herr)
 }
 
-// NOTE: internal use w/ duplication/simplicity traded off
-func err2HTTP(err error) (*ErrHTTP, bool) {
+// internal use w/ duplication/simplicity traded off
+func _err2HTTP(err error) *ErrHTTP {
 	if e, ok := err.(*ErrHTTP); ok {
-		return e, false
+		return e
 	}
-	e := allocHterr()
-	if !errors.As(err, &e) {
-		FreeHterr(e)
-		return nil, false
+
+	e, ok := errors.AsType[*ErrHTTP](err)
+	if !ok {
+		return nil
 	}
-	return e, true
+	return e
 }
 
 // Create ErrHTTP (based on `msg` and `opts`) and write it into HTTP response.
@@ -1314,4 +1555,78 @@ func WriteErr405(w http.ResponseWriter, r *http.Request, methods ...string) {
 	} else {
 		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 	}
+}
+
+// ErrRemoteGetTimeout
+
+func NewErrRemoteGetTimeout(tout time.Duration, renewSize int64) *ErrRemoteGetTimeout {
+	return &ErrRemoteGetTimeout{tout: tout, renewSize: renewSize}
+}
+
+func (e *ErrRemoteGetTimeout) Error() string {
+	return fmt.Sprintf("remote GET timeout: received less than %s in %v (timeout.send_file_time)",
+		cos.IEC(e.renewSize, 1), e.tout)
+}
+
+func IsErrRemoteGetTimeout(err error) bool {
+	_, ok := errors.AsType[*ErrRemoteGetTimeout](err)
+	return ok
+}
+
+// ErrSlowSendingPeer (intra-cluster receive; compare w/ ErrSlowReadingClient)
+
+func NewErrSlowSendingPeer(err error, tout time.Duration, renewSize int64) *ErrSlowSendingPeer {
+	return &ErrSlowSendingPeer{err: err, tout: tout, renewSize: renewSize}
+}
+
+func (e *ErrSlowSendingPeer) Error() string {
+	return fmt.Sprintf("slow sending peer: read deadline exceeded (transport.rx_timeout window %v, renewal size %s): %v",
+		e.tout, cos.IEC(e.renewSize, 1), e.err)
+}
+
+func (e *ErrSlowSendingPeer) Unwrap() error { return e.err }
+
+func IsErrSlowSendingPeer(err error) bool {
+	_, ok := errors.AsType[*ErrSlowSendingPeer](err)
+	return ok
+}
+
+// ErrSlowReadingClient
+
+func NewErrSlowReadingClient(err error, tout time.Duration, renewSize int64) *ErrSlowReadingClient {
+	return &ErrSlowReadingClient{err: err, tout: tout, renewSize: renewSize}
+}
+
+func (e *ErrSlowReadingClient) Error() string {
+	return fmt.Sprintf("slow reading client: sent less than %s in %v (timeout.send_file_time): %v",
+		cos.IEC(e.renewSize, 1), e.tout, e.err)
+}
+
+func (e *ErrSlowReadingClient) Unwrap() error { return e.err }
+
+func IsErrSlowReadingClient(err error) bool {
+	_, ok := errors.AsType[*ErrSlowReadingClient](err)
+	return ok
+}
+
+// ErrReqBodyTooLarge (413)
+
+func (e *ErrReqBodyTooLarge) Error() string {
+	if e.size < 0 {
+		return fmt.Sprintf("request body exceeds %s limit", cos.IEC(e.limit, 0))
+	}
+	return fmt.Sprintf("request body size %s exceeds %s limit", cos.IEC(e.size, 0), cos.IEC(e.limit, 0))
+}
+
+func IsErrReqBodyTooLarge(err error) bool {
+	_, ok := errors.AsType[*ErrReqBodyTooLarge](err)
+	return ok
+}
+
+// convert http.MaxBytesError (chunked body, see LimitCtrlBody); otherwise, return nil
+func reqBodyErr(err error) *ErrReqBodyTooLarge {
+	if e, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return &ErrReqBodyTooLarge{size: -1, limit: e.Limit}
+	}
+	return nil
 }

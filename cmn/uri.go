@@ -1,20 +1,16 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
 import (
-	"encoding/base64"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/NVIDIA/aistore/api/apc"
-	"github.com/NVIDIA/aistore/cmn/cos"
-
-	onexxh "github.com/OneOfOne/xxhash"
 )
 
 type (
@@ -45,19 +41,11 @@ func IsErrEmptyProvider(err error) bool {
 // It's not possible to use url.Parse as (from url.Parse() docs)
 // 'Trying to parse a hostname and path without a scheme is invalid'
 func ParseURLScheme(url string) (scheme, address string) {
-	s := strings.SplitN(url, apc.BckProviderSeparator, 2)
-	if len(s) == 1 {
-		return "", s[0]
+	scheme, address, found := strings.Cut(url, apc.BckProviderSeparator)
+	if !found {
+		return "", url
 	}
-	return s[0], s[1]
-}
-
-func OrigURLBck2Name(origURLBck string) (bckName string) {
-	_, b := ParseURLScheme(origURLBck)
-	b1 := onexxh.Checksum64S(cos.UnsafeB(b), cos.MLCG32)
-	b2 := strconv.FormatUint(b1, 16)
-	bckName = base64.RawURLEncoding.EncodeToString([]byte(b2))
-	return
+	return scheme, address
 }
 
 func ParseBckObjectURI(uri string, opts ParseURIOpts) (bck Bck, objName string, err error) {

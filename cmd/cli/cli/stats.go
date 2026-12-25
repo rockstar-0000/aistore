@@ -1,12 +1,12 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file contains utility functions and types.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
 import (
-	"strings"
 	"sync"
 	"time"
 
@@ -15,13 +15,18 @@ import (
 	"github.com/NVIDIA/aistore/cmd/cli/teb"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
-	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/sys"
 
 	"github.com/urfave/cli"
 )
+
+type nodeStatusCtx struct {
+	err error
+	mu  sync.Mutex
+	ok  bool
+}
 
 // NOTE: target's metric names & kinds
 func getMetricNames(c *cli.Context) (cos.StrKVs, error) {
@@ -40,57 +45,58 @@ func getMetricNames(c *cli.Context) (cos.StrKVs, error) {
 }
 
 //
-// teb.StstMap
+// teb.NodeStatusMap
 //
 
-const versionSepa = "."
-
-func fillNodeStatusMap(c *cli.Context, daeType string) (smap *meta.Smap, tstatusMap, pstatusMap teb.StstMap, err error) {
+func fillNodeStatusMap(c *cli.Context, daeType string) (smap *meta.Smap, tstatusMap, pstatusMap teb.NodeStatusMap, err error) {
 	smap, tstatusMap, pstatusMap, err = fillStatusMapNoVersion(c, daeType)
-	checkNodeStatusVersion(c, tstatusMap, pstatusMap)
+	if err == nil {
+		checkNodeStatusVersion(c, tstatusMap, pstatusMap)
+	}
 	return smap, tstatusMap, pstatusMap, err
 }
 
-func checkNodeStatusVersion(c *cli.Context, tstatusMap, pstatusMap teb.StstMap) {
-	mmc := strings.Split(cmn.VersionAIStore, versionSepa)
-	debug.Assert(len(mmc) > 1)
-	ok := checkVersionWarn(c, apc.Target, mmc, tstatusMap)
+func checkNodeStatusVersion(c *cli.Context, tstatusMap, pstatusMap teb.NodeStatusMap) {
+	ok := checkVersionWarn(c, apc.Target, tstatusMap)
 	if ok && pstatusMap != nil {
-		_ = checkVersionWarn(c, apc.Proxy, mmc, pstatusMap)
+		_ = checkVersionWarn(c, apc.Proxy, pstatusMap)
 	}
 }
 
-func fillStatusMapNoVersion(c *cli.Context, daeType string) (smap *meta.Smap, tstatusMap, pstatusMap teb.StstMap, err error) {
+func fillStatusMapNoVersion(c *cli.Context, daeType string) (smap *meta.Smap, tstatusMap, pstatusMap teb.NodeStatusMap, err error) {
 	if smap, err = getClusterMap(c); err != nil {
 		return nil, nil, nil, err
 	}
 	var (
 		wg         cos.WG
-		mu         = &sync.Mutex{}
+		ctx        = &nodeStatusCtx{}
 		pcnt, tcnt = smap.CountProxies(), smap.CountTargets()
 	)
 	switch daeType {
 	case apc.Target:
 		wg = cos.NewLimitedWaitGroup(sys.NumCPU(), tcnt)
-		tstatusMap = make(teb.StstMap, tcnt)
-		daeStatus(smap.Tmap, tstatusMap, wg, mu)
+		tstatusMap = make(teb.NodeStatusMap, tcnt)
+		daeStatus(smap.Tmap, tstatusMap, wg, ctx)
 	case apc.Proxy:
 		wg = cos.NewLimitedWaitGroup(sys.NumCPU(), pcnt)
-		pstatusMap = make(teb.StstMap, pcnt)
-		daeStatus(smap.Pmap, pstatusMap, wg, mu)
+		pstatusMap = make(teb.NodeStatusMap, pcnt)
+		daeStatus(smap.Pmap, pstatusMap, wg, ctx)
 	default:
 		wg = cos.NewLimitedWaitGroup(sys.NumCPU(), pcnt+tcnt)
-		tstatusMap = make(teb.StstMap, tcnt)
-		pstatusMap = make(teb.StstMap, pcnt)
-		daeStatus(smap.Tmap, tstatusMap, wg, mu)
-		daeStatus(smap.Pmap, pstatusMap, wg, mu)
+		tstatusMap = make(teb.NodeStatusMap, tcnt)
+		pstatusMap = make(teb.NodeStatusMap, pcnt)
+		daeStatus(smap.Tmap, tstatusMap, wg, ctx)
+		daeStatus(smap.Pmap, pstatusMap, wg, ctx)
 	}
 
 	wg.Wait()
+	if !ctx.ok && ctx.err != nil {
+		return smap, tstatusMap, pstatusMap, ctx.err
+	}
 	return smap, tstatusMap, pstatusMap, nil
 }
 
-func isRebalancing(tstatusMap teb.StstMap) bool {
+func isRebalancing(tstatusMap teb.NodeStatusMap) bool {
 	for _, ds := range tstatusMap {
 		if ds.RebSnap != nil {
 			if !ds.RebSnap.IsAborted() && ds.RebSnap.EndTime.IsZero() {
@@ -101,25 +107,24 @@ func isRebalancing(tstatusMap teb.StstMap) bool {
 	return false
 }
 
-func daeStatus(nodeMap meta.NodeMap, out teb.StstMap, wg cos.WG, mu *sync.Mutex) {
+func daeStatus(nodeMap meta.NodeMap, out teb.NodeStatusMap, wg cos.WG, ctx *nodeStatusCtx) {
 	for _, si := range nodeMap {
 		wg.Add(1)
 		go func(si *meta.Snode) {
-			_addStatus(si, mu, out)
+			_addStatus(si, ctx, out)
 			wg.Done()
 		}(si)
 	}
 }
 
-func _addStatus(node *meta.Snode, mu *sync.Mutex, out teb.StstMap) {
+func _addStatus(node *meta.Snode, ctx *nodeStatusCtx, out teb.NodeStatusMap) {
 	ds, err := _status(node)
 	if err != nil {
 		ds = &stats.NodeStatus{}
 		ds.Snode = node
-		if herr := cmn.AsErrHTTP(err); herr != nil {
+		if herr := cmn.AsErrHTTP(err); herr != nil && herr.TypeCode != "" {
+			// TODO: show a meaningful network failure in the STATUS col (see related `bab474d19ccc`)
 			ds.Status = herr.TypeCode
-		} else if strings.HasPrefix(err.Error(), "errNodeNotFound") {
-			ds.Status = "[errNodeNotFound]"
 		} else {
 			ds.Status = "[" + err.Error() + "]"
 		}
@@ -127,9 +132,14 @@ func _addStatus(node *meta.Snode, mu *sync.Mutex, out teb.StstMap) {
 		ds.Status = teb.FmtNodeStatus(node)
 	}
 
-	mu.Lock()
+	ctx.mu.Lock()
 	out[node.ID()] = ds
-	mu.Unlock()
+	if err == nil {
+		ctx.ok = true
+	} else if ctx.err == nil && !node.InMaintOrDecomm() {
+		ctx.err = err
+	}
+	ctx.mu.Unlock()
 }
 
 func _status(node *meta.Snode) (ds *stats.NodeStatus, err error) {
@@ -140,7 +150,7 @@ func _status(node *meta.Snode) (ds *stats.NodeStatus, err error) {
 // throughput
 //
 
-func _cluStatusBeginEnd(c *cli.Context, ini teb.StstMap, sleep time.Duration) (b, e teb.StstMap, err error) {
+func _cluStatusBeginEnd(c *cli.Context, ini teb.NodeStatusMap, sleep time.Duration) (b, e teb.NodeStatusMap, err error) {
 	b = ini
 	if b == nil {
 		// begin stats

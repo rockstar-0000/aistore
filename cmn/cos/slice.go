@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -8,44 +9,20 @@ import (
 	"strings"
 )
 
+// return the same slice if its capacity is within maxCap; otherwise,
+// copy at most maxCap elements so that the oversized one can be reclaimed
 func ResetSliceCap[T any](s []T, maxCap int) []T {
-	var (
-		l = len(s)
-		c = cap(s)
-	)
-	switch {
-	case maxCap <= 0:
-		return s[:0:0]
-	case c <= maxCap:
+	if maxCap <= 0 {
+		return nil
+	}
+	if cap(s) <= maxCap {
 		return s
-	default:
-		l = min(l, maxCap)
-		return s[:l:maxCap]
 	}
-}
 
-// StrSlicesEqual compares content of two string slices. It is replacement for
-// reflect.DeepEqual because the latter returns false if slices have the same
-// values but in different order.
-func StrSlicesEqual(lhs, rhs []string) bool {
-	if len(lhs) == 0 && len(rhs) == 0 {
-		return true
-	}
-	if len(lhs) != len(rhs) {
-		return false
-	}
-	total := make(map[string]bool, len(lhs))
-	for _, item := range lhs {
-		total[item] = true
-	}
-	for _, item := range rhs {
-		if _, ok := total[item]; ok {
-			delete(total, item)
-			continue
-		}
-		total[item] = true
-	}
-	return len(total) == 0
+	l := min(len(s), maxCap)
+	clipped := make([]T, l, maxCap)
+	copy(clipped, s[:l])
+	return clipped
 }
 
 func AnyHasPrefixInSlice(prefix string, arr []string) bool {

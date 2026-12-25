@@ -1,7 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
-// This file handles commands that interact with the cluster.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -159,7 +159,12 @@ func _getAllClusterLogs(c *cli.Context, sev, outFile string) error {
 	if outFile == stdInOut {
 		return errors.New("cannot download archived logs to standard output")
 	}
-	if outFile != "" {
+	if outFile == "" {
+		outFile, err = os.MkdirTemp("", "aislogs-")
+		if err != nil {
+			return fmt.Errorf("failed to create temporary log directory: %v", err)
+		}
+	} else {
 		finfo, err := os.Stat(outFile)
 		switch {
 		case err == nil:
@@ -209,8 +214,9 @@ func _getAllNodeLogs(c *cli.Context, node *meta.Snode, sev, outFile, sname strin
 	case stdInOut:
 		return errors.New("cannot download all node's .tar.gz log archives to standard output")
 	case "": // create temp dir
-		tempdir = filepath.Join(os.TempDir(), "aislogs")
-		if err := cos.CreateDir(tempdir); err != nil {
+		var err error
+		tempdir, err = os.MkdirTemp("", "aislogs-")
+		if err != nil {
 			return fmt.Errorf("failed to create temp dir %s: %v", tempdir, err)
 		}
 		fname = apc.Target + "-" + node.ID() + archive.ExtTarGz
@@ -295,9 +301,8 @@ func _currentLog(c *cli.Context) error {
 			if err := api.SetDaemonConfig(apiBP, node.ID(), nvs, true /*transient*/); err != nil {
 				return V(err)
 			}
-			warn := fmt.Sprintf("run 'ais config node %s inherited %s %s' to change it back",
+			actionWarnf(c, "run 'ais config node %s inherited %s %s' to change it back",
 				sname, nodeLogFlushName, config.Log.FlushTime)
-			actionWarn(c, warn)
 			briefPause(2)
 			fmt.Fprintln(c.App.Writer)
 		}

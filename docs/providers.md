@@ -12,8 +12,7 @@ AIStore natively integrates with multiple backend providers:
 | `aws` | `aws://`, `s3://` | [Amazon Cloud Storage](#cloud-object-storage) |
 | `azure` | `azure://`, `az://` | [Azure Cloud Storage](#cloud-object-storage)|
 | `gcp` | `gcp://`, `gs://` | [Google Cloud Storage](#cloud-object-storage) |
-| `oci` | `oc://`, `oci://` | [Oracle Cloud Storage](#cloud-object-storage)[^1] |
-| `ht` | `ht://` | [HTTP(S) based dataset](#https-based-dataset) |
+| `oci` | `oc://`, `oci://` | [Oracle Cloud Storage](#cloud-object-storage) |
 
 **Native integration**, in turn, implies:
 * utilizing vendor's SDK libraries to operate on the respective remote backends;
@@ -45,7 +44,7 @@ And further:
 
 ## Remote AIS cluster
 
-In addition to the listed above 3rd party Cloud storages and non-Cloud HTTP(S) backend, any given pair of AIS clusters can be organized in a way where one cluster would be providing fully-accessible *backend* to another.
+In addition to the listed above 3rd party Cloud storages, any given pair of AIS clusters can be organized in a way where one cluster would be providing fully-accessible *backend* to another.
 
 Terminology:
 
@@ -141,7 +140,7 @@ Cloud-based object storage include:
 * `aws` - [Amazon S3](https://aws.amazon.com/s3)
 * `azure` - [Microsoft Azure Blob Storage](https://azure.microsoft.com/en-us/services/storage/blobs)
 * `gcp` - [Google Cloud Storage](https://cloud.google.com)
-* `oci` - [Oracle Cloud Storage](https://www.oracle.com/cloud/storage/)[^1]
+* `oci` - [Oracle Cloud Storage](https://www.oracle.com/cloud/storage/)
 
 In each case, we use the vendor's own SDK/API to provide transparent access to Cloud storage with the additional capability of *persistently caching* all read data in the AIStore's [remote buckets](bucket.md).
 
@@ -151,6 +150,8 @@ In each case, we use the vendor's own SDK/API to provide transparent access to C
 > Notwithstanding, *remote buckets* will often serve as a fast cache or a fast tier in front of a given 3rd party Cloud storage.
 
 > Note that AIS provides multiple easy ways to [populate](/docs/overview.md#existing-datasets) its remote buckets, including - but not limited to - conventional on-demand, self-populating, dubbed _cold GET_.
+
+> **Read deadlines (v5.2):** Cloud object readers used by cold GET, prefetch, blob download, and other operations enforce a minimum transfer rate by default: **64 KiB/s, averaged over each window** (`timeout.send_file_time`). Each range read has its own window. See [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate) for terminology, coverage, and tuning.
 
 ## Example: accessing Cloud storage via remote AIS
 
@@ -230,19 +231,3 @@ bbb/111          16.26KiB
 ttt/hhh          16.26KiB
 ttt/qqq          16.26KiB
 ```
-
-## HTTP(S) based dataset
-
-AIS bucket may be implicitly defined by HTTP(S) based dataset, where files such as, for instance:
-
-* https://a/b/c/imagenet/train-000000.tar
-* https://a/b/c/imagenet/train-123456.tar
-* ...
-* https://a/b/c/imagenet/train-999999.tar
-
-would all be stored in a single AIS bucket that would have a protocol prefix `ht://` and a bucket name derived from the *directory* part of the URL Path ("a/b/c/imagenet", in this case).
-
-WARNING: Currently HTTP(S) based datasets can only be used with clients which support an option of overriding the proxy for certain hosts (for e.g. `curl ... --noproxy=$(curl -s G/v1/cluster?what=target_ips)`).
-If used otherwise, we get stuck in a redirect loop, as the request to target gets redirected via proxy.
-
-[^1]: **Note:** OCI support is currently experimental and may have limited functionality or stability.

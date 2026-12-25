@@ -1,6 +1,7 @@
 // Package etl provides utilities to initialize and use transformation pods.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package etl
 
@@ -74,7 +75,7 @@ func (e *MD) Add(msg InitMsg, stage Stage, podMap PodMap) error {
 		return nil
 	}
 	if _, ok := e.ETLs[msg.Name()]; !ok && stage == Aborted {
-		return fmt.Errorf("cannot add %s to stage %s: not exists", msg.Cname(), stage)
+		return cos.NewErrNotFoundFmt(e, "cannot add %s to stage %s", msg.Cname(), stage)
 	}
 	e.ETLs[msg.Name()] = ETLEntity{InitMsg: msg, Stage: stage, PodMap: podMap}
 	return nil
@@ -119,8 +120,9 @@ func (e *MD) UnmarshalJSON(data []byte) (err error) {
 		en := ETLEntity{}
 		switch v.Type {
 		case CodeType: // do nothing
-		case SpecType:
-			en.InitMsg = &InitSpecMsg{}
+		case SpecType: // discard persisted legacy ETLs during upgrade
+			nlog.Warningf("ignoring removed Pod-spec ETL %q", k)
+			continue
 		case ETLSpecType:
 			en.InitMsg = &ETLSpecMsg{}
 		default:

@@ -1,6 +1,7 @@
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 
@@ -141,7 +142,7 @@ func (f *E2EFramework) RunE2ETest(fileName string) {
 			case "authn":
 				// Skip running AuthN e2e tests if the former is not enabled
 				// (compare w/ `SkipTestArgs.RequiresAuth`)
-				if config, err := getClusterConfig(); err == nil && config.Auth.Enabled {
+				if config, err := getClusterConfig(); err == nil && config.Auth.ClientAuthRequired {
 					continue
 				}
 				tlog.Logfln("SKIPPING %q: AuthN not enabled", fileName)
@@ -167,6 +168,16 @@ func (f *E2EFramework) RunE2ETest(fileName string) {
 					ginkgo.Skip("no remote AIS clusters attached")
 					return
 				}
+				continue
+			case "promote-root":
+				// Skip if promote's hard-coded source root is not writable
+				tmpDir, errV := os.MkdirTemp(apc.PromoteRoot, "e2e-")
+				if errV != nil {
+					tlog.Logfln("SKIPPING %q: cannot write to %s: %v", fileName, apc.PromoteRoot, errV)
+					ginkgo.Skip("promote root " + apc.PromoteRoot + " is not writable")
+					return
+				}
+				_ = os.RemoveAll(tmpDir)
 				continue
 			case "clean-cluster":
 				// Skip if there are pre-existing buckets in the cluster

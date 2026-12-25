@@ -1,12 +1,14 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -27,7 +29,8 @@ import (
 	"github.com/NVIDIA/aistore/xact/xs"
 )
 
-func (*target) DataClient() *http.Client { return g.client.data }
+func (*target) DataClient() *http.Client    { return g.client.data }
+func (*target) ControlClient() *http.Client { return g.client.control }
 
 func (*target) GetAllRunning(inout *core.AllRunningInOut, periodic bool) {
 	xreg.GetAllRunning(inout, periodic)
@@ -38,7 +41,7 @@ func (t *target) Health(si *meta.Snode, timeout time.Duration, query url.Values)
 }
 
 func (t *target) PutObject(lom *core.LOM, params *core.PutParams) (err error) {
-	debug.Assert(params.WorkTag != "" && !params.Atime.IsZero())
+	debug.AssertFunc(func() bool { return params.WorkTag != "" && !params.Atime.IsZero() })
 	workFQN := lom.GenFQN(fs.WorkCT, params.WorkTag)
 
 	poi := allocPOI()
@@ -53,7 +56,7 @@ func (t *target) PutObject(lom *core.LOM, params *core.PutParams) (err error) {
 		poi.size = params.Size
 		poi.owt = params.OWT
 		poi.skipEC = params.SkipEC
-		poi.coldGET = params.ColdGET
+		poi.skipBackend = params.SkipBackend
 		poi.locked = params.Locked
 	}
 	if poi.owt != cmn.OwtPut {
@@ -78,7 +81,7 @@ func (t *target) PutObject(lom *core.LOM, params *core.PutParams) (err error) {
 	return err
 }
 
-func (t *target) FinalizeObj(lom *core.LOM, workFQN string, xctn core.Xact, owt cmn.OWT) (ecode int, err error) {
+func (t *target) FinalizeObj(lom *core.LOM, workFQN string, xctn core.Xact, owt cmn.OWT, rmWork bool) (ecode int, err error) {
 	if err = cos.Stat(workFQN); err != nil {
 		return
 	}
@@ -90,6 +93,7 @@ func (t *target) FinalizeObj(lom *core.LOM, workFQN string, xctn core.Xact, owt 
 		poi.workFQN = workFQN
 		poi.owt = owt
 		poi.xctn = xctn
+		poi.keepWork = !rmWork
 	}
 	ecode, err = poi.finalize()
 	freePOI(poi)
@@ -101,8 +105,18 @@ func (t *target) EvictObject(lom *core.LOM) (ecode int, err error) {
 	return
 }
 
-func (t *target) HeadObjT2T(lom *core.LOM, si *meta.Snode) bool {
-	return t.headt2t(lom, si, t.owner.smap.get())
+// - when reqProps are empty or nil: probe presence only (and return nil objprops-v2);
+// - note that destination always checks LOM in-memory cache first (that's how lom.Load() always works);
+// - see ais/tgthead.go
+func (t *target) HeadObjT2T(lom *core.LOM, tsi *meta.Snode, reqProps ...string) (*cmn.ObjectPropsV2, error) {
+	smap := t.owner.smap.get()
+	return t.headt2t(lom, tsi, smap, reqProps)
+}
+
+// batch counterpart of HeadObjT2T
+func (t *target) HeadBatchT2T(req *cmn.HdbReq, tsi *meta.Snode) (*apc.HdbResp, error) {
+	smap := t.owner.smap.get()
+	return t.headBatcht2t(req, tsi, smap)
 }
 
 // CopyObject:
@@ -142,7 +156,7 @@ func (t *target) GetCold(ctx context.Context, lom *core.LOM, xkind string, owt c
 		// other cold-get use cases include:
 		// - cmn.OwtGet, goi.getCold
 		// - cmn.OwtGetPrefetchLock, xs/prefetch
-		debug.Assert(false, owt.String())
+		debug.Func(func() { debug.Assert(false, owt.String()) })
 		return http.StatusInternalServerError, errors.New("cold-get: invalid " + owt.String())
 	}
 
@@ -151,9 +165,10 @@ func (t *target) GetCold(ctx context.Context, lom *core.LOM, xkind string, owt c
 		started = mono.NanoTime()
 		bp      = t.Backend(lom.Bck())
 	)
+	lom.SetCustomMD(nil) // zero-out prev. version custom metadata, if any (compare w/ goi.getCold)
 	if ecode, err = bp.GetObj(ctx, lom, owt, nil /*origReq*/); err != nil {
-		lom.Unlock(true)
 		lom.UncacheDel()
+		lom.Unlock(true)
 		if cmn.IsErrFailedTo(err) {
 			nlog.Warningln(err)
 		} else {
@@ -185,17 +200,20 @@ func (t *target) rgetstats(backend core.Backend, cname, xkind string, size, lat 
 func (t *target) GetColdBlob(params *core.BlobParams, oa *cmn.ObjAttrs) (xctn core.Xact, err error) {
 	debug.Assert(params.Lom != nil)
 	debug.Assert(params.Msg != nil)
-	_, xctn, err = t.blobdl(params, oa, nil /*object headers*/)
-	return xctn, err
+	_, xblob, err := t.blobdlBackground(params, oa)
+	if err != nil || xblob == nil {
+		return nil, err
+	}
+	return xblob, nil
 }
 
-func (t *target) HeadCold(lom *core.LOM, origReq *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
+func (t *target) HeadCold(ctx context.Context, lom *core.LOM, origReq *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
 	var (
 		bp    = t.Backend(lom.Bck())
 		now   = mono.NanoTime()
 		vlabs = map[string]string{stats.VlabBucket: lom.Bck().Cname("")}
 	)
-	oa, ecode, err = bp.HeadObj(context.Background(), lom, origReq)
+	oa, ecode, err = bp.HeadObj(ctx, lom, origReq)
 	if err != nil {
 		t.statsT.IncWith(stats.ErrHeadCount, vlabs)
 	} else {
@@ -215,8 +233,10 @@ func (t *target) GetFromNeighbor(params *core.GfnParams) (*http.Response, error)
 	query.Set(apc.QparamIsGFNRequest, "true")
 	if params.ArchPath != "" {
 		// (compare w/ t.getObject)
-		debug.Assertf(!strings.HasPrefix(params.ArchPath, lom.ObjName),
-			"expecting archpath _in_ archive, got (%q, %q)", params.ArchPath, lom.ObjName)
+		debug.Func(func() {
+			debug.Assertf(!strings.HasPrefix(params.ArchPath, lom.ObjName),
+				"expecting archpath _in_ archive, got (%q, %q)", params.ArchPath, lom.ObjName)
+		})
 		query.Set(apc.QparamArchpath, params.ArchPath)
 	}
 
@@ -224,10 +244,6 @@ func (t *target) GetFromNeighbor(params *core.GfnParams) (*http.Response, error)
 	{
 		reqArgs.Method = http.MethodGet
 		reqArgs.Base = params.Tsi.URL(cmn.NetIntraData)
-		reqArgs.Header = http.Header{
-			apc.HdrSenderID:   []string{t.SID()},
-			apc.HdrSenderName: []string{t.String()},
-		}
 		reqArgs.Path = apc.URLPathObjects.Join(lom.Bck().Name, lom.ObjName)
 		reqArgs.Query = query
 	}
@@ -237,22 +253,81 @@ func (t *target) GetFromNeighbor(params *core.GfnParams) (*http.Response, error)
 		cmn.FreeHra(reqArgs)
 		return nil, err
 	}
+	t.setIntraHdrs(req)
 
-	config := params.Config
+	var (
+		tout   = params.Timeout
+		config = params.Config
+	)
 	if config == nil {
 		config = cmn.GCO.Get()
 	}
-	tout := config.Timeout.SendFile.D()
-	if params.ArchPath == "" {
-		tout = cos.ClampDuration(tout, config.Client.Timeout.D(), time.Minute)
+	if tout == 0 {
+		tout = config.Timeout.SendFile.D()
+		if params.ArchPath == "" {
+			tout = cos.ClampDuration(tout, config.Client.Timeout.D(), time.Minute)
+		}
 	}
-	_, cancel := context.WithTimeout(context.Background(), tout)
+	ctx, cancel := context.WithTimeout(context.Background(), tout)
+	reqWith := req.WithContext(ctx)
 
-	resp, err := g.client.data.Do(req)
+	resp, err := g.client.data.Do(reqWith)
+	if err == nil {
+		err = cmn.CheckResp(resp, reqWith.Method, reqWith.URL.Path)
+	}
 
 	cmn.FreeHra(reqArgs)
 	cmn.HreqFree(req)
-	cancel()
 
-	return resp, err
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			cos.DrainReader(resp.Body)
+			cos.Close(resp.Body)
+		}
+		cancel()
+		return nil, fmt.Errorf("GFN(%s, %s): %w", lom.Cname(), params.Tsi.StringEx(), err)
+	}
+
+	resp.Body = &cos.ReaderWithArgs{
+		R:       resp.Body,
+		OnClose: cancel,
+	}
+	return resp, nil
+}
+
+// send a signed intra-control POST to a peer; body is optional
+// (e.g., T2T control - see xact/t2tctrl.go)
+// compare with the method below that does only signing
+// return response body (e.g., T2T status)
+func (t *target) IntraCtrlPost(dst *meta.Snode, path string, body []byte) ([]byte, error) {
+	cargs := allocCargs()
+	{
+		cargs.si = dst
+		cargs.timeout = cmn.Rom.MaxKeepalive()
+		cargs.req = cmn.HreqArgs{
+			Method: http.MethodPost,
+			Path:   path,
+			Body:   body,
+		}
+		if len(body) > 0 {
+			cargs.req.Header = http.Header{
+				cos.HdrContentType: []string{cos.ContentBinary},
+			}
+		}
+	}
+
+	res := t.call(cargs, t.owner.smap.get())
+	b, err := res.bytes, res.err
+
+	freeCR(res)
+	freeCargs(cargs)
+	return b, err
+}
+
+// Stamp an already-constructed request to a known intra-cluster peer with
+// sender identity and, when enabled, signature headers.
+func (t *target) setIntraHdrs(req *http.Request) {
+	smap := t.owner.smap.get()
+	debug.AssertFunc(func() bool { return smap.isValid() })
+	t.htrun.setIntraHdrs(req, smap, true /*peer is present in my Smap*/)
 }

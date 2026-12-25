@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2022-2023, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 """
 Allow use of Amazon's boto3 and botocore libraries with AIStore.
@@ -51,8 +52,9 @@ def _ais_redirect_wrapper(wrapped, instance, args, kwargs):
         lambda: response is not None,
         lambda: isinstance(response, tuple) and isinstance(request_dict, dict),
         lambda: response[0].status_code in [301, 302, 307],
-        lambda: request_dict["context"]["s3_redirect"].get("ais_redirect_count", 0)
-        <= 3,
+        lambda: (
+            request_dict["context"]["s3_redirect"].get("ais_redirect_count", 0) <= 3
+        ),
         lambda: {k.lower(): v for k, v in response[0].headers.items()}.get("location"),
     ]
 
@@ -93,9 +95,13 @@ def _apply_patches(module):  # pylint: disable=unused-variable
         pass
 
     for redirector in redirectors:
-        assert inspect.signature(redirector.redirect_from_error) == inspect.signature(
-            _expected_sig
-        )
+        actual_sig = inspect.signature(redirector.redirect_from_error)
+        if actual_sig != inspect.signature(_expected_sig):
+            raise RuntimeError(
+                f"aistore.botocore_patch: cannot patch {module.__name__}."
+                f"{redirector.__name__}.redirect_from_error - unexpected signature "
+                f"{actual_sig}; this botocore version is not supported"
+            )
         wrapt.wrap_function_wrapper(
             module, redirector.__name__ + ".redirect_from_error", _ais_redirect_wrapper
         )

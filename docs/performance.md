@@ -10,6 +10,9 @@ The second related option is [`noatime`](#noatime) - and the same argument appli
 
 > (**) The interface between AIS and a local filesystem is extremely limited and boils down to writing/reading key/value pairs (where values are, effectively, files) and checking existence of keys (filenames). Moving AIS off of POSIX to some sort of (TBD) key/value storage engine should be a straightforward exercise. Related expectations/requirements include reliability and performance under stressful workloads that read and write "values" of 1MB and greater in size.
 
+> Most of the tuning guidance below applies to bare-metal deployments - host-level settings like CPU governor, disk scheduler, sysctl, and ionice that must be configured outside the container.
+> When AIS runs in containers or Kubernetes pods, it handles resource-awareness internally via cgroup integration. See [AIS in Containerized Environments](/docs/containerized.md) for details.
+
 - [Operating System](#operating-system)
 - [CPU](#cpu)
 - [Network](#network)
@@ -21,6 +24,7 @@ The second related option is [`noatime`](#noatime) - and the same argument appli
   - [Local filesystem](#local-filesystem)
   - [`noatime`](#noatime)
 - [Virtualization](#virtualization)
+- [Containerized Environments](#containerized-environments)
 - [Metadata write policy](#metadata-write-policy)
 - [PUT latency](#put-latency)
 - [GET throughput](#get-throughput)
@@ -226,7 +230,7 @@ More: [Tune hard disk with `hdparm`](http://www.linux-magazine.com/Online/Featur
 Another way to increase storage performance is to benchmark different filesystems: `ext`, `xfs`, `openzfs`.
 Tuning the corresponding IO scheduler can prove to be important:
 
-* [ais_enable_multiqueue](https://github.com/NVIDIA/ais-k8s/blob/main/playbooks/host-config/docs/ais_enable_multiqueue.md)
+* [AIStore host-config playbooks](https://github.com/NVIDIA/ais-k8s/tree/main/playbooks/host-config) (includes IO scheduler and sysctl tuning)
 
 Other related references:
 
@@ -243,11 +247,9 @@ Example: mount xfs with the following performance-optimized parameters (that als
 noatime,nodiratime,logbufs=8,logbsize=256k,largeio,inode64,swalloc,allocsize=131072k,nobarrier
 ```
 
-> As aside, it is maybe important to note and disclose that AIStore itself lazily updates access times. The complete story has two pieces:
-1. On the one hand, AIS can be deployed as a fast cache tier in front of any of the multiple supported [backends](providers.md). To support this specific usage scenario, AIS tracks access times and the remaining capacity. The latter has 3 (three) configurable thresholds: low-watermark, high-watermark, and OOS (out of space) - by default, 75%, 90%, and 95%, respectively. Running low on free space automatically triggers LRU job that starts visiting evictable buckets (if any), sorting their content by access times, and yes - evicting. Bucket "evictability" is also configurable and, in turn, has two different defaults: true for buckets that have remote backend, and false otherwise.
-2. On the other hand, we certainly don't want to have any writes upon reads. That's why object metadata is cached and atime gets updated in memory to a) avoid extra reads and b) absorb multiple accesses and multiple atime updates. Further, if and only if we update atime in memory, we also mark the metadata as `dirty`. So that later, if for whatever reason we need to un-cache it, we flush it to disk (along with the most recently updates access time).
-3. The actual mechanism of when and whether to flush the corresponding metadata is driven by two conditions: the time since last access and the amount of free memory. If there's plenty of memory, we flush `dirty` metadata after 1 hour of inactivity.
-4. Finally, in AIS all configuration-related defaults (e.g., the default watermarks mentioned above) are also configurable - but that's a different story and a different scope...
+> AIStore tracks access time for every object, in all buckets - local and [remote](providers.md) alike. To avoid writes on reads, object metadata is cached in memory, and a read updates only the cached access time. The latter is written to the filesystem when the metadata is evicted from the cache - after `timeout.object_md` (default 2h) without access - and on shutdown.
+>
+> Capacity management uses four configurable watermarks: cleanup (65%), low (75%), high (90%), and out of space (95%). LRU is disabled by default. See [LRU and Space](storage_svcs.md#lru-and-space).
 
 External links:
 
@@ -269,6 +271,14 @@ AIStore's primary goal is to scale with clustered drives. Therefore, the choice 
 
 Finally, when initializing virtualized disks it'd be advisable to set an optimal [block size](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/disk-performance.html).
 
+## Containerized Environments
+
+When AIS runs inside containers or Kubernetes pods, several of the bare-metal tunings above (CPU governor, ionice, disk scheduler, sysctl) are host-level settings that must be applied outside the container - typically via node-preparation playbooks or StatefulSets rather than inside the pod spec.
+
+AIS itself handles the container-side concerns: cgroup-aware CPU count, container-scoped memory, GOMAXPROCS adjustment, and CPU throttle detection.
+
+For details, see [AIS in Containerized Environments](/docs/containerized.md).
+
 ## Metadata write policy
 
 There will be times when it'll make sense to keep storage system's metadata strictly in memory or, maybe, cache and flush it on a best-effort basis. The corresponding use cases include temporary datasets - transient data of any kind that can (and will) be discarded. There's also the case when AIS is used as a high-performance caching layer where original data is already sufficiently replicated and protected.
@@ -281,7 +291,7 @@ Metadata write policy - json tag `write_policy.md` - was introduced specifically
 | `delayed`   | cache and flush when not accessed for a while (see also: [noatime](#noatime)) |
 | `never`     | never write but always keep metadata in memory (aka "transient") |
 
-> For the most recently updated enumeration, please see the [source](/cmn/api_const.go).
+> For the most recently updated enumeration, please see the [source](/xact/api_const.go).
 
 ## PUT latency
 
@@ -291,7 +301,7 @@ There's a price, though, and the scenarios where you could make an educated choi
 
 In particular, let's say that we are massively writing a new content into a bucket.
 
-> Type of the bucket doesn't matter - it may be an `ais://` bucket, or `s3://`, or any other supported [backend](/docs/overview.md#backend-provider).
+> Type of the bucket doesn't matter - it may be an `ais://` bucket, or `s3://`, or any other supported [backend](/docs/terminology.md#backend-provider).
 
 What matters is that we do *know* that we'll be overwriting few objects, percentage-wise. Then it would stand to reason that AIS, on its end, should probably refrain from trying to load the destination object's metadata. Skip loading existing object's metadata in order to compare checksums (and thus maybe avoid writing altogether if the checksums match) and/or update the object's version, etc.
 

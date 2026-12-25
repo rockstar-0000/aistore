@@ -1,6 +1,7 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
@@ -43,8 +44,7 @@ func (e *ETL) Chain(other *ETL) *ETL {
 	return &ETL{ETLName: e.ETLName, TransformArgs: e.TransformArgs, pipeline: pipeline}
 }
 
-// Initiate custom ETL workload by executing one of the documented `etl.InitMsg`
-// message types.
+// Initiate custom ETL workload from the provided runtime specification.
 // The API call results in deploying multiple ETL containers (K8s pods):
 // one container per storage target.
 // Returns xaction ID if successful, an error otherwise.

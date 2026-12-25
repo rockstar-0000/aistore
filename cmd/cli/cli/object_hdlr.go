@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/NVIDIA/aistore/api"
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmd/cli/teb"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
@@ -48,16 +50,18 @@ const objPutUsage = "PUT or append one file, one directory, or multiple files an
 	indent1 + "\tNotes:\n" +
 	indent1 + "\t- to write or add files to " + archExts + "-formatted objects (\"shards\"), use 'ais archive'"
 
-const objPromoteUsage = "PROMOTE target-accessible files and directories.\n" +
-	indent1 + "The operation is intended for copying NFS and SMB shares mounted on any/all targets\n" +
-	indent1 + "but can be also used to copy local files (again, on any/all targets in the cluster).\n" +
+const promoteRootSubdir = apc.PromoteRoot + "/subdir"
+
+const objPromoteUsage = "PROMOTE target-accessible files and directories under /var/lib/ais/promote.\n" +
+	indent1 + "A system administrator can place local files there or mount NFS and SMB shares beneath this root.\n" +
+	indent1 + "Symbolic links are not supported as promote sources.\n" +
 	indent1 + "Copied files and directories become regular stored objects that can be further listed and operated upon.\n" +
 	indent1 + "Destination naming is consistent with 'ais put' command, e.g.:\n" +
-	indent1 + "\t- 'promote /tmp/subdir/f1 ais://nnn'\t - ais://nnn/f1\n" +
-	indent1 + "\t- 'promote /tmp/subdir/f2 ais://nnn/aaa'\t - ais://nnn/aaa\n" +
-	indent1 + "\t- 'promote /tmp/subdir/f3 ais://nnn/aaa/'\t - ais://nnn/aaa/f3\n" +
-	indent1 + "\t- 'promote /tmp/subdir ais://nnn'\t - ais://nnn/f1, ais://nnn/f2, ais://nnn/f3\n" +
-	indent1 + "\t- 'promote /tmp/subdir ais://nnn/aaa/'\t - ais://nnn/aaa/f1, ais://nnn/aaa/f2, ais://nnn/aaa/f3\n" +
+	indent1 + "\t- 'promote " + promoteRootSubdir + "/f1 ais://nnn'\t - ais://nnn/f1\n" +
+	indent1 + "\t- 'promote " + promoteRootSubdir + "/f2 ais://nnn/aaa'\t - ais://nnn/aaa\n" +
+	indent1 + "\t- 'promote " + promoteRootSubdir + "/f3 ais://nnn/aaa/'\t - ais://nnn/aaa/f3\n" +
+	indent1 + "\t- 'promote " + promoteRootSubdir + " ais://nnn'\t - ais://nnn/f1, ais://nnn/f2, ais://nnn/f3\n" +
+	indent1 + "\t- 'promote " + promoteRootSubdir + " ais://nnn/aaa/'\t - ais://nnn/aaa/f1, ais://nnn/aaa/f2, ais://nnn/aaa/f3\n" +
 	indent1 + "Other supported options follow below."
 
 const objRmUsage = "Remove object or selected objects from the specified bucket, or buckets - e.g.:\n" +
@@ -103,8 +107,14 @@ const mptAbortUsage = "Abort a multipart upload session and clean up any uploade
 	indent2 + "\t- 'mpu abort ais://bck/large --upload-id UPLOAD_ID --verbose'\t- abort with verbose output\n" +
 	mptUsageFootnote
 
-const setCustomArgument = objectArgument + " " + jsonKeyValueArgument + " | " + keyValuePairsArgument + ", e.g.:\n" +
-	indent1 + "mykey1=value1 mykey2=value2 OR (same) '{\"mykey1\":\"value1\", \"mykey2\":\"value2\"}'"
+const setCustomArgument = objectArgument + " " + jsonNVArgument + " | " + nvPairsArgument
+
+const setCustomUsage = "Set object's custom properties, e.g.:\n" +
+	indent1 + "\t- 'ais object set-custom ais://nnn/obj mykey1=value1 mykey2=value2'\t- set two properties;\n" +
+	indent1 + "\t- ais object set-custom ais://nnn/obj '{\"mykey1\":\"value1\",\"mykey2\":\"value2\"}'\t- same, JSON-formatted;\n" +
+	indent1 + "\t- 'ais object set-custom ais://nnn/obj \"display name\"=\"two words\"'\t- name and value with spaces;\n" +
+	indent1 + "\t- 'ais object set-custom ais://nnn/obj query=\"a=1&b=2\"'\t- value containing '='.\n" +
+	nvUsageRef
 
 var (
 	objectCmdsFlags = map[string][]cli.Flag{
@@ -145,9 +155,8 @@ var (
 			// archive, client side
 			extractFlag,
 			// bucket inventory
-			useInventoryFlag,
-			invNameFlag,
-			invIDFlag,
+			nbiFlag,
+			nbiNameFlag,
 			// multi-object options (note: passed to list-objects)
 			getObjPrefixFlag,
 			getObjCachedFlag,
@@ -262,7 +271,7 @@ var (
 
 	objectCmdSetCustom = cli.Command{
 		Name:      commandSetCustom,
-		Usage:     "Set object's custom properties",
+		Usage:     setCustomUsage,
 		ArgsUsage: setCustomArgument,
 		Flags:     sortFlags(objectCmdsFlags[commandSetCustom]),
 		Action:    setCustomPropsHandler,
@@ -274,7 +283,7 @@ var (
 		ArgsUsage:    bucketObjectOrTemplateMultiArg,
 		Flags:        sortFlags(startSpecialFlags[commandPrefetch]),
 		Action:       startPrefetchHandler,
-		BashComplete: bucketCompletions(bcmplop{multiple: true}),
+		BashComplete: prefetchCompletions,
 	}
 
 	objectCmdRemove = cli.Command{
@@ -453,7 +462,7 @@ func putHandler(c *cli.Context) error {
 		}
 		if err := putRegular(c, a.dst.bck, a.dst.oname, a.src.abspath, a.src.finfo); err != nil {
 			e := stripErr(err)
-			return fmt.Errorf("failed to %s %s => %s: %v", a.verb(), a.src.abspath, a.dst.bck.Cname(a.dst.oname), e)
+			return fmt.Errorf("failed to %s %s => %s: %w", a.verb(), a.src.abspath, a.dst.bck.Cname(a.dst.oname), e)
 		}
 		return nil
 	}
@@ -517,13 +526,11 @@ func warnMultiSrcDstPrefix(c *cli.Context, a *putargs, from string) bool {
 	if a.dst.oname == "" || cos.IsLastB(a.dst.oname, '/') {
 		return true
 	}
-	warn := fmt.Sprintf("'%s' will be used as the destination name prefix for all files %s",
+	actionWarnf(c, "'%s' will be used as the destination name prefix for all files %s",
 		a.dst.oname, from)
-	actionWarn(c, warn)
 	if _, err := archive.Mime(a.dst.oname, ""); err == nil {
-		warn := fmt.Sprintf("did you want to use 'archive put' instead, with %q as the destination shard?",
+		actionWarnf(c, "did you want to use 'archive put' instead, with %q as the destination shard?",
 			a.dst.oname)
-		actionWarn(c, warn)
 	}
 	if !flagIsSet(c, yesFlag) {
 		if ok := confirm(c, "Proceed anyway?"); !ok {
@@ -560,7 +567,7 @@ func putStdin(c *cli.Context, a *putargs) error {
 	if err := putAppendChunks(c, a.dst.bck, encDstName, os.Stdin, cksum.Type(), chunkSize); err != nil {
 		return err
 	}
-	actionDone(c, fmt.Sprintf("PUT (standard input) => %s\n", a.dst.bck.Cname(a.dst.oname)))
+	actionDonef(c, "PUT (standard input) => %s\n", a.dst.bck.Cname(a.dst.oname))
 	return nil
 }
 
@@ -585,7 +592,7 @@ func concatHandler(c *cli.Context) (err error) {
 	if bck, objName, err = parseBckObjURI(c, fullObjName, false); err != nil {
 		return
 	}
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		if _, err = headBucket(bck, false /* don't add */); err != nil {
 			return
 		}
@@ -614,7 +621,7 @@ func promoteHandler(c *cli.Context) (err error) {
 	if bck, objName, err = parseBckObjURI(c, fullObjName, true /*optObjName*/); err != nil {
 		return
 	}
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		if _, err = headBucket(bck, false /* don't add */); err != nil {
 			return
 		}

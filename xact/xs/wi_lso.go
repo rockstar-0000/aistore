@@ -1,7 +1,8 @@
 // Package xs contains most of the supported eXtended actions (xactions) with some
 // exceptions that include certain storage services (mirror, EC) and extensions (downloader, lru).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
@@ -11,8 +12,10 @@ import (
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/archive"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
@@ -27,23 +30,22 @@ type (
 	walkInfo struct {
 		smap         *meta.Smap
 		msg          *apc.LsoMsg
-		lomVisitedCb lomVisitedCb
+		lomVisitedCb lomVisitedCb // A-flow: xact.Base.ObjsAdd (via xact.Base.LomAdd); R-flow: n/a
 		custom       cos.StrKVs
 		markerDir    string
 		wanted       cos.BitFlags
 	}
 )
 
-func noopCb(*core.LOM) {}
-
 func isOK(status uint16) bool { return status == apc.LocOK }
 
-// TODO: `msg.StartAfter`
+// A-flow constructor
 func newWalkInfo(msg *apc.LsoMsg, lomVisitedCb lomVisitedCb) (wi *walkInfo) {
+	debug.Assert(lomVisitedCb != nil)
 	wi = &walkInfo{
 		smap:         core.T.Sowner().Get(),
-		lomVisitedCb: lomVisitedCb,
 		msg:          msg,
+		lomVisitedCb: lomVisitedCb,
 		wanted:       wanted(msg),
 	}
 	if msg.ContinuationToken != "" { // marker is always a filename
@@ -84,7 +86,20 @@ func (wi *walkInfo) match(objName string) bool {
 	if wi.msg.Prefix != "" && !cmn.ObjHasPrefix(objName, wi.msg.Prefix) {
 		return false
 	}
-	return wi.msg.ContinuationToken == "" || !cmn.TokenGreaterEQ(wi.msg.ContinuationToken, objName)
+	token := wi.msg.ContinuationToken
+	if token == "" || !cmn.TokenGreaterEQ(token, objName) {
+		return true
+	}
+	return wi.msg.IsFlagSet(apc.LsArchDir) && archAfter(objName, token)
+}
+
+// whether files of archive `archName` sort after `token` (token >= archName)
+func archAfter(archName, token string) bool {
+	l := len(archName)
+	if len(token) <= l {
+		return token == archName
+	}
+	return token[:l] == archName && token[l] <= '/'
 }
 
 // new entry to be added to the listed page (note: slow path)
@@ -95,18 +110,7 @@ func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
 		en.SetFlag(apc.EntryIsChunked)
 	}
 
-	if lom.IsFntl() {
-		orig := lom.OrigFntl()
-		if orig != nil {
-			// TODO: maybe use lom.DisplayName() instead or in addition
-			saved := lom.PushFntl(orig)
-			if wi.msg.IsFlagSet(apc.LsDiff) {
-				checkRemoteMD(lom, en)
-			}
-			lom.PopFntl(saved)
-			en.Name = orig[1]
-		}
-	} else if wi.msg.IsFlagSet(apc.LsDiff) {
+	if wi.msg.IsFlagSet(apc.LsDiff) {
 		// may set en.custom and en.version
 		checkRemoteMD(lom, en)
 	}
@@ -117,7 +121,9 @@ func (wi *walkInfo) ls(lom *core.LOM, status uint16) (en *cmn.LsoEnt) {
 	// fill out even more of `en`
 	wi.setWanted(en, lom)
 
-	wi.lomVisitedCb(lom)
+	if wi.lomVisitedCb != nil {
+		wi.lomVisitedCb(lom)
+	}
 	return en
 }
 
@@ -162,6 +168,11 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 	if !wi.match(lom.ObjName) {
 		return nil, nil
 	}
+	if wi.msg.IsFlagSet(apc.LsInArchOnly) {
+		if _, err := archive.Mime("", lom.ObjName); err != nil {
+			return nil, nil
+		}
+	}
 	if err := lom.PostInit(); err != nil {
 		return nil, err
 	}
@@ -180,7 +191,7 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 	}
 
 	// [shortcut]: name-only optimizes-out loading md (NOTE: won't show misplaced and copies)
-	if wi.msg.IsFlagSet(apc.LsNameOnly) && !fs.HasPrefixFntl(lom.ObjName) {
+	if wi.msg.IsFlagSet(apc.LsNameOnly) && !fs.IsShortFntl(lom.ObjName) && !fs.IsFntl(lom.ObjName) {
 		if !isOK(status) {
 			return nil, nil
 		}
@@ -194,6 +205,11 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 		}
 		return nil, err
 	}
+	if lom.IsLoadedUnresolvedFntl() {
+		nlog.Warningln("x-list/walk: skipping", lom.Cname(), "[", cmn.NewErrFntlUnresolved(fqn), "]")
+		return nil, nil
+	}
+
 	if lom.IsFntl() {
 		// FIXME: revisit
 		status = apc.LocOK
@@ -212,15 +228,12 @@ func (wi *walkInfo) _cb(lom *core.LOM, fqn string) (*cmn.LsoEnt, error) {
 
 	// for every copy: check hrw mountpath location ("main replica")
 	if local && status == apc.LocIsCopy {
-		var (
-			hlom   = core.AllocLOM("")
-			hrwFQN = *lom.HrwFQN
-		)
-		debug.Assert(hrwFQN != lom.FQN)
-		if err := hlom.InitFQN(hrwFQN, lom.Bucket()); err != nil {
+		hlom := core.AllocLOM(lom.ObjName)
+		if err := hlom.InitBck(lom.Bck()); err != nil {
 			core.FreeLOM(hlom)
 			return nil, err
 		}
+		debug.Assert(hlom.FQN != lom.FQN)
 		if err := hlom.Load(true /*cache it*/, false /*locked*/); err != nil {
 			status = apc.LocIsCopyMissingObj
 		}

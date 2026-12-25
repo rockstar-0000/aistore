@@ -2,21 +2,27 @@
 
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 
+	ocicmn "github.com/oracle/oci-go-sdk/v65/common"
 	ocios "github.com/oracle/oci-go-sdk/v65/objectstorage"
 )
 
@@ -35,7 +41,7 @@ type ociMPUStruct struct {
 	sync.Mutex      // serializes access to .abortInProgress, .childList, .childSlice, err, & .rc
 	sync.WaitGroup  // .Wait() will return when last .childList element completes & no others are needed
 	bp              *ocibp
-	namespaceName   string
+	client          *ocios.ObjectStorageClient
 	bucketName      string
 	objectName      string
 	objectSize      int64
@@ -48,6 +54,23 @@ type ociMPUStruct struct {
 	childSlice      []*ociMPUChildStruct
 	err             []error
 	rc              io.ReadCloser
+	md              ocicmn.RequestMetadata // retry policy, if any (see ociReqMeta)
+}
+
+// best-effort cleanup of the internal upload; preserve the caller's error
+func (mpu *ociMPUStruct) abort() {
+	// rely on the client timeout for a single cleanup attempt
+	retry := ocicmn.NoRetryPolicy()
+	_, err := mpu.client.AbortMultipartUpload(context.Background(), ocios.AbortMultipartUploadRequest{
+		NamespaceName:   &mpu.bp.namespace,
+		BucketName:      &mpu.bucketName,
+		ObjectName:      &mpu.objectName,
+		UploadId:        &mpu.uploadID,
+		RequestMetadata: ocicmn.RequestMetadata{RetryPolicy: &retry},
+	})
+	if err != nil {
+		nlog.Warningln("failed to abort OCI multipart upload", mpu.bucketName+"/"+mpu.objectName, mpu.uploadID, err)
+	}
 }
 
 // putObjViaMPU will split the supplied data into multiple parts and leverage
@@ -65,41 +88,53 @@ type ociMPUStruct struct {
 // Finally, if there are no errors, putObjViaMPU() can perform the MPU "complete"
 // operation that logically combines all those uploaded parts. If there were errors,
 // the MPU operation is aborted.
-func (bp *ocibp) putObjViaMPU(r io.ReadCloser, lom *core.LOM, objectSize int64) (int, error) {
+func (bp *ocibp) putObjViaMPU(r io.ReadCloser, lom *core.LOM, objectSize int64, oreq *http.Request, ifMatch, ifNoneMatch *string,
+	md ocicmn.RequestMetadata) (int, error) {
+	defer cos.Close(r)
+
 	var (
 		cloudBck   = lom.Bck().RemoteBck()
 		err        error
+		client     *ocios.ObjectStorageClient
 		mpu        *ociMPUStruct
 		mpuChild   *ociMPUChildStruct
 		totalParts int
 	)
+	client, _, err = bp.ociClient(cloudBck)
+	if err != nil {
+		return ociClientToAISError("CreateMultipartUpload", cloudBck.Name, lom.ObjName, err)
+	}
 
 	totalParts = int(objectSize + bp.mpuSegmentMaxSize - 1)
 	totalParts /= int(bp.mpuSegmentMaxSize)
 
 	mpu = &ociMPUStruct{
-		bp:            bp,
-		namespaceName: bp.namespace,
-		bucketName:    cloudBck.Name,
-		objectName:    lom.ObjName,
-		objectSize:    objectSize,
-		totalParts:    totalParts,
-		nextPartNum:   1,
-		childList:     list.New(),
-		childSlice:    make([]*ociMPUChildStruct, 0, totalParts),
-		err:           make([]error, 0, totalParts),
-		rc:            r,
+		bp:          bp,
+		client:      client,
+		bucketName:  cloudBck.Name,
+		objectName:  lom.ObjName,
+		objectSize:  objectSize,
+		totalParts:  totalParts,
+		nextPartNum: 1,
+		childList:   list.New(),
+		childSlice:  make([]*ociMPUChildStruct, 0, totalParts),
+		err:         make([]error, 0, totalParts),
+		rc:          r,
+		md:          md,
 	}
 
 	createReq := ocios.CreateMultipartUploadRequest{
-		NamespaceName: &mpu.namespaceName,
-		BucketName:    &mpu.bucketName,
+		RequestMetadata: mpu.md,
+		NamespaceName:   &mpu.bp.namespace,
+		BucketName:      &mpu.bucketName,
 		CreateMultipartUploadDetails: ocios.CreateMultipartUploadDetails{
-			Object: &mpu.objectName,
+			Object:      &mpu.objectName,
+			Metadata:    ociMptMetadata(ociPutMetadata(lom, oreq)),
+			ContentType: ociPutContentType(lom, oreq),
 		},
 	}
 
-	createResp, err := bp.client.CreateMultipartUpload(context.Background(), createReq)
+	createResp, err := mpu.client.CreateMultipartUpload(context.Background(), createReq)
 	if err != nil {
 		return ociErrorToAISError("CreateMultipartUpload", cloudBck.Name, lom.ObjName, "", err, createResp)
 	}
@@ -113,26 +148,38 @@ func (bp *ocibp) putObjViaMPU(r io.ReadCloser, lom *core.LOM, objectSize int64) 
 	mpu.Wait()
 
 	if len(mpu.err) > 0 {
-		abortReq := ocios.AbortMultipartUploadRequest{
-			NamespaceName: &mpu.namespaceName,
-			BucketName:    &mpu.bucketName,
-			ObjectName:    &mpu.objectName,
-			UploadId:      &mpu.uploadID,
+		mpu.abort()
+
+		// replay the upload only when all failures were throttling
+		status, cause := 0, mpu.err[0]
+		for _, partErr := range mpu.err {
+			var (
+				code int
+				se   ocicmn.ServiceError // (not an error: errors.AsType does not apply)
+			)
+			if errors.As(partErr, &se) {
+				code = se.GetHTTPStatusCode()
+			}
+			if code != http.StatusTooManyRequests && code != http.StatusServiceUnavailable {
+				status, cause = 0, partErr
+				break
+			}
+			if code > status {
+				status, cause = code, partErr
+			}
 		}
-
-		// Note: We are ignoring the Status returned by the Abort...() call as this is
-		//       just trying to clean up for some prior error we are already handling.
-		_, _ = bp.client.AbortMultipartUpload(context.Background(), abortReq)
-
-		err = fmt.Errorf("%v of %v part uploads failed", len(mpu.err), totalParts)
-		return ociErrorToAISError("UploadPart", mpu.bucketName, mpu.objectName, "", err, nil)
+		err = fmt.Errorf("%d of %d part uploads failed: %w", len(mpu.err), totalParts, cause)
+		return ociErrorToAISError("UploadPart", mpu.bucketName, mpu.objectName, "", err, status)
 	}
 
 	commitReq := ocios.CommitMultipartUploadRequest{
-		NamespaceName: &mpu.namespaceName,
-		BucketName:    &mpu.bucketName,
-		ObjectName:    &mpu.objectName,
-		UploadId:      &mpu.uploadID,
+		RequestMetadata: mpu.md,
+		NamespaceName:   &mpu.bp.namespace,
+		BucketName:      &mpu.bucketName,
+		ObjectName:      &mpu.objectName,
+		UploadId:        &mpu.uploadID,
+		IfMatch:         ifMatch,
+		IfNoneMatch:     ifNoneMatch,
 		CommitMultipartUploadDetails: ocios.CommitMultipartUploadDetails{
 			PartsToCommit: make([]ocios.CommitMultipartUploadPartDetails, 0, mpu.nextPartNum),
 		},
@@ -147,9 +194,11 @@ func (bp *ocibp) putObjViaMPU(r io.ReadCloser, lom *core.LOM, objectSize int64) 
 			})
 	}
 
-	commitResp, err := bp.client.CommitMultipartUpload(context.Background(), commitReq)
+	commitResp, err := mpu.client.CommitMultipartUpload(context.Background(), commitReq)
 	if err != nil {
-		return ociErrorToAISError("CommitMultipartUpload", mpu.bucketName, mpu.objectName, "", err, commitResp)
+		// (the caller cannot abort this internal upload)
+		mpu.abort()
+		return ociWriteError("CommitMultipartUpload", mpu.bucketName, mpu.objectName, err, commitResp, ifMatch, ifNoneMatch)
 	}
 
 	h := cmn.BackendHelpers.OCI
@@ -207,23 +256,24 @@ func (mpu *ociMPUStruct) launchChildren() {
 			mpu.nextPartNum++
 			mpu.nextStart += partLength
 			mpuChild.le = mpu.childList.PushBack(mpuChild)
-			mpu.bp.pooledLauchChild(mpuChild)
+			mpu.bp.pooledLaunchChild(mpuChild)
 		}
 	}
 }
 
 func (mpuChild *ociMPUChildStruct) Run() {
 	req := ocios.UploadPartRequest{
-		NamespaceName:  &mpuChild.mpu.namespaceName,
-		BucketName:     &mpuChild.mpu.bucketName,
-		ObjectName:     &mpuChild.mpu.objectName,
-		UploadId:       &mpuChild.mpu.uploadID,
-		UploadPartNum:  &mpuChild.partNum,
-		ContentLength:  &mpuChild.length,
-		UploadPartBody: mpuChild,
+		RequestMetadata: mpuChild.mpu.md,
+		NamespaceName:   &mpuChild.mpu.bp.namespace,
+		BucketName:      &mpuChild.mpu.bucketName,
+		ObjectName:      &mpuChild.mpu.objectName,
+		UploadId:        &mpuChild.mpu.uploadID,
+		UploadPartNum:   &mpuChild.partNum,
+		ContentLength:   &mpuChild.length,
+		UploadPartBody:  mpuChild,
 	}
 
-	resp, err := mpuChild.mpu.bp.client.UploadPart(context.Background(), req)
+	resp, err := mpuChild.mpu.client.UploadPart(context.Background(), req)
 
 	mpuChild.mpu.Lock()
 	defer mpuChild.mpu.Unlock()
@@ -231,7 +281,7 @@ func (mpuChild *ociMPUChildStruct) Run() {
 	if err == nil {
 		mpuChild.eTag = *resp.ETag
 	} else {
-		err = fmt.Errorf("[%d] %s", mpuChild.partNum, err)
+		err = fmt.Errorf("[%d] %w", mpuChild.partNum, err)
 		mpuChild.mpu.err = append(mpuChild.mpu.err, err)
 		mpuChild.mpu.abortInProgress = true
 	}

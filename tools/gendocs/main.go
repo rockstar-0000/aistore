@@ -1,6 +1,8 @@
-// Package main generates swagger annotations from AIStore source code comments.
-//
-// Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+// Package main generates an OpenAPI 3.0 specification from AIStore source code annotations.
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ */
 package main
 
 import (
@@ -10,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -17,39 +20,31 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
-var (
-	targetRoot      string
-	annotationsPath string
-	swaggerYamlPath string
-)
+var targetRoot string
 
 var (
-	// Parameter directories to scan for Qparam constants
-	paramDirectories = []string{"api/apc", "ais/s3"}
+	// Parameter directories to scan for Qparam (query) and Hdr (header) constants
+	paramDirectories = []string{"api/apc", "ais/s3", "cmn/cos"}
 )
 
 const (
 	// File paths and extensions
-	aisRelativePath         = "ais"
-	annotationsRelativePath = "tools/gendocs/gendocs-temp/annotations.go"
-	docsRelativePath        = ".docs"
-	tempDirRelativePath     = "tools/gendocs/gendocs-temp"
-	goFileExt               = ".go"
+	aisRelativePath  = "ais"
+	docsRelativePath = ".docs"
+	goFileExt        = ".go"
 
 	// Generation annotation prefixes
+	genPrefix      = "+gen:"
 	endpointPrefix = "+gen:endpoint"
 	payloadPrefix  = "+gen:payload"
+	namePrefix     = "+gen:name"
+	valuePrefix    = "+gen:value"
+	optionalPrefix = "+gen:optional"
 
 	// Comment parsing
 	commentPrefix    = "//"
 	commentWithSpace = "// "
 	funcKeyword      = "func "
-
-	// Swagger annotation keywords
-	atSummary = "@Summary"
-	atParam   = "@Param"
-	atSuccess = "@Success"
-	atRouter  = "@Router"
 
 	baseURL          = "AIS_ENDPOINT"
 	paramPlaceholder = "<value>"
@@ -67,40 +62,39 @@ const (
 	modelPrefix      = "model=["
 	payloadRefPrefix = "payload="
 	apcPrefix        = "apc."
-
-	// Temporary files for vendor extensions
-	modelActionsFileName = "model-actions.yaml"
-	httpExamplesFileName = "http-examples.yaml"
-
-	// YAML keys for vendor extensions
-	definitionsKey       = "definitions"
-	xSupportedActionsKey = "x-supported-actions"
-	XHTTPExamplesKey     = "x-http-examples"
-
-	// Template strings for Swagger generation
-
-	summaryAnnotation = "// @Summary "
-	paramTemplate     = "// @Param %s query %s false \"%s\""
-	successTemplate   = "// @Success 200 {object} object \"Success\""
-	routerTemplate    = "// @Router %s [%s]"
-	idTemplate        = "// @ID %s"
-	tagsTemplate      = "// @Tags %s"
-	bodyParamTemplate = "// @Param request body %s true \"%s\""
 )
 
 type (
 	actionModel struct {
 		Action string
 		Model  string
+		// NameDesc, when non-empty, declares that the ActMsg.Name top-level
+		// field is meaningful for this action and carries the given
+		// per-action description. Sourced from `+gen:name` annotations.
+		NameDesc string
+		// NameRequired marks ActMsg.Name as required for this action (e.g.
+		// `apc.ActPromote` where Name is the absolute source pathname).
+		NameRequired bool
+		// ValueDesc, when non-empty, documents the per-action semantics of
+		// ActMsg.Value. Most useful for scalar-value actions (where the
+		// value type is `int`, `string`, etc. and carries no struct godoc
+		// to anchor context). Sourced from `+gen:value` annotations.
+		ValueDesc string
+	}
+
+	nameAnnotation struct {
+		Description string
+		Required    bool
+	}
+
+	valueAnnotation struct {
+		Description string
 	}
 
 	commandExample struct {
 		Label   string `yaml:"label"`   // Example title (e.g., "Copy Bucket")
 		Command string `yaml:"command"` // HTTP command
 	}
-
-	// maps operation IDs to their HTTP examples
-	operationHTTPExamples map[string][]commandExample
 
 	endpoint struct {
 		Method       string
@@ -120,8 +114,10 @@ type (
 		ParamSet       *paramSet
 		ActionMap      map[string]string
 		ModelActions   map[string][]string
-		HTTPExamples   operationHTTPExamples
 		GlobalPayloads map[string]string
+		GlobalNames    map[string]nameAnnotation
+		GlobalValues   map[string]valueAnnotation
+		Endpoints      *[]endpoint
 	}
 
 	fileWalker struct {
@@ -134,8 +130,10 @@ type (
 		ParamSet       *paramSet
 		ActionMap      map[string]string
 		ModelActions   map[string][]string
-		HTTPExamples   operationHTTPExamples
 		GlobalPayloads map[string]string
+		GlobalNames    map[string]nameAnnotation
+		GlobalValues   map[string]valueAnnotation
+		Endpoints      []endpoint
 	}
 )
 
@@ -143,15 +141,15 @@ type (
 func buildURLFromEndpoint(ep *endpoint) string {
 	url := baseURL + ep.Path
 
-	// Add query parameters if they exist
-	if len(ep.Params) > 0 {
-		var queryParams []string
-		for _, param := range ep.Params {
-			queryParams = append(queryParams, fmt.Sprintf("%s=%s", param.Value, paramPlaceholder))
+	var queryParams []string
+	for _, param := range ep.Params {
+		if param.In == inHeader {
+			continue
 		}
-		if len(queryParams) > 0 {
-			url += queryStart + strings.Join(queryParams, queryJoin)
-		}
+		queryParams = append(queryParams, fmt.Sprintf("%s=%s", param.Value, paramPlaceholder))
+	}
+	if len(queryParams) > 0 {
+		url += queryStart + strings.Join(queryParams, queryJoin)
 	}
 
 	return url
@@ -164,7 +162,17 @@ func generateHTTPCommand(ep *endpoint, payload string) string {
 
 	cmd := curlBase + method + backslash + newlineChar
 
-	// Add headers and payload only if payload provided
+	// Header params -> -H flags
+	var headerLines []string
+	for _, param := range ep.Params {
+		if param.In != inHeader {
+			continue
+		}
+		headerLines = append(headerLines, fmt.Sprintf("  %s '%s: %s'%s%s", headerFlag, param.Value, paramPlaceholder, backslash, newlineChar))
+	}
+	cmd += strings.Join(headerLines, "")
+
+	// Body + Content-Type if payload provided
 	if payload != "" {
 		// Detect S3 endpoints and use appropriate content type
 		isS3Endpoint := strings.HasPrefix(ep.Path, "/s3/") || ep.Path == "/s3"
@@ -180,13 +188,13 @@ func generateHTTPCommand(ep *endpoint, payload string) string {
 // Parse payload annotation: apc.ActCopyBck={"action": "copy-bck"}
 func parsePayload(line string) (string, string) {
 	content := strings.TrimSpace(line[len(commentWithSpace+payloadPrefix):])
-	equalsIndex := strings.Index(content, "=")
-	if equalsIndex == -1 {
+	before, after, ok := strings.Cut(content, "=")
+	if !ok {
 		return "", ""
 	}
 
-	action := strings.TrimSpace(content[:equalsIndex])
-	payload := strings.TrimSpace(content[equalsIndex+1:])
+	action := strings.TrimSpace(before)
+	payload := strings.TrimSpace(after)
 
 	return action, payload
 }
@@ -216,19 +224,141 @@ func getActionString(actionConstant string, actionMap map[string]string) string 
 // Collect all payload annotations from all files in the walker
 func (ep *endpointProcessor) collectGlobalPayloads() error {
 	for _, file := range ep.Walker.Files {
-		content, err := os.ReadFile(file)
+		lines, err := readSourceLines(file)
 		if err != nil {
 			return fmt.Errorf("failed to read file %s: %w", file, err)
 		}
 
-		lines := strings.Split(string(content), "\n")
 		for _, line := range lines {
 			trimmedLine := strings.TrimSpace(line)
-			if strings.Contains(trimmedLine, payloadPrefix) {
-				action, payload := parsePayload(trimmedLine)
-				if action != "" && payload != "" {
-					ep.GlobalPayloads[action] = payload
-				}
+			if !strings.HasPrefix(trimmedLine, commentWithSpace+payloadPrefix) {
+				continue
+			}
+			action, payload := parsePayload(trimmedLine)
+			if action != "" && payload != "" {
+				ep.GlobalPayloads[action] = payload
+			}
+		}
+	}
+	return nil
+}
+
+// Parse name annotation. Format:
+//
+//	+gen:name <ActionConst>="<description>" [required]
+//
+// The description documents what ActMsg.Name means for this specific action
+// (e.g. "source pathname (must be absolute)"). The optional trailing
+// `required` keyword marks Name as required for that action.
+func parseNameAnnotation(line string) (string, nameAnnotation) {
+	content := strings.TrimSpace(line[len(commentWithSpace+namePrefix):])
+	before, after, ok := strings.Cut(content, equals)
+	if !ok {
+		return "", nameAnnotation{}
+	}
+	action := strings.TrimSpace(before)
+	after = strings.TrimSpace(after)
+	if !strings.HasPrefix(after, `"`) {
+		return "", nameAnnotation{}
+	}
+	// Scan for the closing quote, honoring simple backslash escapes.
+	i := 1
+	for i < len(after) {
+		if after[i] == '\\' && i+1 < len(after) {
+			i += 2
+			continue
+		}
+		if after[i] == '"' {
+			break
+		}
+		i++
+	}
+	if i >= len(after) {
+		return "", nameAnnotation{}
+	}
+	desc, err := strconv.Unquote(after[:i+1])
+	if err != nil {
+		return "", nameAnnotation{}
+	}
+	rest := strings.TrimSpace(after[i+1:])
+	return action, nameAnnotation{Description: desc, Required: rest == "required"}
+}
+
+// Collect all +gen:name annotations across the walker.
+func (ep *endpointProcessor) collectGlobalNames() error {
+	for _, file := range ep.Walker.Files {
+		lines, err := readSourceLines(file)
+		if err != nil {
+			return fmt.Errorf("failed to read file %s: %w", file, err)
+		}
+		for _, line := range lines {
+			trimmedLine := strings.TrimSpace(line)
+			if !strings.HasPrefix(trimmedLine, commentWithSpace+namePrefix) {
+				continue
+			}
+			action, meta := parseNameAnnotation(trimmedLine)
+			if action != "" {
+				ep.GlobalNames[action] = meta
+			}
+		}
+	}
+	return nil
+}
+
+// parseValueAnnotation parses a single `+gen:value` comment line. Syntax:
+//
+//	// +gen:value <action>="<description>"
+//
+// The description documents the per-action semantics of ActMsg.Value.
+// Primarily useful for scalar-value actions (int, string, etc.) that have
+// no struct godoc to anchor context.
+func parseValueAnnotation(line string) (string, valueAnnotation) {
+	content := strings.TrimSpace(line[len(commentWithSpace+valuePrefix):])
+	before, after, ok := strings.Cut(content, equals)
+	if !ok {
+		return "", valueAnnotation{}
+	}
+	action := strings.TrimSpace(before)
+	after = strings.TrimSpace(after)
+	if !strings.HasPrefix(after, `"`) {
+		return "", valueAnnotation{}
+	}
+	i := 1
+	for i < len(after) {
+		if after[i] == '\\' && i+1 < len(after) {
+			i += 2
+			continue
+		}
+		if after[i] == '"' {
+			break
+		}
+		i++
+	}
+	if i >= len(after) {
+		return "", valueAnnotation{}
+	}
+	desc, err := strconv.Unquote(after[:i+1])
+	if err != nil {
+		return "", valueAnnotation{}
+	}
+	return action, valueAnnotation{Description: desc}
+}
+
+// Collect all +gen:value annotations across the walker.
+func (ep *endpointProcessor) collectGlobalValues() error {
+	for _, file := range ep.Walker.Files {
+		lines, err := readSourceLines(file)
+		if err != nil {
+			return fmt.Errorf("failed to read file %s: %w", file, err)
+		}
+		for _, line := range lines {
+			trimmedLine := strings.TrimSpace(line)
+			if !strings.HasPrefix(trimmedLine, commentWithSpace+valuePrefix) {
+				continue
+			}
+			action, meta := parseValueAnnotation(trimmedLine)
+			if action != "" {
+				ep.GlobalValues[action] = meta
 			}
 		}
 	}
@@ -333,37 +463,13 @@ func collectAndGenerateHTTPExamples(ep *endpoint, actionMap, globalPayloads map[
 }
 
 func main() {
-	// Set up dynamic paths
 	projectRoot, err := getProjectRoot()
 	if err != nil {
 		panic(fmt.Errorf("failed to determine project root: %v", err))
 	}
 	targetRoot = filepath.Join(projectRoot, aisRelativePath)
-	annotationsPath = filepath.Join(projectRoot, annotationsRelativePath)
-	swaggerYamlPath = filepath.Join(projectRoot, docsRelativePath, "swagger.yaml")
 
-	if len(os.Args) > 1 && os.Args[1] == "-cleanup" {
-		cleanupAnnotations()
-		return
-	}
-
-	if len(os.Args) > 1 && os.Args[1] == "-inject-extensions" {
-		if err := injectModelExtensions(); err != nil {
-			panic(fmt.Errorf("failed to inject model extensions: %v", err))
-		}
-		if err := injectCodeSamples(); err != nil {
-			panic(fmt.Errorf("failed to inject code extensions: %v", err))
-		}
-		return
-	}
-
-	var paramSet paramSet
-	if err := paramSet.loadFromDirectories(projectRoot, paramDirectories); err != nil {
-		panic(err)
-	}
-
-	// Load action constants from actmsg.go
-	actionMap, err := loadActionsFromFile(filepath.Join(projectRoot, "api/apc/actmsg.go"))
+	paramSet, actionMap, err := loadConstantsFromPackages(projectRoot, paramDirectories)
 	if err != nil {
 		panic(err)
 	}
@@ -374,13 +480,76 @@ func main() {
 		ParamSet:       &paramSet,
 		ActionMap:      actionMap,
 		ModelActions:   make(map[string][]string),
-		HTTPExamples:   make(operationHTTPExamples),
 		GlobalPayloads: make(map[string]string),
+		GlobalNames:    make(map[string]nameAnnotation),
+		GlobalValues:   make(map[string]valueAnnotation),
 	}
 
 	if err := processor.run(targetRoot); err != nil {
 		panic(err)
 	}
+
+	// Collect all model names referenced by endpoints
+	modelNames := collectReferencedModels(processor.Endpoints)
+
+	// Build import map from parsed source files
+	importMap, err := buildImportMap(projectRoot, targetRoot)
+	if err != nil {
+		panic(fmt.Errorf("failed to build import map: %v", err))
+	}
+
+	// Parse Go structs into OpenAPI schemas
+	schemas := parseModelSchemas(projectRoot, modelNames, importMap)
+
+	// Add x-supported-actions to schemas
+	for model, actions := range processor.ModelActions {
+		if schema, exists := schemas[model]; exists {
+			schema.XSupportedActions = actions
+		}
+	}
+
+	// Build and write the OpenAPI 3.0 spec
+	spec := buildSpec(processor.Endpoints, schemas, processor.ActionMap, processor.GlobalPayloads)
+
+	outDir := filepath.Join(projectRoot, docsRelativePath)
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		panic(err)
+	}
+
+	data, err := yaml.Marshal(spec)
+	if err != nil {
+		panic(fmt.Errorf("failed to marshal spec: %v", err))
+	}
+
+	outPath := filepath.Join(outDir, "openapi.yaml")
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		panic(err)
+	}
+
+	fmt.Printf("Generated OpenAPI 3.0 spec: %s\n", outPath)
+	fmt.Printf("  Endpoints: %d\n", len(processor.Endpoints))
+	fmt.Printf("  Schemas:   %d\n", len(schemas))
+}
+
+// collectReferencedModels gathers all model names referenced from endpoint annotations.
+func collectReferencedModels(endpoints []endpoint) []string {
+	seen := make(map[string]bool)
+	var models []string
+	for i := range endpoints {
+		for _, action := range endpoints[i].Actions {
+			if !seen[action.Model] {
+				seen[action.Model] = true
+				models = append(models, action.Model)
+			}
+		}
+		for _, model := range endpoints[i].Models {
+			if !seen[model] {
+				seen[model] = true
+				models = append(models, model)
+			}
+		}
+	}
+	return models
 }
 
 // Extracts action/model pairs from the action=[...] clause
@@ -398,9 +567,9 @@ func parseActionClause(annotationLine string) []actionModel {
 	}
 
 	actionBlock := annotationLine[openIdx : openIdx+closeIdx]
-	pairs := strings.Split(actionBlock, pipe)
+	pairs := strings.SplitSeq(actionBlock, pipe)
 
-	for _, pair := range pairs {
+	for pair := range pairs {
 		parts := strings.SplitN(strings.TrimSpace(pair), equals, 2)
 		if len(parts) != 2 {
 			continue
@@ -449,9 +618,9 @@ func parseModelClause(annotationLine string) []string {
 	}
 
 	modelBlock := annotationLine[openIdx : openIdx+closeIdx]
-	modelList := strings.Split(modelBlock, pipe)
+	modelList := strings.SplitSeq(modelBlock, pipe)
 
-	for _, model := range modelList {
+	for model := range modelList {
 		model = strings.TrimSpace(model)
 		if model != "" {
 			models = append(models, model)
@@ -489,8 +658,8 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 	path := strings.TrimSpace(fields[1])
 	var params []param
 	if paramString != "" {
-		paramList := strings.Split(paramString, comma)
-		for _, entry := range paramList {
+		paramList := strings.SplitSeq(paramString, comma)
+		for entry := range paramList {
 			entry = strings.TrimSpace(entry)
 			if entry == "" {
 				continue
@@ -500,17 +669,26 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 				continue
 			}
 			fullKey, typ := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+			typ, flags, _ := strings.Cut(typ, " ")
+			options := strings.Fields(flags)
 			desc := ""
 			value := ""
+			in := inQuery
 			if def, ok := (*fp.ParamSet)[fullKey]; ok {
 				desc = def.Description
 				value = def.Value
+				if def.In != "" {
+					in = def.In
+				}
 			}
 			params = append(params, param{
-				Name:        fullKey,
-				Type:        typ,
-				Description: desc,
-				Value:       value,
+				Required:        slices.Contains(options, "required"),
+				AllowEmptyValue: slices.Contains(options, "allowEmptyValue"),
+				Name:            fullKey,
+				Type:            typ,
+				Description:     desc,
+				Value:           value,
+				In:              in,
 			})
 		}
 	}
@@ -518,6 +696,15 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 	summary := strings.Join(summaryLines, " ")
 
 	actions := parseActionClause(line)
+	for i := range actions {
+		if meta, ok := fp.GlobalNames[actions[i].Action]; ok {
+			actions[i].NameDesc = meta.Description
+			actions[i].NameRequired = meta.Required
+		}
+		if meta, ok := fp.GlobalValues[actions[i].Action]; ok {
+			actions[i].ValueDesc = meta.Description
+		}
+	}
 	models := parseModelClause(line)
 	payloadRef := parsePayloadClause(line)
 
@@ -548,16 +735,14 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 		}
 	}
 
-	// Get API class tag for the link
 	tag := determineTag(path)
 
-	// Reverse mapping for model actions with API links
+	// Reverse mapping: which actions use which models (plain text, no HTML)
 	for _, action := range actions {
 		actionName := strings.TrimPrefix(action.Action, apcPrefix)
 		if realValue, exists := fp.ActionMap[actionName]; exists {
-			actionLink := fmt.Sprintf(apiLinkFormat, tag, operationID, realValue)
-			if !slices.Contains(fp.ModelActions[action.Model], actionLink) {
-				fp.ModelActions[action.Model] = append(fp.ModelActions[action.Model], actionLink)
+			if !slices.Contains(fp.ModelActions[action.Model], realValue) {
+				fp.ModelActions[action.Model] = append(fp.ModelActions[action.Model], realValue)
 			}
 		}
 	}
@@ -567,67 +752,33 @@ func (fp *fileParser) parseEndpoint(lines []string, i int) (endpoint, error) {
 		Params:       params,
 		Summary:      summary,
 		OperationID:  operationID,
-		Tag:          determineTag(path),
+		Tag:          tag,
 		Actions:      actions,
 		Models:       models,
+		PayloadRef:   payloadRef,
 		HTTPExamples: httpExamples,
 	}, nil
 }
 
-var dummyFuncCounter int
-
-func writeToAnnotations(swaggerComments []string) error {
-	// Read existing content
-	content, err := os.ReadFile(annotationsPath)
-	if err != nil {
-		return err
-	}
-
-	// Append the swagger comments with a unique function (needed for swagger to generate docs)
-	existingContent := string(content)
-	swaggerBlock := strings.Join(swaggerComments, newlineChar)
-	dummyFuncCounter++
-	dummyFunc := fmt.Sprintf("func dummyHandler%d() {}", dummyFuncCounter) + newlineChar
-	newContent := existingContent + swaggerBlock + newlineChar + dummyFunc + newlineChar
-
-	return os.WriteFile(annotationsPath, []byte(newContent), 0o644)
-}
-
+// process scans a source file for +gen:endpoint annotations and collects endpoints.
 func (fp *fileParser) process() error {
-	content, err := os.ReadFile(fp.Path)
+	lines, err := readSourceLines(fp.Path)
 	if err != nil {
 		return err
 	}
-	lines := strings.Split(string(content), newlineChar)
-	out := make([]string, 0, len(lines))
 
-	for i := 0; i < len(lines); {
+	for i := range lines {
 		line := strings.TrimSpace(lines[i])
-
-		if isSwaggerComment(line) {
-			i++
-			continue
-		}
-
 		if strings.HasPrefix(line, commentWithSpace+endpointPrefix) {
-			out = append(out, lines[i])
 			ep, err := fp.parseEndpoint(lines, i)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, errorParsingEndpoint, err)
-				i++
 				continue
 			}
-			swaggerComments := generateSwaggerComments(&ep, fp.ActionMap, fp.HTTPExamples)
-			writeToAnnotations(swaggerComments)
-			i++
-			continue
+			*fp.Endpoints = append(*fp.Endpoints, ep)
 		}
-
-		out = append(out, lines[i])
-		i++
 	}
-
-	return os.WriteFile(fp.Path, []byte(strings.Join(out, newlineChar)), 0o644)
+	return nil
 }
 
 func (fw *fileWalker) walk() error {
@@ -656,9 +807,10 @@ func (ep *endpointProcessor) run(root string) error {
 	if err := ep.collectGlobalPayloads(); err != nil {
 		return err
 	}
-
-	// Clear annotations file and reset counter
-	if err := ep.clearAnnotations(); err != nil {
+	if err := ep.collectGlobalNames(); err != nil {
+		return err
+	}
+	if err := ep.collectGlobalValues(); err != nil {
 		return err
 	}
 
@@ -668,57 +820,16 @@ func (ep *endpointProcessor) run(root string) error {
 			ParamSet:       ep.ParamSet,
 			ActionMap:      ep.ActionMap,
 			ModelActions:   ep.ModelActions,
-			HTTPExamples:   ep.HTTPExamples,
 			GlobalPayloads: ep.GlobalPayloads,
+			GlobalNames:    ep.GlobalNames,
+			GlobalValues:   ep.GlobalValues,
+			Endpoints:      &ep.Endpoints,
 		}
 		if err := parser.process(); err != nil {
 			return err
 		}
 	}
-
-	// Save ModelActions to temporary file for extension injection
-	if err := ep.saveModelActions(); err != nil {
-		return err
-	}
-
-	// Save HTTPExamples to temporary file for code samples injection
-	return ep.saveHTTPExamples()
-}
-
-// Writes the collected ModelActions to a temporary file for inject-extensions
-func (ep *endpointProcessor) saveModelActions() error {
-	if len(ep.ModelActions) == 0 {
-		return nil
-	}
-
-	projectRoot, err := getProjectRoot()
-	if err != nil {
-		return err
-	}
-
-	modelActionsPath := filepath.Join(projectRoot, tempDirRelativePath, modelActionsFileName)
-
-	// Ensure the temp directory exists
-	if err := os.MkdirAll(filepath.Dir(modelActionsPath), 0o755); err != nil {
-		return err
-	}
-
-	data, err := yaml.Marshal(ep.ModelActions)
-	if err != nil {
-		return fmt.Errorf("failed to marshal model actions: %v", err)
-	}
-
-	return os.WriteFile(modelActionsPath, data, 0o644)
-}
-
-func (*endpointProcessor) clearAnnotations() error {
-	if err := os.MkdirAll(filepath.Dir(annotationsPath), 0o755); err != nil {
-		return err
-	}
-	// Write the basic header content
-	headerContent := "package main\n"
-	dummyFuncCounter = 0
-	return os.WriteFile(annotationsPath, []byte(headerContent), 0o644)
+	return nil
 }
 
 func collectSummaryLines(lines []string, i int) []string {
@@ -736,12 +847,11 @@ func collectSummaryLines(lines []string, i int) []string {
 			break
 		}
 		if strings.Contains(next, endpointPrefix) {
-			continue
+			break
 		}
-		if strings.Contains(next, payloadPrefix) {
-			continue
-		}
-		if isSwaggerComment(next) {
+		if strings.Contains(next, payloadPrefix) ||
+			strings.Contains(next, namePrefix) ||
+			strings.Contains(next, valuePrefix) {
 			continue
 		}
 		cleanLine := strings.TrimSpace(strings.TrimPrefix(next, commentPrefix))
@@ -750,97 +860,4 @@ func collectSummaryLines(lines []string, i int) []string {
 		}
 	}
 	return summaryLines
-}
-
-func generateSwaggerComments(ep *endpoint, actionMap map[string]string, httpExamples operationHTTPExamples) []string {
-	swaggerComments := []string{}
-	if ep.Summary != "" {
-		swaggerComments = append(swaggerComments, summaryAnnotation+ep.Summary)
-	}
-	if ep.OperationID != "" {
-		swaggerComments = append(swaggerComments, fmt.Sprintf(idTemplate, ep.OperationID))
-	}
-	swaggerComments = append(swaggerComments, fmt.Sprintf(tagsTemplate, ep.Tag))
-
-	if len(ep.HTTPExamples) > 0 {
-		httpExamples[ep.OperationID] = ep.HTTPExamples
-	}
-
-	for _, param := range ep.Params {
-		paramName := param.Value
-		desc := param.Description
-		if desc == "" {
-			fmt.Fprintf(os.Stderr, warningNoComment, param.Name)
-			continue
-		}
-		desc = strings.ReplaceAll(desc, quote, escapedQuote)
-		swaggerComments = append(swaggerComments, fmt.Sprintf(paramTemplate, paramName, param.Type, desc))
-	}
-
-	// Add single parameters that references the action(s)
-	if len(ep.Actions) > 0 {
-		var actionLinks []string
-		for _, action := range ep.Actions {
-			actionName := strings.TrimPrefix(action.Action, apcPrefix)
-			if realValue, exists := actionMap[actionName]; exists {
-				actionName = realValue
-			}
-			link := fmt.Sprintf(actionLinkFormat, action.Model, actionName)
-			actionLinks = append(actionLinks, link)
-		}
-
-		description := fmt.Sprintf("%s%s", supportedActionsHeader, strings.Join(actionLinks, ", "))
-
-		// Generate one @Param request body for each model
-		for _, action := range ep.Actions {
-			bodyParamComment := fmt.Sprintf(bodyParamTemplate, action.Model, description)
-			swaggerComments = append(swaggerComments, bodyParamComment)
-		}
-	}
-
-	// Add request body parameters for direct model references
-	if len(ep.Models) > 0 {
-		var modelLinks []string
-		for _, model := range ep.Models {
-			modelName := model
-			if strings.Contains(model, dot) {
-				parts := strings.Split(model, dot)
-				modelName = parts[len(parts)-1]
-			}
-			link := fmt.Sprintf(actionLinkFormat, model, modelName)
-			modelLinks = append(modelLinks, link)
-		}
-
-		description := "Request model: " + strings.Join(modelLinks, ", ")
-
-		// Generate one @Param request body for each model
-		for _, model := range ep.Models {
-			bodyParamComment := fmt.Sprintf(bodyParamTemplate, model, description)
-			swaggerComments = append(swaggerComments, bodyParamComment)
-		}
-	}
-
-	swaggerComments = append(swaggerComments,
-		successTemplate,
-		fmt.Sprintf(routerTemplate, ep.Path, ep.Method))
-	return swaggerComments
-}
-
-func (ep *endpointProcessor) saveHTTPExamples() error {
-	if len(ep.HTTPExamples) == 0 {
-		return nil
-	}
-
-	projectRoot, err := getProjectRoot()
-	if err != nil {
-		return err
-	}
-
-	httpExamplesPath := filepath.Join(projectRoot, tempDirRelativePath, httpExamplesFileName)
-	yamlData, err := yaml.Marshal(ep.HTTPExamples)
-	if err != nil {
-		return fmt.Errorf("failed to marshal HTTP examples: %v", err)
-	}
-
-	return os.WriteFile(httpExamplesPath, yamlData, 0o644)
 }

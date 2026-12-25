@@ -1,7 +1,8 @@
 // Package archive: write, read, copy, append, list primitives
 // across all supported formats
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package archive
 
@@ -135,16 +136,24 @@ func (tw *tarWriter) init(w io.Writer, cksum *cos.CksumHashSize, opts *Opts) {
 	if opts != nil {
 		tw.format = opts.TarFormat
 	}
-	debug.Assert(tw.format == tar.FormatUnknown || tw.format == tar.FormatUSTAR ||
-		tw.format == tar.FormatPAX || tw.format == tar.FormatGNU, tw.format.String())
+	debug.Func(func() {
+		debug.Assert(tw.format == tar.FormatUnknown || tw.format == tar.FormatUSTAR ||
+			tw.format == tar.FormatPAX || tw.format == tar.FormatGNU, tw.format.String())
+	})
 
 	tw.tw = tar.NewWriter(tw.wmul)
 }
 
+// serialize w/ Write (and its use of the slab buffer)
 func (tw *tarWriter) Fini() error {
-	defer tw.slab.Free(tw.buf)
-
-	return tw.tw.Close()
+	tw.lck.Lock()
+	err := tw.tw.Close()
+	if tw.buf != nil {
+		tw.slab.Free(tw.buf)
+		tw.buf = nil
+	}
+	tw.lck.Unlock()
+	return err
 }
 
 func (tw *tarWriter) Write(fullname string, oah cos.OAH, reader io.Reader) (err error) {
@@ -160,6 +169,8 @@ func (tw *tarWriter) Write(fullname string, oah cos.OAH, reader io.Reader) (err 
 	tw.lck.Lock()
 	if err = tw.tw.WriteHeader(&hdr); err == nil {
 		_, err = io.CopyBuffer(tw.tw, reader, tw.buf)
+	} else if tw.tw.Flush() == nil {
+		err = &errEntryNotWritten{fullname, err} // a non-fatal header error
 	}
 	tw.lck.Unlock()
 	return err
@@ -229,9 +240,16 @@ func (zw *zipWriter) init(w io.Writer, cksum *cos.CksumHashSize, opts *Opts) {
 	zw.zw = zip.NewWriter(zw.wmul)
 }
 
+// serialize w/ Write (and its use of the slab buffer)
 func (zw *zipWriter) Fini() error {
-	defer zw.slab.Free(zw.buf)
-	return zw.zw.Close()
+	zw.lck.Lock()
+	err := zw.zw.Close()
+	if zw.buf != nil {
+		zw.slab.Free(zw.buf)
+		zw.buf = nil
+	}
+	zw.lck.Unlock()
+	return err
 }
 
 func (zw *zipWriter) Write(fullname string, oah cos.OAH, reader io.Reader) error {

@@ -10,22 +10,22 @@ jobs:
   test:
     strategy:
       matrix:
-        go-version: ['1.25.x']
+        go-version: ['1.27.x']
         # os: [ubuntu-latest, macos-latest]
         # TODO: provide support for MacOS (!1169)
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
@@ -65,8 +65,23 @@ jobs:
         run: |
           sudo sysctl -w vm.swappiness=10
 
+      - name: Free disk space
+        run: |
+          echo "== before =="
+          df -kh
+          du -sh /usr/local/lib/android /usr/share/dotnet 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /usr/share/dotnet || true
+          echo "== after =="
+          df -kh
+
+      # Promote sources are restricted to /var/lib/ais/promote (see apc.PromoteRoot).
+      - name: Create promote source root
+        run: sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /var/lib/ais/promote
+
       - name: Run and test AIStore
         run: |
           export GOPATH="$(go env GOPATH)"
-          scripts/clean_deploy.sh --target-cnt 3 --proxy-cnt 1 --mountpath-cnt 2
-          NUM_PROXY=1 NUM_TARGET=3 BUCKET="ais://test" make test-short
+          export NUM_PROXY=2 NUM_TARGET=4 MPATH_CNT=4
+          scripts/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $MPATH_CNT --deployment all --remote-proxy-cnt 1 --remote-target-cnt 1
+          BUCKET="ais://test" make test-short

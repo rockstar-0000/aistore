@@ -1,12 +1,14 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package core
 
 import (
-	"strings"
 	"time"
+
+	"github.com/NVIDIA/aistore/cmn/cos"
 )
 
 // On the sending side, intra-cluster notification is a tuple containing answers
@@ -52,21 +54,23 @@ type (
 		ErrMsg   string `json:"err"`     // error.Error()
 		Data     []byte `json:"message"` // (e.g. usage: custom progress stats)
 		AbortedX bool   `json:"aborted"` // true if aborted (see related: Snap.AbortedX)
+		// added in 4.6
+		IsIdleX bool `json:"is_idle,omitempty"` // notifier-reported `idle` state at the moment of sending
 	}
 )
 
 func (msg *NotifMsg) String() (s string) {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = 5 + len(msg.Kind) + 1 + len(msg.UUID) + 1 + 2 + len(msg.NodeID) + 7 + len(msg.ErrMsg)
 	)
-	sb.Grow(l)
+	sb.Init(l)
 
 	sb.WriteString("nmsg-")
 	sb.WriteString(msg.Kind)
-	sb.WriteByte('[')
+	sb.WriteUint8('[')
 	sb.WriteString(msg.UUID)
-	sb.WriteByte(']')
+	sb.WriteUint8(']')
 	if msg.NodeID != "" {
 		sb.WriteString("<=")
 		sb.WriteString(msg.NodeID)

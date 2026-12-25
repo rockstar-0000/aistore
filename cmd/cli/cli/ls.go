@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -94,17 +95,6 @@ func listBckTableNoSummary(c *cli.Context, qbck cmn.QueryBcks, bcks cmn.Bcks, fl
 		if info.IsBckPresent {
 			footer.nbp++
 		}
-		if bck.IsHT() {
-			if bmd == nil {
-				bmd, err = api.GetBMD(apiBP)
-				if err != nil {
-					fmt.Fprintln(c.App.ErrWriter, err)
-					return 0
-				}
-			}
-			props, _ = bmd.Get(meta.CloneBck(&bck))
-			bck.Name += " (URL: " + props.Extra.HTTP.OrigURLBck + ")"
-		}
 		data = append(data, teb.ListBucketsHelper{Bck: bck, Props: props, Info: &info})
 	}
 	if len(data) == 0 {
@@ -178,8 +168,7 @@ func listBckTableWithSummary(c *cli.Context, qbck cmn.QueryBcks, bcks cmn.Bcks, 
 			if !partial {
 				continue
 			}
-			warn := fmt.Sprintf("%s[%s] %s - still running, showing partial results", cmdSummary, xid, bck.Cname(""))
-			actionWarn(c, warn)
+			actionWarnf(c, "%s[%s] %s - still running, showing partial results", cmdSummary, xid, bck.Cname(""))
 		}
 		footer.nb++
 		if info.IsBckPresent {
@@ -188,9 +177,6 @@ func listBckTableWithSummary(c *cli.Context, qbck cmn.QueryBcks, bcks cmn.Bcks, 
 			footer.robj += info.ObjCount.Remote
 			footer.size += info.TotalSize.OnDisk
 			footer.pct += int(info.UsedPct)
-		}
-		if bck.IsHT() {
-			bck.Name += " (URL: " + props.Extra.HTTP.OrigURLBck + ")"
 		}
 		data = append(data, teb.ListBucketsHelper{XactID: xid, Bck: bck, Props: props, Info: info})
 
@@ -283,6 +269,9 @@ func listObjects(c *cli.Context, bck cmn.Bck, prefix string, listArch, printEmpt
 	}
 	if listArch {
 		msg.SetFlag(apc.LsArchDir)
+		if flagIsSet(c, listInArchOnlyFlag) {
+			msg.SetFlag(apc.LsInArchOnly)
+		}
 
 		if bck.IsRemote() && !msg.IsFlagSet(apc.LsCached) {
 			const warn = "listing the contents of archives (\"shards\") is currently only supported for in-cluster (\"cached\") objects."
@@ -301,6 +290,9 @@ func listObjects(c *cli.Context, bck cmn.Bck, prefix string, listArch, printEmpt
 		}
 		if flagIsSet(c, listNotCachedFlag) {
 			return fmt.Errorf(errFmtExclusive, qflprn(diffFlag), qflprn(listNotCachedFlag))
+		}
+		if flagIsSet(c, nonRecursFlag) {
+			return fmt.Errorf(errFmtExclusive, qflprn(diffFlag), qflprn(nonRecursFlag))
 		}
 		msg.SetFlag(apc.LsDiff)
 	}
@@ -372,8 +364,7 @@ func listObjects(c *cli.Context, bck cmn.Bck, prefix string, listArch, printEmpt
 			return fmt.Errorf(errFmtExclusive, qflprn(diffFlag), qflprn(nameOnlyFlag))
 		}
 		if len(props) > 2 {
-			warn := fmt.Sprintf("flag %s is incompatible with the value of %s", qflprn(nameOnlyFlag), qflprn(objPropsFlag))
-			actionWarn(c, warn)
+			actionWarnf(c, "flag %s is incompatible with the value of %s", qflprn(nameOnlyFlag), qflprn(objPropsFlag))
 		}
 		msg.SetFlag(apc.LsNameOnly)
 		msg.Props = apc.GetPropsName
@@ -441,24 +432,21 @@ func listObjects(c *cli.Context, bck cmn.Bck, prefix string, listArch, printEmpt
 	}
 	msg.PageSize = pageSize
 
-	// finally, setup lsargs
+	// lsargs
 	lsargs := api.ListArgs{Limit: limit}
-	if flagIsSet(c, useInventoryFlag) {
-		lsargs.Header = http.Header{
-			apc.HdrInventory: []string{"true"},
-			apc.HdrInvName:   []string{parseStrFlag(c, invNameFlag)},
-			apc.HdrInvID:     []string{parseStrFlag(c, invIDFlag)},
-		}
+
+	// setup list-objects via NBI (flags nbi*)
+	if err := setupLsNBI(c, msg, &lsargs); err != nil {
+		return fmt.Errorf("%s: the request to list via native bucket inventory has invalid or unsupported flags: %v",
+			bck.Cname(""), err)
 	}
 
-	var (
-		now int64
-	)
 	if catOnly && flagIsSet(c, noFooterFlag) {
-		warn := fmt.Sprintf(errFmtExclusive, qflprn(countAndTimeFlag), qflprn(noFooterFlag))
-		actionWarn(c, warn)
+		actionWarnf(c, errFmtExclusive, qflprn(countAndTimeFlag), qflprn(noFooterFlag))
 	}
+
 	// list (and immediately show) pages, one page at a time
+	var now int64
 	if flagIsSet(c, pagedFlag) {
 		var (
 			pageCounter int
@@ -543,6 +531,21 @@ func lsoErr(msg *apc.LsoMsg, err error) error {
 		}
 	}
 	return V(err)
+}
+
+// next non-empty page or the last page
+// (a remote page can be empty and still carry a continuation token)
+func lsoPage(bck cmn.Bck, msg *apc.LsoMsg, args api.ListArgs) (*cmn.LsoRes, error) {
+	for {
+		prev := msg.ContinuationToken
+		lst, err := api.ListObjectsPage(apiBP, bck, msg, args)
+		if err != nil || len(lst.Entries) > 0 || msg.ContinuationToken == "" {
+			return lst, err
+		}
+		if msg.ContinuationToken == prev {
+			return nil, fmt.Errorf("%s: continuation token %q does not make forward progress", bck.Cname(""), prev)
+		}
+	}
 }
 
 // usage:
@@ -848,7 +851,7 @@ func _sortDirsFirst(lst cmn.LsoEntries) {
 	out := make(cmn.LsoEntries, 0, l)
 	for _, en := range lst {
 		if en.IsAnyFlagSet(apc.EntryIsDir) {
-			debug.Assert(cos.IsLastB(en.Name, '/'), en.Name)
+			debug.AssertFunc(func() bool { return cos.IsLastB(en.Name, '/') }, en.Name)
 			out = append(out, en)
 		}
 	}
@@ -858,4 +861,26 @@ func _sortDirsFirst(lst cmn.LsoEntries) {
 		}
 	}
 	copy(lst, out)
+}
+
+func setupLsNBI(c *cli.Context, msg *apc.LsoMsg, lsargs *api.ListArgs) error {
+	haveInvName := flagIsSet(c, nbiNameFlag)
+	if !flagIsSet(c, nbiFlag) && !haveInvName {
+		return nil
+	}
+	if err := msg.ValidateNBI(); err != nil {
+		return err
+	}
+
+	msg.SetFlag(apc.LsNBI)
+	if haveInvName {
+		invName := parseStrFlag(c, nbiNameFlag)
+		if err := cos.CheckAlphaPlus(invName, "inventory name"); err != nil {
+			return err
+		}
+		lsargs.Header = http.Header{
+			apc.HdrInvName: []string{invName},
+		}
+	} // else: works iff there's a single inventory
+	return nil
 }

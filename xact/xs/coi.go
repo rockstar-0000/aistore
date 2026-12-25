@@ -1,7 +1,8 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
@@ -77,7 +78,11 @@ func (tc *copier) prepare(lom *core.LOM, bckTo *meta.Bck, msg *apc.TCBMsg, confi
 	}
 
 	// apply frontend rate-limit, if any
-	tc.rate.acquire()
+	if !tc.rate.acquire() {
+		err = tc.r.AbortErr()
+		debug.Assert(err != nil, tc.r.Name())
+		return nil, err
+	}
 
 	a = AllocCOI()
 	{
@@ -142,7 +147,7 @@ func (tc *copier) do(a *CoiParams, lom *core.LOM, dm *bundle.DM) (err error) {
 		err = res.Err
 	case res.Err == cmn.ErrSkip:
 		// ErrSkip is returned when the object is transmitted through direct put
-		tc.r.OutObjsAdd(1, res.Lsize) // TODO -- FIXME: update stats with actual size
+		tc.r.OutObjsAdd(1, res.Lsize)
 	case cos.IsErrOOS(res.Err):
 		err = res.Err
 		tc.r.Abort(err)

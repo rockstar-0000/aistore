@@ -1,17 +1,18 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file contains utility functions and types.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 
+	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmd/cli/teb"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -20,19 +21,77 @@ import (
 	"github.com/urfave/cli"
 )
 
-// CLI version-check policy
+// The CLI determines compatibility as follows:
 //
-// The CLI determines compatibility based on *release step count*, not on the
-// conventional major/minor semantic versioning:
+// * different Major-version always means: incompatible
 //
-// * gap == 0 => fully compatible
-// * gap == 1 => warn: “may not be fully compatible”
-// * gap >= 2 => incompatible
-//
-// This rule has always been true for CLI <=> cluster checks, and remains true even
-// across a major version bump (e.g., 3.31 → 4.0 counts as a single step).
+// * Minor-version distance:
+//   - gap == 0 => fully compatible
+//   - gap == 1 => warn: "may not be fully compatible"
+//   - gap >= 2 => incompatible
 
-func checkVersionWarn(c *cli.Context, role string, mmc []string, stmap teb.StstMap) bool {
+func parseAisnodeVersionOrWarn(c *cli.Context, s string) (v cos.Version, ok bool) {
+	v, ok = cos.ParseVersion(s)
+	if ok {
+		return v, true
+	}
+	warn := fmt.Sprintf("unexpected aistore version format: %q", s)
+	fmt.Fprintln(c.App.ErrWriter, fred("Error: ")+warn)
+	debug.Assert(false)
+	return v, false
+}
+
+func supportsAllAtLeast(statusMap teb.NodeStatusMap, version string) bool {
+	for _, ds := range statusMap {
+		if ds.Node.Snode.InMaintOrDecomm() {
+			continue
+		}
+		if !cos.VersionAtLeast(ds.Version, version) {
+			return false
+		}
+	}
+	return true // default
+}
+
+func clusterSupportsAtLeast(c *cli.Context, version string) bool {
+	smap, err := getClusterMap(c)
+	if err != nil {
+		return false
+	}
+	for _, nodeMap := range []meta.NodeMap{smap.Tmap, smap.Pmap} {
+		for _, node := range nodeMap {
+			if node.InMaintOrDecomm() {
+				continue
+			}
+			actual, err := api.GetSoftwareVersion(apiBP, node)
+			if err != nil || !cos.VersionAtLeast(actual, version) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// return true when an active proxy is known to run an older version (unknown versions don't count)
+func proxiesOlderThan(c *cli.Context, version string) bool {
+	smap, err := getClusterMap(c)
+	if err != nil {
+		return false
+	}
+	for _, node := range smap.Pmap {
+		if node.InMaintOrDecomm() {
+			continue
+		}
+		actual, err := api.GetSoftwareVersion(apiBP, node)
+		if err == nil && actual != "" && !cos.VersionAtLeast(actual, version) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkVersionWarn(c *cli.Context, role string, stmap teb.NodeStatusMap) bool {
+	// TODO: remove "(in maintenance mode?)" hint - see related `bab474d19ccc`
 	const fmtEmptyVer = "empty version from %s (in maintenance mode?)"
 
 	longParams := getLongRunParams(c)
@@ -40,68 +99,46 @@ func checkVersionWarn(c *cli.Context, role string, mmc []string, stmap teb.StstM
 		return false // already warned once, nothing to do
 	}
 
-	expected := mmc[0] + versionSepa + mmc[1]
-	minc, err := strconv.Atoi(mmc[1])
-	if err != nil {
-		warn := fmt.Sprintf("unexpected aistore version format: %v", mmc)
-		fmt.Fprintln(c.App.ErrWriter, fred("Error: ")+warn)
-		debug.Assert(false)
+	expectedVer, ok := parseAisnodeVersionOrWarn(c, cmn.VersionAIStore)
+	if !ok {
 		return false
 	}
+	expected := expectedVer.String()
 
 	for _, ds := range stmap {
 		if ds.Version == "" {
-			if ds.Node.Snode.InMaintOrDecomm() {
+			if ds.Status != teb.NodeOnline || ds.Node.Snode.InMaintOrDecomm() {
 				continue
 			}
-			warn := fmt.Sprintf(fmtEmptyVer, ds.Node.Snode.StringEx())
-			actionWarn(c, warn)
+			actionWarnf(c, fmtEmptyVer, ds.Node.Snode.StringEx())
 			continue
 		}
-		mmx := strings.Split(ds.Version, versionSepa)
-		if _, err := strconv.Atoi(mmx[0]); err != nil {
-			warn := fmt.Sprintf("%s: unexpected version format: %s, %v", ds.Node.Snode.StringEx(), ds.Version, mmx)
+
+		actualVer, ok := cos.ParseVersion(ds.Version)
+		if !ok {
+			warn := fmt.Sprintf("%s: unexpected version format: %q", ds.Node.Snode.StringEx(), ds.Version)
 			fmt.Fprintln(c.App.ErrWriter, fred("Error: ")+warn)
 			debug.Assert(false)
 			continue
 		}
 
-		// 1. special exception for CLI: (4.0 <=> 3.31) does not constitute major incompatibility
-		if verExcept(mmc, mmx) {
-			cnt := countMismatch(stmap, ds, func(mmx2 []string) bool {
-				return verExcept(mmc, mmx2)
-			})
-			verWarn(c, ds.Node.Snode, role, ds.Version, expected, cnt, false)
-			return false
+		gap, incompat := cos.VersionGap(expectedVer, actualVer)
+		if gap == 0 {
+			continue
 		}
 
-		// 2. major
-		if mmc[0] != mmx[0] {
-			cnt := countMismatch(stmap, ds, func(mmx2 []string) bool {
-				return mmc[0] != mmx2[0]
-			})
-			verWarn(c, ds.Node.Snode, role, ds.Version, expected, cnt, true)
-			return false
-		}
-
-		// 3. minor
-		minx, err := strconv.Atoi(mmx[1])
-		debug.AssertNoErr(err)
-		if minc != minx {
-			incompat := minc-minx > 1 || minc-minx < -1
-			cnt := countMismatch(stmap, ds, func(mmx2 []string) bool {
-				minx2, _ := strconv.Atoi(mmx2[1])
-				return minc != minx2
-			})
-			verWarn(c, ds.Node.Snode, role, ds.Version, expected, cnt, incompat)
-			return false
-		}
+		cnt := countMismatch(stmap, ds, func(v cos.Version) bool {
+			gap2, _ := cos.VersionGap(expectedVer, v)
+			return gap2 == gap
+		})
+		verWarn(c, ds.Node.Snode, role, ds.Version, expected, cnt, incompat)
+		return false
 	}
 	return true
 }
 
-// countMismatch counts nodes (excluding ds itself) that match the mismatch condition
-func countMismatch(stmap teb.StstMap, ds *stats.NodeStatus, matchFunc func([]string) bool) int {
+// countMismatch counts nodes (excluding ds itself) that match the mismatch condition.
+func countMismatch(stmap teb.NodeStatusMap, ds *stats.NodeStatus, matchFunc func(cos.Version) bool) int {
 	var cnt int
 	for _, ds2 := range stmap {
 		if ds2.Node.Snode.InMaintOrDecomm() {
@@ -113,32 +150,20 @@ func countMismatch(stmap teb.StstMap, ds *stats.NodeStatus, matchFunc func([]str
 		if ds2.Version == "" {
 			continue // empty versions already warned about in main loop
 		}
-		mmx2 := strings.Split(ds2.Version, versionSepa)
-		if matchFunc(mmx2) {
+		v, ok := cos.ParseVersion(ds2.Version)
+		if !ok {
+			continue
+		}
+		if matchFunc(v) {
 			cnt++
 		}
 	}
 	return cnt
 }
 
-func verExcept(mmc, mmx []string) bool {
-	switch {
-	case len(mmx) < 2 || len(mmc) < 2:
-		return false
-	case mmc[0] == mmx[0]:
-		return false
-	case mmc[0] == "4" && mmc[1] == "0" && mmx[0] == "3" && mmx[1] == "31":
-		return true
-	case mmx[0] == "4" && mmx[1] == "0" && mmc[0] == "3" && mmc[1] == "31":
-		return true
-	default:
-		return false
-	}
-}
-
 func verWarn(c *cli.Context, snode *meta.Snode, role, version, expected string, cnt int, incompat bool) {
 	var (
-		sname, warn, s1, s2 string
+		sname, format, s1, s2 string
 	)
 	if role == apc.Proxy {
 		sname = meta.Pname(snode.ID())
@@ -151,15 +176,13 @@ func verWarn(c *cli.Context, snode *meta.Snode, role, version, expected string, 
 		s1 = fmt.Sprintf(" and %d other %s node%s", cnt, role, cos.Plural(cnt))
 	}
 	if incompat {
-		warn = fmt.Sprintf("node %s%s run%s aistore software version %s, which is not compatible with the CLI (expecting v%s)",
-			sname, s1, s2, version, expected)
+		format = "node %s%s run%s aistore software version %s, which is not compatible with the CLI (expecting v%s)"
 	} else {
 		if flagIsSet(c, nonverboseFlag) {
 			return
 		}
-		warn = fmt.Sprintf("node %s%s run%s aistore software version %s, which may not be fully compatible with the CLI (expecting v%s)",
-			sname, s1, s2, version, expected)
+		format = "node %s%s run%s aistore software version %s, which may not be fully compatible with the CLI (expecting v%s)"
 	}
 
-	actionWarn(c, warn+"\n")
+	actionWarnf(c, format+"\n", sname, s1, s2, version, expected)
 }

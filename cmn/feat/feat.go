@@ -1,6 +1,7 @@
 // Package feat: global runtime-configurable feature flags
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package feat
 
@@ -24,8 +25,11 @@ const (
 	PropName = "features"
 )
 
+const RestartRequired = ForceContainerCPUMem | DisableKTLS
+
 const (
-	EnforceIntraClusterAccess = Flags(1 << iota)
+	reservedBit0 = Flags(1 << iota) // bit 0 reserved since v5.1
+
 	SkipVC                    // skip loading existing object's metadata, Version and Checksum (VC) in particular (advanced usage only)
 	DontAutoDetectFshare      // do not auto-detect file share (NFS, SMB) when _promoting_ shared files to AIS
 	S3APIviaRoot              // handle s3 requests via `aistore-hostname/` (default: `aistore-hostname/s3`)
@@ -45,14 +49,23 @@ const (
 	TrustCryptoSafeChecksums  // when checking whether objects are identical trust only cryptographically secure checksums
 	S3ListObjectVersions      // when versioning info is requested, use ListObjectVersions API (beware: extremely slow, versioned S3 buckets only)
 	EnableDetailedPromMetrics // include (bucket, xaction) Prometheus variable labels with every GET, PUT, and HEAD transaction
-	SystemReserved            // reserved; do not set: the flag may be redefined or removed at any time
+	ForceContainerCPUMem      // force cgroup-based CPU/mem accounting if auto-detect fails for containerized deployments (note: restart required)
 	ResumeInterruptedMPU      // resume interrupted multipart uploads from persisted partial manifests
 	KeepUnknownFQN            // do not delete unrecognized/invalid FQNs during space cleanup ('ais space-cleanup')
 	LoadBalanceGET            // when bucket is n-way mirrored read object replica from the least-utilized mountpath
+	CountObjectNotFoundStats  // count GET(object) 404 (not-found) as errors (default: don't); TODO: add Prometheus to count HEAD(object) errors
+	EnableGoRuntimeMetrics    // publish selected Go runtime metrics via Prometheus
+	DloadAllowPrivateEgress   // allow downloader egress to private RFC1918/ULA addresses; loopback and link-local remain blocked
+	S3RedirectRebuild         // allow S3 clients that rebuild redirected requests instead of following the Location URI (forbidden when AuthN or intra-cluster signing is configured)
+	DisableKTLS               // disable kernel TLS transmit offload and sendfile for HTTPS (reserved for internal use; may be redefined or removed at any time)
+	S3TensorFlowQuery         // legacy TensorFlow: reinterpret '?' inside a decoded S3 object path as the start of query parameters
+	DisableGetDeadline        // GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)
+
+	CountClientDisconnectStats // count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
 )
 
 var Cluster = [...]string{
-	"Enforce-IntraCluster-Access",
+	"reserved", // bit 0 reserved since v5.1
 	"Skip-Loading-VersionChecksum-MD",
 	"Do-not-Auto-Detect-FileShare",
 	"S3-API-via-Root",
@@ -72,10 +85,18 @@ var Cluster = [...]string{
 	"Trust-Crypto-Safe-Checksums",
 	"S3-ListObjectVersions",
 	"Enable-Detailed-Prom-Metrics",
-	"System-Reserved",
+	"Force-Container-CPU-Mem",
 	"Resume-Interrupted-MPU",
 	"Keep-Unknown-FQN",
 	"Load-Balance-GET",
+	"Count-Object-NotFound-Stats",
+	"Enable-Go-Runtime-Metrics",
+	"Dload-Allow-Private-Egress",
+	"S3-Redirect-Rebuild",
+	"Disable-KTLS",
+	"S3-TensorFlow-Query",
+	"Disable-GET-Deadline",
+	"Count-Client-Disconnect-Stats",
 
 	// apc.ResetToken ("none") ===========
 }
@@ -89,19 +110,34 @@ var Bucket = [...]string{
 	"S3-Use-Path-Style", // https://aws.amazon.com/blogs/aws/amazon-s3-path-deprecation-plan-the-rest-of-the-story
 	"S3-ListObjectVersions",
 	"Resume-Interrupted-MPU",
+	"Count-Object-NotFound-Stats",
+	"Count-Client-Disconnect-Stats",
 
 	// apc.ResetToken ("none") ===========
 }
 
 // as cmn.Validator and cmn.PropsValidator
 func (f *Flags) Validate() error {
+	*f &^= reservedBit0
 	if f.IsSet(DisableColdGET) && f.IsSet(StreamingColdGET) {
 		return fmt.Errorf("feature flags %q and %q are mutually exclusive", DisableColdGET.name(), StreamingColdGET.name())
+	}
+	if f.IsSet(S3ReverseProxy) && f.IsSet(S3RedirectRebuild) {
+		return fmt.Errorf("feature flags %q and %q are mutually exclusive", S3ReverseProxy.name(), S3RedirectRebuild.name())
 	}
 	return nil
 }
 
-func (f *Flags) ValidateAsProps(...any) error { return f.Validate() }
+// TODO: consider an alternative name, e.g. ValidateWithContext
+func (f *Flags) ValidateAsProps(requiresProxyMediation ...any) error {
+	if err := f.Validate(); err != nil || len(requiresProxyMediation) == 0 || !f.IsSet(S3RedirectRebuild) {
+		return err
+	}
+	if protected := requiresProxyMediation[0].(bool); protected {
+		return fmt.Errorf("feature flag %q is incompatible with configuration that requires proxy mediation", S3RedirectRebuild.name())
+	}
+	return nil
+}
 
 func (f Flags) IsSet(flag Flags) bool { return cos.BitFlags(f).IsSet(cos.BitFlags(flag)) }
 func (f Flags) Set(flags Flags) Flags { return Flags(cos.BitFlags(f).Set(cos.BitFlags(flags))) }
@@ -120,8 +156,11 @@ func CSV2Feat(s string) (Flags, error) {
 	if s == "" || s == apc.ResetToken {
 		return 0, nil
 	}
-	for i, name := range Cluster {
-		if s == name {
+	for i := range Cluster {
+		if i == 0 { // bit 0 reserved since v5.1
+			continue
+		}
+		if s == Cluster[i] {
 			return 1 << i, nil
 		}
 	}
@@ -129,9 +168,12 @@ func CSV2Feat(s string) (Flags, error) {
 }
 
 func (f Flags) name() string {
-	for i, n := range Cluster {
+	for i := range Cluster {
+		if i == 0 { // bit 0 reserved since v5.1
+			continue
+		}
 		if f&(1<<i) != 0 {
-			return n
+			return Cluster[i]
 		}
 	}
 	return ""
@@ -141,17 +183,23 @@ func (f Flags) Names() (names []string) {
 	if f == 0 {
 		return names
 	}
-	for i, name := range Cluster {
+	for i := range Cluster {
+		if i == 0 { // bit 0 reserved since v5.1
+			continue
+		}
 		if f&(1<<i) != 0 {
-			names = append(names, name)
+			names = append(names, Cluster[i])
 		}
 	}
 	return names
 }
 
 func (f Flags) ClearName(n string) Flags {
-	for i, name := range Cluster {
-		if name == n {
+	for i := range Cluster {
+		if i == 0 { // bit 0 reserved since v5.1
+			continue
+		}
+		if Cluster[i] == n {
 			of := Flags(1 << i)
 			return f &^ of
 		}

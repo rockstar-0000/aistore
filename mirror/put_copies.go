@@ -1,13 +1,12 @@
 // Package mirror provides local mirroring and replica management
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mirror
 
 import (
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -92,7 +91,8 @@ func (p *putFactory) Start() error {
 	// target-local generation of a global UUID
 	//
 	div := uint64(xact.IdleDefault)
-	beid, _, _ := xreg.GenBEID(div, p._tag(bck))
+	smap := core.T.Sowner().Get()
+	beid, _, _ := xreg.GenBEID(div, smap.Version, p._tag(bck), xreg.EffectiveNow())
 	if beid == "" {
 		// is Ok (compare with x-archive, x-tco)
 		beid = cos.GenUUID()
@@ -119,7 +119,7 @@ func (*putFactory) Kind() string     { return apc.ActPutCopies }
 func (p *putFactory) Get() core.Xact { return p.xctn }
 
 func (p *putFactory) WhenPrevIsRunning(xprev xreg.Renewable) (xreg.WPR, error) {
-	debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) // xreg.usePrev() must've returned true
+	debug.Func(func() { debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) }) // xreg.usePrev() must've returned true
 	return xreg.WprUse, nil
 }
 
@@ -131,12 +131,12 @@ func (r *XactPut) CtlMsg() string {
 	if !r.mirror.Enabled {
 		return "mirror disabled"
 	}
-	var sb strings.Builder
-	sb.Grow(32)
+	var sb cos.SB
+	sb.Init(32)
 	sb.WriteString("copies:")
-	sb.WriteString(strconv.FormatInt(r.mirror.Copies, 10))
+	sb.WriteInt64(r.mirror.Copies)
 	sb.WriteString(", burst:")
-	sb.WriteString(strconv.Itoa(r.mirror.Burst))
+	sb.WriteInt(r.mirror.Burst)
 	return sb.String()
 }
 
@@ -184,7 +184,7 @@ loop:
 
 // main method
 func (r *XactPut) Repl(lom *core.LOM) {
-	debug.Assert(!r.IsDone(), r.String())
+	debug.Func(func() { debug.Assert(!r.IsDone(), r.String()) })
 
 	// ref-count on-demand, decrement via worker.Callback = r.do
 	r.IncPending()

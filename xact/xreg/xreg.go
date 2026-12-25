@@ -1,11 +1,13 @@
 // Package xreg provides registry and (renew, find) functions for AIS eXtended Actions (xactions).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xreg
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -16,29 +18,17 @@ import (
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/feat"
-	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/xact"
 )
 
-/* TODO shard by xact.Kind as follows:
-	kind struct {
-		bckXacts    map[string]Renewable
-		nonbckXacts map[string]Renewable
-		entries     ...
-		finDelta    atomic.Int64
-		renewMtx    sync.RWMutex
-	}
-        // registry must be statically allocated with all (statically) declared xaction kinds
-	// (see api.go)
-        registry map[string]kind
-*/
-
 const (
-	initialCap       = 256  // initial capacity
-	keepOldThreshold = 1024 // keep so many
+	initialCap         = 256  // initial capacity ('all')
+	initialCapActive   = 128  // ditto ('active')
+	initialCapROActive = 192  // ditto ('roActive')
+	keepOldThreshold   = 1024 // keep at least so many in history (Brief kinds excluded; see hkDelOld)
 
 	waitPrevAborted = 2 * time.Second
 	waitLimitedCoex = 5 * time.Second
@@ -56,18 +46,30 @@ const (
 
 type (
 	Renewable interface {
-		New(args Args, bck *meta.Bck) Renewable // new xaction stub that can be `Start`-ed.
-		Start() error                           // starts an xaction, will be called when entry is stored into registry
+		New(args Args, bck *meta.Bck) Renewable
 		Kind() string
 		Get() core.Xact
 		WhenPrevIsRunning(prevEntry Renewable) (action WPR, err error)
 		Bucket() *meta.Bck
 		UUID() string
+
+		// NOTE:
+		// Start constructs and initializes the xaction while holding the registry-wide renewMtx.
+		// It must not wait, sleep, perform blocking channel operations, or call xact.GoRunW.
+		// The renewal caller starts a newly constructed xaction after Renew returns.
+		//
+		// A successful renewal that creates a new entry returns before its Run goroutine is
+		// started. The renewal caller must start that entry (e.g., via xact.GoRunW). Existing entries
+		// returned by renewal must not be started again (see rns.IsNew).
+
+		Start() error
 	}
 	// used in constructions
 	Args struct {
 		Custom any // Additional arguments that are specific for a given xact.
 		UUID   string
+		// proxy's ptime (QparamUnixTime), shared across all targets, see GenBEID
+		PTime uint64
 	}
 	RenewBase struct {
 		Bck *meta.Bck
@@ -97,17 +99,18 @@ type (
 		kind   string      // criteria: all of a kind
 		bcks   []*meta.Bck // buckets to apply
 		scope  []int       // { ScopeG, ScopeB, ... } enum
-		newreb bool        // (rebalance is starting) vs (dtor.AbortRebRes)
+		newreb bool        // this abort is triggered by a new rebalance (ie., select via AbortByReb() rather than a kind/bck/scope)
 	}
 
 	entries struct {
-		active   []Renewable // running entries - finished entries are gradually removed
-		roActive []Renewable // read-only copy
-		all      []Renewable
+		active   []Renewable             // accepting work; stopping and finished entries are lazily pruned by hkPruneActive
+		roActive []Renewable             // read-only copy; reused by the single `periodic` caller (see getAllRunning)
+		all      []Renewable             // running and finished, in chronological order (superset of `active`)
+		stopped  map[core.Xact]time.Time // user stop time of finished brief entries (see findStopped)
 		mtx      sync.RWMutex
 	}
-	// All entries in the registry. The entries are periodically cleaned up
-	// to make sure that we don't keep old entries forever.
+	// xaction factories (by kind) and entries; finished entries are lazily
+	// removed by the housekeeper (see hkPruneActive and hkDelOld)
 	registry struct {
 		bckXacts    map[string]Renewable
 		nonbckXacts map[string]Renewable
@@ -117,8 +120,7 @@ type (
 	}
 )
 
-// default global registry that keeps track of all running xactions
-// In addition, the registry retains already finished xactions subject to lazy cleanup via `hk`.
+// default global registry: running xactions and the history of finished ones
 var dreg *registry
 
 //////////////////////
@@ -127,7 +129,7 @@ var dreg *registry
 
 func Init() {
 	dreg = newRegistry()
-	xact.IncFinished = dreg.incFinished
+	xact.Init(dreg.incFinished)
 }
 
 func TestReset() { dreg = newRegistry() } // tests only
@@ -136,15 +138,30 @@ func newRegistry() (r *registry) {
 	return &registry{
 		entries: entries{
 			all:      make([]Renewable, 0, initialCap),
-			active:   make([]Renewable, 0, 128),
-			roActive: make([]Renewable, 0, 192),
+			active:   make([]Renewable, 0, initialCapActive),
+			roActive: make([]Renewable, 0, initialCapROActive),
+			stopped:  make(map[core.Xact]time.Time),
 		},
 		bckXacts:    make(map[string]Renewable, 32),
 		nonbckXacts: make(map[string]Renewable, 32),
 	}
 }
 
-// register w/housekeeper periodic registry cleanups
+// Registry retention:
+// - `all` contains every registered entry; `active` is a lazily pruned subset.
+// - IsDone includes stopping: hkPruneActive removes these entries from `active`,
+//   but history removal requires a nonzero EndTime.
+// - Finished `Brief` entries become eligible after hk.OldAgeXshort (hk.OldAgeXshortV
+//   at V(4, ModXs)) and are removed by hkPruneActive, independently of keepOldThreshold.
+// - Brief entries stopped by user stay for hk.OldAgeXstopped (at least): renew by ID
+//   refuses to restart them (see _renewLocked), including those stopped after finishing.
+// - Other finished entries become eligible after hk.OldAgeX; hkDelOld removes
+//   the oldest eligible entries while preserving keepOldThreshold non-brief
+//   entries, including running and stopping ones. This is not a hard cap.
+// - `finDelta` also re-arms brief-history aging while stopping or not-yet-aged
+//   entries remain, so cleanup continues without further finish notifications
+//   and uses the current verbosity on each pass.
+
 func RegWithHK() {
 	hk.Reg("x-old"+hk.NameSuffix, dreg.hkDelOld, 0)
 	hk.Reg("x-prune-active"+hk.NameSuffix, dreg.hkPruneActive, 0)
@@ -159,9 +176,9 @@ func (r *registry) getXact(uuid string) (xctn core.Xact, _ error) {
 	e := &r.entries
 	e.mtx.RLock()
 outer:
-	for _, entries := range [][]Renewable{e.active, e.all} { // tradeoff: fewer active, higher priority
-		for _, entry := range entries {
-			x := entry.Get()
+	for _, entries := range [][]Renewable{e.active, e.all} { // `all` is a superset: check fewer active first
+		for i := len(entries) - 1; i >= 0; i-- {
+			x := entries[i].Get()
 			if x != nil && x.ID() == uuid {
 				xctn = x
 				break outer
@@ -181,8 +198,8 @@ func GetActiveXact(uuid string) (xctn core.Xact) {
 }
 
 func (e *entries) getActiveXact(uuid string) core.Xact {
-	for _, entry := range e.active {
-		if x := entry.Get(); x.ID() == uuid {
+	for i := len(e.active) - 1; i >= 0; i-- {
+		if x := e.active[i].Get(); x.ID() == uuid {
 			return x
 		}
 	}
@@ -207,9 +224,9 @@ func (e *entries) getAllRunning(inout *core.AllRunningInOut, periodic bool) {
 	if periodic && cap(e.roActive) >= l { // reuse existing
 		roActive = e.roActive
 		roActive = roActive[:l]
-	} else { // allocate
+	} else {
+		// (private here - `e.roActive` is written under the write lock only: see `_add` and `shrinkAll`)
 		roActive = make([]Renewable, l)
-		e.roActive = roActive // reuse later
 	}
 	copy(roActive, e.active)
 	e.mtx.RUnlock()
@@ -282,18 +299,31 @@ func AbortKind(err error, kind string) {
 func AbortByNewReb(err error) { dreg.abort(&abortArgs{err: err, newreb: true}) }
 
 func DoAbort(flt *Flt, err error) {
+	if !cmn.IsUserAbort(err) {
+		doAbort(flt, err)
+		return
+	}
+	dreg.renewMtx.Lock()
+	doAbort(flt, err)
+	dreg.entries.markStopped(flt)
+	dreg.renewMtx.Unlock()
+}
+
+func doAbort(flt *Flt, err error) {
 	switch {
 	case flt.ID != "":
 		xctn, errV := dreg.getXact(flt.ID)
 		if xctn == nil || errV != nil {
 			return
 		}
-		debug.Assertf(flt.Kind == "" || xctn.Kind() == flt.Kind, "wrong xaction kind: %s vs %q", xctn.Cname(), flt.Kind)
+		debug.Func(func() {
+			debug.Assertf(flt.Kind == "" || xctn.Kind() == flt.Kind, "wrong xaction kind: %s vs %q", xctn.Cname(), flt.Kind)
+		})
 		xctn.Abort(err)
 	case flt.Kind != "" && flt.Bck != nil:
 		dreg.abort(&abortArgs{kind: flt.Kind, bcks: []*meta.Bck{flt.Bck}, err: err})
 	case flt.Kind != "":
-		debug.Assert(xact.IsValidKind(flt.Kind), flt.Kind)
+		debug.AssertFunc(func() bool { return xact.IsValidKind(flt.Kind) }, flt.Kind)
 		AbortKind(err, flt.Kind)
 	case flt.Bck != nil:
 		AbortAllBuckets(err, flt.Bck)
@@ -369,13 +399,20 @@ func GetSnap(flt *Flt) ([]*core.Snap, error) {
 }
 
 func (r *registry) abort(args *abortArgs) {
-	r.entries.forEach(args.do)
+	e := &r.entries
+	e.mtx.RLock()
+	active := slices.Clone(e.active)
+	e.mtx.RUnlock()
+
+	for _, entry := range active {
+		args.do(entry)
+	}
 }
 
-func (args *abortArgs) do(entry Renewable) bool {
+func (args *abortArgs) do(entry Renewable) {
 	xctn := entry.Get()
 	if xctn.IsDone() {
-		return true
+		return
 	}
 
 	var abort bool
@@ -384,13 +421,13 @@ func (args *abortArgs) do(entry Renewable) bool {
 		debug.Assertf(args.scope == nil && args.kind == "", "scope %v, kind %q", args.scope, args.kind)
 		_, dtor, err := xact.GetDescriptor(xctn.Kind())
 		debug.AssertNoErr(err)
-		if dtor.AbortRebRes {
+		if dtor.AbortByReb {
 			abort = true
 		}
 	case len(args.bcks) > 0:
 		debug.Assertf(args.scope == nil, "scope %v", args.scope)
 		for _, bck := range args.bcks {
-			if xctn.Bck() != nil && bck.Equal(xctn.Bck(), true /*sameID*/, true /*same backend*/) {
+			if xctn.Bck() != nil && bck.Equal(xctn.Bck(), true /*same BID*/, true /*same backend*/) {
 				abort = true
 				break
 			}
@@ -406,86 +443,117 @@ func (args *abortArgs) do(entry Renewable) bool {
 	}
 
 	if abort {
+		// only rebalance and BMD aborts reach every target (AbortAll and AbortKind can be local)
+		if args.newreb || len(args.bcks) > 0 {
+			xctn.SetClusterAbort()
+		}
 		xctn.Abort(args.err)
 	}
-	return true
 }
 
 func (r *registry) matchingXactsStats(match func(xctn core.Xact) bool) []*core.Snap {
-	matchingEntries := make([]Renewable, 0, 20)
-	r.entries.forEach(func(entry Renewable) bool {
-		if !match(entry.Get()) {
-			return true
+	e := &r.entries
+
+	e.mtx.RLock()
+	matching := make([]Renewable, 0, 32)
+	for _, entry := range e.all {
+		if xctn := entry.Get(); xctn != nil && match(xctn) {
+			matching = append(matching, entry)
 		}
-		matchingEntries = append(matchingEntries, entry)
-		return true
-	})
-	// TODO: we cannot do this inside `forEach` because - nested locks
-	sts := make([]*core.Snap, 0, len(matchingEntries))
-	for _, entry := range matchingEntries {
-		sts = append(sts, entry.Get().Snap())
+	}
+	e.mtx.RUnlock()
+
+	// NOTE: Snap() takes locks of its own - must be called with the registry unlocked
+	sts := make([]*core.Snap, 0, len(matching))
+	for _, entry := range matching {
+		if xctn := entry.Get(); xctn != nil {
+			sts = append(sts, xctn.Snap())
+		}
 	}
 	return sts
 }
 
 func (r *registry) incFinished() { r.finDelta.Inc() }
 
+// prune stopping and finished entries from `active`; age out Brief history
 func (r *registry) hkPruneActive(now int64) time.Duration {
 	if r.finDelta.Swap(0) == 0 {
-		return hk.Jitter(hk.Prune2mIval, now)
+		return cos.Jitter(hk.Prune2mIval, now)
 	}
-	e := &r.entries
-	e.mtx.Lock()
-	l := len(e.active)
-	for i := 0; i < l; i++ {
-		entry := e.active[i]
-		if !entry.Get().IsDone() {
+	// the same knob that un-quiets logs extends brief history
+	age := hk.OldAgeXshort
+	if cmn.Rom.V(4, cos.ModXs) {
+		age = hk.OldAgeXshortV
+	}
+	var (
+		e        = &r.entries
+		toRemove []Renewable
+		pending  bool
+		tnow     = time.Now() // need calendar time
+	)
+	e.mtx.RLock()
+	for _, entry := range e.all {
+		xctn := entry.Get()
+		if !xctn.IsDone() || !xact.Table[xctn.Kind()].Brief {
 			continue
 		}
-		copy(e.active[i:], e.active[i+1:])
-		i--
-		l--
-		e.active = e.active[:l]
+		xage := age
+		if e.isStopped(xctn) {
+			xage = max(age, hk.OldAgeXstopped)
+		}
+		// (zero EndTime: stopping, not yet finished)
+		et := xctn.EndTime()
+		if st, ok := e.stopped[xctn]; ok && !et.IsZero() && st.After(et) {
+			et = st
+		}
+		if !et.IsZero() && tnow.Sub(et) >= xage {
+			toRemove = append(toRemove, entry)
+		} else {
+			pending = true
+		}
 	}
+	e.mtx.RUnlock()
+
+	e.mtx.Lock()
+	e.del(toRemove)
+	e.active = slices.DeleteFunc(e.active, func(entry Renewable) bool { return entry.Get().IsDone() })
 	e.mtx.Unlock()
-	return hk.Jitter(hk.Prune2mIval, now)
+
+	if pending {
+		r.finDelta.Inc() // re-arm: not aged yet
+	}
+	return cos.Jitter(hk.Prune2mIval, now)
 }
 
+// age out history at hk.OldAgeX while keeping at least `keepOldThreshold` entries
+// (Brief kinds excluded - see hkPruneActive)
 func (r *registry) hkDelOld(int64) time.Duration {
 	var (
-		toRemove    []string
+		toRemove    []Renewable
 		numKeepMore int
 		now         = time.Now() // need calendar time
 	)
 
 	r.entries.mtx.RLock()
 	l := len(r.entries.all)
-
-	// first, cleanup (x-lso, x-moss): walk older to newer while counting the other kinds
 	for i := range l {
-		xctn := r.entries.all[i].Get()
-		if !xact.Table[xctn.Kind()].QuietBrief {
+		if !xact.Table[r.entries.all[i].Kind()].Brief {
 			numKeepMore++
-			continue
-		}
-		if xctn.IsDone() {
-			if sinceFin := now.Sub(xctn.EndTime()); sinceFin >= hk.OldAgeXshort {
-				toRemove = append(toRemove, xctn.ID())
-			}
 		}
 	}
 
-	// all the rest: older to newer, while keeping at least `keepOldThreshold`
+	// older to newer
 	if numKeepMore > keepOldThreshold {
 		var cnt int
 		for i := range l {
-			xctn := r.entries.all[i].Get()
-			if xact.Table[xctn.Kind()].QuietBrief {
+			entry := r.entries.all[i]
+			xctn := entry.Get()
+			if xact.Table[xctn.Kind()].Brief {
 				continue
 			}
-			if xctn.IsDone() {
-				if sinceFin := now.Sub(xctn.EndTime()); sinceFin >= hk.OldAgeX {
-					toRemove = append(toRemove, xctn.ID())
+			if endTime := xctn.EndTime(); !endTime.IsZero() {
+				if since := now.Sub(endTime); since >= hk.OldAgeX {
+					toRemove = append(toRemove, entry)
 					cnt++
 					if numKeepMore-cnt <= keepOldThreshold {
 						break
@@ -494,13 +562,14 @@ func (r *registry) hkDelOld(int64) time.Duration {
 			}
 		}
 	}
+	shrink := r.entries.shrinkable()
 	r.entries.mtx.RUnlock()
 
 	// adaptive HK cadence based on finished-registry backlog
 	var (
 		d       = hk.DelOldIval
 		ll      = len(toRemove)
-		remains = l - ll
+		remains = numKeepMore - ll
 	)
 	switch {
 	case remains > keepOldThreshold<<1:
@@ -509,30 +578,32 @@ func (r *registry) hkDelOld(int64) time.Duration {
 		d = max(d>>1, hk.OldAgeXshort)
 	}
 
-	if ll == 0 {
+	if ll == 0 && !shrink {
 		return d
 	}
 
 	// cleanup
 	r.entries.mtx.Lock()
-	for _, id := range toRemove {
-		r.entries.del(id)
-	}
+	r.entries.del(toRemove)
+	r.entries.shrinkAll()
 	r.entries.mtx.Unlock()
 
-	return hk.Jitter(d, now.UnixNano())
+	if ll == 0 {
+		return d // shrink-only pass
+	}
+	return cos.Jitter(d, now.UnixNano())
 }
 
 func (r *registry) renewByID(entry Renewable, bck *meta.Bck) (rns RenewRes) {
 	flt := Flt{ID: entry.UUID(), Kind: entry.Kind(), Bck: bck}
-	rns = r._renewFlt(entry, &flt)
+	rns = r.renewFlt(entry, &flt)
 	rns.beingRenewed()
 	return
 }
 
 func (r *registry) renew(entry Renewable, bck *meta.Bck, buckets ...*meta.Bck) (rns RenewRes) {
 	flt := Flt{Kind: entry.Kind(), Bck: bck, Buckets: buckets}
-	rns = r._renewFlt(entry, &flt)
+	rns = r.renewFlt(entry, &flt)
 	rns.beingRenewed()
 	return
 }
@@ -551,6 +622,41 @@ func (e *entries) findRunning(flt *Flt) Renewable {
 		}
 	}
 	return nil
+}
+
+// return the newest entry with this ID when stopped by user (nil otherwise)
+func (e *entries) findStopped(uuid string) core.Xact {
+	e.mtx.RLock()
+	defer e.mtx.RUnlock()
+	for i := len(e.all) - 1; i >= 0; i-- {
+		if xctn := e.all[i].Get(); xctn != nil && xctn.ID() == uuid {
+			if e.isStopped(xctn) {
+				return xctn
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// under rlock
+func (e *entries) isStopped(xctn core.Xact) bool {
+	if _, ok := e.stopped[xctn]; ok {
+		return true
+	}
+	return cmn.IsUserAbort(xctn.AbortErr())
+}
+
+func (e *entries) markStopped(flt *Flt) {
+	now := time.Now()
+	e.mtx.Lock()
+	for _, entry := range e.all {
+		xctn := entry.Get()
+		if xctn.IsDone() && !xctn.IsAborted() && xact.Table[xctn.Kind()].Brief && flt.Matches(xctn) {
+			e.stopped[xctn] = now
+		}
+	}
+	e.mtx.Unlock()
 }
 
 // internal use, special case: Flt{Kind: kind}; NOTE: the caller must take rlock
@@ -589,57 +695,64 @@ func (e *entries) findUnlocked(flt *Flt) Renewable {
 	return nil
 }
 
-func (e *entries) forEach(matcher func(entry Renewable) bool) {
-	e.mtx.RLock()
-	defer e.mtx.RUnlock()
-	for _, entry := range e.all {
-		if !matcher(entry) {
-			return
-		}
-	}
-}
-
-// NOTE: is called under lock
-func (e *entries) del(id string) {
-	for idx, entry := range e.all {
-		xctn := entry.Get()
-		if xctn.ID() == id {
-			debug.Assert(xctn.IsDone(), xctn.String(), " aborted: ", xctn.IsAborted())
-			nlen := len(e.all) - 1
-			e.all[idx] = e.all[nlen]
-			e.all = e.all[:nlen]
-			break
-		}
-	}
-	for idx, entry := range e.active {
-		xctn := entry.Get()
-		if xctn.ID() == id {
-			if !xctn.IsDone() {
-				nlog.Errorln("Warning: premature HK call to del-old", xctn.String())
-				break
-			}
-			nlen := len(e.active) - 1
-			e.active[idx] = e.active[nlen]
-			e.active = e.active[:nlen]
-			break
-		}
-	}
-}
-
-// is called under lock
-// history control for QuietBrief kinds (x-lso, x-moss)
-// – keep up to 1 024 finished records
-// – anything beyond is silently dropped
-func (e *entries) _add(entry Renewable) {
-	e.active = append(e.active, entry)
-
-	if l := len(e.all); xact.Table[entry.Kind()].QuietBrief && l >= keepOldThreshold {
-		if n := skipXregHst.Inc(); n%skipXregHstCnt == 1 {
-			nlog.Warningln("num entries in xreg history:", l, "exceeds the cap:", keepOldThreshold,
-				"- not adding:", xact.Cname(entry.Kind(), entry.UUID()))
-		}
+// remove the specified entries from `all` and `active`; called under lock
+func (e *entries) del(toRemove []Renewable) {
+	if len(toRemove) == 0 {
 		return
 	}
+
+	tmp := make(map[Renewable]struct{}, len(toRemove))
+	for _, entry := range toRemove {
+		if debug.ON() {
+			xdel := entry.Get()
+			debug.Assert(xdel.IsDone(), "expected ", xdel.String(), " finished or aborted: ", xdel.IsAborted())
+		}
+		tmp[entry] = struct{}{}
+	}
+
+	// (`slices.DeleteFunc` is order-preserving and zeroes the vacated tail)
+	matches := func(entry Renewable) bool { _, ok := tmp[entry]; return ok }
+	e.all = slices.DeleteFunc(e.all, matches)
+	e.active = slices.DeleteFunc(e.active, matches)
+	for entry := range tmp {
+		delete(e.stopped, entry.Get())
+	}
+}
+
+// shrink only when the excess is large, so that steady-state churn does not re-allocate
+func (e *entries) shrinkAll() {
+	e.all = _shrink(e.all, initialCap)
+
+	e.active = _shrink(e.active, initialCapActive)
+
+	// cached scratch: size against current active, discard stale contents
+	l := len(e.active)
+	if _shrinkable(cap(e.roActive), l, initialCapROActive) {
+		e.roActive = cos.ResetSliceCap(e.roActive[:0], max(initialCapROActive, l+l>>1))
+	}
+}
+
+// `active` and Brief history are drained by hkPruneActive and may leave nothing for hkDelOld
+// to remove - ask separately whether there's capacity to hand back; called under rlock
+func (e *entries) shrinkable() bool {
+	return _shrinkable(cap(e.all), len(e.all), initialCap) ||
+		_shrinkable(cap(e.active), len(e.active), initialCapActive) ||
+		_shrinkable(cap(e.roActive), len(e.active), initialCapROActive)
+}
+
+func _shrink(s []Renewable, dflt int) []Renewable {
+	if !_shrinkable(cap(s), len(s), dflt) {
+		return s // nothing to reclaim, or still mostly in use
+	}
+	// leave 50% headroom
+	return cos.ResetSliceCap(s, max(dflt, len(s)+len(s)>>1))
+}
+
+func _shrinkable(c, l, dflt int) bool { return c > dflt && c > l<<1 }
+
+// called under lock
+func (e *entries) _add(entry Renewable) {
+	e.active = append(e.active, entry)
 	e.all = append(e.all, entry)
 
 	// grow
@@ -729,7 +842,7 @@ func (r *registry) limco(tsi *meta.Snode, bck *meta.Bck, action string, otherBck
 			continue
 		}
 		d, ok := xact.Table[xctn.Kind()]
-		debug.Assert(ok, xctn.Kind())
+		debug.Func(func() { debug.Assert(ok, xctn.Kind()) })
 		if !d.ConflictRebRes {
 			continue
 		}
@@ -744,12 +857,12 @@ func (r *registry) limco(tsi *meta.Snode, bck *meta.Bck, action string, otherBck
 
 func _eqAny(bck1, bck2, from, to *meta.Bck) (eq bool) {
 	if from != nil {
-		if bck1.Equal(from, false, true) || bck2.Equal(from, false, true) {
+		if bck1.Equal(from, false /*same BID*/, true) || bck2.Equal(from, false, true) {
 			return true
 		}
 	}
 	if to != nil {
-		eq = bck1.Equal(to, false, true) || bck2.Equal(to, false, true)
+		eq = bck1.Equal(to, false /*same BID*/, true) || bck2.Equal(to, false, true)
 	}
 	return
 }
@@ -784,6 +897,13 @@ func (rns *RenewRes) IsRunning() bool {
 	return rns.Entry.Get().IsRunning()
 }
 
+// IsNew reports whether the candidate's Start succeeded and renewal registered
+// it as a new entry. Only this outcome may be passed to Run. Otherwise, the
+// candidate was not registered and will never run (Entry may reference xprev).
+func (rns *RenewRes) IsNew() bool {
+	return rns.Err == nil && rns.Entry != nil && rns.UUID == ""
+}
+
 // make sure existing on-demand is active to prevent it from (idle) expiration
 // (see demand.go hkcb())
 func (rns *RenewRes) beingRenewed() {
@@ -810,7 +930,10 @@ func (flt *Flt) String() string {
 }
 
 func (flt *Flt) Matches(xctn core.Xact) (yes bool) {
-	debug.Assert(xact.IsValidKind(xctn.Kind()), xctn.String())
+	kind := xctn.Kind()
+	if debug.ON() {
+		debug.Assert(xact.IsValidKind(kind), xctn.String())
+	}
 	// running?
 	if flt.OnlyRunning != nil {
 		onl := *flt.OnlyRunning
@@ -820,33 +943,40 @@ func (flt *Flt) Matches(xctn core.Xact) (yes bool) {
 	}
 	// same ID?
 	if flt.ID != "" {
-		debug.Assert(cos.IsValidUUID(flt.ID) || xact.IsValidRebID(flt.ID), flt.ID)
+		if debug.ON() {
+			debug.Assert(xact.IsValidUUID(flt.ID), flt.ID)
+		}
 		if yes = xctn.ID() == flt.ID; yes {
-			debug.Assert(xctn.Kind() == flt.Kind, xctn.String()+" vs same ID "+flt.String())
+			if debug.ON() {
+				debug.Assert(flt.Kind == "" || kind == flt.Kind, xctn.String()+" vs same ID "+flt.String())
+			}
 		}
 		return yes
 	}
 	// kind?
 	if flt.Kind != "" {
-		debug.Assert(xact.IsValidKind(flt.Kind), flt.Kind)
-		if xctn.Kind() != flt.Kind {
+		if debug.ON() {
+			debug.Assert(xact.IsValidKind(flt.Kind), flt.Kind)
+		}
+		if kind != flt.Kind {
 			return false
 		}
 	}
 	// bucket?
-	if xact.Table[xctn.Kind()].Scope != xact.ScopeB {
-		return true // non single-bucket x
-	}
+	// (when the filter carries no bucket return early)
 	if flt.Bck == nil {
 		debug.Assert(len(flt.Buckets) == 0)
 		return true // the filter's not filtering out
+	}
+	if xact.Table[kind].Scope != xact.ScopeB {
+		return true // non single-bucket x
 	}
 	if len(flt.Buckets) > 0 {
 		debug.Assert(len(flt.Buckets) == 2)
 		from, to := xctn.FromTo()
 		if from != nil { // XactArch special case
 			debug.Assert(to != nil)
-			return from.Equal(flt.Buckets[0], false, false) && to.Equal(flt.Buckets[1], false, false)
+			return from.Equal(flt.Buckets[0], false /*same BID*/, false) && to.Equal(flt.Buckets[1], false, false)
 		}
 	}
 

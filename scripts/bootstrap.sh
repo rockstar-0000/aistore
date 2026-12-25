@@ -4,8 +4,9 @@
 #   NUM_TARGET   - number of targets in CI/local test cluster
 #   NUM_PROXY    - number of proxies in CI/local test cluster
 #   NUM_CHUNKS   - when >0, number of PUT chunks for io contexts
-#   SIGN_HMAC    - when "true", enables redirect HMAC signing
+#   REQUEST_AUTH - when "true", enables intra-cluster request authentication (auth.intra_cluster.request_auth)
 #   RAND_NS      - when "true", generate buckets with random namespaces, e.g.: `ais://#ns123/bucket1`, `s3://#ns456/bucket2`, etc.
+#   TEST_TAGS    - additional Go build tags used by integration tests
 # See also:
 # * api/env/README.md
 # * docs/environment-vars.md
@@ -50,7 +51,7 @@ run_tests() {
   # ("Ginkgo detected configuration issues...")
   failed_tests=$(
     BUCKET="${BUCKET}" IOCTX_CHUNK_SIZE="${IOCTX_CHUNK_SIZE}" AIS_ENDPOINT="${AIS_ENDPOINT}" \
-      ${TEST_CMD} -v -p 1 -tags debug -count 1 ${timeout} ${short} ${shuffle} ${re} "${tests_dir}" 2>&1 \
+      ${TEST_CMD} -v -p 1 -tags "debug ${TEST_TAGS}" -count 1 ${timeout} ${short} ${shuffle} ${re} "${tests_dir}" 2>&1 \
     | tee "${LOG_FILE}" | tee -a /dev/stderr \
     | grep -ae "^---FAIL: Bench\|^--- FAIL: Test\|^FAIL[[:space:]]github.com/NVIDIA/.*$"; \
     exit ${PIPESTATUS[0]} # Exit with the status of the first command in the pipe(line).
@@ -85,10 +86,10 @@ lint)
   echo "Running lint..." >&2
   if [[ -z ${TAGS} ]]; then
     # using build tags from .golangci.yml
-    golangci-lint --timeout=15m --max-issues-per-linter=0 run $(list_all_go_dirs)
+    golangci-lint --timeout=15m --max-issues-per-linter=0 run "${AISTORE_PATH}/..."
   else
     # using build tags from env
-    golangci-lint --timeout=15m --build-tags="${TAGS}" run $(list_all_go_dirs)
+    golangci-lint --timeout=15m --build-tags="${TAGS}" run "${AISTORE_PATH}/..."
   fi
   exit $?
   ;;
@@ -107,7 +108,7 @@ fmt)
     echo ${AISTORE_PATH}
 
     gofmt -s -w ${AISTORE_PATH}
-    python_black_fix
+    python_format_fix
     ;;
   *)
     echo "Running style check..." >&2

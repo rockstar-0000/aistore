@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles object operations.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -32,7 +33,7 @@ func mptCreateHandler(c *cli.Context) error {
 		return missingArgumentsError(c, "object name")
 	}
 
-	if shouldHeadRemote(c, bck) {
+	if shouldHeadRemote(c) {
 		if _, err = headBucket(bck, false /* don't add */); err != nil {
 			return err
 		}
@@ -43,7 +44,11 @@ func mptCreateHandler(c *cli.Context) error {
 		warned     bool
 		encObjName = warnEscapeObjName(c, objName, &warned)
 	)
-	uploadID, err := api.CreateMultipartUpload(apiBP, bck, encObjName)
+	uploadID, err := api.CreateMultipartUpload(&api.MptArgs{
+		BaseParams: apiBP,
+		Bck:        bck,
+		ObjName:    encObjName,
+	})
 	if err != nil {
 		return err
 	}
@@ -151,11 +156,10 @@ func mptPutHandler(c *cli.Context) error {
 
 	err = api.UploadPart(putPartArgs)
 	if err != nil {
-		return fmt.Errorf("failed to upload part %d: %v", partNumber, err)
+		return fmt.Errorf("failed to upload part %d: %w", partNumber, err)
 	}
 
-	actionDone(c, fmt.Sprintf("Uploaded part %d for %s (upload ID: %s)",
-		partNumber, bck.Cname(objName), uploadID))
+	actionDonef(c, "Uploaded part %d for %s (upload ID: %s)", partNumber, bck.Cname(objName), uploadID)
 	return nil
 }
 
@@ -217,9 +221,17 @@ func mptCompleteHandler(c *cli.Context) error {
 			bck.Cname(objName), len(partNumbers))
 	}
 
-	err = api.CompleteMultipartUpload(apiBP, bck, objName, uploadID, partNumbers)
+	err = api.CompleteMultipartUpload(&api.CompleteMptArgs{
+		MptArgs: api.MptArgs{
+			BaseParams: apiBP,
+			Bck:        bck,
+			ObjName:    objName,
+		},
+		UploadID:    uploadID,
+		PartNumbers: partNumbers,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to complete multipart upload: %v", err)
+		return fmt.Errorf("failed to complete multipart upload: %w", err)
 	}
 
 	actionDone(c, "Successfully completed multipart upload for "+bck.Cname(objName))
@@ -259,9 +271,16 @@ func mptAbortHandler(c *cli.Context) error {
 			bck.Cname(objName), uploadID)
 	}
 
-	err = api.AbortMultipartUpload(apiBP, bck, objName, uploadID)
+	err = api.AbortMultipartUpload(&api.AbortMptArgs{
+		MptArgs: api.MptArgs{
+			BaseParams: apiBP,
+			Bck:        bck,
+			ObjName:    objName,
+		},
+		UploadID: uploadID,
+	})
 	if err != nil {
-		return fmt.Errorf("failed to abort multipart upload: %v", err)
+		return fmt.Errorf("failed to abort multipart upload: %w", err)
 	}
 
 	actionDone(c, "Successfully aborted multipart upload for %s"+bck.Cname(objName))

@@ -1,12 +1,14 @@
 // Package mpather provides per-mountpath concepts.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mpather_test
 
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,7 +38,7 @@ func TestJoggerGroup(t *testing.T) {
 	defer os.RemoveAll(out.Dir)
 
 	opts := &mpather.JgroupOpts{
-		Bck: out.Bck,
+		Bck: *out.Bck,
 		CTs: []string{fs.ObjCT},
 		VisitObj: func(_ *core.LOM, buf []byte) error {
 			tassert.Errorf(t, len(buf) == 0, "buffer expected to be empty")
@@ -57,7 +59,7 @@ func TestJoggerGroup(t *testing.T) {
 	tassert.CheckFatal(t, err)
 }
 
-func TestJoggerGroupLoad(t *testing.T) {
+func TestJoggerGroupNoPreload(t *testing.T) {
 	var (
 		desc = tools.ObjectsDesc{
 			CTs: []tools.ContentTypeDesc{
@@ -73,18 +75,20 @@ func TestJoggerGroupLoad(t *testing.T) {
 	defer os.RemoveAll(out.Dir)
 
 	opts := &mpather.JgroupOpts{
-		Bck: out.Bck,
+		Bck: *out.Bck,
 		CTs: []string{fs.ObjCT},
 		VisitObj: func(lom *core.LOM, buf []byte) error {
-			tassert.Errorf(t, lom.Lsize() == desc.ObjectSize, "incorrect object size (lom probably not loaded)")
-			tassert.Errorf(t, len(buf) == 0, "buffer expected to be empty")
+			tassert.Fatalf(t, len(buf) == 0, "buffer expected to be empty")
+			tassert.Errorf(t, lom.Lsize(true /*unit-test bypass*/) == 0, "jogger unexpectedly pre-loaded LOM")
+			if err := lom.Load(false, false); err != nil {
+				return err
+			}
+			tassert.Errorf(t, lom.Lsize() == desc.ObjectSize, "unexpected object size after callback-side load")
 			counter.Inc()
 			return nil
 		},
-		DoLoad: mpather.Load,
 	}
 	jg := mpather.NewJgroup(opts, cmn.GCO.Get(), nil)
-
 	jg.Run()
 	<-jg.ListenFinished()
 
@@ -112,7 +116,7 @@ func TestJoggerGroupError(t *testing.T) {
 	defer os.RemoveAll(out.Dir)
 
 	opts := &mpather.JgroupOpts{
-		Bck: out.Bck,
+		Bck: *out.Bck,
 		CTs: []string{fs.ObjCT},
 		VisitObj: func(_ *core.LOM, _ []byte) error {
 			counter.Inc()
@@ -159,7 +163,7 @@ func TestJoggerGroupOneErrorStopsAll(t *testing.T) {
 	}
 
 	opts := &mpather.JgroupOpts{
-		Bck: out.Bck,
+		Bck: *out.Bck,
 		CTs: []string{fs.ObjCT},
 		VisitObj: func(lom *core.LOM, _ []byte) error {
 			cnt := counters[lom.Mountpath().Path].Inc()
@@ -214,7 +218,7 @@ func TestJoggerGroupMultiContentTypes(t *testing.T) {
 		counters[ct] = atomic.NewInt32(0)
 	}
 	opts := &mpather.JgroupOpts{
-		Bck: out.Bck,
+		Bck: *out.Bck,
 		CTs: cts,
 		VisitObj: func(_ *core.LOM, buf []byte) error {
 			tassert.Errorf(t, len(buf) == 0, "buffer expected to be empty")
@@ -242,4 +246,111 @@ func TestJoggerGroupMultiContentTypes(t *testing.T) {
 
 	err := jg.Stop()
 	tassert.CheckFatal(t, err)
+}
+
+// prefix must apply when joggers run selected buckets (`JgroupOpts.Buckets`)
+func TestJoggerGroupBucketsPrefix(t *testing.T) {
+	var (
+		desc = tools.ObjectsDesc{
+			CTs:           []tools.ContentTypeDesc{{Type: fs.ObjCT, ContentCnt: 300}},
+			MountpathsCnt: 4,
+			ObjectSize:    cos.KiB,
+		}
+		out   = tools.PrepareObjects(t, desc)
+		names = make(chan string, 300)
+	)
+	defer os.RemoveAll(out.Dir)
+
+	// all names
+	opts := &mpather.JgroupOpts{
+		Bck:      *out.Bck,
+		CTs:      []string{fs.ObjCT},
+		VisitObj: func(lom *core.LOM, _ []byte) error { names <- lom.ObjName; return nil },
+	}
+	jg := mpather.NewJgroup(opts, cmn.GCO.Get(), nil)
+	jg.Run()
+	<-jg.ListenFinished()
+	tassert.CheckFatal(t, jg.Stop())
+	close(names)
+
+	var (
+		prefix   string
+		expected int
+		all      = make([]string, 0, 300)
+	)
+	for name := range names {
+		all = append(all, name)
+	}
+	tassert.Fatalf(t, len(all) > 0, "no objects")
+	prefix = all[0][:1]
+	for _, name := range all {
+		if strings.HasPrefix(name, prefix) {
+			expected++
+		}
+	}
+	tassert.Fatalf(t, expected < len(all), "prefix %q matches all %d objects - not a meaningful test", prefix, len(all))
+
+	// selected buckets with prefix
+	counter := atomic.NewInt32(0)
+	opts = &mpather.JgroupOpts{
+		Buckets: cmn.Bcks{*out.Bck},
+		Prefix:  prefix,
+		CTs:     []string{fs.ObjCT},
+		VisitObj: func(lom *core.LOM, _ []byte) error {
+			tassert.Errorf(t, strings.HasPrefix(lom.ObjName, prefix), "%q does not have prefix %q", lom.ObjName, prefix)
+			counter.Inc()
+			return nil
+		},
+	}
+	jg = mpather.NewJgroup(opts, cmn.GCO.Get(), nil)
+	jg.Run()
+	<-jg.ListenFinished()
+	tassert.CheckFatal(t, jg.Stop())
+
+	tassert.Errorf(t, int(counter.Load()) == expected, "prefix %q: visited %d, expected %d (of %d)",
+		prefix, counter.Load(), expected, len(all))
+}
+
+// scoped walks skip ambiguous short names and visit matching literal names
+func TestJoggerCorruptShortName(t *testing.T) {
+	desc := tools.ObjectsDesc{
+		CTs:           []tools.ContentTypeDesc{{Type: fs.ObjCT, ContentCnt: 50}},
+		MountpathsCnt: 2,
+		ObjectSize:    cos.KiB,
+	}
+	out := tools.PrepareObjects(t, desc)
+	defer os.RemoveAll(out.Dir)
+
+	avail := fs.GetAvail()
+	tassert.Fatalf(t, len(avail) > 0, "no mountpaths")
+	var fqn string
+	for _, mi := range avail {
+		fqn = mi.MakePathFQN(out.Bck, fs.ObjCT, fs.ShortenFntl("corrupt"))
+		tassert.CheckFatal(t, os.WriteFile(fqn, []byte("x"), cos.PermRWR))
+		tassert.CheckFatal(t, fs.SetXattr(fqn, fs.XattrLOM, []byte("not-lmeta")))
+		break
+	}
+
+	run := func(prefix string) error {
+		opts := &mpather.JgroupOpts{
+			Bck:      *out.Bck,
+			CTs:      []string{fs.ObjCT},
+			Prefix:   prefix,
+			VisitObj: func(lom *core.LOM, _ []byte) error { return lom.Load(false, false) },
+		}
+		jg := mpather.NewJgroup(opts, cmn.GCO.Get(), nil)
+		jg.Run()
+		<-jg.ListenFinished()
+		return jg.Stop()
+	}
+	tassert.CheckFatal(t, run("o"))
+	err := run("")
+	tassert.Errorf(t, cmn.IsErrLmetaCorrupted(err), "unscoped walk: %v", err)
+
+	// same length as a shortened name, but the slash makes it a literal
+	const prefix = ".xdir/"
+	literal := prefix + strings.Repeat("a", 60)
+	tassert.CheckFatal(t, cos.Rename(fqn, filepath.Join(filepath.Dir(fqn), literal)))
+	err = run(prefix)
+	tassert.Errorf(t, cmn.IsErrLmetaCorrupted(err), "scoped walk of %q: %v", literal, err)
 }

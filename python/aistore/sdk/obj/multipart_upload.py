@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from typing import List, Dict
@@ -26,6 +27,7 @@ class MultipartUpload:
     Args:
         client (RequestClient): Client used for all http requests.
         object_path (str): Path to the object being uploaded.
+        params (Dict[str, str], optional): Query parameters, including the bucket provider. Defaults to None.
     """
 
     def __init__(
@@ -39,7 +41,7 @@ class MultipartUpload:
 
     def create(self) -> "MultipartUpload":
         """
-        Create a multipart upload session.
+        Create a multipart upload session with an empty part list.
 
         Returns:
             MultipartUpload: Self for method chaining.
@@ -50,6 +52,7 @@ class MultipartUpload:
             params=self.params,
             json=ActionMsg(action=ACT_MPT_UPLOAD).model_dump(),
         ).text
+        self.parts.clear()
         return self
 
     def add_part(self, part_number: int) -> ObjectWriter:

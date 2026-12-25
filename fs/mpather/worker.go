@@ -1,6 +1,7 @@
 // Package mpather provides per-mountpath concepts.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mpather
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/load"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/memsys"
@@ -38,13 +40,16 @@ type (
 		opts     *WorkerGroupOpts
 		mi       *fs.Mountpath
 		workCh   chan core.LIF
-		chanFull cos.ChanFull
+		ntotal   int64
+		adv      load.Advice // throttle
 		stopCh   cos.StopCh
+		chanFull cos.ChanFull
 	}
 )
 
 func NewWorkerGroup(opts *WorkerGroupOpts) (*WorkerGroup, error) {
 	var (
+		config  = cmn.GCO.Get()
 		avail   = fs.GetAvail()
 		l       = len(avail)
 		workers = make(map[string]*worker, l)
@@ -53,7 +58,7 @@ func NewWorkerGroup(opts *WorkerGroupOpts) (*WorkerGroup, error) {
 		return nil, cmn.ErrNoMountpaths
 	}
 	for _, mi := range avail {
-		workers[mi.Path] = newWorker(opts, mi)
+		workers[mi.Path] = newWorker(opts, mi, config)
 	}
 	wkg := &WorkerGroup{wg: &errgroup.Group{}, workers: workers}
 	return wkg, nil
@@ -76,7 +81,7 @@ func (wkg *WorkerGroup) PostLIF(lom *core.LOM) error {
 	mi := lom.Mountpath()
 	worker, ok := wkg.workers[mi.Path]
 	if !ok {
-		return fmt.Errorf("post-lif: %s not found", mi)
+		return cos.NewErrNotFoundFmt(nil, "post-lif: %s", mi)
 	}
 	l, c := len(worker.workCh), cap(worker.workCh)
 	worker.chanFull.Check(l, c)
@@ -95,12 +100,22 @@ func (wkg *WorkerGroup) Stop() (n int) {
 	return
 }
 
-func newWorker(opts *WorkerGroupOpts, mi *fs.Mountpath) (w *worker) {
+func newWorker(opts *WorkerGroupOpts, mi *fs.Mountpath, config *cmn.Config) (w *worker) {
 	w = &worker{
 		opts:   opts,
 		mi:     mi,
 		workCh: make(chan core.LIF, opts.WorkChSize),
 	}
+
+	w.adv.Init(
+		load.FlMem|load.FlCla|load.FlDsk,
+		&load.Extra{
+			Mi:  mi,
+			Cfg: config.Disk,
+			RW:  true, // this is a write-heavy workload
+		},
+	)
+
 	w.stopCh.Init()
 	return
 }
@@ -119,6 +134,8 @@ func (w *worker) do() error {
 				break
 			}
 			if err = lom.Load(false /*cache it*/, false); err == nil {
+				w.ntotal++
+				w.adv.Throttle(w.ntotal)
 				w.opts.Callback(lom, buf)
 			} else {
 				core.FreeLOM(lom)

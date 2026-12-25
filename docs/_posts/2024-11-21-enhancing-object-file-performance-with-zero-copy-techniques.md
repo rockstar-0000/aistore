@@ -42,7 +42,7 @@ We used `tarfile.extractall()` to extract the contents of a tarball stored in AI
 
 Each benchmark was run over 500 iterations to ensure reliable results and account for variability. The benchmarks were conducted from a separate client machine located within the same network as the AIS cluster, simulating a realistic environment with low network overhead. We measured throughput in megabytes per second (MB/s), calculating the median value to reduce the impact of outliers or transient network fluctuations.
 
-> For more details on the benchmarking setup and to view the source code, please refer [here](https://github.com/NVIDIA/aistore/blob/main/python/examples/sdk/object_file/obj-read-benchmark.py).
+> For more details on the benchmarking setup and to view the source code, please refer [here](https://github.com/NVIDIA/aistore/blob/main/python/tests/perf/object_file/obj-read-benchmark.py).
 
 
 | Total Size | File Size | File Count | ObjectReader Throughput (MB/s) | ObjectFile Throughput (MB/s) | Improvement (%) |
@@ -74,7 +74,7 @@ Looking ahead, we aim to further enhance `ObjectFile` with parallelized read-ahe
 - [AIS Python SDK PyPI](https://pypi.org/project/aistore/)
 - ObjectFile
     - [Source](https://github.com/NVIDIA/aistore/blob/main/python/aistore/sdk/obj/obj_file/object_file.py)
-    - [Docs](https://github.com/NVIDIA/aistore/blob/main/docs/python_sdk.md#obj.obj_file.object_file.ObjectFile)
+    - [Docs](https://docs.nvidia.com/aistore/python/aistore/sdk/obj/obj_file/object_file)
     - [Demo](https://github.com/NVIDIA/aistore/blob/main/python/examples/sdk/resilient-streaming-object-file.ipynb)
 - [Benchmark Script](https://github.com/NVIDIA/aistore/blob/main/python/tests/perf/object_file/obj-read-benchmark.py)
 - [Python MemoryView Documentation](https://docs.python.org/3/c-api/memoryview.html)

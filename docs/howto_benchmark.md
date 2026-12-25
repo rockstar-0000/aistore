@@ -17,41 +17,34 @@ Following in this document are a few *easy* usage examples and dry-run instructi
 
 For the most recently updated command-line options and examples, please run `aisloader` or `aisloader usage`.
 
-1. Destroy existing ais bucket - the first example. Delete all objects in a given Cloud-based bucket - the second example:
+1. Time-based 100% PUT into ais bucket. Upon exit, the objects PUT by the run are deleted (and the bucket is destroyed if the run created it):
 
     ```console
-    $ aisloader -bucket=nvais -duration 0s -totalputsize=0
-    $ aisloader -bucket=aws://nvais -cleanup=true -duration 0s -totalputsize=0
+    $ aisloader -bucket=nvais -duration 10s -numworkers=3 -minsize=1K -maxsize=1K -pctput=100 -provider=ais -cleanup=true
     ```
 
-2. Time-based 100% PUT into ais bucket. Upon exit the bucket is emptied (by default):
+2. 100% GET from an ais bucket:
 
     ```console
-    $ aisloader -bucket=nvais -duration 10s -numworkers=3 -minsize=1K -maxsize=1K -pctput=100 -provider=ais
+    $ aisloader -bucket=nvais -duration 5s -numworkers=3 -pctput=0 -provider=ais -cleanup=false
     ```
 
-3. 100% GET from an ais bucket:
+3. Mixed 30%/70% PUT and GET of variable-size objects to/from a Cloud bucket. PUT will generate random object names and is limited by the 10GB total size. With cleanup enabled, upon completion all objects PUT by the run will be deleted:
 
     ```console
-    $ aisloader -bucket=nvais -duration 5s -numworkers=3 -pctput=0 -provider=ais
+    $ aisloader -bucket=nvaws -duration 0s -numworkers=3 -minsize=1024 -maxsize=1MB -pctput=30 -provider=aws -totalputsize=10G -cleanup=true
     ```
 
-4. Mixed 30%/70% PUT and GET of variable-size objects to/from a Cloud bucket. PUT will generate random object names and is limited by the 10GB total size. Cleanup is not disabled, which means that upon completion all generated objects will be deleted:
+4. PUT 2000 objects named as `aisloader/hex({0..2000}{loaderid})`:
 
     ```console
-    $ aisloader -bucket=nvaws -duration 0s -numworkers=3 -minsize=1024 -maxsize=1MB -pctput=30 -provider=cloud -totalputsize=10G
+    $ aisloader -bucket=nvais -numworkers=3 -pctput=100 -minsize=1K -maxsize=1K -loaderid=11 -loadernum=20 -maxputs=2000 -subdir=aisloader -cleanup=false
     ```
 
-5. PUT 2000 objects named as `aisloader/hex({0..2000}{loaderid})`:
+5. PUT 30% of random TAR files and 70% GET of transformed TARs to TFRecords with tar2tf transformation.
 
     ```console
-    $ aisloader -bucket=nvais -duration 10s -numworkers=3 -loaderid=11 -loadernum=20 -maxputs=2000 -objNamePrefix="aisloader"
-    ```
-
-6. PUT 30% of random TAR files and 70% GET of transformed TARs to TFRecords with tar2tf transformation.
-
-    ```console
-    $ aisloader -bucket=nvaws -duration=5m -numworkers=3 -pctput=30 -readertype=tar -transformation=tar2tf
+    $ aisloader -bucket=nvaws -duration=5m -numworkers=3 -pctput=30 -readertype=tar -etl=tar2tf -cleanup=false
     ```
 
 ### AIS Loader full documentation

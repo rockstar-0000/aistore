@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 # pylint: disable=too-many-lines
 from pathlib import Path
 from urllib.parse import quote
@@ -17,7 +21,9 @@ from aistore.sdk.etl import ETLConfig
 from aistore.sdk.const import (
     ACT_COPY_BCK,
     ACT_CREATE_BCK,
+    ACT_CREATE_NBI,
     ACT_DESTROY_BCK,
+    ACT_DESTROY_NBI,
     ACT_ETL_BCK,
     ACT_EVICT_REMOTE_BCK,
     ACT_LIST,
@@ -40,6 +46,7 @@ from aistore.sdk.const import (
     HEADER_BUCKET_PROPS,
     HEADER_XACTION_ID,
     HEADER_BUCKET_SUMM,
+    HEADER_INV_NAME,
     MSGPACK_CONTENT_TYPE,
     STATUS_ACCEPTED,
     STATUS_BAD_REQUEST,
@@ -58,6 +65,7 @@ from aistore.sdk.errors import (
     InvalidBckProvider,
     ErrBckAlreadyExists,
     ErrBckNotFound,
+    ErrRemoteBckNotFound,
     UnexpectedHTTPStatusCode,
 )
 from aistore.sdk.obj.object_props import ObjectProps
@@ -197,11 +205,12 @@ class TestBucket(unittest.TestCase):
             params=self.ais_bck.qparam,
         )
 
-    def test_delete_missing(self):
-        self.mock_client.request.side_effect = ErrBckNotFound(
-            400, "not found", "bck_delete_url", Mock(PreparedRequest)
+    @cases(ErrBckNotFound, ErrRemoteBckNotFound)
+    def test_delete_missing(self, error_type):
+        self.mock_client.request.side_effect = error_type(
+            404, "not found", "bck_delete_url", Mock(PreparedRequest)
         )
-        with self.assertRaises(ErrBckNotFound):
+        with self.assertRaises(error_type):
             Bucket(client=self.mock_client, name="missing-bucket").delete()
         self.ais_bck.delete(missing_ok=True)
 
@@ -500,6 +509,84 @@ class TestBucket(unittest.TestCase):
         for expected in expected_calls:
             self.assertIn(expected, self.mock_client.request_deserialize.call_args_list)
 
+    def test_list_objects_start_after(self):
+        start_after = "obj-100"
+        expected_act_value = {
+            "prefix": "",
+            "pagesize": 0,
+            "uuid": "",
+            "props": "",
+            "continuation_token": "",
+            "flags": "0",
+            "target": "",
+            "start_after": start_after,
+        }
+        self._list_objects_exec_assert(expected_act_value, start_after=start_after)
+
+    def test_list_objects_start_after_s3(self):
+        self.mock_client.request_deserialize.return_value = Mock(BucketList, entries=[])
+        self.amz_bck.list_objects(start_after="obj-100")
+        request = self.mock_client.request_deserialize.call_args.kwargs
+        self.assertEqual(self.amz_bck_params, request["params"])
+        self.assertEqual("obj-100", request["json"]["value"]["start_after"])
+
+    def test_list_all_objects_start_after_first_page_only(self):
+        # `start_after` seeds the first page; continuation pages resume via the token.
+        list_1_id = "123"
+        list_1_cont = "cont"
+        start_after = "marker-obj"
+        expected_act_value_1 = {
+            "prefix": "",
+            "pagesize": 0,
+            "uuid": "",
+            "props": "",
+            "continuation_token": "",
+            "flags": "0",
+            "target": "",
+            "start_after": start_after,
+        }
+        expected_act_value_2 = {
+            "prefix": "",
+            "pagesize": 0,
+            "uuid": list_1_id,
+            "props": "",
+            "continuation_token": list_1_cont,
+            "flags": "0",
+            "target": "",
+            # `start_after` intentionally absent on the continuation page
+        }
+        self._list_all_objects_exec_assert(
+            list_1_id,
+            list_1_cont,
+            expected_act_value_1,
+            expected_act_value_2,
+            start_after=start_after,
+        )
+
+    def test_list_objects_iter_start_after_first_page_only(self):
+        start_after = "marker-obj"
+        list1 = BucketList(
+            UUID="uid",
+            ContinuationToken="tok",
+            Flags=0,
+            Entries=[BucketEntry(n="obj1"), BucketEntry(n="obj2")],
+        )
+        list2 = BucketList(
+            UUID="uid", ContinuationToken="", Flags=0, Entries=[BucketEntry(n="obj3")]
+        )
+        self.mock_client.request_deserialize.side_effect = [list1, list2]
+
+        it = self.ais_bck.list_objects_iter(page_size=2, start_after=start_after)
+        names = [entry.name for entry in it]
+        self.assertEqual(names, ["obj1", "obj2", "obj3"])
+
+        sent_values = [
+            c.kwargs["json"]["value"]
+            for c in self.mock_client.request_deserialize.call_args_list
+        ]
+        self.assertEqual(sent_values[0].get("start_after"), start_after)
+        self.assertNotIn("start_after", sent_values[1])
+
     def test_transform(self):
         prepend_val = PREFIX_NAME
         prefix_filter = "required-prefix-"
@@ -549,6 +636,35 @@ class TestBucket(unittest.TestCase):
         }
 
         self._transform_exec_assert(ETL_NAME, action_value)
+
+    def test_inspect(self):
+        self.mock_client.request.return_value = Mock(text="job-id")
+        expected_params = self.ais_bck_params.copy()
+        expected_params[QPARAM_BCK_TO] = self.ais_bck.get_path()
+
+        result_id = self.ais_bck.inspect(ETL_NAME, latest=True)
+
+        self.mock_client.request.assert_called_with(
+            HTTP_METHOD_POST,
+            path=f"{URL_PATH_BUCKETS}/{BCK_NAME}",
+            json=ActionMsg(
+                action=ACT_ETL_BCK,
+                value={
+                    "id": ETL_NAME,
+                    "pipeline": None,
+                    "prefix": "",
+                    "prepend": "",
+                    "force": False,
+                    "dry_run": True,
+                    "request_timeout": DEFAULT_ETL_TIMEOUT,
+                    "latest-ver": True,
+                    "synchronize": False,
+                    "coer": True,
+                },
+            ).model_dump(),
+            params=expected_params,
+        )
+        self.assertEqual("job-id", result_id)
 
     def _transform_exec_assert(self, etl_name, expected_act_value, **kwargs):
         to_bck = Bucket(client=self.mock_client, name="new-bucket")
@@ -878,12 +994,14 @@ class TestBucket(unittest.TestCase):
         entry_archive = BucketEntry(n=archive_obj_name)
         entry_1 = BucketEntry(n=f"{archive_obj_name}/file1.txt")
         entry_2 = BucketEntry(n=f"{archive_obj_name}/file2.txt")
+        entry_sibling = BucketEntry(n=f"{archive_obj_name}-1.tar")
+        entry_sibling_file = BucketEntry(n=f"{archive_obj_name}-1.tar/file1.txt")
 
         list_1 = BucketList(
             UUID=list_1_id,
             ContinuationToken=list_1_cont,
             Flags=0,
-            Entries=[entry_archive],
+            Entries=[entry_archive, entry_sibling, entry_sibling_file],
         )
         list_2 = BucketList(
             UUID="456", ContinuationToken="", Flags=0, Entries=[entry_1, entry_2]
@@ -1081,17 +1199,170 @@ class TestBucket(unittest.TestCase):
         self.mock_client.request.assert_not_called()
 
     @patch("aistore.sdk.bucket.validate_directory")
-    @patch("logging.getLogger")
-    @cases((True, False), (False, True))
+    @patch("aistore.sdk.bucket.logging.getLogger")
+    @cases((True, 1), (False, 0))
     def test_put_files_verbose(self, test_case, mock_get_logger, _mock_validate_dir):
-        verbose, expected_disabled = test_case
+        """Verify verbosity is local and does not mutate shared logger state."""
+        verbose, expected_log_calls = test_case
 
         mock_logger = Mock()
+        original_disabled = object()
+        mock_logger.disabled = original_disabled
+        mock_logger.isEnabledFor.return_value = True
         mock_get_logger.return_value = mock_logger
 
         # Mock an empty directory to avoid file processing
         with patch("pathlib.Path.glob", return_value=[]):
             self.ais_bck.put_files("/path", verbose=verbose)
 
-        # Verify logger disabled state matches expectation
-        self.assertEqual(mock_logger.disabled, expected_disabled)
+        self.assertIs(mock_logger.disabled, original_disabled)
+        self.assertEqual(expected_log_calls, mock_logger.info.call_count)
+
+    @patch("aistore.sdk.bucket.get_file_size")
+    @patch("aistore.sdk.bucket.validate_directory")
+    @patch("pathlib.Path.glob")
+    def test_put_files_non_verbose_skips_file_size(
+        self, mock_glob, _mock_validate_dir, mock_get_file_size
+    ):
+        """Verify suppressed upload logging avoids file-size lookups."""
+        mock_glob.return_value = [
+            Mock(
+                is_file=Mock(return_value=True),
+                relative_to=Mock(return_value="f.txt"),
+                name="f.txt",
+            )
+        ]
+
+        result = self.ais_bck.put_files("/path", dry_run=True, verbose=False)
+
+        self.assertEqual(["f.txt"], result)
+        mock_get_file_size.assert_not_called()
+
+    # ======================== NBI (Native Bucket Inventory) ========================
+
+    def test_create_inventory(self):
+        mock_resp = Mock()
+        mock_resp.text = "inv-abc123"
+        self.mock_client.request.return_value = mock_resp
+
+        job_id = self.amz_bck.create_inventory(
+            name="my-inv", prefix="data/", force=True
+        )
+        self.assertEqual(job_id, "inv-abc123")
+        self.mock_client.request.assert_called_once()
+        call_args = self.mock_client.request.call_args
+        self.assertEqual(call_args[0][0], HTTP_METHOD_POST)
+        body = call_args[1]["json"]
+        self.assertEqual(body["action"], ACT_CREATE_NBI)
+        self.assertIn("name", body["value"])
+        self.assertEqual(body["value"]["name"], "my-inv")
+        self.assertTrue(body["value"]["force"])
+
+    def test_create_inventory_defaults(self):
+        mock_resp = Mock()
+        mock_resp.text = "inv-xyz"
+        self.mock_client.request.return_value = mock_resp
+
+        job_id = self.amz_bck.create_inventory()
+        self.assertEqual(job_id, "inv-xyz")
+        call_args = self.mock_client.request.call_args
+        body = call_args[1]["json"]
+        self.assertEqual(body["action"], ACT_CREATE_NBI)
+        # Default: empty value dict (no name, no force, no prefix)
+        self.assertEqual(body["value"], {})
+
+    def test_destroy_inventory(self):
+        self.mock_client.request.return_value = Mock()
+        self.amz_bck.destroy_inventory(name="my-inv")
+        self.mock_client.request.assert_called_once()
+        call_args = self.mock_client.request.call_args
+        self.assertEqual(call_args[0][0], HTTP_METHOD_DELETE)
+        body = call_args[1]["json"]
+        self.assertEqual(body["action"], ACT_DESTROY_NBI)
+        self.assertEqual(body["name"], "my-inv")
+
+    def test_destroy_inventory_all(self):
+        self.mock_client.request.return_value = Mock()
+        self.amz_bck.destroy_inventory()
+        call_args = self.mock_client.request.call_args
+        body = call_args[1]["json"]
+        self.assertEqual(body["action"], ACT_DESTROY_NBI)
+        self.assertEqual(body["name"], "")
+
+    def test_show_inventory(self):
+        mock_resp = Mock()
+        mock_resp.json.return_value = {
+            "inv-abc": {
+                "bucket": "s3://test",
+                "name": "inv-abc",
+                "obj_name": "aws/@#/test/inv-abc",
+                "size": 1024,
+                "ntotal": 500,
+                "chunks": 1,
+            }
+        }
+        self.mock_client.request.return_value = mock_resp
+
+        result = self.amz_bck.show_inventory()
+        self.assertIn("inv-abc", result)
+        self.assertEqual(result["inv-abc"].ntotal, 500)
+        self.assertEqual(result["inv-abc"].name, "inv-abc")
+
+    def test_show_inventory_empty(self):
+        mock_resp = Mock()
+        mock_resp.json.return_value = {}
+        self.mock_client.request.return_value = mock_resp
+
+        result = self.amz_bck.show_inventory()
+        self.assertEqual(len(result), 0)
+
+    def test_list_objects_with_inventory_name(self):
+        mock_list = Mock(BucketList)
+        mock_list.entries = []
+        self.mock_client.request_deserialize.return_value = mock_list
+
+        self.amz_bck.list_objects(inventory_name="my-inv")
+        call_args = self.mock_client.request_deserialize.call_args
+        # Check NBI flag is set
+        body = call_args[1]["json"]
+        flags_val = int(body["value"]["flags"])
+        nbi_bit = 1 << 15
+        self.assertTrue(flags_val & nbi_bit, "NBI flag should be set")
+        # Check inventory name header
+        headers = call_args[1]["headers"]
+        self.assertIn(HEADER_INV_NAME, headers)
+        self.assertEqual(headers[HEADER_INV_NAME], "my-inv")
+
+    def test_list_objects_iter_with_inventory_name(self):
+        mock_list = Mock(BucketList)
+        mock_list.entries = [BucketEntry(n="obj1")]
+        mock_list.continuation_token = ""
+        mock_list.uuid = ""
+        self.mock_client.request_deserialize.return_value = mock_list
+
+        entries = list(self.amz_bck.list_objects_iter(inventory_name="iter-inv"))
+        call_args = self.mock_client.request_deserialize.call_args
+        body = call_args[1]["json"]
+        flags_val = int(body["value"]["flags"])
+        self.assertTrue(flags_val & (1 << 15), "NBI flag should be set")
+        headers = call_args[1]["headers"]
+        self.assertIn(HEADER_INV_NAME, headers)
+        self.assertEqual(headers[HEADER_INV_NAME], "iter-inv")
+        self.assertEqual(len(entries), 1)
+
+    def test_list_all_objects_with_inventory_name(self):
+        mock_list = Mock(BucketList)
+        mock_list.entries = [BucketEntry(n="obj1"), BucketEntry(n="obj2")]
+        mock_list.continuation_token = ""
+        mock_list.uuid = ""
+        self.mock_client.request_deserialize.return_value = mock_list
+
+        result = self.amz_bck.list_all_objects(inventory_name="all-inv")
+        call_args = self.mock_client.request_deserialize.call_args
+        body = call_args[1]["json"]
+        flags_val = int(body["value"]["flags"])
+        self.assertTrue(flags_val & (1 << 15), "NBI flag should be set")
+        headers = call_args[1]["headers"]
+        self.assertIn(HEADER_INV_NAME, headers)
+        self.assertEqual(headers[HEADER_INV_NAME], "all-inv")
+        self.assertEqual(len(result), 2)

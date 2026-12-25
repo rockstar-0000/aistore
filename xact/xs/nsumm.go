@@ -1,7 +1,8 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
@@ -9,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"sync"
 	ratomic "sync/atomic"
 
@@ -29,21 +29,24 @@ import (
 
 type (
 	nsummFactory struct {
+		xctn   *XactNsumm
+		msg    *apc.BsummCtrlMsg
+		system bool
 		xreg.RenewBase
-		xctn *XactNsumm
-		msg  *apc.BsummCtrlMsg
 	}
+	// TODO: migrate to xact.BckJogRunner to reduce boilerplate and gain auto-tuned worker pool
 	XactNsumm struct {
 		p       *nsummFactory
 		mapRes  map[uint64]*cmn.BsummResult
 		_nam    string
 		_str    string
+		ctlmsg  string
 		buckets []*meta.Bck
+		oneRes  cmn.BsummResult
 		xact.BckJog
-		oneRes        cmn.BsummResult
-		totalDiskSize uint64
-		single        bool
-		listRemote    bool
+		volSize    uint64
+		single     bool
+		listRemote bool
 	}
 )
 
@@ -58,16 +61,17 @@ var (
 //////////////////
 
 func (*nsummFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
-	msg := args.Custom.(*apc.BsummCtrlMsg)
-	p := &nsummFactory{RenewBase: xreg.RenewBase{Args: args, Bck: bck}, msg: msg}
+	custom := args.Custom.(*xreg.BsummArgs)
+	p := &nsummFactory{RenewBase: xreg.RenewBase{Args: args, Bck: bck}, msg: custom.Msg, system: custom.System}
 	return p
 }
 
+// construction only (the renewal caller does xact.GoRunW)
 func (p *nsummFactory) Start() (err error) {
-	p.xctn, err = newSumm(p)
-	if err == nil {
-		xact.GoRunW(p.xctn)
+	if err = cos.ValidatePrefix("bad bucket-summary request", p.msg.Prefix); err != nil {
+		return err
 	}
+	p.xctn, err = newSumm(p)
 	return
 }
 
@@ -81,14 +85,16 @@ func (*nsummFactory) WhenPrevIsRunning(xreg.Renewable) (xreg.WPR, error) {
 func newSumm(p *nsummFactory) (r *XactNsumm, err error) {
 	r = &XactNsumm{p: p}
 
-	r.totalDiskSize = fs.GetDiskSize()
-	if r.totalDiskSize < cos.KiB {
-		err = fmt.Errorf("invalid disk size (%d bytes)", r.totalDiskSize)
-		debug.AssertNoErr(err)
-		return nil, err
+	r.volSize, err = fs.GetVolSize()
+	if err != nil {
+		// refresh once
+		_ = fs.SetVolSizeMedia()
+		if r.volSize, err = fs.GetVolSize(); err != nil {
+			return nil, err
+		}
 	}
 
-	listRemote := lsoIsRemote(p.Bck, p.msg.ObjCached)
+	listRemote := !p.msg.ObjCached && p.Bck.IsRemote()
 	if listRemote {
 		var (
 			smap = core.T.Sowner().Get()
@@ -101,12 +107,11 @@ func newSumm(p *nsummFactory) (r *XactNsumm, err error) {
 	}
 
 	opts := &mpather.JgroupOpts{
-		CTs:         []string{fs.ObjCT},
-		Prefix:      p.msg.Prefix,
-		VisitObj:    r.visitObj,
-		DoLoad:      mpather.Load,
-		IncludeCopy: true,
-		RW:          false,
+		Parent:   r,
+		CTs:      []string{fs.ObjCT},
+		Prefix:   p.msg.Prefix,
+		VisitObj: r.visitObj,
+		RW:       false,
 	}
 	if !p.Bck.IsQuery() {
 		r.initRes(&r.oneRes, p.Bck) // init single result-set
@@ -132,6 +137,7 @@ func newSumm(p *nsummFactory) (r *XactNsumm, err error) {
 			r.buckets = nil
 
 			r.single = true
+			r.initRes(&r.oneRes, p.Bck)
 			opts.Bck = p.Bck.Clone()
 		default:
 			// inc num joggers to boost
@@ -147,15 +153,20 @@ func newSumm(p *nsummFactory) (r *XactNsumm, err error) {
 	s := r.CtlMsg()
 	r._nam = r.Base.Name() + "-" + s
 	r._str = r.Base.String() + "-" + s
+
 	return r, nil
 }
 
 func (r *XactNsumm) CtlMsg() string {
-	var sb strings.Builder
-	sb.Grow(96)
+	if r.ctlmsg != "" || r.p == nil || r.p.msg == nil || r.p.Bck == nil {
+		return r.ctlmsg
+	}
+	var sb cos.SB
+	sb.Init(ctlMsgBufSize)
 	p, msg := r.p, r.p.msg
 	msg.Str(p.Bck.Cname(msg.Prefix), &sb)
-	return sb.String()
+	r.ctlmsg = sb.String()
+	return r.ctlmsg
 }
 
 func (r *XactNsumm) Run(started *sync.WaitGroup) {
@@ -184,7 +195,7 @@ func (r *XactNsumm) Run(started *sync.WaitGroup) {
 			rwg = cos.NewLimitedWaitGroup(sys.NumCPU(), len(r.buckets))
 			for _, bck := range r.buckets {
 				res, ok := r.mapRes[bck.Props.BID]
-				debug.Assert(ok, r.Name(), bck.Cname(""))
+				debug.Func(func() { debug.Assert(ok, r.Name(), bck.Cname("")) })
 				rwg.Add(1)
 				go func(bck *meta.Bck, res *cmn.BsummResult, wg cos.WG) {
 					r.runCloudBck(bck, res)
@@ -207,7 +218,7 @@ func (r *XactNsumm) Run(started *sync.WaitGroup) {
 		lwg = cos.NewLimitedWaitGroup(sys.NumCPU(), len(r.buckets))
 		for _, bck := range r.buckets {
 			res, ok := r.mapRes[bck.Props.BID]
-			debug.Assert(ok, r.Name(), bck.Cname(""))
+			debug.Func(func() { debug.Assert(ok, r.Name(), bck.Cname("")) })
 			lwg.Add(1)
 			go func(bck *meta.Bck, res *cmn.BsummResult, wg cos.WG) {
 				res.TotalSize.OnDisk = fs.OnDiskSize(bck.Bucket(), r.p.msg.Prefix)
@@ -236,42 +247,33 @@ func (r *XactNsumm) Run(started *sync.WaitGroup) {
 // to add all `res` pointers up front
 func (r *XactNsumm) initResQbck() (cmn.Bcks, *meta.Bck) {
 	var (
-		bmd      = core.T.Bowner().Get()
-		qbck     = (*cmn.QueryBcks)(r.p.Bck)
-		provider *string
-		ns       *cmn.Ns
-		buckets  = make(cmn.Bcks, 0, 8) // => jogger opts
-		single   *meta.Bck
+		bmd     = core.T.Bowner().Get()
+		qbck    = (*cmn.QueryBcks)(r.p.Bck)
+		buckets = bmd.Select(qbck, r.p.system)
+		single  *meta.Bck
 	)
 	if r.listRemote {
 		r.buckets = make([]*meta.Bck, 0, 8)
 	}
-	if qbck.Provider != "" {
-		provider = &qbck.Provider
-	}
-	if !qbck.Ns.IsGlobal() {
-		ns = &qbck.Ns
-	}
-	bmd.Range(provider, ns, func(bck *meta.Bck) bool {
+	for i := range buckets {
+		bck := (*meta.Bck)(&buckets[i])
 		res := &cmn.BsummResult{}
 		r.initRes(res, bck)
 		debug.Assert(bck.Props.BID != 0)
 		r.mapRes[bck.Props.BID] = res
-		buckets = append(buckets, res.Bck)
 
 		if r.listRemote {
 			r.buckets = append(r.buckets, bck)
 		}
 		single = bck
-		return false
-	})
+	}
 	return buckets, single
 }
 
 func (r *XactNsumm) initRes(res *cmn.BsummResult, bck *meta.Bck) {
-	debug.Assert(r.totalDiskSize > 0)
+	debug.Assert(r.volSize > 0)
 	res.Bck = bck.Clone()
-	res.TotalSize.Disks = r.totalDiskSize
+	res.TotalSize.Disks = r.volSize
 	res.ObjSize.Min = math.MaxInt64
 }
 
@@ -316,19 +318,27 @@ func (r *XactNsumm) cloneRes(dst, src *cmn.BsummResult) {
 	if dst.ObjCount.Present > 0 {
 		dst.ObjSize.Avg = int64(cos.DivRoundU64(dst.TotalSize.PresentObjs, dst.ObjCount.Present))
 	}
-	debug.Assert(r.totalDiskSize == src.TotalSize.Disks || (src.TotalSize.Disks == 0 && cmn.Rom.TestingEnv()),
-		r.totalDiskSize, " vs ", src.TotalSize.Disks)
-	dst.TotalSize.Disks = r.totalDiskSize
-	dst.UsedPct = cos.DivRoundU64(dst.TotalSize.OnDisk*100, r.totalDiskSize)
+	debug.AssertFunc(func() bool {
+		return r.volSize == src.TotalSize.Disks || (src.TotalSize.Disks == 0 && cmn.Rom.TestingEnv())
+	},
+		r.volSize, " vs ", src.TotalSize.Disks)
+	dst.TotalSize.Disks = r.volSize
+	dst.UsedPct = cos.DivRoundU64(dst.TotalSize.OnDisk*100, r.volSize)
 }
 
 func (r *XactNsumm) visitObj(lom *core.LOM, _ []byte) error {
+	if err := lom.Load(false /*cache*/, false /*locked*/); err != nil {
+		if cos.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
 	var res *cmn.BsummResult
 	if r.single {
 		res = &r.oneRes
 	} else {
 		s, ok := r.mapRes[lom.Bprops().BID]
-		debug.Assert(ok, r.Name(), lom.Cname()) // j.opts.Buckets above
+		debug.Func(func() { debug.Assert(ok, r.Name(), lom.Cname()) }) // j.opts.Buckets above
 		res = s
 	}
 	if !lom.IsCopy() {
@@ -353,22 +363,31 @@ func (r *XactNsumm) visitObj(lom *core.LOM, _ []byte) error {
 //
 
 func (r *XactNsumm) runCloudBck(bck *meta.Bck, res *cmn.BsummResult) {
-	lsmsg := &apc.LsoMsg{Props: apc.GetPropsSize, Prefix: r.p.msg.Prefix}
+	var (
+		lsmsg = &apc.LsoMsg{Props: apc.GetPropsSize, Prefix: r.p.msg.Prefix}
+		bp    = core.T.Backend(bck)
+		page  = make(cmn.LsoEntries, 0, iniPageCap)
+	)
 	lsmsg.SetFlag(apc.LsNameSize | apc.LsNoDirs)
-	bp := core.T.Backend(bck)
+
 	for !r.IsAborted() {
-		npg := newNpgCtx(bck, lsmsg, noopCb, nil, bp) // TODO: inventory offset
-		nentries := allocLsoEntries()
-		lst, err := npg.nextPageR(nentries)
+		npg := newNpgCtx(bck, lsmsg, bp)
+
+		if cap(page) > maxPageCap {
+			page = make(cmn.LsoEntries, 0, apc.MaxPageSizeGlobal)
+		}
+		page = page[:0]
+
+		lst, err := npg.nextPageR(r.BackendCtx(), page)
 		if err != nil {
 			r.AddErr(err)
 			return
 		}
+		page = lst.Entries
 		ratomic.AddUint64(&res.ObjCount.Remote, uint64(len(lst.Entries)))
 		for _, v := range lst.Entries {
 			ratomic.AddUint64(&res.TotalSize.RemoteObjs, uint64(v.Size))
 		}
-		freeLsoEntries(lst.Entries)
 		if lsmsg.ContinuationToken = lst.ContinuationToken; lsmsg.ContinuationToken == "" {
 			return
 		}

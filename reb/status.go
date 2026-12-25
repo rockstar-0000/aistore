@@ -1,114 +1,37 @@
 // Package reb provides global cluster-wide rebalance upon adding/removing storage nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package reb
 
 import (
-	"time"
-
-	"github.com/NVIDIA/aistore/cmn"
-	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/cmn/mono"
+	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
-	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/xact"
-	"github.com/NVIDIA/aistore/xact/xreg"
+	"github.com/NVIDIA/aistore/fs"
 )
 
-// via GET /v1/health (apc.Health)
+// report the installed generation and its stage to polling peers
 func (reb *Reb) RebStatus(status *Status) {
-	var (
-		tsmap  = core.T.Sowner().Get()
-		marked = xreg.GetRebMarked()
-	)
-	status.Aborted = marked.Interrupted
-	status.Running = marked.Xact != nil
-
-	// rlock
-	reb.mu.Lock()
-	status.Stage = reb.stages.stage.Load()
-	status.RebID = reb.rebID()
-	status.SmapVersion = tsmap.Version
-	smap := reb.smap.Load()
-	if smap != nil {
-		status.RebVersion = smap.Version
-	}
-	reb.mu.Unlock()
-
-	// xreb, ?running
-	xreb := reb.xctn()
-	if xreb != nil {
-		status.Aborted = xreb.IsAborted()
-		status.Running = xreb.IsRunning()
-		xreb.ToStats(&status.Stats)
-		if status.Running {
-			if marked.Xact != nil && marked.Xact.ID() != xreb.ID() {
-				id, _ := xact.S2RebID(marked.Xact.ID())
-				debug.Assert(id > xreb.RebID(), marked.Xact.String()+" vs "+xreb.String())
-				nlog.Warningf("%s: must be transitioning (renewing) from %s (stage %s) to %s",
-					core.T, xreb, stages[status.Stage], marked.Xact)
-				status.Running = false // not yet
-			} else {
-				debug.Assertf(reb.rebID() == xreb.RebID(), "rebID[%d] vs %s", reb.rebID(), xreb)
-			}
+	*status = Status{SmapVersion: core.T.Sowner().Get().Version, RebID: reb.rebID()}
+	rargs := reb.cur.Load()
+	if rargs == nil {
+		if status.RebID != 0 {
+			status.Stage = rebStageDone
 		}
-	} else if status.Running {
-		nlog.Warningln(core.T.String(), "transitioning (renewing) to", marked.Xact.String())
-		status.Running = false
-	}
-
-	// wack status
-	if smap == nil || status.Stage != rebStageWaitAck {
+		// read the marker directly: a registered (pending) next generation must not hide it
+		status.Aborted = fs.MarkerExists(fname.RebalanceMarker)
 		return
 	}
-	if status.SmapVersion != status.RebVersion {
+	status.RebID = rargs.id
+	status.RebVersion = rargs.smap.Version
+	status.Stage = rargs.stages.stage.Load()
+	status.Running = rargs.xreb.IsRunning()
+	status.Aborted = rargs.xreb.IsAborted()
+	rargs.xreb.ToStats(&status.Stats)
+
+	if status.Stage == rebStagePostTraverse && status.SmapVersion != status.RebVersion {
 		nlog.Warningf("%s: Smap v%d != %d", core.T, status.SmapVersion, status.RebVersion)
-		return
 	}
-	reb.awaiting.mtx.Lock()
-	reb.wackStatus(status, smap)
-	reb.awaiting.mtx.Unlock()
-}
-
-// extended info when stage is <wack>
-func (reb *Reb) wackStatus(status *Status, rsmap *meta.Smap) {
-	var (
-		config     = cmn.GCO.Get()
-		sleepRetry = cmn.KeepaliveRetryDuration(config)
-	)
-	now := mono.NanoTime()
-	if time.Duration(now-reb.awaiting.ts) < sleepRetry {
-		status.Targets = reb.awaiting.targets
-		return
-	}
-	reb.awaiting.ts = now
-	reb.awaiting.targets = reb.awaiting.targets[:0]
-	for _, lomAcks := range reb.lomAcks() {
-		lomAcks.mu.Lock()
-		reb.awaiting.targets = _wackStatusLom(lomAcks, reb.awaiting.targets, rsmap)
-		lomAcks.mu.Unlock()
-	}
-	status.Targets = reb.awaiting.targets
-}
-
-func _wackStatusLom(lomAcks *lomAcks, targets meta.Nodes, rsmap *meta.Smap) meta.Nodes {
-outer:
-	for _, lom := range lomAcks.q {
-		tsi, err := rsmap.HrwHash2T(lom.Digest())
-		if err != nil {
-			continue
-		}
-		for _, si := range targets {
-			if si.ID() == tsi.ID() {
-				continue outer
-			}
-		}
-		targets = append(targets, tsi)
-		if len(targets) >= maxWackTargets { // limit reporting
-			break
-		}
-	}
-	return targets
 }

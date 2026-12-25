@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -21,6 +22,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/memsys"
+	"github.com/NVIDIA/aistore/stats"
 
 	onexxh "github.com/OneOfOne/xxhash"
 )
@@ -85,26 +87,47 @@ const (
 // authManager //
 /////////////////
 
-func newAuthManager(config *cmn.Config) *authManager {
+func newAuthManager(config *cmn.Config, statsT stats.Tracker) *authManager {
+	debug.Assert(g.netServ.pub != nil)
 	rootCtx, rootCancel := context.WithCancel(context.Background())
-	keyCacheClient := newKeyCacheClient(config)
-	keyCacheManager := tok.NewKeyCacheManager(config.Auth.OIDC, keyCacheClient, nil)
-	keyCacheManager.Init(rootCtx)
-	timeoutCtx, cancel := context.WithTimeout(context.Background(), TokenParserInitTimeout)
-	defer cancel()
-	if err := keyCacheManager.PopulateJWKSCache(timeoutCtx); err != nil {
-		nlog.Errorf("Errors occurred while pre-populating JWKS key cache: %v", err)
+	keyProvider, err := newKeyProvider(rootCtx, config, statsT)
+	if err != nil {
+		cos.ExitLogf("Failed to initialize key provider: %v", err)
 	}
 	return &authManager{
-		tokenParser:   tok.NewTokenParser(&config.Auth, keyCacheManager),
+		tokenParser:   tok.NewTokenParser(keyProvider, &config.Auth),
 		tokenMap:      newShardedTokenMap(TokenMapShardExponent),
 		revokedTokens: newRevokedTokensMap(),
 		cancelCtx:     rootCancel,
 	}
 }
 
+// Build a server key provider to fetch the key to use for JWT validation from config or OIDC issuers
+func newKeyProvider(ctx context.Context, config *cmn.Config, statsT stats.Tracker) (tok.KeyProvider, error) {
+	// If we have a key directly configured, use that
+	prov, err := tok.NewStaticKeyProvider(&config.Auth)
+	if prov != nil || (err != nil && !errors.Is(err, tok.ErrNoStaticKey)) {
+		return prov, err
+	}
+	// Otherwise, set up a key cache client to cache keys from configured OIDC issuers
+	keyCacheClient := newKeyCacheClient(config, statsT)
+	kcmConf := &tok.KCMConfig{}
+	if config.Auth.OIDC != nil {
+		kcmConf = &tok.KCMConfig{OIDCConf: *config.Auth.OIDC}
+	}
+	keyCacheManager := tok.NewKeyCacheManager(kcmConf, keyCacheClient, statsT)
+	keyCacheManager.Init(ctx)
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), TokenParserInitTimeout)
+	defer cancel()
+	// Best-effort attempt to pre-populate. A single invalid (external) issuer should not block startup.
+	if err := keyCacheManager.PopulateJWKSCache(timeoutCtx); err != nil {
+		nlog.Errorf("Errors occurred while pre-populating JWKS key cache: %v", err)
+	}
+	return keyCacheManager, nil
+}
+
 // Define the client used by the key cache manager for contacting token issuers
-func newKeyCacheClient(config *cmn.Config) *http.Client {
+func newKeyCacheClient(config *cmn.Config, statsT stats.Tracker) *http.Client {
 	var tls cmn.TLSArgs
 	// Set our own certificate, key, and verification settings from AIS network config
 	if config.Net.HTTP.UseHTTPS {
@@ -127,11 +150,18 @@ func newKeyCacheClient(config *cmn.Config) *http.Client {
 
 	transport := cmn.TransportArgs{
 		DialTimeout:      KeyCacheDialTimeout,
-		Timeout:          KeyCacheTimeout,
+		ClientTimeout:    KeyCacheTimeout,
 		IdleConnsPerHost: KeyCacheIdleConnsPerHost,
 		MaxIdleConns:     maxIdleConns,
+		PreferIPv6:       g.netServ.pub.useIPv6,
 	}
-	return cmn.NewClientTLS(transport, tls, false)
+	client := cmn.NewClientTLS(transport, tls, false)
+
+	// Wrap the transport with a custom type to inject stats tracking
+	if statsT != nil {
+		client.Transport = tok.NewJWKSRoundTripper(client.Transport, statsT)
+	}
+	return client
 }
 
 func (a *authManager) stop() {
@@ -140,9 +170,7 @@ func (a *authManager) stop() {
 
 // Add tokens to the list of invalid ones and clean up the list from expired tokens.
 func (a *authManager) updateRevokedList(ctx context.Context, newRevoked *tokenList) (allRevoked *tokenList) {
-	// Add new revoked tokens -- error if invalid version
-	err := a.revokedTokens.update(newRevoked)
-	if err != nil {
+	if !a.revokedTokens.update(newRevoked) {
 		return nil
 	}
 	// Remove revoked tokens from the token cache
@@ -163,7 +191,7 @@ func (a *authManager) revokedTokenList() (allRevoked *tokenList) {
 // Caches and returns decoded token claims if it is valid
 func (a *authManager) validateToken(ctx context.Context, token string) (*tok.AISClaims, error) {
 	if a.revokedTokens.contains(token) {
-		return nil, fmt.Errorf("%w [err: %w]: %s", tok.ErrInvalidToken, tok.ErrTokenRevoked, token)
+		return nil, fmt.Errorf("%w [err: %w]", tok.ErrInvalidToken, tok.ErrTokenRevoked)
 	}
 	claims, ok := a.tokenMap.getClaims(token)
 	debug.Assert(!ok || claims != nil)
@@ -174,7 +202,7 @@ func (a *authManager) validateToken(ctx context.Context, token string) (*tok.AIS
 			// - claims are immutable once cached
 			// - we only delete expired claims, never modify them
 			a.tokenMap.delete(token)
-			return nil, fmt.Errorf("%w [err: %w]: %s", tok.ErrInvalidToken, tok.ErrTokenExpired, token)
+			return nil, fmt.Errorf("%w [err: %w]", tok.ErrInvalidToken, tok.ErrTokenExpired)
 		}
 		return claims, nil
 	}
@@ -212,30 +240,27 @@ func (t *tokenList) String() string    { return fmt.Sprintf("TokenList v%d", t.V
 // proxy cont-ed
 //
 
-// is called when authentication is being enabled at runtime to guard the transition
+// is called when client authentication is being required at runtime to guard the transition
 //
-//	auth.enabled: false -> true
+//	auth.client_auth_required: false -> true
 //
-// - if the caller has a valid token under the current config, enabling auth is allowed unconditionally
+// - if the caller has a valid token under the current config, requiring client auth is allowed unconditionally
 // - otherwise, we fail with one of the specific reasons (below)
-// - note that enabling cluster-key signing (auth.cluster_key.*) is handled separately
+// - note that enabling intra-cluster sign/verify (auth.intra_cluster.*) is handled separately
 
-func (p *proxy) validateEnableAuth(r *http.Request, clone *cmn.AuthConf, toUpdate *cmn.AuthConfToSet) (int, error) {
-	if clone.Enabled || toUpdate == nil || toUpdate.Enabled == nil || !*toUpdate.Enabled {
-		debug.Assertf(false, "%v %+v", clone.Enabled, toUpdate)
+func (p *proxy) validateRequireClientAuth(r *http.Request, clone *cmn.AuthConf, toUpdate *cmn.AuthConfToSet) (int, error) {
+	if clone.ClientAuthRequired || toUpdate == nil || toUpdate.ClientAuthRequired == nil || !*toUpdate.ClientAuthRequired {
+		debug.Assertf(false, "%v %+v", clone.ClientAuthRequired, toUpdate)
 		return 0, nil
 	}
 
 	claims, err := p.validateToken(r.Context(), r.Header)
-	if err != nil || claims == nil {
-		reason := "no claims in provided token"
-		if err != nil {
-			reason = err.Error()
-		}
-		return http.StatusUnauthorized, fmt.Errorf("enabling JWT/OIDC auth requires a valid token (%s)", reason)
+	if err != nil {
+		err = fmt.Errorf("enabling client authentication requires a valid token [err: %w]", err)
+		return http.StatusUnauthorized, tok.NoTokenToHTTP(r, err)
 	}
 	if !claims.IsAdmin {
-		return http.StatusUnauthorized, errors.New("enabling JWT/OIDC auth requires a token with an 'admin' claim")
+		return http.StatusUnauthorized, errors.New("enabling client authentication requires a token with an 'admin' claim")
 	}
 
 	// apply and check
@@ -263,36 +288,13 @@ func (p *proxy) tokenHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Given a secret key or a public key, validate if that key is valid for requests to this cluster
+// Confirm this cluster accepts tokens issued by the caller
 func (p *proxy) validateKey(w http.ResponseWriter, r *http.Request) {
 	if _, err := p.parseURL(w, r, apc.URLPathTokens.L, 0, false); err != nil {
 		return
 	}
-
-	reqConf := &authn.ServerConf{}
-	if err := cmn.ReadJSON(w, r, reqConf); err != nil {
-		return
-	}
-
-	if reqConf.Secret == "" && reqConf.PubKey == nil {
-		p.writeErrf(w, r, "no secret or public key provided to validate")
-		return
-	}
-	if reqConf.Secret != "" {
-		if !p.authn.tokenParser.IsSecretCksumValid(reqConf.Secret) {
-			p.writeErrf(w, r, "%s: invalid secret sha256(%q)", p, cos.SHead(reqConf.Secret))
-		}
-	}
-	if reqConf.PubKey != nil {
-		valid, err := p.authn.tokenParser.IsPublicKeyValid(*reqConf.PubKey)
-		if err != nil {
-			p.writeErrf(w, r, "%s: invalid public key (%q)", p, cos.SHead(*reqConf.PubKey))
-			return
-		}
-		if !valid {
-			p.writeErrf(w, r, "%s: provided public key (%q) does not match cluster's public key", p, cos.SHead(*reqConf.PubKey))
-			return
-		}
+	if _, err := p.validateToken(r.Context(), r.Header); err != nil {
+		p.writeErr(w, r, tok.NoTokenToHTTP(r, err), http.StatusUnauthorized)
 	}
 }
 
@@ -300,47 +302,73 @@ func (p *proxy) delToken(w http.ResponseWriter, r *http.Request) {
 	if _, err := p.parseURL(w, r, apc.URLPathTokens.L, 0, false); err != nil {
 		return
 	}
+	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
+		return
+	}
 	if p.forwardCP(w, r, nil, "revoke token") {
 		return
 	}
-	tokenList := &tokenList{}
-	if err := cmn.ReadJSON(w, r, tokenList); err != nil {
+	revokeList := &tokenList{}
+	// AuthN syncs the entire (non-expired) revoked list in a single request (see authn syncRevokedTokens)
+	if err := p.readCtrlJSON(w, r, revokeList, cmn.MaxLargeCtrlBodySize); err != nil {
 		return
 	}
-	allRevoked := p.authn.updateRevokedList(r.Context(), tokenList)
+	// Ignore client-supplied version
+	revokeList.Version = 0
+	allRevoked := p.authn.updateRevokedList(r.Context(), revokeList)
 	if allRevoked != nil && p.owner.smap.get().isPrimary(p.si) {
-		msg := p.newAmsgStr(apc.ActNewPrimary, nil)
+		msg := p.newAmsgStr(apc.ActRevokeToken, nil)
 		_ = p.metasyncer.sync(revsPair{allRevoked, msg})
 	}
+}
+
+// Validate the token found in the given header, return claims, and update metrics
+// Returned claims will always be non-nil if no error is returned
+func (p *proxy) validateToken(ctx context.Context, hdr http.Header) (*tok.AISClaims, error) {
+	claims, err := p.extractAndValidate(ctx, hdr)
+	p.statsT.Inc(stats.AuthTotalCount)
+
+	if err != nil {
+		p.statsT.Inc(stats.AuthFailCount)
+		switch {
+		case errors.Is(err, tok.ErrNoToken):
+			p.statsT.Inc(stats.AuthNoTokenCount)
+		case errors.Is(err, tok.ErrInvalidToken):
+			p.statsT.Inc(stats.AuthInvalidTokenCount)
+		case errors.Is(err, tok.ErrTokenExpired):
+			p.statsT.Inc(stats.AuthExpiredTokenCount)
+		}
+	} else {
+		p.statsT.Inc(stats.AuthSuccessCount)
+	}
+	return claims, err
 }
 
 // Validates a token from the request header.
 // Supports both standard Bearer tokens and X-Amz-Security-Token
 // as fallback for AWS SDK compatibility.
-func (p *proxy) validateToken(ctx context.Context, hdr http.Header) (*tok.AISClaims, error) {
+func (p *proxy) extractAndValidate(ctx context.Context, hdr http.Header) (*tok.AISClaims, error) {
 	tokenHdr, err := tok.ExtractToken(hdr)
 	if err != nil {
 		return nil, err
 	}
 	claims, err := p.authn.validateToken(ctx, tokenHdr.Token)
 	if err != nil {
-		return nil, fmt.Errorf("invalid token from header %q: %w ", tokenHdr.Header, err)
+		return nil, fmt.Errorf("invalid token from header %q: %w", tokenHdr.Header, err)
+	}
+	if claims == nil {
+		return nil, fmt.Errorf("token from header %q has no claims: %w", tokenHdr.Header, tok.ErrInvalidToken)
 	}
 	return claims, nil
 }
 
-// When AuthN is on, accessing a bucket requires two permissions:
-//   - access to the bucket is granted to a user
-//   - bucket ACL allows the required operation
-//     Exception: a superuser can always PATCH the bucket/Set ACL
-//
-// If AuthN is off, only bucket permissions are checked.
-//
-//	Exceptions:
-//	- read-only access to a bucket is always granted
-//	- PATCH cannot be forbidden
+// Wraps the access check with an HTTP error message
 func (p *proxy) checkAccess(w http.ResponseWriter, r *http.Request, bck *meta.Bck, ace apc.AccessAttrs) (err error) {
-	if err = p.access(r.Context(), r.Header, bck, ace); err != nil {
+	if err = p.access(r, bck, ace); err != nil {
+		if errors.Is(err, tok.ErrNoToken) {
+			p.writeErr(w, r, tok.NoTokenToHTTP(r, err))
+			return
+		}
 		// Use writeErrMsg (with the combined message from wrapped errors) instead of writeErr
 		// aceErrToCode parses code from the type so additional status code parsing is not necessary
 		p.writeErrMsg(w, r, err.Error(), aceErrToCode(err))
@@ -362,55 +390,85 @@ func aceErrToCode(err error) (status int) {
 
 // Validate the given header contains a token allowing access to the given bucket with the requested permissions
 // All failures must be logged at this level
-func (p *proxy) access(ctx context.Context, hdr http.Header, bck *meta.Bck, ace apc.AccessAttrs) (err error) {
-	var (
-		claims *tok.AISClaims
-		bucket *cmn.Bck
-	)
-	if p.checkIntraCall(hdr, false /*from primary*/) == nil {
-		return nil
-	}
-	if cmn.Rom.AuthEnabled() { // config.Auth.Enabled
-		claims, err = p.validateToken(ctx, hdr)
+// When AuthN is on, accessing a bucket requires two permissions:
+// - access to the bucket is granted to a user
+// - bucket ACL allows the required operation
+// - Exception: a superuser can always PATCH the bucket/Set ACL
+//
+// If AuthN is off, only bucket permissions are checked. Exceptions:
+// - read-only access to a bucket is always granted
+// - PATCH cannot be forbidden
+//
+// NOTE:
+// - access() is reached  only from pub-net handlers; intra-cluster auth lives in htrun checkIntra/parseReq.
+func (p *proxy) access(r *http.Request, bck *meta.Bck, ace apc.AccessAttrs) (err error) {
+	// auth is not enabled: check bucket properties
+	if !cmn.Rom.ClientAuthRequired() {
+		if bck == nil || bck.Props == nil {
+			return nil
+		}
+		// With Auth disabled, always allow read-only access, PATCH, and ACL
+		ace &^= apc.AcePATCH | apc.AceBckSetACL | apc.AccessRO
+		err = bck.Allow(ace)
 		if err != nil {
-			// NOTE: making exception to allow 3rd party clients read remote ht://bucket
-			if errors.Is(err, tok.ErrNoToken) && bck != nil && bck.IsHT() {
-				err = nil
-			} else {
-				nlog.Warningln("token validation failed:", err)
-			}
-			return err
+			nlog.Warningln("bucket access check failed:", err)
 		}
-		uid := p.owner.smap.Get().UUID
-		if bck != nil {
-			bucket = bck.Bucket()
-		}
-		if err = claims.CheckPermissions(uid, bucket, ace); err != nil {
-			nlog.Warningln("access permission check failed:", err)
-			return err
-		}
-	}
-	if bck == nil {
-		// cluster ACL: create/list buckets, node management, etc.
-		return nil
+		return err
 	}
 
-	// bucket access conventions:
-	// - without AuthN: read-only access, PATCH, and ACL
-	// - with AuthN:    superuser can PATCH and change ACL
-	if !cmn.Rom.AuthEnabled() {
-		ace &^= apc.AcePATCH | apc.AceBckSetACL | apc.AccessRO
-	} else if claims != nil && claims.IsAdmin {
-		ace &^= apc.AcePATCH | apc.AceBckSetACL
+	// token & claims:
+	// - system buckets: require admin
+	// - note that majority of control flows that operate on bucket(s) validate perm-s via bckArgs.initAndTry() => p.access()
+	// - the rest that pass `bck == nil` MUST explicitly add apc.AceAdmin
+	if bck != nil && bck.Bucket().IsSystem() {
+		ace |= apc.AceAdmin
 	}
-	if ace == 0 {
-		return nil
-	}
-	err = bck.Allow(ace)
+	claims, err := p.validateToken(r.Context(), r.Header)
 	if err != nil {
-		nlog.Warningln("bucket ACL check failed:", err)
+		nlog.Warningln("token validation failed:", err)
+		return err
+	}
+	return p.checkTokenAccess(claims, bck, ace)
+}
+
+func (p *proxy) checkTokenAccess(claims *tok.AISClaims, bck *meta.Bck, ace apc.AccessAttrs) (err error) {
+	if bck == nil {
+		err = p.checkClaimPermissions(claims, nil, ace)
+		if err != nil {
+			nlog.Warningln("cluster access check failed:", err)
+		}
+	} else {
+		err = p.checkBucketAccess(claims, bck, ace)
+		if err != nil {
+			nlog.Warningln("bucket access check failed:", err)
+		}
+	}
+	p.statsT.Inc(stats.ACLTotalCount)
+	if err != nil {
+		p.statsT.Inc(stats.ACLDeniedCount)
 	}
 	return err
+}
+
+// checkClaimPermissions validates claims have the required permissions
+func (p *proxy) checkClaimPermissions(claims *tok.AISClaims, bucket *cmn.Bck, ace apc.AccessAttrs) error {
+	if claims == nil {
+		return tok.ErrInvalidToken
+	}
+	uid := p.owner.smap.Get().UUID
+	return claims.CheckPermissions(uid, bucket, ace)
+}
+
+func (p *proxy) checkBucketAccess(claims *tok.AISClaims, bck *meta.Bck, ace apc.AccessAttrs) error {
+	err := p.checkClaimPermissions(claims, bck.Bucket(), ace)
+	if err != nil {
+		return err
+	}
+	// If an admin, bucket properties for access still apply, but admin can always patch and set ACL
+	if claims.IsAdmin {
+		ace &^= apc.AcePATCH | apc.AceBckSetACL
+	}
+	return bck.Allow(ace)
 }
 
 /////////////////////
@@ -500,18 +558,19 @@ func newRevokedTokensMap() *RevokedTokensMap {
 	}
 }
 
-func (r *RevokedTokensMap) update(newRevoked *tokenList) error {
+// Returns false if the given list is not newer than the current one
+func (r *RevokedTokensMap) update(newRevoked *tokenList) bool {
 	// Lock over the whole operation as we must verify the final updated version matches the version number
 	r.Lock()
 	defer r.Unlock()
-	err := r.updateVersion(newRevoked)
-	if err != nil {
-		return err
+	// the only error here is that the given version is the same or older
+	if err := r.updateVersion(newRevoked); err != nil {
+		return false
 	}
 	for _, token := range newRevoked.Tokens {
 		r.revokedTokens[token] = true
 	}
-	return nil
+	return true
 }
 
 // Must be called under lock
@@ -524,12 +583,9 @@ func (r *RevokedTokensMap) updateVersion(newRevoked *tokenList) error {
 	case newRevoked.Version > currentVersion:
 		r.version = newRevoked.Version
 		return nil
-	case newRevoked.Version == currentVersion:
-		nlog.Warningf("received token list v%d equal to current token list v%d, ignoring", newRevoked.Version, currentVersion)
 	default:
-		nlog.Errorf("received token list v%d less than current token list v%d", newRevoked.Version, currentVersion)
+		return fmt.Errorf("token list v%d is not newer than the current v%d", newRevoked.Version, currentVersion)
 	}
-	return fmt.Errorf("received invalid token list version v%d compared to current token list v%d", newRevoked.Version, currentVersion)
 }
 
 func (r *RevokedTokensMap) cleanup(ctx context.Context, tkParser tok.Parser) (allRevoked *tokenList) {
@@ -552,7 +608,7 @@ func (r *RevokedTokensMap) cleanup(ctx context.Context, tkParser tok.Parser) (al
 			// Keep tokens if error validating that's not expiration
 			// We don't want to un-revoke this token in case expected claims revert to previous
 			allRevoked.Tokens = append(allRevoked.Tokens, token)
-			nlog.Errorf("Unexpected token validation error: %v (token: %s)", err, token)
+			nlog.Errorf("Unexpected token validation error: %v", err)
 		}
 	}
 	if len(allRevoked.Tokens) == 0 {

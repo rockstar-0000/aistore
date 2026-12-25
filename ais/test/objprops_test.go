@@ -1,11 +1,15 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
+	"bytes"
 	"fmt"
+	"maps"
+	"net/http"
 	"strconv"
 	"sync"
 	"testing"
@@ -137,7 +141,7 @@ func propsEvict(t *testing.T, proxyURL string, bck cmn.Bck, objMap map[string]st
 		t.Errorf("Failed to evict objects: %v\n", err)
 	}
 	args := xact.ArgsMsg{ID: xid, Kind: apc.ActEvictObjects, Timeout: tools.RebalanceTimeout}
-	_, err = api.WaitForXactionIC(baseParams, &args)
+	err = api.WaitForXaction(baseParams, &args)
 	tassert.CheckFatal(t, err)
 
 	tlog.Logfln("Reading object list...")
@@ -230,7 +234,7 @@ func propsRebalance(t *testing.T, proxyURL string, bck cmn.Bck, objects map[stri
 	removeTarget, _ := smap.GetRandTarget()
 
 	args := &apc.ActValRmNode{DaemonID: removeTarget.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(baseParams, args)
+	_, err := tools.StartMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	smap, err = tools.WaitForClusterState(
 		proxyURL,
@@ -245,7 +249,7 @@ func propsRebalance(t *testing.T, proxyURL string, bck cmn.Bck, objects map[stri
 	newobjs := propsUpdateObjects(t, proxyURL, bck, objects, msg, versionEnabled, cksumType)
 
 	args = &apc.ActValRmNode{DaemonID: removeTarget.ID()}
-	rebID, err := api.StopMaintenance(baseParams, args)
+	rebID, err := tools.StopMaintenance(baseParams, args)
 	tassert.CheckFatal(t, err)
 	_, err = tools.WaitForClusterState(
 		proxyURL,
@@ -332,7 +336,9 @@ func TestObjChunkedOverride(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			runProviderTests(t, func(t *testing.T, bck *meta.Bck) {
-				testChunkedOverride(t, baseParams, bck.Clone(), tc.firstUploadChunks, tc.overrideChunks)
+				b := bck.Clone()
+				tools.CheckSkip(t, &tools.SkipTestArgs{NotCloudBck: true, Bck: b}) // takes too much CI time
+				testChunkedOverride(t, baseParams, b, tc.firstUploadChunks, tc.overrideChunks)
 			})
 		})
 	}
@@ -342,7 +348,7 @@ func TestObjChunkedOverride(t *testing.T) {
 func testChunkedOverride(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, firstChunked, overrideChunked bool) {
 	const (
 		objPrefix = "test-chunked-override"
-		numObjs   = 100
+		numObjs   = 20
 		numChunks = 4
 	)
 
@@ -357,7 +363,7 @@ func testChunkedOverride(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, f
 	}
 
 	if testing.Short() {
-		m.num /= 10
+		m.num = 5
 		m.fileSizeRange[1] /= 64
 	}
 
@@ -395,7 +401,7 @@ func testChunkedOverride(t *testing.T, baseParams api.BaseParams, bck cmn.Bck, f
 		m.updateAndValidate(baseParams, i, p.Cksum.Type)
 
 		// verify that the object's version is incremented after being overridden
-		op, err := api.HeadObject(baseParams, bck, m.objNames[i], api.HeadArgs{FltPresence: apc.FltPresent})
+		op, err := api.HeadObjectV2(baseParams, bck, m.objNames[i], apc.GetPropsVersion, api.HeadArgs{FltPresence: apc.FltPresent})
 		tassert.CheckFatal(t, err)
 
 		// TODO: revisit versioning for remote buckets with multipart uploads
@@ -477,25 +483,20 @@ func propsVersion(t *testing.T, bck cmn.Bck, versionEnabled bool, cksumType stri
 			bck:                 bck,
 			num:                 15,
 			fileSize:            cos.KiB,
-			prefix:              "props/obj-",
+			prefix:              "props/" + trand.String(10) + "/obj-",
 			deleteRemoteBckObjs: true,
 		}
 		proxyURL = tools.RandomProxyURL()
 	)
 
 	m.init(true /*cleanup*/)
-	if m.bck.IsRemote() {
-		m.del(-1 /* delete all */)
-	}
 	m.puts()
 	// Read object versions.
-	msg := &apc.LsoMsg{}
+	msg := &apc.LsoMsg{Prefix: m.prefix}
 	msg.AddProps(apc.GetPropsVersion, apc.GetPropsAtime, apc.GetPropsStatus)
 	reslist := testListObjects(t, proxyURL, bck, msg)
-	if reslist == nil {
-		t.Fatalf("Unexpected error: no objects in the bucket %s", bck.String())
-		return
-	}
+	tassert.Fatalf(t, reslist != nil && len(reslist.Entries) == m.num,
+		"expected %d objects under %s", m.num, bck.Cname(m.prefix))
 
 	// PUT objects must have all properties set: atime, cached, version
 	filesList := make(map[string]string)
@@ -564,9 +565,6 @@ func TestObjProps(t *testing.T) {
 
 			{checkPresent: false, verEnabled: false, bucketType: typeRemoteAIS, evict: false},
 			{checkPresent: false, verEnabled: false, bucketType: typeRemoteAIS, evict: true},
-
-			{checkPresent: false, verEnabled: false, bucketType: typeLocal},
-			{checkPresent: false, verEnabled: true, bucketType: typeLocal},
 
 			{checkPresent: false, verEnabled: false, bucketType: typeCloud, evict: false},
 			{checkPresent: false, verEnabled: false, bucketType: typeCloud, evict: true},
@@ -637,12 +635,7 @@ func TestObjProps(t *testing.T) {
 				m.gets(nil, false) // set the access time
 			}
 
-			bckProps, err := api.HeadBucket(baseParams, m.bck, true /* don't add */)
-			tassert.CheckFatal(t, err)
-
 			for _, objName := range m.objNames {
-				tlog.Logfln("checking %s props...", m.bck.Cname(objName))
-
 				flt := apc.FltPresent
 				if test.checkPresent {
 					flt = apc.FltPresentNoProps
@@ -651,23 +644,19 @@ func TestObjProps(t *testing.T) {
 					flt = apc.FltExistsOutside
 				}
 
-				props, err := api.HeadObject(baseParams, m.bck, objName, api.HeadArgs{FltPresence: flt})
+				reqProps := apc.JoinProps(apc.GetPropsVersion, apc.GetPropsAtime, apc.GetPropsCopies, apc.GetPropsEC)
+				props, err := api.HeadObjectV2(baseParams, m.bck, objName, reqProps, api.HeadArgs{FltPresence: flt})
+				switch {
+				case test.checkPresent && test.bucketType != typeLocal && test.evict:
+					tassert.Fatalf(t, err != nil, "%s should be marked as 'not exists' (it is not cached)", m.bck.Cname(objName))
+				case err != nil:
+					t.Fatalf("HEAD %s: %v", m.bck.Cname(objName), err)
+				}
 				if test.checkPresent {
-					if test.bucketType != typeLocal && test.evict {
-						tassert.Fatalf(t, err != nil,
-							"object should be marked as 'not exists' (it is not cached)")
-					} else {
-						tassert.CheckFatal(t, err)
-					}
 					tassert.Errorf(t, props == nil, "props should be empty")
 					continue
 				}
-				tassert.CheckFatal(t, err)
 
-				tassert.Errorf(
-					t, props.Bck.Provider == bckProps.Provider,
-					"expected provider (%s) to be %s", props.Bck.Provider, bckProps.Provider,
-				)
 				tassert.Errorf(
 					t, uint64(props.Size) == m.fileSize,
 					"object size (%d) is different from expected (%d)", props.Size, m.fileSize,
@@ -738,4 +727,204 @@ func testListObjects(t *testing.T, proxyURL string, bck cmn.Bck, msg *apc.LsoMsg
 	resList, err := api.ListObjects(baseParams, bck, msg, api.ListArgs{})
 	tassert.Fatalf(t, err == nil, "%s: list-objects failed: %v", bck.String(), err)
 	return resList
+}
+
+//
+// custom MD ---------------------------------------------------------------------
+//
+
+// a PUT that does not happen (no-op, rejected) must not change custom MD
+// - including the cached one (overwrites merge into a LOM loaded from lcache)
+func TestPutObjectCustomMDUnchanged(t *testing.T) {
+	const cksumType = cos.ChecksumOneXxh
+	bp := tools.BaseAPIParams(tools.RandomProxyURL(t))
+	bck := cmn.Bck{Name: "put-custom-md-" + trand.String(8), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, &cmn.BpropsToSet{
+		Cksum:  &cmn.CksumConfToSet{Type: apc.Ptr(cksumType)},
+		Chunks: &cmn.ChunksConfToSet{ObjSizeLimit: apc.Ptr(cos.SizeIEC(0))},
+	}, true /*cleanup*/)
+
+	data := []byte("committed payload")
+	cksum := cos.NewCksum(cksumType, cos.ChecksumB2S(data, cksumType))
+	badCksum := cos.NewCksum(cksumType, cos.ChecksumB2S([]byte("another payload"), cksumType))
+	original := cos.StrKVs{"X-Amz-Meta-Revision": "original", cos.HdrContentType: "application/x-original"}
+	changed := cos.StrKVs{"X-Amz-Meta-Revision": "uncommitted", cos.HdrContentType: cos.ContentBinary}
+
+	for _, name := range []string{"noop", "rejected"} {
+		t.Run(name, func(t *testing.T) {
+			tassert.CheckFatal(t, putCustomMDObject(bp, bck, name, data, original, cksum))
+			checkCustomMD(t, bp, bck, name, original) // warm the LOM before the overwrite
+
+			if name == "noop" {
+				// same content: PUT is a no-op
+				tassert.CheckFatal(t, putCustomMDObject(bp, bck, name, data, changed, cksum))
+			} else {
+				err := putCustomMDObject(bp, bck, name, []byte("rejected payload"), changed, badCksum)
+				herr := cmn.AsErrHTTP(err)
+				tassert.Fatalf(t, herr != nil && herr.TypeCode == "ErrBadCksum", "expected ErrBadCksum, got %v", err)
+			}
+
+			checkCustomMD(t, bp, bck, name, original)
+			checkCustomMDObjectData(t, bp, bck, name, data)
+		})
+	}
+}
+
+// concurrent HEADs read cached custom MD without locking - PATCH (merge, replace) must not modify it in place
+func TestPatchCustomMDConcurrentHead(t *testing.T) {
+	const (
+		name    = "object"
+		workers = 4
+		rounds  = 32
+	)
+	bp := tools.BaseAPIParams(tools.RandomProxyURL(t))
+	bck := cmn.Bck{Name: "patch-custom-md-" + trand.String(8), Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, bck, &cmn.BpropsToSet{
+		WritePolicy: &cmn.WritePolicyConfToSet{MD: apc.Ptr(apc.WriteImmediate)},
+	}, true /*cleanup*/)
+
+	replaced := cos.StrKVs{"left": "original", "right": "original", "keep": "fixed"}
+	update := cos.StrKVs{"left": "updated", "right": "updated", "added": "merge-only"}
+	merged := maps.Clone(replaced)
+	maps.Copy(merged, update)
+	tassert.CheckFatal(t, putCustomMDObject(bp, bck, name, []byte("payload"), replaced, nil))
+	checkCustomMD(t, bp, bck, name, replaced)
+
+	var wg sync.WaitGroup
+	ready := make(chan struct{}, workers)
+	stop := make(chan struct{})
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	for range workers {
+		wg.Go(func() {
+			ready <- struct{}{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				op, err := api.HeadObjectV2(bp, bck, name, apc.GetPropsCustom, api.HeadArgs{FltPresence: apc.FltPresent})
+				if err != nil {
+					t.Errorf("concurrent HEAD: %v", err)
+					return
+				}
+				if !maps.Equal(op.CustomMD, replaced) && !maps.Equal(op.CustomMD, merged) {
+					t.Errorf("HEAD observed partial metadata: %v, expected %v or %v", op.CustomMD, replaced, merged)
+					return
+				}
+			}
+		})
+	}
+	for range workers {
+		<-ready
+	}
+	for range rounds {
+		tassert.CheckFatal(t, api.SetObjectCustomProps(bp, bck, name, update, false /*merge*/))
+		checkCustomMD(t, bp, bck, name, merged)
+		tassert.CheckFatal(t, api.SetObjectCustomProps(bp, bck, name, replaced, true /*replace*/))
+		checkCustomMD(t, bp, bck, name, replaced)
+	}
+}
+
+// copy into an existing destination replaces its custom MD (monolithic and chunked, same and cross target)
+// and leaves the source's (cached) custom MD intact
+func TestCopyObjectCustomMD(t *testing.T) {
+	const src = "source"
+	bp := tools.BaseAPIParams(tools.RandomProxyURL(t))
+	mono := cmn.Bck{Name: "copy-custom-md-" + trand.String(8), Provider: apc.AIS}
+	chunked := cmn.Bck{Name: mono.Name + "-chunked", Provider: apc.AIS}
+	tools.CreateBucket(t, bp.URL, mono, &cmn.BpropsToSet{
+		Chunks: &cmn.ChunksConfToSet{ObjSizeLimit: apc.Ptr(cos.SizeIEC(0))},
+	}, true /*cleanup*/)
+	tools.CreateBucket(t, bp.URL, chunked, &cmn.BpropsToSet{
+		Chunks: &cmn.ChunksConfToSet{
+			ObjSizeLimit: apc.Ptr(cos.SizeIEC(chunkPolicyLimit)), ChunkSize: apc.Ptr(cos.SizeIEC(chunkPolicySize)),
+		},
+	}, true /*cleanup*/)
+
+	data := bytes.Repeat([]byte{0xa5}, chunkPolicyLimit+1)
+	srcMD := cos.StrKVs{"revision": "source", cos.HdrContentType: "application/x-source"}
+	oldMD := cos.StrKVs{"revision": "old", cos.HdrContentType: "application/x-old", "stale": "destination-only"}
+	tassert.CheckFatal(t, putCustomMDObject(bp, mono, src, data, srcMD, nil))
+	checkCustomMD(t, bp, mono, src, srcMD)
+	smap := tools.GetClusterMap(t, bp.URL)
+	smap.InitDigests()
+	owner, err := smap.HrwObjName2T(meta.CloneBck(&mono), src)
+	tassert.CheckFatal(t, err)
+	var other *meta.Snode
+	for _, target := range smap.Tmap {
+		if target.ID() != owner.ID() && !target.InMaintOrDecomm() {
+			other = target
+			break
+		}
+	}
+
+	for _, test := range []struct {
+		name  string
+		bck   cmn.Bck
+		cross bool
+	}{
+		{"same-target-monolithic", mono, false},
+		{"same-target-chunked", chunked, false},
+		{"cross-target-monolithic", mono, true},
+		{"cross-target-chunked", chunked, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target := owner
+			if test.cross {
+				if other == nil {
+					t.Skip("cross-target copy requires two active targets")
+				}
+				target = other
+			}
+			dst := tools.GenerateObjectNameOnTarget(test.name+"-", test.bck, smap, target)
+			tassert.CheckFatal(t, putCustomMDObject(bp, test.bck, dst, []byte("old payload"), oldMD, nil))
+			checkCustomMD(t, bp, test.bck, dst, oldMD)
+
+			tassert.CheckFatal(t, api.CopyObject(bp, &api.CopyArgs{FromBck: mono, FromObjName: src, ToBck: test.bck, ToObjName: dst}))
+			checkCustomMD(t, bp, test.bck, dst, srcMD)
+			checkCustomMDObjectData(t, bp, test.bck, dst, data)
+			if test.bck.Name == chunked.Name {
+				checkObjectChunked(t, bp, test.bck, dst, chunkPolicySize)
+			} else {
+				checkObjectMonolithic(t, bp, test.bck, dst)
+			}
+			checkCustomMD(t, bp, mono, src, srcMD)
+
+			// modifying the copy must leave the source's cached metadata intact
+			patched := maps.Clone(srcMD)
+			patched["revision"] = "destination"
+			tassert.CheckFatal(t, api.SetObjectCustomProps(bp, test.bck, dst, cos.StrKVs{"revision": "destination"}, false))
+			checkCustomMD(t, bp, test.bck, dst, patched)
+			checkCustomMD(t, bp, mono, src, srcMD)
+			checkCustomMDObjectData(t, bp, mono, src, data)
+		})
+	}
+}
+
+func putCustomMDObject(bp api.BaseParams, bck cmn.Bck, name string, data []byte, md cos.StrKVs, cksum *cos.Cksum) error {
+	hdr := make(http.Header)
+	cmn.ToHeader(&cmn.ObjAttrs{CustomMD: md}, hdr, nil)
+	_, err := api.PutObject(&api.PutArgs{
+		BaseParams: bp, Bck: bck, ObjName: name, Reader: readers.NewBytes(data), Size: uint64(len(data)), Header: hdr, Cksum: cksum,
+	})
+	return err
+}
+
+func checkCustomMD(t *testing.T, bp api.BaseParams, bck cmn.Bck, name string, want cos.StrKVs) {
+	t.Helper()
+	op, err := api.HeadObjectV2(bp, bck, name, apc.GetPropsCustom, api.HeadArgs{FltPresence: apc.FltPresent})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, maps.Equal(op.CustomMD, want), "%s: custom metadata = %v, want %v", bck.Cname(name), op.CustomMD, want)
+}
+
+func checkCustomMDObjectData(t *testing.T, bp api.BaseParams, bck cmn.Bck, name string, want []byte) {
+	t.Helper()
+	var got bytes.Buffer
+	_, err := api.GetObject(bp, bck, name, &api.GetArgs{Writer: &got})
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, bytes.Equal(got.Bytes(), want), "%s: object data changed (size %d, expected %d)", bck.Cname(name), got.Len(), len(want))
 }

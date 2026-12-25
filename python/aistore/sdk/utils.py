@@ -1,12 +1,13 @@
 #
-# Copyright (c) 2022-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import logging
 import re
 from pathlib import Path
-from typing import Iterator, Optional, Tuple, Type, TypeVar, Union
-from urllib.parse import urlparse, parse_qs
+from typing import Iterator, Optional, Tuple, Type, TypeVar, Union, Dict, List
+from urllib.parse import urlparse, ParseResult, parse_qsl, unquote_to_bytes
 
 import braceexpand
 import humanize
@@ -15,14 +16,19 @@ import xxhash
 
 from msgspec import msgpack
 from pydantic import BaseModel, TypeAdapter
+from requests import PreparedRequest
 from urllib3.exceptions import MaxRetryError, ReadTimeoutError
 
 from aistore.sdk.const import (
+    CUSTOM_MD_VERSION,
     HEADER_CONTENT_TYPE,
+    HEADER_LAST_MODIFIED,
     MSGPACK_CONTENT_TYPE,
     DEFAULT_LOG_FORMAT,
     XX_HASH_SEED,
     QPARAM_PROVIDER,
+    URL_PATH_OBJECTS,
+    BCK_PROVIDER_SEPARATOR,
 )
 from aistore.sdk.provider import Provider, provider_aliases
 
@@ -37,10 +43,11 @@ ROTATION_BITS = 7
 
 # URL parsing regex components
 URL_PROVIDERS = "|".join([p.value for p in Provider] + list(provider_aliases))
-MAX_BUCKET_PART_LEN = (
-    132  # Accommodates constraint of @uuid(32)#namespace(32)/bucket(64)
-)
+MAX_NAME_LEN = 64
 BUCKET_CHARS = r"[A-Za-z0-9@#._-]"
+# Keep namespace prefixes with the bucket when classifying errors.
+_NS_NAME = rf"#{BUCKET_CHARS}{{0,{MAX_NAME_LEN}}}"
+NS_PART = rf"(?:@{BUCKET_CHARS}{{0,{MAX_NAME_LEN}}}(?:{_NS_NAME})?|{_NS_NAME})/"
 
 
 class HttpError(BaseModel):
@@ -55,6 +62,79 @@ class HttpError(BaseModel):
     remote_addr: str = ""
     caller: str = ""
     node: str = ""
+
+
+# In a legacy "note:one two ETag:abc", the space before "ETag:" ends the value "one two".
+_LEGACY_BOUNDARY = re.compile(r" (?=[^ :]*:)")
+# Keep "Fri, 20 Nov 2026 12:34:56 GMT" together even though "12:34:56" looks like a key.
+_HTTP_DATE = re.compile(rb".{25} GMT(?= |\Z)", re.DOTALL)
+# In an escaped pair such as ":note:a%2G", "%2G" is invalid because G is not a hex digit.
+_INVALID_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+
+
+def _unescape_listing_field(field: str) -> str:
+    if "%" not in field:
+        return field
+    # Join literal and escaped bytes before decoding them as UTF-8.
+    raw = unquote_to_bytes(field.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def decode_listing_metadata(custom: str, version: str) -> Dict[str, str]:
+    """Decode current and legacy listings as in cmn/objlist_utils.go (S2CustomMD)."""
+    metadata = {}
+    if not (custom.startswith("[") and custom.endswith("]")):
+        return metadata
+
+    rest = custom[1:-1]
+    while rest:
+        escaped = rest.startswith(":")
+        key, sep, tail = rest.removeprefix(":").partition(":")
+        if not key or not sep:
+            break
+        if escaped:
+            value, _, rest = tail.partition(" ")
+            if _INVALID_ESCAPE.search(key) or _INVALID_ESCAPE.search(value):
+                break
+            key = _unescape_listing_field(key)
+            value = _unescape_listing_field(value)
+        else:
+            # Go measures the HTTP date in bytes.
+            if key == HEADER_LAST_MODIFIED and (
+                date := _HTTP_DATE.match(tail.encode("utf-8", "surrogateescape"))
+            ):
+                value = date[0].decode("utf-8", "surrogateescape")
+            else:
+                boundary = _LEGACY_BOUNDARY.search(tail)
+                value = tail[: boundary.start()] if boundary else tail
+            rest = tail[len(value) + 1 :]
+        metadata.setdefault(key, value)
+
+    if metadata and version and not metadata.get(CUSTOM_MD_VERSION):
+        metadata[CUSTOM_MD_VERSION] = version
+    return metadata
+
+
+_TRUE_VALUES = frozenset(("1", "t", "true", "y", "yes", "on"))
+
+
+def parse_bool(s: Optional[str]) -> bool:
+    """
+    Parse a string as a boolean (case-insensitive).
+
+    Returns True for `1`, `t`, `true`, `y`, `yes`, `on`; False for any other
+    value (including empty string and None). Mirrors the truthy set accepted
+    by Go's `cos.ParseBool`.
+
+    Args:
+        s (Optional[str]): String value to parse.
+
+    Returns:
+        bool: Parsed boolean value.
+    """
+    if not s:
+        return False
+    return s.strip().lower() in _TRUE_VALUES
 
 
 def probing_frequency(dur: int) -> float:
@@ -100,8 +180,6 @@ def validate_file(path: Union[str, Path]) -> None:
     if isinstance(path, str):
         path = Path(path)
     _check_path_exists(path)
-    if not path.exists():
-        raise ValueError(f"Path: {path} does not exist")
     if not path.is_file():
         raise ValueError(f"Path: {path} is a directory, not a file")
 
@@ -131,9 +209,8 @@ def get_file_size(file: Path) -> str:
         Size of file as human-readable string
 
     """
-    return (
-        humanize.naturalsize(file.stat().st_size) if file.stat().st_size else "unknown"
-    )
+    size = file.stat().st_size
+    return humanize.naturalsize(size) if size else "unknown"
 
 
 def expand_braces(template: str) -> Iterator[str]:
@@ -179,9 +256,13 @@ def parse_url(url: str) -> Tuple[str, str, str]:
     Returns:
         Tuple[str, str, str]: Provider, bucket name, and object name
     """
-    parsed_url = urlparse(url)
-    path = parsed_url.path.lstrip("/")
-    return parsed_url.scheme, parsed_url.netloc, path
+    # Not `urlparse`: object names may contain "?" and "#", which it would
+    # split off as query and fragment.
+    provider, sep, rest = url.partition(BCK_PROVIDER_SEPARATOR)
+    if not sep or "/" in provider:
+        return "", "", url.lstrip("/")
+    bck_name, _, obj_name = rest.partition("/")
+    return provider.lower(), bck_name, obj_name.lstrip("/")
 
 
 def extract_and_parse_url(msg: str) -> Optional[Tuple[str, str, bool]]:
@@ -194,7 +275,10 @@ def extract_and_parse_url(msg: str) -> Optional[Tuple[str, str, bool]]:
     Returns:
         Optional[Tuple[str, str, bool]]: (prov, bck, has_obj) if a FQN is found, otherwise None.
     """
-    pattern = rf"({URL_PROVIDERS})://({BUCKET_CHARS}{{1,{MAX_BUCKET_PART_LEN}}})(?:(/)|(?!{BUCKET_CHARS}))"
+    pattern = (
+        rf"({URL_PROVIDERS})://((?:{NS_PART})?{BUCKET_CHARS}{{1,{MAX_NAME_LEN}}})"
+        rf"(?:(/)|(?!{BUCKET_CHARS}))"
+    )
     match = re.search(pattern, msg)
     if not match:
         return None
@@ -218,7 +302,7 @@ def get_logger(name: str, log_format: str = DEFAULT_LOG_FORMAT):
         logging.Logger: Configured logger instance.
     """
     logger = logging.getLogger(name)
-    if not logger.hasHandlers():
+    if not logger.handlers:
         handler = logging.StreamHandler()
         handler.setFormatter(logging.Formatter(log_format))
         logger.addHandler(handler)
@@ -251,7 +335,7 @@ def get_digest(name: str) -> int:
     """
     Get the xxhash digest of a given string.
     """
-    return xxhash.xxh64(seed=XX_HASH_SEED, input=name.encode("utf-8")).intdigest()
+    return xxhash.xxh64(name.encode("utf-8"), seed=XX_HASH_SEED).intdigest()
 
 
 def convert_to_seconds(time_val: Union[str, int]) -> int:
@@ -328,12 +412,61 @@ def get_provider_from_request(
     if isinstance(req, requests.Request):
         qparams = req.params
     else:
-        parsed_url = urlparse(req.url)
-        qparams = (
-            {k: v[0] for k, v in parse_qs(parsed_url.query).items()}
-            if parsed_url.query and isinstance(parsed_url.query, str)
-            else None
-        )
+        parsed_url = parse_request_url(req)
+        qparams = dict(parse_qsl(parsed_url.query))
     if not qparams:
         raise ValueError("Cannot parse provider from request with no query params")
     return Provider.parse(qparams.get(QPARAM_PROVIDER, ""))
+
+
+def parse_request_url(
+    req: Union[requests.Request, requests.PreparedRequest],
+) -> ParseResult:
+    """
+    Parse a request or prepared request into a type-safe ParseResult guaranteed not to be ParseResultBytes.
+
+    Args:
+        req: requests library Request or PreparedRequest
+
+    Returns:
+        Resulting urllib.parse.ParseResult from the request URL
+    """
+    url = req.url
+    if not isinstance(url, str):
+        raise ValueError(f"Cannot parse request with non-string URL: {url!r}")
+    return urlparse(url)
+
+
+def get_object_url_components(
+    req: PreparedRequest, qparams: List[str]
+) -> Tuple[str, Dict[str, str]]:
+    """
+    Extract the bucket+object path and the bucket-identifying qparams
+    (provider, and namespace when present) from the failed request's URL.
+
+    Args:
+        req (PreparedRequest): Original AIS object request
+        qparams (List[str]): List of qparams to preserve
+
+    Returns:
+        Tuple of (path, params):
+            - path: e.g. `"objects/<bucket>/<encoded-obj>"`
+            - params: Provider and namespace query params from original request
+    """
+    parsed_url = parse_request_url(req)
+    marker = f"/{URL_PATH_OBJECTS}/"
+    # First "/objects/" in the path is always the AIS API boundary; any
+    # later occurrence is part of bucket/object names and must be preserved.
+    # Drop /v1/ prefix so the final output looks like "objects/bucket/obj"
+    try:
+        bck_obj = parsed_url.path.split(marker, 1)[1]
+    except IndexError:
+        raise ValueError(
+            f"Cannot extract object path from request URL: {req.url!r}"
+        ) from None
+    path = f"{URL_PATH_OBJECTS}/{bck_obj}"
+
+    # Preserve only requested qparams and drop all others (including cluster signing key)
+    original_params = dict(parse_qsl(parsed_url.query))
+    out_params = {k: v for k in qparams if (v := original_params.get(k))}
+    return path, out_params

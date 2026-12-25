@@ -1,6 +1,7 @@
 // Package env contains environment variables
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package env
 
@@ -23,16 +24,19 @@ const (
 	// 2. at node startup: when present with multiple choices, select one matching local unicast IP
 	//    to use it as node's public interface
 	AisLocalRedirectCIDR = "AIS_CLUSTER_CIDR"
-	AisPubIPv4CIDR       = "AIS_PUBLIC_IP_CIDR"
+	AisPubCIDR           = "AIS_PUBLIC_IP_CIDR"
+
+	// false or not set: IPv4 (default)
+	AisUseIPv6 = "AIS_USE_IPv6"
+
+	// local playground only: use loopback without enumerating network interfaces
+	AisSkipIPDiscovery = "AIS_SKIP_IP_DISCOVERY"
 
 	//
-	// HTTPS
-	// for details and background, see: https://github.com/NVIDIA/aistore/blob/main/docs/environment-vars.md#https
+	// HTTPS (see https://github.com/NVIDIA/aistore/blob/main/docs/environment-vars.md#https)
 	//
 
-	// false: HTTP transport, with all the TLS config (below) ignored
-	// true:  HTTPS/TLS
-	// for details and background, see: https://github.com/NVIDIA/aistore/blob/main/docs/environment-vars.md#https
+	// false or not set: HTTP transport, with all the TLS config (below) ignored; true:  HTTPS/TLS
 	AisUseHTTPS = "AIS_USE_HTTPS"
 
 	// TLS: client side
@@ -45,17 +49,18 @@ const (
 
 	// via ais-k8s repo
 	// see also:
-	// * https://github.com/NVIDIA/ais-k8s/blob/main/operator/pkg/resources/cmn/env.go
+	// * https://github.com/NVIDIA/ais-k8s/blob/main/operator/internal/resources/aistore/cmn/env.go
 	// * docs/environment-vars.md
-	AisK8sPod                  = "MY_POD"
-	AisK8sNode                 = "MY_NODE"
-	AisK8sNamespace            = "K8S_NS"
-	AisK8sServiceName          = "MY_SERVICE"
-	AisK8sPublicHostname       = "AIS_PUBLIC_HOSTNAME"
-	AisK8sClusterDomain        = "AIS_K8S_CLUSTER_DOMAIN"
-	AisK8sHostNetwork          = "HOST_NETWORK"
-	AisK8sPublicDNSMode        = "AIS_PUBLIC_DNS_MODE"
-	AisK8sEnableExternalAccess = "ENABLE_EXTERNAL_ACCESS"
+	AisK8sPod                    = "MY_POD"
+	AisK8sNode                   = "MY_NODE"
+	AisK8sNamespace              = "K8S_NS"
+	AisK8sServiceName            = "MY_SERVICE"
+	AisK8sPublicHostname         = "AIS_PUBLIC_HOSTNAME"
+	AisK8sPublicHostnameOverride = "AIS_PUBLIC_HOSTNAME_OVERRIDE"
+	AisK8sClusterDomain          = "AIS_K8S_CLUSTER_DOMAIN"
+	AisK8sHostNetwork            = "HOST_NETWORK"
+	AisK8sPublicDNSMode          = "AIS_PUBLIC_DNS_MODE"
+	AisK8sEnableExternalAccess   = "ENABLE_EXTERNAL_ACCESS"
 
 	// AisK8sPublicDNSMode values
 	PubNetDNSModeIP   string = "IP"

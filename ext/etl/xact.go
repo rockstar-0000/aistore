@@ -1,11 +1,14 @@
+//go:build etl
+
 // Package etl provides utilities to initialize and use transformation pods.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package etl
 
 import (
-	"sync"
+	"context"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -14,7 +17,6 @@ import (
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/stats"
-	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
 
@@ -23,33 +25,17 @@ type (
 		xctn *XactETL
 		xreg.RenewBase
 	}
-
-	// represents `apc.ActETLInline` kind of xaction (`apc.ActETLBck`/`apc.ActETLObject` kinds are managed by tcb/tcobjs)
-	// responsible for triggering global abort on error to ensure all related ETL resources are cleaned up across all targets.
-	XactETL struct {
-		msg            InitMsg
-		Vlabs          map[string]string
-		offlineObjErrs map[string]*cos.Errs // xid of TCB/TCB => errors encountered during offline transformation
-		InlineObjErrs  cos.Errs
-		xact.Base
-		m sync.Mutex // protects offlineErrs
-	}
 )
-
-const MaxObjErr = 128
 
 // interface guard
-var (
-	_ core.Xact      = (*XactETL)(nil)
-	_ xreg.Renewable = (*factory)(nil)
-)
+var _ xreg.Renewable = (*factory)(nil)
 
 func (*factory) New(args xreg.Args, _ *meta.Bck) xreg.Renewable {
 	return &factory{RenewBase: xreg.RenewBase{Args: args}}
 }
 
 func (p *factory) Start() error {
-	debug.Assert(cos.IsValidUUID(p.Args.UUID), p.Args.UUID)
+	debug.AssertFunc(func() bool { return cos.IsValidUUID(p.Args.UUID) }, p.Args.UUID)
 	p.xctn = newETL(p)
 	return nil
 }
@@ -76,15 +62,10 @@ func newETL(p *factory) *XactETL {
 			stats.VlabBucket: "",
 		},
 	}
-	xctn.InitBase(p.Args.UUID, p.Kind(), nil)
+	xctn.InitBase(context.Background(), p.Args.UUID, p.Kind(), nil)
+	_ = xctn.CtlMsg()
 	return xctn
 }
-
-func (r *XactETL) CtlMsg() string {
-	return r.msg.String()
-}
-
-func (*XactETL) Run(*sync.WaitGroup) { debug.Assert(false) }
 
 func (r *XactETL) Abort(err error) (aborted bool) {
 	aborted = r.Base.Abort(err)
@@ -94,8 +75,6 @@ func (r *XactETL) Abort(err error) (aborted bool) {
 	}
 	return aborted
 }
-
-func (r *XactETL) Snap() *core.Snap { return r.Base.NewSnap(r) }
 
 func (r *XactETL) AddObjErr(xid string, err *ObjErr) {
 	debug.Assert(err != nil)

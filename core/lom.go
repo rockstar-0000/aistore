@@ -1,12 +1,13 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package core
 
 import (
 	"fmt"
-	"io"
+	"maps"
 	"net/http"
 	"os"
 	"runtime"
@@ -60,11 +61,11 @@ type (
 	LOM struct {
 		mi      *fs.Mountpath
 		bck     meta.Bck
-		ObjName string
+		ObjName string // logical object name
 		FQN     string
-		HrwFQN  *string // (=> main replica)
-		md      lmeta   // on-disk metadata
-		digest  uint64  // uname digest
+		origFQN string // FNTL only: original full path hashed to produce the on-disk name
+		md      lmeta  // on-disk metadata
+		digest  uint64 // uname digest
 	}
 )
 
@@ -74,6 +75,7 @@ type (
 		smm      *memsys.MMSA
 		locker   nameLocker
 		lchk     lchk
+		sidx     sidx
 		maxLmeta atomic.Int64
 	}
 )
@@ -86,7 +88,7 @@ var (
 	g global
 
 	// pack/unpack internals
-	recdupSepa [lenRecSepa]byte
+	recdupSepa [cmn.LenRecSepa]byte
 )
 
 // interface guard
@@ -105,12 +107,13 @@ func Tinit(t Target, config *cmn.Config, runHK bool) {
 		g.locker = newNameLocker()
 		g.pmm = t.PageMM()
 		g.smm = t.ByteMM()
+		g.sidx.init(runHK)
 	}
 	if runHK {
 		g.lchk.init(config)
 	}
-	for i := range recordSepa {
-		recdupSepa[i] = recordSepa[i]
+	for i := range cmn.RecordSepa {
+		recdupSepa[i] = cmn.RecordSepa[i]
 	}
 }
 
@@ -126,28 +129,58 @@ func Term() {
 // LOM //
 /////////
 
+// NOTE: see below the "Custom MD ownership rules"
 func (lom *LOM) ObjAttrs() *cmn.ObjAttrs { return &lom.md.ObjAttrs }
 
 // LOM == remote-object equality check
 func (lom *LOM) CheckEq(rem cos.OAH) error { return lom.ObjAttrs().CheckEq(rem) }
 
+// replace attr-s (as opposed to merging in the PUT paths);
+// replace custom MD as well (except this object's own orig_fntl, if exists)
 func (lom *LOM) CopyAttrs(oah cos.OAH, skipCksum bool) {
+	origFntl, hadFntl := lom.GetCustomKey(cmn.OrigFntl)
+	lom.SetCustomMD(nil) // (no need to own the map that gets replaced)
 	lom.md.ObjAttrs.CopyFrom(oah, skipCksum)
+	if hadFntl {
+		lom.md.SetCustomKey(cmn.OrigFntl, origFntl)
+	}
 }
 
 // special a) when a new version is being created b) for usage in unit tests
 func (lom *LOM) Lsize(special ...bool) int64 {
-	debug.Assert(len(special) > 0 || lom.loaded(), lom.String())
+	debug.Func(func() { debug.Assert(len(special) > 0 || lom.loaded(), lom.String()) })
 	return lom.md.Size
 }
 
-func (lom *LOM) loaded() bool { return lom.md.lid != 0 } // internal
+func (lom *LOM) loaded() bool { return lom.md.lid != 0 }
+
+func (md *lmeta) isHRW() bool { return md.haslmfl(lmflHRW) }
+
+func (md *lmeta) setHRW(v bool) {
+	if v {
+		md.setlmfl(lmflHRW)
+	} else {
+		md.clrlmfl(lmflHRW)
+	}
+}
+
+func (lom *LOM) IsHRW() bool   { return lom.md.isHRW() }
+func (lom *LOM) setHRW(v bool) { lom.md.setHRW(v) }
+
+// given an existing (on-disk) object, determines whether it is a _copy_
+func (lom *LOM) IsCopy() bool {
+	if lom.IsHRW() {
+		return false
+	}
+	_, ok := lom.md.copies[lom.FQN] // (compare w/ lom.haveMpath())
+	return ok
+}
 
 // low-level access to the os.FileInfo of a chunk or whole file
 func (lom *LOM) Fstat(getAtime bool) (size, atimefs int64, mtime time.Time, _ error) {
 	finfo, err := os.Lstat(lom.FQN)
 	if err == nil {
-		size = finfo.Size() // NOTE: chunk?
+		size = finfo.Size()
 		mtime = finfo.ModTime()
 		if getAtime {
 			atimefs = ios.GetATime(finfo).UnixNano()
@@ -157,7 +190,7 @@ func (lom *LOM) Fstat(getAtime bool) (size, atimefs int64, mtime time.Time, _ er
 }
 
 func (lom *LOM) Version(special ...bool) string {
-	debug.Assert(len(special) > 0 || lom.loaded())
+	debug.AssertFunc(func() bool { return len(special) > 0 || lom.loaded() })
 	return lom.md.Version()
 }
 
@@ -166,7 +199,7 @@ func (lom *LOM) SetVersion(ver string)   { lom.md.SetVersion(ver) }
 func (lom *LOM) CopyVersion(oah cos.OAH) { lom.md.CopyVersion(oah) }
 
 func (lom *LOM) IncVersion() error {
-	debug.Assert(lom.Bck().IsAIS())
+	debug.AssertFunc(func() bool { return lom.Bck().IsAIS() })
 	v := lom.md.Version()
 	if v == "" {
 		lom.SetVersion(lomInitialVersion)
@@ -193,7 +226,7 @@ func (lom *LOM) EqCksum(cksum *cos.Cksum) bool {
 
 func (lom *LOM) SetCksum(cksum *cos.Cksum) {
 	if !cos.NoneC(cksum) {
-		debug.AssertNoErr(cksum.Validate())
+		debug.Func(func() { debug.AssertNoErr(cksum.Validate()) })
 	}
 	lom.md.Cksum = cksum
 }
@@ -261,48 +294,53 @@ func (lom *LOM) LastModified() (time.Time, error) {
 }
 
 // (same as above when callers want a string)
-func (lom *LOM) LastModifiedStr() string {
+func (lom *LOM) LastModifiedStr() (string, time.Time) {
 	if v, ok := lom.GetCustomKey(cos.HdrLastModified); ok {
 		debug.AssertFunc(func() bool {
 			_, err := time.Parse(http.TimeFormat, v)
 			return err == nil
 		})
-		return v
+		return v, time.Time{}
 	}
 	// (note: syscall)
 	mtime, err := fs.MtimeUTC(lom.FQN)
 	if err != nil {
 		nlog.Errorln(lom.Cname(), "unexpected failure to get last-modified:", err)
-		return ""
+		return "", time.Time{}
 	}
-	return mtime.Format(http.TimeFormat)
+	return mtime.Format(http.TimeFormat), mtime
 }
 
-// NOTE
-// - (list-objects, S3): prefer stored RFC3339 (cmn.LsoLastModified);
-// - else convert Last-Modified (http.TimeFormat) to RFC3339;
-// - else (perf) fall back to atime when available
-func (lom *LOM) LastModifiedLso() string {
+// NOTE:
+//   - (list-objects, S3): prefer stored RFC3339 (cmn.LsoLastModified);
+//   - else convert Last-Modified (http.TimeFormat) to RFC3339;
+//   - else (perf) fall back to atime when available
+//   - clients requiring strict S3 semantics with ais:// buckets must use HEAD(object)
+//     (which is allowed to execute syscalls)
+func (lom *LOM) LastModifiedLso() (string, time.Time) {
 	if s, ok := lom.GetCustomKey(cmn.LsoLastModified); ok {
-		return s
+		mtime, _ := time.Parse(time.RFC3339, s)
+		return s, mtime
 	}
 	if s, ok := lom.GetCustomKey(cos.HdrLastModified); ok {
 		if mtime, err := time.Parse(http.TimeFormat, s); err == nil { // GMT/UTC
-			return mtime.Format(time.RFC3339)
+			return mtime.Format(time.RFC3339), mtime
 		}
 	}
 	if lom.AtimeUnix() != 0 {
-		return lom.Atime().UTC().Format(time.RFC3339)
+		atime := lom.Atime().UTC()
+		// making an exception but only for atime string
+		return atime.Format(time.RFC3339), time.Time{}
 	}
-	return ""
+	return "", time.Time{}
 }
 
 // allowGen=false: return only existing (custom or MD5) values
 // allowGen=true:  as the name implies
-func (lom *LOM) ETag(allowGen bool) string {
+func (lom *LOM) ETag(mtime time.Time, allowSyscall bool) string {
 	// 1. ETag via custom
 	if etag, ok := lom.GetCustomKey(cmn.ETag); ok {
-		debug.Assert(etag != "" && etag[0] != '"')
+		debug.AssertFunc(func() bool { return etag != "" && etag[0] != '"' })
 		return etag
 	}
 
@@ -313,25 +351,38 @@ func (lom *LOM) ETag(allowGen bool) string {
 
 	// 2. MD5
 	if !lom.IsChunked() && cksum.Ty() == cos.ChecksumMD5 {
-		debug.Assert(cksum.Val()[0] != '"', cksum.Val())
+		debug.Func(func() { debug.Assert(cksum.Val()[0] != '"', cksum.Val()) })
 		return cksum.Val()
 	}
 
-	if !allowGen {
-		return ""
+	// 3. mtime
+	if mtime.IsZero() {
+		if mtimeStr, ok := lom.GetCustomKey(cos.HdrLastModified); ok {
+			tm, err := time.Parse(http.TimeFormat, mtimeStr)
+			if err == nil {
+				mtime = tm
+			}
+		}
+		if mtime.IsZero() {
+			if !allowSyscall {
+				return ""
+			}
+			debug.AssertFunc(func() bool { return lom.bck.RemoteBck() == nil }, "must consistently use remote mtime")
+			t, err := fs.MtimeUTC(lom.FQN)
+			if err != nil {
+				return ""
+			}
+			mtime = t
+		}
 	}
 
-	// 3. make ETag
-	mtime, err := fs.MtimeUTC(lom.FQN)
-	if err != nil {
-		return ""
-	}
-	var sb strings.Builder
-	sb.Grow(len(lom.md.Cksum.Val()) + 24)
+	// 4. make ETag
+	var sb cos.SB
+	sb.Init(len(lom.md.Cksum.Val()) + 24)
 	sb.WriteString("v1-")
 	sb.WriteString(lom.md.Cksum.Val())
-	sb.WriteByte('-')
-	sb.WriteString(strconv.FormatInt(mtime.UnixNano(), 36))
+	sb.WriteUint8('-')
+	sb.WriteInt64Base(mtime.UnixNano(), 36)
 
 	return sb.String()
 }
@@ -346,24 +397,63 @@ func (lom *LOM) setlmfl(fl lomFlags)     { lom.md.lid = lom.md.lid.setlmfl(fl) }
 func (lom *LOM) clrlmfl(fl lomFlags)     { lom.md.lid = lom.md.lid.clrlmfl(fl) }
 
 func (lom *LOM) IsChunked(special ...bool) bool { // same convention as Lsize
-	debug.Assert(len(special) > 0 || lom.loaded(), lom.String())
+	debug.Func(func() { debug.Assert(len(special) > 0 || lom.loaded(), lom.String()) })
 	return lom.md.lid.haslmfl(lmflChunk)
 }
 
-func (lom *LOM) IsFntl() bool { return lom.md.lid.haslmfl(lmflFntl) }
+// the manifest was created for this object
+// see also: lom.CompleteUfest (core/ufest)
+func (lom *LOM) Has(u *Ufest) bool {
+	return u.lom.ObjName == lom.ObjName &&
+		u.lom.Bck().Equal(lom.Bck(), true /*same BID*/, true /*same backend*/)
+}
 
-// custom metadata
-func (lom *LOM) GetCustomMD() cos.StrKVs   { return lom.md.GetCustomMD() }
-func (lom *LOM) SetCustomMD(md cos.StrKVs) { lom.md.SetCustomMD(md) }
+// ------------------------- Custom MD ownership rules ----------------------
+// - disk reads and dirty cache loads give the LOM a private map
+// - loading from lcache - produces a shared map
+// - CoW access - via OwnCustomMD
+// - esp. notice "get" access via ObjAttrs() and GetCustomMD()
+// - using SetCustomMD and SetCustomKey - is correct and safe
+// --------------------------------------------------------------------------
+
+func (lom *LOM) GetCustomMD() cos.StrKVs { return lom.md.GetCustomMD() }
+
+// the caller passes a map that it owns (clone it otherwise)
+func (lom *LOM) SetCustomMD(md cos.StrKVs) {
+	lom.md.SetCustomMD(md)
+	lom.md.clrlmfl(lmflSharedCustom)
+}
+
+// make custom MD private before modifying it (no-op unless shared with lcache)
+// rlock requests a read lock around the clone (the caller must not hold the lock)
+func (lom *LOM) OwnCustomMD(rlock bool) {
+	if lom.md.haslmfl(lmflSharedCustom) {
+		lom._ownCustomMD(rlock)
+	}
+}
+
+func (lom *LOM) _ownCustomMD(rlock bool) {
+	if rlock {
+		lom.Lock(false)
+	}
+	lom.md.CustomMD = maps.Clone(lom.md.CustomMD)
+	if rlock {
+		lom.Unlock(false)
+	}
+	lom.md.clrlmfl(lmflSharedCustom)
+}
 
 func (lom *LOM) GetCustomKey(key string) (string, bool) { return lom.md.GetCustomKey(key) }
-func (lom *LOM) SetCustomKey(key, value string)         { lom.md.SetCustomKey(key, value) }
-func (lom *LOM) DelCustomKey(key string)                { lom.md.DelCustomKey(key) }
 
-// subj to resilvering
-func (lom *LOM) IsHRW() bool {
-	p := &lom.FQN
-	return lom.HrwFQN == p || lom.FQN == *lom.HrwFQN
+// modify custom MD (copy on write; compare with lom.ObjAttrs() that does not)
+func (lom *LOM) SetCustomKey(key, value string) {
+	lom.OwnCustomMD(false)
+	lom.md.SetCustomKey(key, value)
+}
+
+func (lom *LOM) DelCustomKey(key string) {
+	lom.OwnCustomMD(false)
+	lom.md.DelCustomKey(key)
 }
 
 // assorted _convenient_ accessors
@@ -417,7 +507,7 @@ func (lom *LOM) WritePolicy() (p apc.WritePolicy) {
 }
 
 func (lom *LOM) HrwTarget(smap *meta.Smap) (tsi *meta.Snode, local bool, err error) {
-	tsi, err = smap.HrwHash2T(lom.digest)
+	tsi, err = smap.HrwObjHash2T(&lom.bck, lom.digest)
 	if err != nil {
 		return
 	}
@@ -571,34 +661,35 @@ func (lom *LOM) ComputeCksum(cksumType string, locked bool) (cksum *cos.CksumHas
 		defer lom.Unlock(false)
 	}
 	if err := lom.Load(false, true); err != nil {
-		return nil, fmt.Errorf("compute-checksum -- load: %v", err)
+		return nil, fmt.Errorf("compute-checksum -- load: %w", err)
 	}
 	lmfh, err := lom.Open()
 	if err != nil {
-		return nil, fmt.Errorf("compute-checksum -- open: %v", err)
+		return nil, fmt.Errorf("compute-checksum -- open: %w", err)
 	}
 
-	// `buf` is nil: `io.Discard` has efficient `io.ReaderFrom`
-	_, cksum, err = cos.CopyAndChecksum(io.Discard, lmfh, nil, cksumType)
+	_, cksum, err = cos.ChecksumReader(lmfh, cksumType)
 	cos.Close(lmfh)
 	return cksum, err
 }
 
 // no lock is taken when locked by an immediate caller, or otherwise is known to be locked
-// otherwise, try Rlock temporarily _if and only when_ reading from fs
+// otherwise, try a temporary read lock on a cache miss
 //
 // (compare w/ LoadUnsafe() below)
 func (lom *LOM) Load(cacheit, locked bool) error {
-	debug.Assert(lom.Bprops() != nil, lom.Cname()) // must be InitBck/InitFQN'ed
+	debug.Func(func() { debug.Assert(lom.Bprops() != nil, lom.Cname()) }) // must be InitBck/InitFQN'ed
+lookup:
 	var (
 		lcache, lmd = lom.fromCache()
 	)
 	// fast path
 	if lmd != nil {
+		hrw := lom.IsHRW()
 		lom.md = *lmd
-		if lom.IsFntl() {
-			lom.fixupFntl()
-		}
+		lom.md.cloneDirtyMaps()
+		lom.md.setHRW(hrw)
+
 		err := lom._checkBucket()
 		if !cos.IsNotExist(err) {
 			return err
@@ -606,8 +697,13 @@ func (lom *LOM) Load(cacheit, locked bool) error {
 	}
 
 	// slow path
-	if !locked && lom.TryLock(false) {
-		defer lom.Unlock(false)
+	if !locked {
+		if lom.TryLock(false) {
+			defer lom.Unlock(false)
+			locked = true
+			goto lookup
+		}
+		cacheit = false
 	}
 	if err := lom.FromFS(); err != nil {
 		return err
@@ -620,9 +716,10 @@ func (lom *LOM) Load(cacheit, locked bool) error {
 		return err
 	}
 	if cacheit {
-		debug.Assert(lom.bid() != 0)
+		debug.AssertFunc(func() bool { return lom.bid() != 0 })
+		lom.md.setlmfl(lmflSharedCustom) // (below)
 		md := lom.md
-		lcache.Store(lom.digest, &md)
+		lcache.LoadOrStore(lom.digest, &md) // (in the unlikely case of uname collision - see also Recache)
 	}
 	return nil
 }
@@ -653,22 +750,38 @@ func (lom *LOM) _checkBucket() error {
 
 // store new or refresh existing
 func (lom *LOM) Recache() {
-	debug.Assert(!lom.IsCopy())
+	debug.AssertFunc(func() bool { return !lom.IsCopy() })
 	lom.setbid(lom.Bprops().BID)
 
-	md := lom.md
-
 	lcache := lom.lcache()
-	val, ok := lcache.Swap(lom.digest, &md)
+	val, ok := lcache.Load(lom.digest)
+
+	md := lom.md
+	md.cloneDirtyMaps()
+	md.setlmfl(lmflSharedCustom) // borrowed by subsequent Load (fast path)
+	if !lom.md.isDirty() {
+		lom.md.setlmfl(lmflSharedCustom) // shares its maps with lcache
+	}
 	if !ok {
+		lcache.Store(lom.digest, &md)
 		return
 	}
 	lmd := val.(*lmeta)
-	if *lmd.uname != *lom.md.uname {
-		lom._collide(lmd)
-	} else {
-		// updating the value that's already in the map (race extremely unlikely, benign anyway)
+
+	if *lmd.uname == *lom.md.uname {
 		md.cpAtime(lmd)
+		lcache.Swap(lom.digest, &md)
+	} else {
+		lom._collide(lmd)
+	}
+}
+
+// keep maps in dirty cache entries private for writeback
+func (md *lmeta) cloneDirtyMaps() {
+	if md.isDirty() {
+		md.copies = maps.Clone(md.copies)
+		md.CustomMD = maps.Clone(md.CustomMD)
+		md.clrlmfl(lmflSharedCustom)
 	}
 }
 
@@ -693,10 +806,13 @@ func (lom *LOM) Uncache() {
 	}
 }
 
-// upon: error; RemoveObj
+// upon: error; RemoveObj, not "latest"
+// remove this object's cached metadata and detach the LOM from custom metadata
+// (the latter may have been shallow-copied)
 func (lom *LOM) UncacheDel() {
 	lcache := lom.lcache()
 	lcache.Delete(lom.digest)
+	lom.SetCustomMD(nil)
 }
 
 // remove from cache unless dirty
@@ -707,7 +823,7 @@ func (lom *LOM) UncacheUnless() {
 	}
 	if !lmd.isDirty() {
 		lom.md.cpAtime(lmd)
-		lcache.Delete(lom.md.uname)
+		lcache.Delete(lom.digest)
 	}
 }
 
@@ -720,6 +836,7 @@ func (lom *LOM) fromCache() (lcache *sync.Map, lmd *lmeta) {
 		lmd = md.(*lmeta)
 		if *lmd.uname != *lom.md.uname {
 			lom._collide(lmd)
+			lmd = nil
 		}
 	}
 	return
@@ -727,45 +844,20 @@ func (lom *LOM) fromCache() (lcache *sync.Map, lmd *lmeta) {
 
 func (lom *LOM) FromFS() error {
 	size, atimefs, _, err := lom.Fstat(true /*get-atime*/)
-	if err == nil {
-		goto exist
-	}
-
-	switch {
-	case cos.IsNotExist(err):
-		// instead of *fs.PathError type
-		return cos.NewErrNotFound(T, lom.Cname())
-
-	case cos.IsErrNotDir(err) && cos.IsPathErr(err):
-		nlog.Warningln(cos.ErrENOTDIR, lom.Cname(), "[", err, "]")
-		return cos.NewErrNotFound(T, lom.Cname())
-
-	case cos.IsErrFntl(err):
-		lom.setbid(lom.Bprops().BID)
-		lom.setlmfl(lmflFntl)
-
-		// temp substitute to check existence
-		short := lom.ShortenFntl()
-		saved := lom.PushFntl(short)
-		size, atimefs, _, err = lom.Fstat(true)
-		if err == nil {
-			goto exist
-		}
-
-		lom.PopFntl(saved)
-		debug.Assert(!cos.IsErrFntl(err))
-		if cos.IsNotExist(err) {
-			// ditto
+	if err != nil {
+		switch {
+		case cos.IsNotExist(err):
 			return cos.NewErrNotFound(T, lom.Cname())
+		case cos.IsErrNotDir(err) && cos.IsPathErr(err):
+			nlog.Warningln(cos.ErrENOTDIR, lom.Cname(), "[", err, "]")
+			return cos.NewErrNotFound(T, lom.Cname())
+		default:
+			err = os.NewSyscallError("stat", err)
+			T.FSHC(err, lom.Mountpath(), lom.FQN)
+			return err
 		}
-		lom.clrlmfl(lmflFntl)
-		fallthrough
-	default:
-		err = os.NewSyscallError("stat", err)
-		T.FSHC(err, lom.Mountpath(), lom.FQN)
 	}
 
-exist:
 	if _, err = lom.lmfs(true); err != nil {
 		// retry once
 		if cmn.IsErrLmetaNotFound(err) {
@@ -813,6 +905,11 @@ func (lom *LOM) TryLock(exclusive bool) bool {
 	return nlc.TryLock(lom.Uname(), exclusive)
 }
 
+func (lom *LOM) TryLockTimeout(exclusive bool, timeout time.Duration) bool {
+	nlc := lom.getLocker()
+	return nlc.TryLockTimeout(lom.Uname(), exclusive, timeout)
+}
+
 func (lom *LOM) Lock(exclusive bool) {
 	nlc := lom.getLocker()
 	nlc.Lock(lom.Uname(), exclusive)
@@ -831,56 +928,4 @@ func (lom *LOM) DowngradeLock() {
 func (lom *LOM) Unlock(exclusive bool) {
 	nlc := lom.getLocker()
 	nlc.Unlock(lom.Uname(), exclusive)
-}
-
-//
-// file name too long (0x24) ----------------------------
-//
-
-// (compare with fs/content Gen())
-func (lom *LOM) ShortenFntl() []string {
-	debug.Assert(fs.IsFntl(lom.ObjName), lom.FQN)
-
-	noname := fs.ShortenFntl(lom.FQN)
-	nfqn := lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, noname)
-
-	debug.Assert(len(nfqn) < 4096, "PATH_MAX /usr/include/limits.h", len(nfqn))
-	return []string{nfqn, noname}
-}
-
-// TODO -- FIXME: revisit metaver v2 usage
-func (lom *LOM) fixupFntl() {
-	if !fs.IsFntl(lom.ObjName) {
-		return
-	}
-	lom.ObjName = fs.ShortenFntl(lom.FQN)                             // noname
-	lom.FQN = lom.mi.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName) // nfqn
-	lom.HrwFQN = &lom.FQN
-}
-
-func (lom *LOM) OrigFntl() []string {
-	debug.Assert(lom.IsFntl())
-	ofqn, ok := lom.GetCustomKey(cmn.OrigFntl)
-	if !ok {
-		debug.Assert(false)
-		return nil
-	}
-	var parsed fs.ParsedFQN
-	if err := parsed.Init(ofqn); err != nil {
-		debug.Assert(false)
-		return nil
-	}
-	return []string{ofqn, parsed.ObjName}
-}
-
-func (lom *LOM) PushFntl(short []string) (saved []string) {
-	saved = []string{lom.FQN, lom.ObjName}
-	lom.FQN, lom.ObjName = short[0], short[1]
-	lom.HrwFQN = &lom.FQN
-	return saved
-}
-
-func (lom *LOM) PopFntl(saved []string) {
-	lom.FQN, lom.ObjName = saved[0], saved[1]
-	lom.HrwFQN = &lom.FQN
 }

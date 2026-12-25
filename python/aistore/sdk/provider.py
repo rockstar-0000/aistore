@@ -1,5 +1,6 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from __future__ import annotations
@@ -22,12 +23,11 @@ class Provider(Enum):
     AMAZON = "aws"
     AZURE = "azure"
     GOOGLE = "gcp"
-    HTTP = "ht"
     OCI = "oci"
 
     def is_remote(self) -> bool:
         """
-        Check if the provider is remote (cloud or HTTP).
+        Check if the provider is remote.
         """
         return self != Provider.AIS
 

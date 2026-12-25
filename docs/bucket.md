@@ -13,8 +13,8 @@ AIS uses a **flat hierarchy**: `bucket-name/object-name` key space. It supports 
 
 This document is organized in two parts:
 
-- [**Part I: Design**](#part-i-design) — covers the bucket abstraction, identity model, namespaces, remote clusters, and backend buckets
-- [**Part II: How-To**](#part-ii-how-to) — practical operations: working with same-name buckets, prefetch/evict, access control, provider configuration, and [CLI](/docs/cli.md) reference
+- [**Part I: Design**](#part-i-design) - covers the bucket abstraction, identity model, namespaces, remote clusters, and backend buckets
+- [**Part II: How-To**](#part-ii-how-to) - practical operations: working with same-name buckets, prefetch/evict, access control, provider configuration, and [CLI](/docs/cli.md) reference
 
 ---
 
@@ -27,13 +27,14 @@ AIS does not treat a bucket as a passive container. A bucket is a *logical names
    - [Creation](#creation)
    - [Bucket Identity](#bucket-identity)
 2. [The Bucket](#the-bucket)
+   - [Bucket Name](#bucket-name)
    - [Provider](#provider)
    - [Namespace](#namespace)
    - [Bucket Properties](#bucket-properties)
    - [Feature Flags](#feature-flags)
 3. [Bucket Lifecycle](#bucket-lifecycle)
    - [Implicit creation (lazy discovery)](#implicit-creation-lazy-discovery)
-   - [Explicit creation](#explicit-creation-1)
+   - [Explicit creation](#explicit-creation)
    - [Deletion and eviction](#deletion-and-eviction)
 4. [Namespaces](#namespaces)
    - [Syntax](#syntax)
@@ -44,8 +45,13 @@ AIS does not treat a bucket as a passive container. A bucket is a *logical names
    - [Namespace encoding](#namespace-encoding)
 6. [Backend Buckets](#backend-buckets)
    - [Creating backend relationships](#creating-backend-relationships)
+     - [Namespaced backend buckets](#namespaced-backend-buckets)
    - [Use cases](#use-cases)
    - [Disconnecting](#disconnecting)
+7. [System Buckets](#system-buckets)
+   - [Naming rules](#naming-rules)
+   - [Visibility and lifecycle](#visibility-and-lifecycle)
+   - [Future plans](#future-plans)
 
 ## Motivation
 
@@ -140,6 +146,12 @@ AIS never guesses or rewrites identity. `s3://#ns1/bucket` and `s3://#ns2/bucket
 
 > See also: [Blog: The Many Lives of a Dataset Called "data"](https://aistore.nvidia.com/blog/2025/12/15/s3-data-with-namespace)
 
+### Bucket Name
+
+Bucket names are limited to 64 bytes and may contain only letters, digits, dashes (`-`), underscores (`_`), and single dots (`.`). Consecutive dots (`..`) are not allowed.
+
+Names that start with `.` are reserved for system buckets. User-defined buckets therefore cannot use a leading dot, and any unrecognized `.`-prefixed name is rejected.
+
 ### Provider
 
 Indicates the storage backend:
@@ -209,6 +221,19 @@ The properties:
 * are applied cluster-wide via metasync;
 * include data layout, checksumming, EC/mirroring, LRU, rate limiting, backend linkage, access control, and more.
 
+From the CLI, `ais bucket props` shows and updates properties; the `show` and `set` subcommands are optional:
+
+```console
+ais bucket props ais://abc                                      # show all properties
+ais bucket props ais://abc mirror --json                        # show one section in JSON
+ais bucket props ais://abc mirror.copies                        # show one property
+ais bucket props ais://abc mirror.enabled=true mirror.copies=2  # update (same as 'ais bucket props set')
+ais bucket props ais://abc '{"checksum":{"type":"md5"}}'        # update using JSON
+ais bucket props reset ais://abc                                # restore cluster defaults
+```
+
+Updates change only the properties given - by name or in the JSON - and keep all others. Assignments use the same [name/value syntax](/docs/cli.md#namevalue-arguments) as `ais config cluster`. For details and many more examples, see [CLI: bucket properties](/docs/cli/bucket.md#show-bucket-properties).
+
 At the top level:
 
 | JSON key       | Type              | What it controls                                                            |
@@ -223,7 +248,7 @@ At the top level:
 | `chunks`       | `ChunksConf`      | Chunked-object layout and multipart-upload behavior.                        |
 | `lru`          | `LRUConf`         | LRU caching policy: watermarks, enable/disable.                             |
 | `rate_limit`   | `RateLimitConf`   | Frontend and backend rate limiting (bursty/adaptive shaping).               |
-| `extra`        | `ExtraProps`      | Provider-specific extras (e.g., `extra.aws.profile`, `extra.aws.endpoint`). |
+| `extra`        | `ExtraProps`      | Provider-specific: `extra.aws.{profile,endpoint,cloud_region}` for S3-compatible, `extra.gcp.application_creds` for GCS, `extra.oci.region` for OCI. |
 | `access`       | `AccessAttrs`     | Bucket access mask (GET, PUT, DELETE, etc.).                                |
 | `features`     | `feat.Flags`      | [Feature flags](#feature-flags) to flip assorted defaults (e.g., S3 path-style). |
 | `bid`          | `uint64`          | Unique bucket ID (assigned by AIS, read-only).                              |
@@ -275,11 +300,11 @@ ais create s3://logs \
 
 #### Tag meanings
 
-- `integrity+` — enhances data safety
-- `integrity-` — trades safety for performance
-- `perf` — performance optimization
-- `overhead` — may impact performance
-- `s3,compat` — S3 compatibility
+- `integrity+` - enhances data safety
+- `integrity-` - trades safety for performance
+- `perf` - performance optimization
+- `overhead` - may impact performance
+- `s3,compat` - S3 compatibility
 
 #### Setting bucket features
 
@@ -297,7 +322,7 @@ ais bucket props set ais://mybucket features Fsync-PUT S3-Use-Path-Style
 ais bucket props set ais://mybucket features none
 ```
 
-> Some flags are mutually exclusive. For example, `Disable-Cold-GET` and `Streaming-Cold-GET` cannot both be set — the system will reject the configuration. For complete details on all feature flags (cluster-wide and bucket-level), see [Feature Flags](/docs/feature_flags.md).
+> Some flags are mutually exclusive. For example, `Disable-Cold-GET` and `Streaming-Cold-GET` cannot both be set - the system will reject the configuration. For complete details on all feature flags (cluster-wide and bucket-level), see [Feature Flags](/docs/feature_flags.md).
 
 ## Bucket Lifecycle
 
@@ -454,7 +479,7 @@ AIS clusters can attach to each other, forming a global namespace of distributed
 
 ```console
 # Attach with alias
-ais cluster remote-attach remais=http://remote-proxy:8080
+ais cluster remote-attach remais=https://remais.example.com:51080
 
 # Verify attachment
 ais show remote-cluster
@@ -489,6 +514,8 @@ ais://@remais/bucket => Bck{Provider: "ais", Ns: Ns{UUID: "Cjl2Ht4gE"}, Name: "b
 
 Backend buckets represent **indirection** - an AIS bucket that proxies to a remote bucket. This is fundamentally different from namespaces.
 
+A backend-bucket [relationship](#creating-backend-relationships) can be established at creation time, changed or removed at runtime, and may reference a remote bucket in either the global or a named namespace.
+
 | Aspect | Namespace | Backend Bucket |
 |--------|-----------|----------------|
 | Purpose | Disambiguate identity | Proxy/cache |
@@ -506,6 +533,94 @@ ais bucket props set ais://cache backend_bck=s3://origin
 ```
 
 Now reads/writes to `ais://cache` transparently forward to `s3://origin`.
+
+#### Namespaced backend buckets
+
+The backend relationship preserves the remote bucket's complete identity: provider, namespace, and name. This allows different AIS buckets to front same-name remote buckets that use different credentials or endpoints.
+
+First, register the namespaced remote bucket with its provider-specific configuration:
+
+```console
+ais create s3://#prod/data --props="extra.aws.profile=prod-account"
+```
+
+The namespace and AWS profile are independent: `#prod` distinguishes the bucket in AIS metadata, while `extra.aws.profile=prod-account` selects the AWS credentials.
+
+A namespaced backend can be configured when creating the AIS bucket:
+
+```console
+ais create ais://prod-data --props="backend_bck=s3://#prod/data"
+```
+
+Or connected to an existing AIS bucket:
+
+```console
+ais create ais://cache
+ais bucket props set ais://cache backend_bck=s3://#prod/data
+```
+
+To verify the complete backend identity:
+
+```console
+$ ais show bucket ais://cache backend_bck
+PROPERTY                         VALUE
+backend_bck.name                 data
+backend_bck.namespace.name       prod
+backend_bck.provider             aws
+```
+
+For example, two same-name remote buckets can use separate namespaces and credentials:
+
+```console
+ais create s3://#prod/data --props="extra.aws.profile=prod-account"
+
+ais create s3://#dev/data --props="extra.aws.profile=dev-account"
+
+ais create ais://prod-data --props="backend_bck=s3://#prod/data"
+
+ais create ais://dev-data --props="backend_bck=s3://#dev/data"
+```
+
+The resulting AIS buckets can be accessed independently:
+
+```console
+ais ls ais://prod-data
+
+# GET and discard locally, with the side effect of cold-GETting from remote
+ais get ais://dev-data --prefix images/ /dev/null
+```
+
+The URI form replaces the complete backend bucket identity, including its namespace. The backend can therefore be moved between namespaces:
+
+```console
+ais bucket props set ais://cache backend_bck=s3://#third-party/data
+
+$ ais show bucket ais://cache backend_bck
+PROPERTY                         VALUE
+backend_bck.name                 data
+backend_bck.namespace.name       third-party
+backend_bck.provider             aws
+```
+
+Setting a backend URI without a namespace moves the relationship back to the global namespace:
+
+```console
+ais bucket props set ais://cache backend_bck=s3://data
+
+$ ais show bucket ais://cache backend_bck
+PROPERTY                 VALUE
+backend_bck.name         data
+backend_bck.provider     aws
+```
+
+To disconnect the remote backend entirely:
+
+```console
+ais bucket props set ais://cache backend_bck=none
+```
+
+In-cluster objects remain in the AIS bucket after the backend relationship is removed.
+
 
 ### Use cases
 
@@ -545,6 +660,42 @@ Cached objects remain in the AIS bucket.
 
 > See also: [Backend Bucket CLI examples](/docs/cli/bucket.md#connectdisconnect-ais-bucket-tofrom-cloud-bucket)
 
+## System Buckets
+
+AIS distinguishes between **user buckets** and **system buckets**.
+
+User buckets are created by users (or lazily on first remote access) and follow standard naming rules: alphanumeric characters, dashes, underscores, and single dots are allowed, up to 64 characters.
+
+System buckets are AIS-internal infrastructure. They are created automatically when needed and are identified by a reserved dot-prefix: names starting with `.` are reserved for system use. Any attempt to create a user bucket with a `.`-prefixed name is rejected unless it matches a known system bucket.
+
+The current naming convention is `.sys-*`. The first system bucket is:
+
+| Bucket | Purpose | Introduced |
+|--------|---------|------------|
+| `ais://.sys-inventory` | Stores [native bucket inventory](/docs/nbi.md) (NBI) snapshots as chunked objects | v4.3 |
+| `ais://.sys-shardidx` | Stores [shard indexes](/docs/shard_index.md) for direct random access into TAR archives | v4.4 |
+
+### Naming rules
+
+Bucket names are limited to 64 bytes and may contain only letters, digits, dashes (`-`), underscores (`_`), and single dots (`.`). Consecutive dots (`..`) are not allowed.
+
+Names that start with `.` are reserved for system buckets. User-defined buckets therefore cannot use a leading dot, and any unrecognized `.`-prefixed name is rejected.
+
+### Visibility and lifecycle
+
+System buckets are visible in regular `ais ls` output and can be listed and read with appropriate permissions. They are not intended for direct user writes - AIS creates and destroys them behind the scenes, and manages their content.
+
+System buckets are created on demand (for example, `ais://.sys-inventory` is created on the fly upon the first inventory creation request) and follow the same cluster-wide replication and metasync lifecycle as user buckets.
+
+### Future plans
+
+The `.sys-*` namespace is designed to accommodate additional AIS-internal services over time. Planned and potential uses include:
+
+* **Checkpoints** - durable storage for multi-hour and multi-day distributed training jobs
+* **Logs** - cluster-wide log aggregation and archival
+* **Indexes** - content indexes for direct access into large archives (TAR, ZIP)
+* **Inventories** - already implemented in v4.3 via `ais://.sys-inventory`
+
 --------------------
 
 # **Part II: How-To**
@@ -575,6 +726,8 @@ Cached objects remain in the AIS bucket.
    - [Pagination](#pagination)
 7. [Operations Summary](#operations-summary)
 8. [CLI Quick Reference](#cli-quick-reference)
+9. [Appendix A: On-Disk Layout](#appendix-a-on-disk-layout)
+10. [Reference](#references)
 
 ## Working with Same-Name Remote Buckets
 
@@ -634,6 +787,40 @@ Namespaces give you direct access with minimal overhead. Backend buckets add a l
 Note that Option B requires the namespaced S3 bucket to exist first. You can't skip straight to `backend_bck=s3://data` with custom credentials - AIS needs to resolve the backend bucket, which requires proper credentials already in place. Create the namespaced cloud bucket first, then front it with an AIS bucket if needed.
 
 > See also: [AWS Profiles and S3 Endpoints](/docs/cli/aws_profile_endpoint.md)
+
+### GCP / Google Cloud Storage
+
+| Property | Description |
+|----------|-------------|
+| `extra.gcp.application_creds` | Absolute path to a GCP service-account JSON key file; overrides the global `GOOGLE_APPLICATION_CREDENTIALS` for this bucket |
+
+```console
+# Inspect GCP-specific knobs (JSON shows all fields, "-" means unset)
+$ ais bucket props show gs://my-bucket extra.gcp --json
+{
+    "extra": {
+        "gcp": {
+            "application_creds": "-"
+        }
+    }
+}
+
+# Assign per-bucket credentials
+ais bucket props set gs://my-bucket \
+  extra.gcp.application_creds=/etc/ais/sa-team-b.json
+
+# Register a bucket the default service account cannot reach
+ais create gs://restricted --skip-lookup \
+  --props="extra.gcp.application_creds=/etc/ais/sa-restricted.json"
+
+# Two GCS buckets, different GCP projects
+ais create gs://#proj-a/data --skip-lookup \
+  --props="extra.gcp.application_creds=/etc/ais/sa-proj-a.json"
+ais create gs://#proj-b/data --skip-lookup \
+  --props="extra.gcp.application_creds=/etc/ais/sa-proj-b.json"
+```
+
+> See also: [GCP Per-Bucket Credentials](/docs/cli/gcp_creds.md)
 
 ---
 
@@ -746,7 +933,7 @@ ais evict s3://bucket --template "temp-{0..999}.dat"
 
 Bucket access is controlled by a 64-bit `access` property. Bits map to operations:
 
-> **Note**: When [enabled](docs/authn.md), access permissions are enforced by AIS and apply to both local and backend operations; misconfiguration can block cold GETs or deletes. See [version 4.1 release notes](https://github.com/NVIDIA/aistore/releases/tag/v1.4.1#authentication-and-security) for additional pointers on the topics of authentication and security.
+> **Note**: When [enabled](/docs/auth.md), access permissions are enforced by AIS and apply to both local and backend operations; misconfiguration can block cold GETs or deletes. See [version 4.1 release notes](https://github.com/NVIDIA/aistore/releases/tag/v1.4.1#authentication-and-security) for additional pointers on the topics of authentication and security.
 
 | Operation | Bit | Hex |
 |-----------|-----|-----|
@@ -773,7 +960,7 @@ ais bucket props set ais://data access=0xFFFFFFFFFFFFFFEF
 | `ro` | Read-only (GET + HEAD) |
 | `rw` | Full access (default) |
 
-> See also: [Authentication and Access Control](/docs/authn.md)
+> See also: [Authentication and Access Control](/docs/auth.md)
 
 ---
 
@@ -785,7 +972,7 @@ ais bucket props set ais://data access=0xFFFFFFFFFFFFFFEF
 |----------|-------------|
 | `extra.aws.profile` | Named AWS profile from `~/.aws/credentials` |
 | `extra.aws.endpoint` | Custom S3 endpoint URL |
-| `extra.aws.region` | Region override |
+| `extra.aws.cloud_region` | Region override |
 
 ```console
 # Use named profile
@@ -796,7 +983,21 @@ ais create s3://#minio/bucket \
   --props="extra.aws.endpoint=http://minio:9000 extra.aws.profile=minio-creds"
 ```
 
+> **Note**: AIS rejects connections when a bucket's `extra.aws.endpoint` resolve to a loopback, link-local, CGNAT, or other special-purpose address. Private addresses remain reachable. The endpoint set with the `S3_ENDPOINT` environment variable is not restricted. To use `S3_ENDPOINT`, leave `extra.aws.endpoint` empty.
+
 > See also: [AWS Profiles and S3 Endpoints](/docs/cli/aws_profile_endpoint.md)
+
+### Oracle Cloud Infrastructure
+
+| Property | Description |
+|----------|-------------|
+| `extra.oci.region` | OCI region override for this bucket |
+
+```console
+# Two same-name OCI buckets in different regions, separated by namespace
+ais create oc://#iad/data --props="extra.oci.region=us-ashburn-1"
+ais create oc://#phx/data --props="extra.oci.region=us-phoenix-1"
+```
 
 ### Google Cloud
 
@@ -906,9 +1107,9 @@ ais ls s3://large-bucket --limit 10000
 | `ais bucket rm <cloud-bucket>` | Remove from BMD, evict cached objects |
 | `ais evict <bucket>` | Same as rm for cloud buckets |
 | `ais prefetch <bucket>` | Proactively cache remote objects |
-| `ais bucket props set` | Update properties, metasync cluster-wide |
-| `ais bucket props reset` | Restore cluster defaults |
-| `ais bucket props show` | Display current properties |
+| `ais bucket props [show] <bucket> [section]` | Display current properties |
+| `ais bucket props [set] <bucket> <name=value ...>` | Update properties, metasync cluster-wide |
+| `ais bucket props reset <bucket>` | Restore cluster defaults |
 
 All operations respect namespaces. `ais ls s3://#ns1/bucket` and `ais ls s3://#ns2/bucket` operate on different buckets.
 
@@ -943,7 +1144,7 @@ ais create s3://restricted --skip-lookup \
 # ─────────────────────────────────────────────────────────────
 # Remote AIS cluster
 # ─────────────────────────────────────────────────────────────
-ais cluster remote-attach remais=http://remote:8080
+ais cluster remote-attach remais=https://remais.example.com:51080
 ais ls ais://@remais/
 ais create ais://@remais/new-bucket
 
@@ -962,8 +1163,9 @@ ais evict s3://bucket --keep-md
 # ─────────────────────────────────────────────────────────────
 # Properties
 # ─────────────────────────────────────────────────────────────
-ais bucket props show s3://bucket
-ais bucket props set s3://bucket mirror.enabled=true mirror.copies=2
+ais bucket props s3://bucket                                       # show ('show' is optional)
+ais bucket props s3://bucket mirror --json
+ais bucket props s3://bucket mirror.enabled=true mirror.copies=2  # update ('set' is optional)
 ais bucket props reset s3://bucket
 ```
 
@@ -971,9 +1173,9 @@ ais bucket props reset s3://bucket
 
 ## Appendix A: On-Disk Layout
 
-**Note:** This section is provided for advanced troubleshooting and debugging only.
+**Note:** This section is provided for advanced [troubleshooting](/docs/troubleshooting.md) and debugging only.
 
-The bucket identity you specify in CLI or API - provider, namespace, bucket name - materializes as directory structure on every [mountpath](/docs/overview.md#mountpath). This isn't just metadata; it's physical layout.
+The bucket identity you specify in CLI or API - provider, namespace, bucket name - materializes as directory structure on every [mountpath](/docs/terminology.md#mountpath). This isn't just metadata; it's physical layout.
 
 Say, we have an S3 bucket called `s3://dataset`, and an object `images/cat.jpg` in it. Given two different bucket namespaces, the respective FQNs inside AIStore may look like:
 
@@ -1016,5 +1218,6 @@ What starts as a logical identifier in `ais create s3://#prod/bucket` ends up as
 * [Configuration](/docs/configuration.md)
 * [CLI: Bucket Commands](/docs/cli/bucket.md)
 * [CLI: AWS Profiles and Endpoints](/docs/cli/aws_profile_endpoint.md)
-* [Authentication](/docs/authn.md)
+* [Authentication](/docs/auth.md)
 * [Out-of-Band Updates](/docs/out_of_band.md)
+* [Troubleshooting AIStore](/docs/troubleshooting.md)

@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import unittest
 from unittest.mock import patch, Mock
 import requests
@@ -27,7 +31,7 @@ class TestObjectReader(unittest.TestCase):
         # Attributes should be returned and the property updated
         self.assertEqual(res, mock_attr)
         self.assertEqual(mock_attr, self.object_reader.attributes)
-        self.object_client.head.assert_called_once()
+        self.object_client.head.assert_called_once_with()
 
     def test_attributes_property(self):
         mock_attr = Mock()
@@ -40,28 +44,32 @@ class TestObjectReader(unittest.TestCase):
         # If we access attributes again, no new call to the client
         attr = self.object_reader.attributes
         self.assertEqual(attr, mock_attr)
-        self.object_client.head.assert_called_once()
+        self.object_client.head.assert_called_once_with()
 
-    @patch("aistore.sdk.obj.object_reader.ObjectAttributes", autospec=True)
-    def test_read_all(self, mock_attr):
-        # Should return the response content and update the attributes
-        chunk1 = b"chunk1"
-        chunk2 = b"chunk2"
-        mock_response = Mock(
-            spec=requests.Response,
-            content=chunk1 + chunk2,
-            headers=self.response_headers,
-        )
-        self.object_client.get.return_value = mock_response
+    def test_read_all(self):
+        # read_all() delegates to the provider; verify content is returned correctly
+        self.object_client.get_content.return_value = b"content"
 
-        content = self.object_reader.read_all()
+        self.assertEqual(b"content", self.object_reader.read_all())
+        self.object_client.get_content.assert_called_once_with()
 
-        # Assert the result, the call to object client
-        self.assertEqual(chunk1 + chunk2, content)
-        self.object_client.get.assert_called_with(stream=False)
-        # Assert attributes parsed and updated
-        self.assertIsInstance(self.object_reader.attributes, ObjectAttributes)
-        mock_attr.assert_called_with(self.response_headers)
+    def test_stream(self):
+        response = requests.Response()
+        response.headers["Content-Length"] = "42"
+        response.raw = Mock()
+        self.object_client.get.return_value = response
+
+        with self.object_reader.stream() as result:
+            self.assertIs(result, response)
+            self.assertIs(result.raw, response.raw)
+            self.assertEqual(result.headers["Content-Length"], "42")
+            self.assertEqual(self.object_reader.attributes.size, 42)
+            response.raw.read.assert_not_called()
+            response.raw.close.assert_not_called()
+
+        response.raw.close.assert_called_once_with()
+        self.object_client.get.assert_called_once_with(stream=True)
+        self.object_client.head.assert_not_called()
 
     @patch("aistore.sdk.obj.object_reader.ObjectAttributes", autospec=True)
     def test_raw(self, mock_attr):
@@ -70,7 +78,8 @@ class TestObjectReader(unittest.TestCase):
         )
         self.object_client.get.return_value = mock_response
 
-        raw_stream = self.object_reader.raw()
+        with self.assertWarnsRegex(DeprecationWarning, r"ObjectReader.stream\(\)"):
+            raw_stream = self.object_reader.raw()
 
         # Assert the result, the call to object client
         self.assertEqual(mock_response.raw, raw_stream)
@@ -133,8 +142,8 @@ class TestObjectReader(unittest.TestCase):
         """Test that providing num_workers uses ParallelContentIterProvider."""
         mock_attrs = Mock()
         mock_attrs.size = 1000
+        mock_attrs.chunks = None  # Monolithic object
         self.object_client.head.return_value = mock_attrs
-        self.object_client.get_range.return_value = b"data"
 
         reader = ObjectReader(self.object_client, self.chunk_size, num_workers=4)
 
@@ -149,11 +158,12 @@ class TestObjectReader(unittest.TestCase):
         self.assertIsInstance(reader._content_provider, ContentIterProvider)
 
     def test_num_workers_calls_head(self):
-        """Test that num_workers triggers a HEAD request for object size."""
+        """Test that num_workers triggers a selective HEAD request."""
         mock_attrs = Mock()
         mock_attrs.size = 1000
+        mock_attrs.chunks = None
         self.object_client.head.return_value = mock_attrs
 
         ObjectReader(self.object_client, self.chunk_size, num_workers=4)
 
-        self.object_client.head.assert_called_once()
+        self.object_client.head.assert_called_once_with("chunked")

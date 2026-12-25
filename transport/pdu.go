@@ -1,6 +1,7 @@
 // Package transport provides long-lived http/tcp connections for intra-cluster communications
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package transport
 
@@ -29,6 +30,7 @@ type (
 		pdu
 		flags uint64
 		plen  int
+		err   error // (retained across callback reads)
 	}
 )
 
@@ -65,7 +67,7 @@ func newSendPDU(buf []byte) (p *spdu) {
 
 func (pdu *spdu) readFrom(sendoff *sendoff) (err error) {
 	var (
-		obj = &sendoff.obj
+		obj = sendoff.obj
 		b   = pdu.buf[pdu.woff:]
 		n   int
 	)
@@ -100,40 +102,44 @@ func (pdu *rpdu) readHdr() error {
 	const (
 		fmterr = "(plen=%d, flags=%s)"
 	)
-	n, err := pdu.parent.body.Read(pdu.buf[:sizeProtoHdr])
-	if n < sizeProtoHdr {
-		if err == nil {
+	n, err := io.ReadFull(pdu.parent.body, pdu.buf[:sizeProtoHdr])
+	if err != nil {
+		// unlike the top-level proto header, EOF here is never ok
+		if cos.IsAnyEOF(err) {
 			err = io.ErrUnexpectedEOF
 		}
 		return pdu.parent.newErr(err, sbrPDUHdrTooShort, fmt.Sprintf("n=%d", n))
 	}
+	debug.Assert(n == sizeProtoHdr, n, " vs ", sizeProtoHdr)
 	// extract/validate
 	pdu.plen, pdu.flags, err = pdu.parent.extProtoHdr(pdu.buf)
 	if err != nil {
 		return err
 	}
-	if pdu.flags&pduFl == 0 || pdu.plen > maxSizePDU || pdu.plen < 0 {
+	if pdu.flags&pduFl == 0 || pdu.plen > len(pdu.buf)-sizeProtoHdr || pdu.plen < 0 {
 		detail := fmt.Sprintf(fmterr, pdu.plen, fl2s(pdu.flags))
 		return pdu.parent.newErr(nil, sbrPDUHdrInvalid, detail)
 	}
 
 	pdu.woff = sizeProtoHdr
+	pdu.done = pdu.plen == 0
 	pdu.last = pdu.flags&pduLastFl != 0
-	debug.Assertf(pdu.plen > 0 || (pdu.plen == 0 && pdu.last), fmterr, pdu.plen, fl2s(pdu.flags))
+	debug.Func(func() { debug.Assertf(pdu.plen > 0 || (pdu.plen == 0 && pdu.last), fmterr, pdu.plen, fl2s(pdu.flags)) })
 	return nil
 }
 
 func (pdu *rpdu) reset() {
 	pdu.roff, pdu.woff = sizeProtoHdr, 0
 	pdu.done, pdu.last = false, false
+	pdu.err = nil
 }
 
 func (pdu *rpdu) readFrom() (n int, err error) {
 	n, err = pdu.parent.body.Read(pdu.buf[pdu.woff : sizeProtoHdr+pdu.plen]) // NOTE: maxSizePDU
 	pdu.woff += n
 	pdu.done = pdu.plength() == pdu.plen
-	if err != nil {
-		pdu.done, pdu.last = true, true
+	if cos.IsOkEOF(err) {
+		err = cos.Ternary(pdu.done, nil, io.ErrUnexpectedEOF)
 	}
 	return
 }

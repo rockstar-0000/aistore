@@ -1,11 +1,14 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
 import (
+	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,13 +39,14 @@ const (
 // GET(object)
 type (
 	GetArgs struct {
+		Context context.Context // optional; defaults to context.Background()
+
 		// If not specified (or same: if `nil`), Writer defaults to `io.Discard`
 		// (in other words, with no writer the object that is being read will be discarded)
 		Writer io.Writer
 
 		// Currently, this optional Query field can (optionally) carry:
 		// - `apc.QparamETLName`: named ETL to transform the object (i.e., perform "inline transformation")
-		// - `apc.QparamOrigURL`: GET from a vanilla http(s) location (`ht://` bucket with the corresponding `OrigURLBck`)
 		// - `apc.QparamSilent`: do not log errors
 		// - `apc.QparamLatestVer`: get latest version from the associated Cloud bucket; see also: `ValidateWarmGet`
 		// - and also a group of parameters used to read aistore-supported serialized archives ("shards"),
@@ -53,6 +57,11 @@ type (
 		//   - `apc.QparamArchmode`
 		// - TODO: add `apc.QparamValidateCksum`
 		Query url.Values
+
+		// BlobThreshold enables server-side blob download for a remote object
+		// whose size is greater than or equal to the specified threshold (bytes).
+		// Zero (default) disables the optimization.
+		BlobThreshold int64
 
 		// The field is used to facilitate a) range read, and b) blob download
 		// E.g. range:
@@ -67,7 +76,7 @@ type (
 	// the object's size, checksum, version, and other metadata.
 	//
 	// Note that while `GetObject()` and related GET APIs return `ObjAttrs`,
-	// `HeadObject()` API returns `cmn.ObjectProps` - a superset.
+	// `HeadObjectV2()` returns `cmn.ObjectPropsV2`.
 	ObjAttrs struct {
 		wrespHeader http.Header
 		n           int64
@@ -84,6 +93,7 @@ type (
 //     can be used to reduce PUT latency when massively writing new content (or simply don't care)
 type (
 	PutArgs struct {
+		Context    context.Context // optional; defaults to context.Background()
 		Reader     cos.ReadOpenCloser
 		Cksum      *cos.Cksum
 		Header     http.Header
@@ -99,10 +109,11 @@ type (
 type (
 	// optional
 	HeadArgs struct {
-		FltPresence   int  // `apc.QparamFltPresence`  - in-cluster vs remote; for enumerated values, see api/apc/query
-		Silent        bool // `apc.QparamSilent`       - when true, do not log (not-found) error
-		LatestVer     bool // `apc.QparamLatestVer`    - check (with remote backend) whether in-cluster version is the latest
-		ValidateCksum bool // `apc.QparamValidateCksum`- validate (ie., recompute and check) in-cluster object's checksums
+		VersionID     string // `apc.QparamVersionID`    - exact version only (no multi-versioning); see docs/s3compat
+		FltPresence   int    // `apc.QparamFltPresence`  - in-cluster vs remote; for enumerated values, see api/apc/query
+		Silent        bool   // `apc.QparamSilent`       - when true, do not log (not-found) error
+		LatestVer     bool   // `apc.QparamLatestVer`    - check (with remote backend) whether in-cluster version is the latest
+		ValidateCksum bool   // `apc.QparamValidateCksum`- validate (ie., recompute and check) in-cluster object's checksums
 	}
 )
 
@@ -169,6 +180,25 @@ func (args *GetArgs) ret() (w io.Writer, q url.Values, hdr http.Header) {
 	return
 }
 
+func (args *GetArgs) blobThresholdHeader(hdr http.Header) (http.Header, error) {
+	if args == nil || args.BlobThreshold == 0 {
+		return hdr, nil
+	}
+	if args.BlobThreshold < 0 {
+		return nil, fmt.Errorf("invalid blob threshold %d: expecting a non-negative value", args.BlobThreshold)
+	}
+	if _, ok := hdr[apc.HdrBlobThreshold]; ok {
+		return nil, fmt.Errorf("cannot use blob threshold argument with %q header", apc.HdrBlobThreshold)
+	}
+
+	hdr = hdr.Clone()
+	if hdr == nil {
+		hdr = make(http.Header, 2)
+	}
+	hdr.Set(apc.HdrBlobThreshold, strconv.FormatInt(args.BlobThreshold, 10))
+	return hdr, nil
+}
+
 func (oah *ObjAttrs) Size() int64 {
 	if oah.n == 0 { // unlikely
 		oah.n = oah.Attrs().Size
@@ -189,11 +219,18 @@ func (oah *ObjAttrs) RespHeader() http.Header {
 }
 
 func GetObject(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (oah ObjAttrs, err error) {
+	if args == nil {
+		args = &GetArgs{}
+	}
 	var (
 		wresp     *wrappedResp
 		w, q, hdr = args.ret()
 		qall      = qalloc()
 	)
+	if hdr, err = args.blobThresholdHeader(hdr); err != nil {
+		qfree(qall)
+		return oah, err
+	}
 
 	bp.Method = http.MethodGet
 	reqParams := AllocRp()
@@ -203,6 +240,7 @@ func GetObject(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (oah O
 		bck.SetQuery(qall)
 		reqParams.Query = qall
 		reqParams.Header = hdr
+		reqParams.ctx = args.Context
 	}
 	// copy qparams over, if any
 	for k, vs := range q {
@@ -234,7 +272,14 @@ func GetObject(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (oah O
 //   with `cmn.ErrInvalidCksum`.
 
 func GetObjectWithValidation(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (oah ObjAttrs, err error) {
+	if args == nil {
+		args = &GetArgs{}
+	}
 	w, q, hdr := args.ret()
+	hdr, err = args.blobThresholdHeader(hdr)
+	if err != nil {
+		return oah, err
+	}
 	bp.Method = http.MethodGet
 	reqParams := AllocRp()
 	{
@@ -242,6 +287,7 @@ func GetObjectWithValidation(bp BaseParams, bck cmn.Bck, objName string, args *G
 		reqParams.Path = apc.URLPathObjects.Join(bck.Name, objName)
 		reqParams.Query = bck.AddToQuery(q)
 		reqParams.Header = hdr
+		reqParams.ctx = args.Context
 	}
 
 	var (
@@ -250,7 +296,8 @@ func GetObjectWithValidation(bp BaseParams, bck cmn.Bck, objName string, args *G
 	)
 	resp, err = reqParams.do()
 	if err != nil {
-		return
+		FreeRp(reqParams)
+		return oah, err
 	}
 
 	wresp, err = reqParams.readValidate(resp, w)
@@ -259,16 +306,30 @@ func GetObjectWithValidation(bp BaseParams, bck cmn.Bck, objName string, args *G
 	FreeRp(reqParams)
 	if err == nil {
 		oah.wrespHeader, oah.n = wresp.Header, wresp.n
-	} else if err.Error() == errNilCksum {
+	} else if errors.Is(err, errNilCksum) {
 		err = fmt.Errorf("%s is not checksummed, cannot validate", bck.Cname(objName))
 	}
-	return
+	return oah, err
 }
 
 // Returns reader of the requested object. It does not read body
 // bytes, nor validates a checksum. Caller is responsible for closing the reader.
 func GetObjectReader(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (r io.ReadCloser, size int64, err error) {
+	r, oah, err := GetObjectReaderWithAttrs(bp, bck, objName, args)
+	return r, oah.n, err
+}
+
+// return the reader and attributes from the same GET response
+// - do not read the body or validate its checksum; caller must close the reader
+func GetObjectReaderWithAttrs(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (r io.ReadCloser, oah ObjAttrs, err error) {
+	if args == nil {
+		args = &GetArgs{}
+	}
 	_, q, hdr := args.ret()
+	hdr, err = args.blobThresholdHeader(hdr)
+	if err != nil {
+		return nil, oah, err
+	}
 	q = bck.AddToQuery(q)
 	bp.Method = http.MethodGet
 	reqParams := AllocRp()
@@ -277,10 +338,15 @@ func GetObjectReader(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) 
 		reqParams.Path = apc.URLPathObjects.Join(bck.Name, objName)
 		reqParams.Query = q
 		reqParams.Header = hdr
+		reqParams.ctx = args.Context
 	}
-	r, size, err = reqParams.doReader()
+	var wresp *wrappedResp
+	wresp, r, err = reqParams.doStream()
+	if err == nil {
+		oah.wrespHeader, oah.n = wresp.Header, wresp.ContentLength
+	}
 	FreeRp(reqParams)
-	return
+	return r, oah, err
 }
 
 // PUT(object) ============================================================================================
@@ -292,32 +358,47 @@ func GetObjectReader(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) 
 func (args *PutArgs) getBody() (io.ReadCloser, error) { return args.Reader.Open() }
 
 func (args *PutArgs) put(reqArgs *cmn.HreqArgs) (*http.Request, error) {
+	if args.Context != nil {
+		if err := args.Context.Err(); err != nil {
+			return nil, err
+		}
+	}
 	req, err := reqArgs.Req()
 	if err != nil {
 		return nil, cmn.NewErrCreateHreq(err)
+	}
+	if args.Context != nil {
+		req = req.WithContext(args.Context)
 	}
 	// Go http doesn't automatically set this for files, so to handle redirect we do it here.
 	req.GetBody = args.getBody
 
 	// compute client-side checksum
-	if args.Cksum != nil && args.Cksum.Ty() != cos.ChecksumNone {
-		req.Header.Set(apc.HdrObjCksumType, args.Cksum.Ty())
-		val := args.Cksum.Value()
-		if val == "" {
-			rocs, ok := args.Reader.(io.Seeker)
-			if !ok {
-				err := fmt.Errorf("cannot compute client-side checksum: reader (%T) does not implement io.Seeker",
-					args.Reader)
-				return nil, cmn.NewErrCreateHreq(err)
+	if cksum := args.Cksum; cksum != nil {
+		var (
+			typ = cksum.Ty()
+			val = cksum.Val()
+		)
+		if typ != "" && typ != cos.ChecksumNone {
+			req.Header.Set(apc.HdrObjCksumType, typ)
+			if val == "" {
+				rocs, ok := args.Reader.(io.Seeker)
+				if !ok {
+					err := fmt.Errorf("cannot compute client-side checksum: reader (%T) does not implement io.Seeker",
+						args.Reader)
+					return nil, cmn.NewErrCreateHreq(err)
+				}
+				_, ckhash, err := cos.ChecksumReader(args.Reader, typ)
+				if err != nil {
+					return nil, cmn.NewErrCreateHreq(err)
+				}
+				val = hex.EncodeToString(ckhash.Sum())
+				if _, err := rocs.Seek(0, io.SeekStart); err != nil {
+					return nil, cmn.NewErrCreateHreq(err)
+				}
 			}
-			_, ckhash, err := cos.CopyAndChecksum(io.Discard, args.Reader, nil, args.Cksum.Ty())
-			if err != nil {
-				return nil, cmn.NewErrCreateHreq(err)
-			}
-			val = hex.EncodeToString(ckhash.Sum())
-			rocs.Seek(0, io.SeekStart)
+			req.Header.Set(apc.HdrObjCksumVal, val)
 		}
-		req.Header.Set(apc.HdrObjCksumVal, val)
 	}
 
 	if args.Size != 0 {
@@ -409,13 +490,16 @@ func TransformObject(bp BaseParams, args *TransformArgs) error {
 	return copyOrTransformObject(bp, &args.CopyArgs, &args.ETL)
 }
 
-// HEAD(object)  ==============================================================================================
+// HeadObjectV2 performs HEAD request with selective property retrieval.
 //
-// Returns object properties; can be conventionally used to establish in-cluster presence.
-// - fltPresence:  as per QparamFltPresence enum (for values and comments, see api/apc/query.go)
-// - silent==true: not to log (not-found) error
-
-func HeadObject(bp BaseParams, bck cmn.Bck, objName string, args HeadArgs) (op *cmn.ObjectProps, err error) {
+// Returns ObjectPropsV2 with only the requested properties populated (via `props` parameter).
+// Use comma-separated property names from apc.GetProps* constants.
+//
+// Example:
+//
+//	props := apc.JoinProps(apc.GetPropsSize, apc.GetPropsChecksum)
+//	opV2, err := api.HeadObjectV2(bp, bck, objName, props, args)
+func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadArgs) (op *cmn.ObjectPropsV2, err error) {
 	q := qalloc()
 	bck.SetQuery(q)
 	q.Set(apc.QparamFltPresence, strconv.Itoa(args.FltPresence))
@@ -428,6 +512,14 @@ func HeadObject(bp BaseParams, bck cmn.Bck, objName string, args HeadArgs) (op *
 	if args.ValidateCksum {
 		q.Set(apc.QparamValidateCksum, "true")
 	}
+	if args.VersionID != "" {
+		q.Set(apc.QparamVersionID, args.VersionID)
+	}
+
+	if props == "" {
+		props = apc.GetPropsNameSize // default
+	}
+	q.Set(apc.QparamProps, props)
 
 	reqParams := AllocRp()
 	bp.Method = http.MethodHead
@@ -436,14 +528,17 @@ func HeadObject(bp BaseParams, bck cmn.Bck, objName string, args HeadArgs) (op *
 		reqParams.Path = apc.URLPathObjects.Join(bck.Name, objName)
 		reqParams.Query = q
 	}
-	op, err = headobj(reqParams, args.FltPresence == apc.FltPresentNoProps)
+	op, err = headobjV2(reqParams, args.FltPresence == apc.FltPresentNoProps, props)
+	if op != nil {
+		op.Bck, op.Name = bck, objName
+	}
 
 	FreeRp(reqParams)
 	qfree(q)
 	return op, err
 }
 
-func headobj(reqParams *ReqParams, noprops bool) (*cmn.ObjectProps, error) {
+func headobjV2(reqParams *ReqParams, noprops bool, props string) (*cmn.ObjectPropsV2, error) {
 	hdr, _, err := reqParams.doReqHdr()
 	if err != nil {
 		return nil, err
@@ -452,34 +547,22 @@ func headobj(reqParams *ReqParams, noprops bool) (*cmn.ObjectProps, error) {
 		return nil, err
 	}
 
-	// first, cnm.ObjAttrs (compare with `t.objHead`)
-	op := &cmn.ObjectProps{}
-	op.Cksum, err = op.ObjAttrs.FromHeader(hdr)
-	if err != nil {
-		debug.AssertNoErr(err)
+	op := &cmn.ObjectPropsV2{}
+	if err := op.FromHeaders(hdr, props); err != nil {
 		return nil, err
 	}
-
-	// second, all the rest
-	err = cmn.IterFields(op, func(tag string, field cmn.IterField) (error, bool) {
-		name := apc.PropToHeader(tag) // internal (json) obj prop => canonical http header
-		v, ok := hdr[name]
-		if !ok {
-			return nil, false // skip missing
-		}
-		// single-value
-		return field.SetValue(v[0], true /*force*/), false
-	}, cmn.IterOpts{OnlyRead: false})
-
-	return op, err
+	return op, nil
 }
+
+// TODO: add CheckPresence(bp BaseParams, bck cmn.Bck, objName string) error
+// as a convenience wrapper around HeadObjectV2 for presence-only checks (FltPresentNoProps).
 
 // SetObjectCustomProps ================================================================================
 //
 // Given cos.StrKVs (map[string]string) keys and values, sets object's custom properties.
 // By default, adds new or updates existing custom keys.
 // Use `setNewCustomMDFlag` to _replace_ all existing keys with the specified (new) ones.
-// See also: HeadObject() and apc.HdrObjCustomMD
+// See also: HeadObjectV2() and apc.HdrObjCustomMD
 
 func SetObjectCustomProps(bp BaseParams, bck cmn.Bck, objName string, custom cos.StrKVs, setNew bool) error {
 	var (
@@ -701,7 +784,7 @@ func RenameObject(bp BaseParams, bck cmn.Bck, oldName, newName string) error {
 }
 
 // Promote =========================================================================================
-// promote POSIX files and/or directories to (become) in-cluster objects.
+// Promote POSIX files and/or directories under apc.PromoteRoot to (become) in-cluster objects.
 
 func Promote(bp BaseParams, bck cmn.Bck, args *apc.PromoteArgs) (xid string, err error) {
 	var (

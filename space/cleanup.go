@@ -2,11 +2,13 @@
 // least recently used cache replacement). It also serves as a built-in garbage-collection
 // mechanism for orphaned workfiles.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package space
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	ratomic "sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,27 +36,43 @@ import (
 	"github.com/NVIDIA/aistore/xact/xreg"
 )
 
-// NOTE:
-// - for cleanup policies and implementation details, see README.md in this package
-// - report stats counters "cleanup.store.n" & "cleanup.store.size" (not to confuse with generic ""loc-objs", "in-objs", etc.)
+// For cleanup policies and implementation details, see README.md in this package;
+// supported Prometheus counters include "cleanup.store.n" & "cleanup.store.size";
+// notice `dont_cleanup_time` below (important).
+
+// TODO:
+// - FNTL: skip loaded FNTL objects and ambiguous shortened content names (see isFntlLike)
+//   * chunks, chunk manifests, and EC slices and metafiles shorten the object name (fs.CSM.Gen),
+//     while the object itself shortens its FQN (core LOM.shortenFntl)
+//   * a chunk or manifest of a FNTL object resolves to a non-existing LOM and gets removed
+//   * remove the skip once FNTL names are consistent across all content types
+// - dont_cleanup_time: cluster-HRW + head-batch (peerCheck) already establishes per-LOM
+//   identity before deletion - redundant for misplaced LOMs (work files, chunks, and partial
+//   manifests still need it)
+// - jogBcks: config option to scrub `fs.AllMpathBcks` buckets that fail to init
 
 // (batch sizing)
 const (
 	flagRmOldWork = 1 << iota
 	flagRmMisplacedLOMs
 	flagRmMisplacedEC
+	flagRmSysBck
 	flagRmInvalid
-	flagRmAll = flagRmOldWork | flagRmMisplacedLOMs | flagRmMisplacedEC | flagRmInvalid
+	flagRmAll = flagRmOldWork | flagRmMisplacedLOMs | flagRmMisplacedEC | flagRmSysBck | flagRmInvalid
 )
 
 const (
-	sparseLogCnt = 100
+	sparseLogCnt  = 100
+	ctlMsgBufSize = 256
+	initCap       = 64
 )
 
 type (
 	XactCln struct {
-		p   *clnFactory
-		ini *IniCln
+		p     *clnFactory
+		ini   *IniCln                          // TODO: data race, RunCleanup writes it while CtlMsg reads it
+		hdb   ratomic.Pointer[core.HdbBatcher] // cluster-HRW peer checks (CtlMsg reads it at any time)
+		stats clnStats                         // observability surfaced via CtlMsg (`ais show job`)
 		xact.Base
 	}
 	IniCln struct {
@@ -61,6 +80,29 @@ type (
 		Xaction *XactCln
 		WG      *sync.WaitGroup
 		Args    *xact.ArgsMsg
+	}
+
+	// per-xact-run atomic counters; cumulative cluster stats remain in
+	// stats.Tracker (CleanupStoreCount/CleanupStoreSize) and are not
+	// duplicated here.
+	clnStats struct {
+		visits           atomic.Int64 // LOMs classified after both time checks
+		tooFresh         atomic.Int64 // recently written files skipped by visit (mtime)
+		recentlyAccessed atomic.Int64 // recently served objects skipped by visitObj (atime)
+		migrated         atomic.Int64 // classified misplaced via cluster-HRW (peerReply)
+		localMisplc      atomic.Int64 // classified misplaced via local-mpath HRW (default arm)
+		orphans          atomic.Int64 // orphan chunks observed by visitChunk
+		sysBckRm         atomic.Int64 // system-bucket entries queued for removal
+		oldWorkN         atomic.Int64 // old workfiles queued for removal
+		invalidN         atomic.Int64 // invalid/malformed FQNs queued for removal
+		skipFntl         atomic.Int64 // FNTL and FNTL-like names skipped (see TODO at the top)
+		rmFiles          atomic.Int64 // files actually removed by rmLeftovers
+		rmBytes          atomic.Int64 // bytes actually removed by rmLeftovers
+		keepPeerMissing  atomic.Int64 // cluster-HRW peer returned 404: keep local copy (last-known good)
+		keepDiverged     atomic.Int64 // peer holds same name but different content: keep local copy
+		keepChanged      atomic.Int64 // changed after the peer check: keep local copy
+		keepBusy         atomic.Int64 // locked at removal: keep local copy
+		errHEAD          atomic.Int64 // HEAD-to-peer failed with non-404 error
 	}
 )
 
@@ -70,7 +112,13 @@ type (
 	clnP struct {
 		ini     IniCln
 		joggers map[string]*clnJ
-		cs      struct {
+		smap    *meta.Smap // captured at start: for cluster-wide HRW ownership check
+		config  *cmn.Config
+		same    struct {
+			mu   sync.Mutex
+			ents []core.HdbEnt // the peers have them: remove in batches (see peerReply)
+		}
+		cs struct {
 			a fs.CapStatus // initial
 			b fs.CapStatus // after removing 'deleted'
 			c fs.CapStatus // upon finishing
@@ -95,8 +143,8 @@ type (
 			loms []*core.LOM
 			ec   []*core.CT // EC slices and replicas without corresponding metafiles (CT FQN -> Meta FQN)
 		}
-		oldWork []string // EC slices and replicas without corresponding metafiles (CT FQN -> Meta FQN)
-
+		oldWork []string
+		sysBck  []string
 		invalid []string
 		nmisplc int64
 		norphan int64
@@ -120,11 +168,103 @@ var (
 func (*XactCln) Run(*sync.WaitGroup) { debug.Assert(false) } // via RunCleanup() below
 
 func (r *XactCln) CtlMsg() string {
-	s := r.p.Args.Custom.(string)
-	if r.ini == nil {
-		return s
+	var sb cos.SB
+	sb.Init(ctlMsgBufSize)
+
+	// caller-supplied prefix + request-args echo (existing behavior)
+	if s, _ := r.p.Args.Custom.(string); s != "" {
+		sb.WriteString(s)
 	}
-	return s + ", " + r.ini.Args.String()
+	if r.ini != nil && r.ini.Args != nil {
+		if s := r.ini.Args.String(); s != "" {
+			if sb.Len() > 0 {
+				sb.WriteString("; ")
+			}
+			sb.WriteString(s)
+		}
+	}
+
+	// dynamic per-run counters (only emit fields with non-zero values)
+	r.stats.write(&sb, r.hdb.Load())
+
+	return sb.String()
+}
+
+func (s *clnStats) write(sb *cos.SB, hb *core.HdbBatcher) {
+	visits, tooFresh, recentlyAccessed := s.visits.Load(), s.tooFresh.Load(), s.recentlyAccessed.Load()
+	if sb.Len() > 0 {
+		sb.WriteString("; ")
+	}
+	sb.WriteString(core.T.String())
+	sb.WriteString(": visits:")
+	sb.WriteInt64(visits)
+
+	if tooFresh > 0 {
+		sb.WriteString(" too-fresh:")
+		sb.WriteInt64(tooFresh)
+	}
+	if recentlyAccessed > 0 {
+		sb.WriteString(" recently-accessed:")
+		sb.WriteInt64(recentlyAccessed)
+	}
+	if v := s.migrated.Load(); v > 0 {
+		sb.WriteString(" migrated:")
+		sb.WriteInt64(v)
+	}
+	if v := s.localMisplc.Load(); v > 0 {
+		sb.WriteString(" misplaced-local:")
+		sb.WriteInt64(v)
+	}
+	if v := s.keepPeerMissing.Load(); v > 0 {
+		sb.WriteString(" keep-peer-missing:")
+		sb.WriteInt64(v)
+	}
+	if v := s.keepDiverged.Load(); v > 0 {
+		sb.WriteString(" keep-diverged:")
+		sb.WriteInt64(v)
+	}
+	if v := s.keepChanged.Load(); v > 0 {
+		sb.WriteString(" keep-changed:")
+		sb.WriteInt64(v)
+	}
+	if v := s.keepBusy.Load(); v > 0 {
+		sb.WriteString(" keep-busy:")
+		sb.WriteInt64(v)
+	}
+	if v := s.errHEAD.Load(); v > 0 {
+		sb.WriteString(" err-head:")
+		sb.WriteInt64(v)
+	}
+	if hb != nil {
+		st := hb.Stats()
+		st.Str(sb, ':')
+	}
+	if v := s.orphans.Load(); v > 0 {
+		sb.WriteString(" orphans:")
+		sb.WriteInt64(v)
+	}
+	if v := s.sysBckRm.Load(); v > 0 {
+		sb.WriteString(" sysbck-rm:")
+		sb.WriteInt64(v)
+	}
+	if v := s.oldWorkN.Load(); v > 0 {
+		sb.WriteString(" oldwork:")
+		sb.WriteInt64(v)
+	}
+	if v := s.invalidN.Load(); v > 0 {
+		sb.WriteString(" invalid:")
+		sb.WriteInt64(v)
+	}
+	if v := s.skipFntl.Load(); v > 0 {
+		sb.WriteString(" skip-fntl:")
+		sb.WriteInt64(v)
+	}
+	if v := s.rmFiles.Load(); v > 0 {
+		sb.WriteString(" rm:")
+		sb.WriteInt64(v)
+		sb.WriteUint8('/')
+		sb.WriteString(cos.IEC(s.rmBytes.Load(), 2))
+	}
 }
 
 func (r *XactCln) Snap() *core.Snap { return r.Base.NewSnap(r) }
@@ -139,7 +279,7 @@ func (*clnFactory) New(args xreg.Args, _ *meta.Bck) xreg.Renewable {
 
 func (p *clnFactory) Start() error {
 	p.xctn = &XactCln{p: p}
-	p.xctn.InitBase(p.UUID(), apc.ActStoreCleanup, nil)
+	p.xctn.InitBase(context.Background(), p.UUID(), apc.ActStoreCleanup, nil)
 	return nil
 }
 
@@ -157,7 +297,7 @@ func RunCleanup(ini *IniCln) fs.CapStatus {
 		avail   = fs.GetAvail()
 		num     = len(avail)
 		joggers = make(map[string]*clnJ, num)
-		parent  = &clnP{joggers: joggers, ini: *ini}
+		parent  = &clnP{joggers: joggers, ini: *ini, config: config}
 	)
 	defer func() {
 		if ini.WG != nil {
@@ -171,12 +311,21 @@ func RunCleanup(ini *IniCln) fs.CapStatus {
 	}
 
 	xcln.ini = ini
+	parent.smap = core.T.Sowner().Get()
+	xcln.hdb.Store(core.NewHdbBatcher(&core.HdbArgs{
+		Cb:     parent.peerReply,
+		Abort:  xcln,
+		Smap:   parent.smap,
+		LogHdr: xcln.Name(),
+		Mod:    cos.ModSpace,
+	}))
 
 	now := time.Now()
 	for mpath, mi := range avail {
 		j := &clnJ{
-			oldWork: make([]string, 0, 64),
-			invalid: make([]string, 0, 64),
+			oldWork: make([]string, 0, initCap),
+			sysBck:  make([]string, 0, initCap),
+			invalid: make([]string, 0, initCap),
 			stopCh:  make(chan struct{}, 1),
 			mi:      mi,
 			config:  config,
@@ -187,7 +336,7 @@ func RunCleanup(ini *IniCln) fs.CapStatus {
 		j.name = j._str()
 
 		// init throttling context
-		j.adv.Init(load.FlMem|load.FlCla|load.FlDsk, &load.Extra{Mi: j.mi, Cfg: &j.config.Disk, RW: false})
+		j.adv.Init(load.FlMem|load.FlCla|load.FlDsk, &load.Extra{Mi: j.mi, Cfg: j.config.Disk, RW: false})
 
 		// add
 		joggers[mpath] = j
@@ -210,6 +359,13 @@ func RunCleanup(ini *IniCln) fs.CapStatus {
 	}
 	parent.wg.Wait()
 
+	var sb cos.SB
+	sb.Init(128)
+	st := xcln.hdb.Load().End()
+	st.Str(&sb, ':')
+	nlog.Infoln(xcln.Name(), "peer checks done:", sb.String())
+	parent.rmSame(parent.same.ents)
+	parent.same.ents = nil
 	for _, j := range joggers {
 		j.stop()
 	}
@@ -272,6 +428,104 @@ func (p *clnP) rmMisplaced() bool {
 	return ok
 }
 
+// head-batch callback: queue the copy that the cluster-HRW peer has and remove a full batch
+// - runs on a head-batch sender
+// - must not call Add or End (see core/headbatch.go)
+func (p *clnP) peerReply(ent *core.HdbEnt) {
+	stats := &p.ini.Xaction.stats
+	switch ent.Status {
+	case apc.HdbSame:
+	case apc.HdbMissing:
+		stats.keepPeerMissing.Inc()
+		return
+	case apc.HdbDiverged:
+		cnt := stats.keepDiverged.Inc()
+		cos.SparseWarn(cmn.Rom.V(5, cos.ModSpace), cnt, p.ini.Xaction.Name(), "diverged:", ent.LIF.Cname(), "peer:", ent.Tsi.StringEx(), ent.Cause, "[ keep:", cnt, "]")
+		return
+	case apc.HdbBusy: // the peer could not lock it
+		if cmn.Rom.V(4, cos.ModSpace) {
+			nlog.Infoln(p.ini.Xaction.Name(), "peer busy, keep:", ent.LIF.Cname(), "peer:", ent.Tsi.StringEx())
+		}
+		return
+	default: // no answer or failed
+		cnt := stats.errHEAD.Inc()
+		cos.SparseWarn(cmn.Rom.V(5, cos.ModSpace), cnt, p.ini.Xaction.Name(), ent.Tsi.StringEx(), "head-batch(", ent.LIF.Cname(), ") returned", ent.Status, ent.Cause)
+		return
+	}
+	stats.migrated.Inc()
+	if p.ini.Args.Flags&xact.FlagKeepMisplaced != 0 {
+		return
+	}
+
+	p.same.mu.Lock()
+	p.same.ents = append(p.same.ents, *ent)
+	if int64(len(p.same.ents)) >= p.config.Space.BatchSize {
+		p.rmSame(p.same.ents)
+		clear(p.same.ents)
+		p.same.ents = p.same.ents[:0]
+	}
+	p.same.mu.Unlock()
+}
+
+// remove the copies that the cluster-HRW peers have (compare with rmLeftovers)
+func (p *clnP) rmSame(ents []core.HdbEnt) {
+	if len(ents) == 0 || !p.rmMisplaced() /*note: caution*/ {
+		return
+	}
+	var (
+		nfiles, nbytes int64
+		xcln           = p.ini.Xaction
+	)
+	for i := range ents {
+		if xcln.IsAborted() {
+			break
+		}
+		if size, ok := p.rmUnchanged(&ents[i]); ok {
+			nfiles++
+			nbytes += size
+		}
+	}
+	p.ini.StatsT.Add(stats.CleanupStoreSize, nbytes)
+	p.ini.StatsT.Add(stats.CleanupStoreCount, nfiles)
+	xcln.ObjsAdd(int(nfiles), nbytes)
+	xcln.stats.rmFiles.Add(nfiles)
+	xcln.stats.rmBytes.Add(nbytes)
+}
+
+// remove the copy under the write lock, unless it changed after the peer compared it
+func (p *clnP) rmUnchanged(ent *core.HdbEnt) (int64, bool) {
+	xcln := p.ini.Xaction
+	lom, err := ent.LIF.LOM()
+	if err != nil {
+		return 0, false // (bucket gone)
+	}
+	defer core.FreeLOM(lom)
+
+	if !lom.TryLock(true) {
+		xcln.stats.keepBusy.Inc()
+		return 0, false
+	}
+	defer lom.Unlock(true)
+
+	if err := lom.Load(false /*cache*/, true /*locked*/); err != nil {
+		return 0, false
+	}
+	if !ent.Unchanged(lom) {
+		cnt := xcln.stats.keepChanged.Inc()
+		cos.SparseWarn(cmn.Rom.V(5, cos.ModSpace), cnt, xcln.Name(), "changed after the peer check, keep:", lom.Cname(), "[ keep:", cnt, "]")
+		return 0, false
+	}
+	size := lom.Lsize()
+	if err := lom.RemoveObj(); err != nil {
+		xcln.AddErr(fmt.Errorf("%s rm misplaced %q: %w", xcln.Name(), lom.Cname(), err))
+		return 0, false
+	}
+	if cmn.Rom.V(4, cos.ModSpace) {
+		nlog.Infoln(xcln.Name(), "rm misplaced", lom.Cname(), "size", size)
+	}
+	return size, true
+}
+
 //////////
 // clnJ //
 //////////
@@ -279,8 +533,8 @@ func (p *clnP) rmMisplaced() bool {
 func (j *clnJ) String() string { return j.name }
 
 func (j *clnJ) _str() string {
-	var sb strings.Builder
-	sb.Grow(128)
+	var sb cos.SB
+	sb.Init(128)
 	sb.WriteString(j.ini.Xaction.Name())
 	sb.WriteString("-j[")
 	sb.WriteString(j.mi.Path)
@@ -293,7 +547,7 @@ func (j *clnJ) _str() string {
 	if _, ok := j.keepMisplaced(); ok {
 		sb.WriteString("--k") // keep misplaced
 	}
-	sb.WriteByte(']')
+	sb.WriteUint8(']')
 	return sb.String()
 }
 
@@ -322,6 +576,7 @@ func (j *clnJ) jog(providers []string) {
 	}
 
 	j.oldWork = slices.Clip(j.oldWork)
+	j.sysBck = slices.Clip(j.sysBck)
 	j.invalid = slices.Clip(j.invalid)
 	j.misplaced.loms = slices.Clip(j.misplaced.loms)
 	j.misplaced.ec = slices.Clip(j.misplaced.ec)
@@ -360,9 +615,8 @@ func (j *clnJ) jogBcks(bcks []cmn.Bck) {
 		var (
 			err error
 			bck = bcks[i]
-			b   = meta.CloneBck(&bck)
+			b   = (*meta.Bck)(&bck)
 		)
-		j.bck = bck
 		err = b.Init(bowner)
 		if err != nil {
 			if cmn.IsErrBckNotFound(err) || cmn.IsErrRemoteBckNotFound(err) {
@@ -374,12 +628,14 @@ func (j *clnJ) jogBcks(bcks []cmn.Bck) {
 					nlog.Errorf("%s %s: %v - skipping", j, act, err)
 				}
 			} else {
-				// TODO: config option to scrub `fs.AllMpathBcks` buckets
 				xcln.AddErr(err)
 				nlog.Errorf("%s: %v - skipping %s", j, err, bck.String())
 			}
 			continue
 		}
+		debug.AssertFunc(func() bool { return apc.IsProvider(bck.Provider) }, "expecting normalized provider, got: ", bck.Provider)
+		debug.Assert(bck.Props != nil)
+		j.bck = bck
 		j._jogBck()
 		if xcln.IsAborted() || j.done() {
 			return
@@ -421,7 +677,9 @@ func (j *clnJ) visit(fqn string, de fs.DirEntry) error {
 	if finfo, err := os.Lstat(fqn); err == nil {
 		mtime := finfo.ModTime()
 		if mtime.Add(j.dont()).After(j.now) {
-			return nil // skipping - too early
+			// count files written or migrated within dont_cleanup_time separately
+			j.ini.Xaction.stats.tooFresh.Add(1)
+			return nil
 		}
 	}
 
@@ -438,6 +696,20 @@ func (j *clnJ) visit(fqn string, de fs.DirEntry) error {
 		return nil
 	}
 
+	sysBck := j.bck.IsAIS() && j.bck.IsSystem()
+	// name check for derived content and system buckets (objects: see visitObj)
+	if (parsed.ContentType != fs.ObjCT || sysBck) && isFntlLike(parsed.ObjName, parsed.ContentType) {
+		j.ini.Xaction.stats.skipFntl.Add(1)
+		return nil
+	}
+
+	j.adv.Throttle(j.nvisits, true /*yield*/)
+
+	if sysBck {
+		j.visitSysBck(&parsed, fqn)
+		return nil
+	}
+
 	if parsed.ContentType != fs.ObjCT {
 		j.visitCT(&parsed, fqn)
 	} else {
@@ -446,14 +718,43 @@ func (j *clnJ) visit(fqn string, de fs.DirEntry) error {
 		core.FreeLOM(lom)
 	}
 
-	if j.adv.ShouldCheck(j.nvisits) {
-		j.adv.Refresh()
-		if j.adv.Sleep > 0 {
-			time.Sleep(j.adv.Sleep)
-		}
-	}
-
 	return nil
+}
+
+func (j *clnJ) visitSysBck(parsed *fs.ParsedFQN, fqn string) {
+	switch parsed.ContentType {
+	case fs.WorkCT:
+		j.visitCT(parsed, fqn)
+	case fs.ObjCT, fs.ChunkCT, fs.ChunkMetaCT:
+		if sysBckEntryOrphaned(&j.bck, parsed.ContentType, parsed.ObjName) {
+			cnt := j.ini.Xaction.stats.sysBckRm.Inc()
+			cos.SparseWarn(cmn.Rom.V(5, cos.ModSpace), cnt, j.String(), "rm orphan system-bucket entry:", fqn, "[", cnt, "]")
+			j.sysBck = append(j.sysBck, fqn)
+			j.rmAnyBatch(flagRmSysBck)
+		}
+	default:
+		debug.Func(func() {
+			debug.Assertf(false, "unexpected content type: %q in system bucket: %q", parsed.ContentType, j.bck.String())
+		})
+		nlog.Warningln(j.String(), "unexpected content type: "+parsed.ContentType+" in system bucket: "+j.bck.String())
+	}
+}
+
+// match a shortened (`.x<sha256>`) name and the names derived from it (chunks, manifests, EC)
+// - shortened names have no virtual directories
+// - also matches a user name that looks the same (FNTL-like)
+// - see TODO at the top
+func isFntlLike(name, contentType string) bool {
+	if !fs.HasPrefixFntl(name) || strings.IndexByte(name, filepath.Separator) >= 0 {
+		return false
+	}
+	// check the decoded base first
+	// (derived name may itself be 64 + 2 = 66 = lenShortFntl bytes)
+	ci := fs.CSM.ParseUbase(name, contentType)
+	if ci.Ok && ci.Base != "" {
+		return fs.IsShortFntl(ci.Base)
+	}
+	return fs.IsShortFntl(name)
 }
 
 func (j *clnJ) rmInvalidFQN(fqn, ctType string, err error) {
@@ -472,7 +773,15 @@ func (j *clnJ) rmInvalidFQN(fqn, ctType string, err error) {
 
 	nlog.Warningln(j.String(), "rm", e)
 	j.invalid = append(j.invalid, fqn)
+	j.ini.Xaction.stats.invalidN.Add(1)
 	j.rmAnyBatch(flagRmInvalid)
+}
+
+// appendOldWork queues `fqn` for removal as an "old work file" and bumps
+// the per-run stats counter surfaced via CtlMsg.
+func (j *clnJ) appendOldWork(fqn string) {
+	j.oldWork = append(j.oldWork, fqn)
+	j.ini.Xaction.stats.oldWorkN.Add(1)
 }
 
 func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
@@ -483,7 +792,7 @@ func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
 		if !contentInfo.Ok {
 			j.rmInvalidFQN(fqn, "work", nil)
 		} else if contentInfo.Old {
-			j.oldWork = append(j.oldWork, fqn)
+			j.appendOldWork(fqn)
 			j.rmAnyBatch(flagRmOldWork)
 		}
 
@@ -494,7 +803,7 @@ func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
 	// - remove all slices and metafiles
 	case fs.ECSliceCT:
 		if !j.bck.Props.EC.Enabled {
-			j.oldWork = append(j.oldWork, fqn)
+			j.appendOldWork(fqn)
 			j.rmAnyBatch(flagRmOldWork)
 			return
 		}
@@ -508,7 +817,7 @@ func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
 		j.rmAnyBatch(flagRmMisplacedEC)
 	case fs.ECMetaCT:
 		if !j.bck.Props.EC.Enabled {
-			j.oldWork = append(j.oldWork, fqn)
+			j.appendOldWork(fqn)
 			j.rmAnyBatch(flagRmOldWork)
 			return
 		}
@@ -527,7 +836,7 @@ func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
 
 		// Metafile is saved the last. Since there is no corresponding replica and slice,
 		// it is safe to remove the meta.
-		j.oldWork = append(j.oldWork, fqn)
+		j.appendOldWork(fqn)
 		j.rmAnyBatch(flagRmOldWork)
 
 	case fs.ChunkCT:
@@ -543,6 +852,9 @@ func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
 		}
 		core.FreeLOM(lom)
 	case fs.ChunkMetaCT:
+		if j.isCompletedManifest(parsed) {
+			return // keep -- legitimate completed manifest of a chunked LOM
+		}
 		contentInfo := fs.CSM.ParseUbase(parsed.ObjName, fs.ChunkMetaCT)
 		if !contentInfo.Ok {
 			j.rmInvalidFQN(fqn, "chunk-manifest", nil)
@@ -551,7 +863,7 @@ func (j *clnJ) visitCT(parsed *fs.ParsedFQN, fqn string) {
 		if len(contentInfo.Extras) > 0 {
 			// old partial manifest
 			nlog.Warningln(j.String(), "rm old partial:", fqn, "[", contentInfo.Extras[0], j.bck.Cname(contentInfo.Base), "]")
-			j.oldWork = append(j.oldWork, fqn)
+			j.appendOldWork(fqn)
 			j.rmAnyBatch(flagRmOldWork)
 		}
 
@@ -585,16 +897,18 @@ func (j *clnJ) visitChunk(chunkFQN string, lom *core.LOM, uploadID string) {
 	if completedID != "" {
 		if completedID != uploadID {
 			j.norphan++
+			j.ini.Xaction.stats.orphans.Add(1)
 			if j.norphan%sparseLogCnt == 1 || cmn.Rom.V(5, cos.ModSpace) {
 				nlog.Warningln(j.String(), "orphan chunk", chunkFQN, "vs completed: [", completedID, lom.Cname(), j.norphan, "]")
 			}
-			j.oldWork = append(j.oldWork, chunkFQN)
+			j.appendOldWork(chunkFQN)
 			j.rmAnyBatch(flagRmOldWork)
 		}
 		return
 	}
 
 	j.norphan++
+	j.ini.Xaction.stats.orphans.Add(1)
 
 	// 2. resolve partial; if exists check its age
 	fqn := lom.GenFQN(fs.ChunkMetaCT, uploadID) // (compare with Ufest._fqns())
@@ -605,7 +919,7 @@ func (j *clnJ) visitChunk(chunkFQN string, lom *core.LOM, uploadID string) {
 		if j.norphan%sparseLogCnt == 1 || cmn.Rom.V(5, cos.ModSpace) {
 			nlog.Warningln(j.String(), "orphan chunk", chunkFQN, "from partial: [", fqn, lom.Cname(), j.norphan, "]")
 		}
-		j.oldWork = append(j.oldWork, chunkFQN)
+		j.appendOldWork(chunkFQN)
 		j.rmAnyBatch(flagRmOldWork)
 	}
 
@@ -613,8 +927,47 @@ func (j *clnJ) visitChunk(chunkFQN string, lom *core.LOM, uploadID string) {
 	if j.norphan%sparseLogCnt == 1 || cmn.Rom.V(4, cos.ModSpace) {
 		nlog.Warningln(j.String(), "orphan chunk w/ no manifests", chunkFQN, j.norphan)
 	}
-	j.oldWork = append(j.oldWork, chunkFQN)
+	j.appendOldWork(chunkFQN)
 	j.rmAnyBatch(flagRmOldWork)
+}
+
+// isCompletedManifest returns true when a fs.ChunkMetaCT entry must be kept as
+// a valid completed manifest. Ambiguous source/manifest errors are kept for retry.
+func (*clnJ) isCompletedManifest(parsed *fs.ParsedFQN) (keep bool) {
+	lom := core.AllocLOM(parsed.ObjName)
+	defer core.FreeLOM(lom)
+	if err := lom.InitCmnBck(&parsed.Bck); err != nil {
+		return true
+	}
+	if !lom.TryLock(false) {
+		return true
+	}
+	defer lom.Unlock(false)
+
+	// force md loading from disk
+	lom.Uncache()
+	if err := lom.Load(false /*cache*/, true /*locked*/); err != nil {
+		return !cos.IsNotExist(err) // remove when the source object is absent or unreadable
+	}
+	if !lom.IsChunked() {
+		return false // remove when the source object is not marked as chunked
+	}
+
+	manifest, err := core.NewUfest("", lom, true /*mustExist*/)
+	if err != nil {
+		return true
+	}
+	if err := manifest.LoadCompleted(lom); err != nil {
+		// Keep when the error indicates missing/ambiguous metadata that should be retried.
+		if cos.IsNotExist(err) {
+			return true // nothing to do
+		}
+		if cmn.IsErrLmetaCorrupted(err) || cmn.IsErrLmetaNotFound(err) {
+			return true // cannot decide
+		}
+		return false // failed chunk-manifest load is garbage
+	}
+	return true
 }
 
 func (j *clnJ) _getCompletedID(lom *core.LOM) (id string) {
@@ -652,10 +1005,22 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 		}
 		return
 	}
-	// force md loading from disk
+	short := fs.IsFntl(lom.ObjName) || fs.IsShortFntl(lom.ObjName)
+	if short {
+		if err := lom.Load(false /*cache it*/, false /*locked*/); err != nil || lom.IsFntl() {
+			xcln.stats.skipFntl.Inc()
+			return
+		}
+	}
+
 	lom.Uncache()
 	// and load
 	if errLoad := lom.Load(false /*cache it*/, false /*locked*/); errLoad != nil {
+		if short {
+			// literal or unresolved FNTL - can't tell, keep
+			xcln.stats.skipFntl.Inc()
+			return
+		}
 		if cmn.IsErrLmetaCorrupted(errLoad) {
 			if err := lom.RemoveMain(); err != nil {
 				e := fmt.Errorf("%s rm MD-corrupted %s: %v (nested: %v)", j, lom, errLoad, err)
@@ -673,16 +1038,24 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 		}
 		return
 	}
+	if lom.IsFntl() {
+		xcln.stats.skipFntl.Inc()
+		return
+	}
 
+	// visit checked mtime above. Check LOM atime to skip recently served objects.
 	atime := lom.Atime()
-	switch {
-	// too early atime-wise
-	case atime.Add(j.dont()).After(j.now):
+	if atime.Add(j.dont()).After(j.now) {
 		if cmn.Rom.V(5, cos.ModSpace) {
 			nlog.Infoln("too early for", lom.String(), "atime", lom.Atime().String(), "dont-cleanup", j.dont())
 		}
+		xcln.stats.recentlyAccessed.Add(1)
+		return
+	}
+	xcln.stats.visits.Add(1)
+
+	switch {
 	case lom.IsHRW():
-		// cleanup extra copies; rm zero size if requested
 		if lom.HasCopies() {
 			j.rmExtraCopies(lom)
 		}
@@ -694,8 +1067,11 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 			} else {
 				nlog.Warningln(j.String(), "removed zero-size", lom.Cname())
 				j.ini.StatsT.Inc(stats.CleanupStoreCount)
+				xcln.stats.rmFiles.Add(1)
 			}
+			return
 		}
+		j.peerCheck(lom)
 	case lom.IsCopy():
 		// will be _visited_ separately (if not already)
 	case lom.ECEnabled():
@@ -706,8 +1082,9 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 			j.rmAnyBatch(flagRmMisplacedEC)
 		}
 	default:
-		// misplaced object
+		// local-mpath orphan
 		j.nmisplc++
+		xcln.stats.localMisplc.Add(1)
 		tag, keep := j.keepMisplaced()
 
 		// an unlikely corner case: taking precedence
@@ -724,6 +1101,15 @@ func (j *clnJ) visitObj(fqn string, lom *core.LOM) {
 			j.rmAnyBatch(flagRmMisplacedLOMs)
 		}
 	}
+}
+
+// when the cluster-HRW owner is another target, ask it to establish identity (see peerReply)
+func (j *clnJ) peerCheck(lom *core.LOM) {
+	tsi, err := j.p.smap.HrwObjHash2T(lom.Bck(), lom.Digest())
+	if err != nil || tsi.ID() == core.T.SID() {
+		return
+	}
+	j.ini.Xaction.hdb.Load().Add(lom, tsi)
 }
 
 //
@@ -745,6 +1131,10 @@ func (j *clnJ) rmAnyBatch(specifier int) {
 		}
 	case flagRmMisplacedEC:
 		if int64(len(j.misplaced.ec)) < batch {
+			return
+		}
+	case flagRmSysBck:
+		if int64(len(j.sysBck)) < batch {
 			return
 		}
 	case flagRmInvalid:
@@ -863,8 +1253,8 @@ func (j *clnJ) rmLeftovers(specifier int) {
 		nfiles, nbytes int64
 		xcln           = j.ini.Xaction
 	)
-	old, ml, me, inv := len(j.oldWork), len(j.misplaced.loms), len(j.misplaced.ec), len(j.invalid)
-	nlog.Infoln(j.String(), "[ old:", old, "misplaced obj:", ml, "misplaced ec:", me, "invalid:", inv, "]")
+	old, ml, me, sys, inv := len(j.oldWork), len(j.misplaced.loms), len(j.misplaced.ec), len(j.sysBck), len(j.invalid)
+	nlog.Infoln(j.String(), "[ old:", old, "misplaced obj:", ml, "misplaced ec:", me, "sysbck:", sys, "invalid:", inv, "]")
 
 	// 1. rm older work
 	if specifier&flagRmOldWork != 0 {
@@ -877,7 +1267,7 @@ func (j *clnJ) rmLeftovers(specifier int) {
 				} else {
 					nfiles++
 					nbytes += finfo.Size()
-					j._throttle(nfiles)
+					j.adv.Throttle(nfiles)
 					if cmn.Rom.V(5, cos.ModSpace) {
 						nlog.Infoln(j.String(), "rm old", workfqn, "size", finfo.Size())
 					}
@@ -922,7 +1312,7 @@ func (j *clnJ) rmLeftovers(specifier int) {
 						nlog.Infoln(j.String(), "rm misplaced", mlom.String(), "size", size)
 					}
 
-					j._throttle(nfiles)
+					j.adv.Throttle(nfiles)
 					if j.done() {
 						return
 					}
@@ -940,11 +1330,15 @@ func (j *clnJ) rmLeftovers(specifier int) {
 			if cos.Stat(metaFQN) == nil {
 				continue
 			}
-			if os.Remove(ct.FQN()) == nil {
+			fqn := ct.FQN()
+			finfo, ers := os.Lstat(fqn)
+			if os.Remove(fqn) == nil {
 				nfiles++
-				nbytes += ct.Lsize()
+				if ers == nil {
+					nbytes += finfo.Size()
+				}
 
-				j._throttle(nfiles)
+				j.adv.Throttle(nfiles)
 				if j.done() {
 					return
 				}
@@ -954,24 +1348,16 @@ func (j *clnJ) rmLeftovers(specifier int) {
 		j.now = time.Now()
 	}
 
-	// 4. rm invalid FQNs - unrecognized or malformed content types
+	// 4. rm orphaned system-bucket entries
+	if specifier&flagRmSysBck != 0 {
+		j.rmFQNs(j.sysBck, "system-bucket entry", &nfiles, &nbytes)
+		j.sysBck = j.sysBck[:0]
+		j.now = time.Now()
+	}
+
+	// 5. rm invalid FQNs - unrecognized or malformed content types
 	if specifier&flagRmInvalid != 0 {
-		for _, fqn := range j.invalid {
-			finfo, erw := os.Lstat(fqn)
-			if erw == nil {
-				if err := cos.RemoveFile(fqn); err != nil {
-					e := fmt.Errorf("%s: rm invalid %q: %v", j, fqn, err)
-					xcln.AddErr(e)
-				} else {
-					nfiles++
-					nbytes += finfo.Size()
-					if cmn.Rom.V(5, cos.ModSpace) {
-						nlog.Infoln(j.String(), "rm invalid", fqn, "size", finfo.Size())
-					}
-					j._throttle(nfiles)
-				}
-			}
-		}
+		j.rmFQNs(j.invalid, "invalid", &nfiles, &nbytes)
 		j.invalid = j.invalid[:0]
 		j.now = time.Now()
 	}
@@ -979,14 +1365,29 @@ func (j *clnJ) rmLeftovers(specifier int) {
 	j.ini.StatsT.Add(stats.CleanupStoreSize, nbytes)
 	j.ini.StatsT.Add(stats.CleanupStoreCount, nfiles)
 	xcln.ObjsAdd(int(nfiles), nbytes)
+	xcln.stats.rmFiles.Add(nfiles)
+	xcln.stats.rmBytes.Add(nbytes)
 }
 
-func (j *clnJ) _throttle(n int64) {
-	if j.adv.ShouldCheck(n) {
-		j.adv.Refresh()
-		if j.adv.Sleep > 0 {
-			time.Sleep(j.adv.Sleep)
+func (j *clnJ) rmFQNs(fqns []string, label string, nfiles, nbytes *int64) {
+	xcln := j.ini.Xaction
+	for _, fqn := range fqns {
+		finfo, err := os.Lstat(fqn)
+		if err != nil {
+			continue
 		}
+		if err := cos.RemoveFile(fqn); err != nil {
+			e := fmt.Errorf("%s: rm %s %q: %v", j, label, fqn, err)
+			xcln.AddErr(e)
+			continue
+		}
+		(*nfiles)++
+		size := finfo.Size()
+		*nbytes += size
+		if cmn.Rom.V(5, cos.ModSpace) {
+			nlog.Infoln(j.String(), "rm", label, fqn, "size", size)
+		}
+		j.adv.Throttle(*nfiles)
 	}
 }
 

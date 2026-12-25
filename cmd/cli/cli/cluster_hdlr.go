@@ -1,17 +1,21 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
-// This file handles commands that interact with the cluster.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmd/cli/teb"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/xact"
@@ -34,10 +38,69 @@ const getCluLogsUsage = "Download log archives from all clustered nodes (one TAR
 	indent1 + "see related:\n" +
 	indent1 + "\t - 'ais log get --help'"
 
-const shutdownUsage = "Shutdown a node, gracefully or immediately.\n" +
+const membershipUsage = "Manage cluster membership: add nodes, remove them temporarily or permanently.\n" +
+	indent1 + "All lifecycle subcommands, with the single exception of 'join', accept 'NODE_ID [NODE_ID...]' - a batch of nodes,\n" +
+	indent1 + "comma- or space-separated - and execute it as one coordinated operation.\n" +
+	indent1 + "When required, the cluster runs one global rebalance for the whole batch."
+
+const startMaintUsage = "Put one or more nodes in maintenance mode, temporarily suspending their operation.\n" +
+	indent1 + "Nodes in maintenance remain in the cluster map; use 'stop-maintenance' to reactivate.\n" +
+	indent1 + "\te.g.:\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdStartMaint + " t[QrmZvKdN]'\t- single target;\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdStartMaint + " t[QrmZvKdN] t[HbjTwLpS]'\t- two targets, one rebalance for the batch;\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdStartMaint + " QrmZvKdN,HbjTwLpS'\t- same, comma-separated;\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdStartMaint + " <TAB-TAB>'\t- tab-complete remaining (not yet selected) nodes.\n" +
+	indent1 + "Note: the request is rejected while global rebalance is running; see 'ais show rebalance'."
+
+const stopMaintUsage = "Take one or more nodes out of maintenance mode - activate.\n" +
+	indent1 + "Runs at most one global rebalance for the entire batch.\n" +
+	indent1 + "\te.g.:\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdStopMaint + " t[QrmZvKdN] t[HbjTwLpS]'\t- reactivate both, one rebalance;\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdStopMaint + " <TAB-TAB>'\t- tab-complete remaining nodes currently in maintenance.\n" +
+	indent1 + "Note: if a node was shut down, restart it first and let it re-register with the primary."
+
+const decommissionNodeUsage = "Safely and permanently remove one or more nodes from the cluster.\n" +
+	indent1 + "The operation cannot be undone: a decommissioned node must be re-joined or redeployed.\n" +
+	indent1 + "\te.g.:\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdNodeDecommission + " t[QrmZvKdN] t[HbjTwLpS]'\t- both, one rebalance for the batch;\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdNodeDecommission + " QrmZvKdN,HbjTwLpS --rm-user-data --yes'\t- same, also remove user data.\n" +
+	indent1 + "Note: the request is rejected while global rebalance is running; see 'ais show rebalance'."
+
+const shutdownUsage = "Shutdown one or more nodes, gracefully or immediately.\n" +
 	indent1 + "\tNote: upon shutdown, the node won't be decommissioned - it'll remain in the cluster map\n" +
 	indent1 + "\tand can be manually restarted to rejoin the cluster at any later time;\n" +
+	indent1 + "\tAccepts a batch: 'NODE_ID [NODE_ID...]', comma- or space-separated - one rebalance for all.\n" +
+	indent1 + "\te.g.:\n" +
+	indent1 + "\t- 'ais cluster " + cmdMembership + " " + cmdShutdown + " t[QrmZvKdN] t[HbjTwLpS] --yes'\t- shut down both with one rebalance;\n" +
 	indent1 + "\tsee also: 'ais advanced " + cmdRmSmap + "'"
+
+const setPrimaryUsage = "Select a new primary proxy/gateway.\n" +
+	indent1 + "Without '--force': orderly handover within the same cluster; the request must hit the current primary,\n" +
+	indent1 + "and NODE_ID must be an electable proxy in the current cluster.\n" +
+	indent1 + "With '--force': advanced recovery operation; the request must still hit the source/current primary.\n" +
+	indent1 + "If NODE_ID belongs to a different cluster, the source primary force-joins that destination cluster\n" +
+	indent1 + "and then makes sure all source-cluster members do the same. This can be used (a) to grow the destination\n" +
+	indent1 + "cluster by all nodes from the source cluster at once, and (b) to recover from split-brain.\n" +
+	indent1 + "\te.g.:\n" +
+	indent1 + "\torderly handover (no '--force'):\n" +
+	indent1 + "\t- 'ais cluster set-primary p[abc]'\t- transfer primary role to p[abc];\n" +
+	indent1 + "\t- 'ais cluster set-primary p[abc] http://10.0.0.5:51080'\t- same, with direct URL of p[abc];\n" +
+	indent1 + "\tsame-cluster primary change with '--force':\n" +
+	indent1 + "\t- 'ais cluster set-primary p[abc] --force'\t- set p[abc] as primary, still subject to same-cluster validation;\n" +
+	indent1 + "\tcross-cluster force-join ('--force'):\n" +
+	indent1 + "\t  Force-joins all source-cluster nodes into a destination cluster in one shot.\n" +
+	indent1 + "\t  Prerequisite: disable rebalance in the destination cluster:\n" +
+	indent1 + "\t  'AIS_ENDPOINT=http://DST:PORT ais config cluster rebalance.enabled false'.\n" +
+	indent1 + "\t- 'ais cluster set-primary p[dst] http://DST:PORT --force'\t- run against the source primary; force-join the source cluster\n" +
+	indent1 + "\t       into the destination cluster led by p[dst] at DST:PORT;\n" +
+	indent1 + "\t- 'AIS_ENDPOINT=http://SRC:PORT ais cluster set-primary p[dst] http://DST:PORT --force'\t- same, with the source endpoint explicit.\n" +
+	indent1 + "After cross-cluster force-join, re-enable rebalance and consider 'ais start rebalance' and, for remote backends, 'ais prefetch'."
+
+const remoteAttachUsage = "Attach remote ais cluster, e.g.:\n" +
+	indent1 + "\t- 'ais cluster remote-attach remais=https://remais.example.com:51080'\t- attach under alias 'remais';\n" +
+	indent1 + "\t- 'ais cluster remote-attach remais https://remais.example.com:51080'\t- same;\n" +
+	indent1 + "\t- 'ais show remote-cluster'\t- show attached clusters.\n" +
+	nvUsageRef
 
 var (
 	clusterCmdsFlags = map[string][]cli.Flag{
@@ -55,6 +118,7 @@ var (
 		cmdJoin: {
 			roleFlag,
 			nonElectableFlag,
+			joinWeightFlag,
 		},
 		cmdStartMaint: {
 			noRebalanceFlag,
@@ -96,7 +160,7 @@ var (
 		Usage:     jobStartRebalance.Usage,
 		ArgsUsage: jobStartRebalance.ArgsUsage,
 		Flags:     sortFlags(jobStartRebalance.Flags),
-		Action:    jobStartRebalance.Action,
+		Action:    jobStartRebalance.Action, // startRebHandler
 	}
 	stopRebalance = cli.Command{
 		Name:   commandStop,
@@ -115,7 +179,7 @@ var (
 			}),
 			{
 				Name:      cmdCluAttach,
-				Usage:     "Attach remote ais cluster",
+				Usage:     remoteAttachUsage,
 				ArgsUsage: attachRemoteAISArgument,
 				Flags:     sortFlags(clusterCmdsFlags[cmdAttach]),
 				Action:    attachRemoteAISHandler,
@@ -145,11 +209,19 @@ var (
 			},
 			{
 				Name:         cmdPrimary,
-				Usage:        "Select a new primary proxy/gateway",
+				Usage:        setPrimaryUsage,
 				ArgsUsage:    nodeIDArgument + " [URL]",
 				Flags:        sortFlags(clusterCmdsFlags[cmdPrimary]),
 				Action:       setPrimaryHandler,
 				BashComplete: suggestProxies,
+			},
+			{
+				Name: cmdSoftVersion,
+				Usage: "Show node software versions observed by the primary or published in the cluster map.\n" +
+					indent1 + "Use '--force' to publish now; every member, including nodes in maintenance, must run v" + cmn.Ver5_3 + " or later.\n" +
+					indent1 + "Once published, nodes older than v" + cmn.Ver5_3 + " cannot join.",
+				Flags:  sortFlags([]cli.Flag{forceFlag, jsonFlag}),
+				Action: softVersionHandler,
 			},
 			{
 				Name:      cmdDownloadLogs,
@@ -175,7 +247,7 @@ var (
 			// node level
 			{
 				Name:  cmdMembership,
-				Usage: "Manage cluster membership (add/remove nodes, temporarily or permanently)",
+				Usage: membershipUsage,
 				Subcommands: []cli.Command{
 					{
 						Name:      cmdJoin,
@@ -186,38 +258,39 @@ var (
 					},
 					{
 						Name:         cmdStartMaint,
-						Usage:        "Put node in maintenance mode, temporarily suspend its operation",
-						ArgsUsage:    nodeIDArgument,
+						Usage:        startMaintUsage,
+						ArgsUsage:    nodeIDsArgument,
 						Flags:        sortFlags(clusterCmdsFlags[cmdStartMaint]),
 						Action:       nodeMaintShutDecommHandler,
-						BashComplete: suggestAllNodes,
+						BashComplete: suggestAllNodesMulti,
 					},
 					{
 						Name:         cmdStopMaint,
-						Usage:        "Take node out of maintenance mode - activate",
-						ArgsUsage:    nodeIDArgument,
+						Usage:        stopMaintUsage,
+						ArgsUsage:    nodeIDsArgument,
 						Flags:        sortFlags(clusterCmdsFlags[cmdStopMaint]),
 						Action:       nodeMaintShutDecommHandler,
 						BashComplete: suggestNodesInMaint,
 					},
 					{
 						Name:         cmdNodeDecommission,
-						Usage:        "Safely and permanently remove node from the cluster",
-						ArgsUsage:    nodeIDArgument,
+						Usage:        decommissionNodeUsage,
+						ArgsUsage:    nodeIDsArgument,
 						Flags:        sortFlags(clusterCmdsFlags[cmdNodeDecommission+".node"]),
 						Action:       nodeMaintShutDecommHandler,
-						BashComplete: suggestAllNodes,
+						BashComplete: suggestAllNodesMulti,
 					},
 					{
 						Name:         cmdShutdown,
 						Usage:        shutdownUsage,
-						ArgsUsage:    nodeIDArgument,
+						ArgsUsage:    nodeIDsArgument,
 						Flags:        sortFlags(clusterCmdsFlags[cmdShutdown+".node"]),
 						Action:       nodeMaintShutDecommHandler,
-						BashComplete: suggestAllNodes,
+						BashComplete: suggestAllNodesMulti,
 					},
 				},
 			},
+			placementCmd,
 			{
 				Name:         cmdResetStats,
 				Usage:        "Reset cluster or node stats (all cumulative metrics or only errors)",
@@ -279,26 +352,14 @@ func clusterShutdownHandler(c *cli.Context) error {
 		return err
 	}
 	if !flagIsSet(c, yesFlag) {
-		warn := fmt.Sprintf("shutting down cluster (UUID=%s, primary=[%s, %s])",
+		actionWarnf(c, "shutting down cluster (UUID=%s, primary=[%s, %s])",
 			smap.UUID, smap.Primary.ID(), smap.Primary.PubNet.URL)
-		actionWarn(c, warn)
 		if !confirm(c, "Proceed?") {
 			return nil
 		}
-		// on the off-chance anything changed during 'confirm' interaction
-		curSmap = nil
-		smap, err = getClusterMap(c)
-		if err != nil {
-			return err
-		}
 	}
 
-	// [NOTE]
-	// - cluster (shutdown|decommission) via non-primary works as well
-	// - still, _primary_ would be a better choice
-	bp := apiBP
-	bp.URL = smap.Primary.PubNet.URL
-	if err := api.ShutdownCluster(bp); err != nil {
+	if err := api.ShutdownCluster(apiBP); err != nil {
 		return V(err)
 	}
 
@@ -312,25 +373,15 @@ func clusterDecommissionHandler(c *cli.Context) error {
 		return err
 	}
 	if !flagIsSet(c, yesFlag) {
-		warn := fmt.Sprintf("about to permanently decommission cluster (UUID=%s, primary=[%s, %s]).",
+		actionWarnf(c, "about to permanently decommission cluster (UUID=%s, primary=[%s, %s]).",
 			smap.UUID, smap.Primary.ID(), smap.Primary.PubNet.URL)
-		actionWarn(c, warn)
 		if !confirm(c, "The operation cannot be undone. Proceed?") {
 			return nil
-		}
-		curSmap = nil
-		smap, err = getClusterMap(c)
-		if err != nil {
-			return err
 		}
 	}
 	rmUserData := flagIsSet(c, rmUserDataFlag)
 
-	// [NOTE] ditto (see above)
-	bp := apiBP
-	bp.URL = smap.Primary.PubNet.URL
-
-	if err := api.DecommissionCluster(bp, rmUserData); err != nil {
+	if err := api.DecommissionCluster(apiBP, rmUserData); err != nil {
 		return V(err)
 	}
 	actionDone(c, "Cluster successfully decommissioned")
@@ -382,6 +433,13 @@ func joinNodeHandler(c *cli.Context) (err error) {
 	}
 
 	var flags cos.BitFlags
+	if flagIsSet(c, joinWeightFlag) {
+		weight := c.Int64(joinWeightFlag.Name)
+		if daemonType != apc.Target || weight <= 0 {
+			return fmt.Errorf("option %s requires a positive target placement weight", qflprn(joinWeightFlag))
+		}
+		nodeInfo.SetPlacementWeight(weight)
+	}
 	if flagIsSet(c, nonElectableFlag) {
 		if daemonType == apc.Target {
 			return fmt.Errorf("option %s does not apply - targets are non-electable", qflprn(nonElectableFlag))
@@ -416,32 +474,80 @@ func nodeMaintShutDecommHandler(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	node, sname, err := getNode(c, c.Args().Get(0))
-	if err != nil {
-		return err
-	}
 	action := c.Command.Name
-	if smap.IsPrimary(node) {
-		return fmt.Errorf("%s is primary (cannot %s the primary node)", sname, action)
+	var (
+		nodeArgs     = make([]string, 0, c.NArg())
+		outOfService []string
+		hasTarget    bool
+	)
+	for _, arg := range c.Args() {
+		for _, nodeArg := range splitCsv(arg) {
+			if nodeArg != "" {
+				nodeArgs = append(nodeArgs, nodeArg)
+			}
+		}
+	}
+	if len(nodeArgs) == 0 {
+		return missingArgumentsError(c, c.Command.ArgsUsage)
 	}
 	var (
+		snames    = make([]string, 0, len(nodeArgs))
+		daemonIDs = make([]string, 0, len(nodeArgs))
+		seen      = make(cos.StrSet, len(nodeArgs))
+	)
+	for _, nodeArg := range nodeArgs {
+		node, sname, err := getNode(c, nodeArg)
+		if err != nil {
+			return err
+		}
+		if smap.IsPrimary(node) {
+			return fmt.Errorf("%s is primary (cannot %s the primary node)", sname, action)
+		}
+		if _, ok := seen[node.ID()]; ok {
+			return fmt.Errorf("%s is specified more than once", sname)
+		}
+		seen[node.ID()] = struct{}{}
+		snames = append(snames, sname)
+		daemonIDs = append(daemonIDs, node.ID())
+		hasTarget = hasTarget || node.IsTarget()
+		if node.IsTarget() && node.InMaintOrDecomm() {
+			// inactive and will not rebalance - see warning below
+			outOfService = append(outOfService, sname)
+		}
+	}
+
+	// make apc.ActValRmNode
+	var (
 		xid               string
-		skipRebalance     = flagIsSet(c, noRebalanceFlag) || node.IsProxy()
+		sname             = strings.Join(snames, ", ")
+		skipRebalance     = flagIsSet(c, noRebalanceFlag) || !hasTarget
 		noShutdown        = flagIsSet(c, noShutdownFlag)
 		rmUserData        = flagIsSet(c, rmUserDataFlag)
 		keepInitialConfig = flagIsSet(c, keepInitialConfigFlag)
 		actValue          = &apc.ActValRmNode{
-			DaemonID:      node.ID(),
 			SkipRebalance: skipRebalance,
 			NoShutdown:    noShutdown,
 		}
 	)
-	if skipRebalance && node.IsTarget() {
-		warn := fmt.Sprintf("executing %q _and_ not running global rebalance may lead to a loss of data!", action)
-		actionWarn(c, warn)
+	actValue.SetIDs(daemonIDs...)
+	if skipRebalance && hasTarget {
+		actionWarnf(c, "executing %q _and_ not running global rebalance may lead to a loss of data!", action)
 		fmt.Fprintln(c.App.Writer,
 			"To rebalance the cluster manually at a later time, run: `ais start rebalance`")
 	}
+	// removing (or shutting down) a node that is already out of service never rebalances:
+	// the cluster has no active target to migrate from. If the node went out of service
+	// with no rebalance, its data was never migrated and leaves with it.
+	if len(outOfService) > 0 && (action == cmdNodeDecommission || action == cmdShutdown) {
+		verb := "shut down"
+		if action == cmdNodeDecommission {
+			verb = "removed"
+		}
+		actionWarnf(c, "%s: already out of service - will be %s without migrating data; if %s was used "+
+			"to take it out, run `ais start rebalance` first (and wait for it to finish)",
+			strings.Join(outOfService, ", "), verb, qflprn(noRebalanceFlag))
+	}
+
 	if action == cmdNodeDecommission {
 		actValue.NoShutdown = noShutdown
 		actValue.RmUserData = rmUserData
@@ -455,6 +561,8 @@ func nodeMaintShutDecommHandler(c *cli.Context) error {
 			return fmt.Errorf(fmterr, qflprn(rmUserDataFlag))
 		}
 	}
+
+	// confirm and execute
 	switch action {
 	case cmdStartMaint:
 		if !flagIsSet(c, yesFlag) {
@@ -495,58 +603,136 @@ func nodeMaintShutDecommHandler(c *cli.Context) error {
 	if xid != "" {
 		fmt.Fprintf(c.App.Writer, fmtRebalanceStarted, xid)
 	}
-	switch action {
-	case cmdStopMaint:
-		fmt.Fprintf(c.App.Writer, "%s is now active\n", sname)
-	case cmdNodeDecommission:
-		if skipRebalance || node.IsProxy() {
-			fmt.Fprintf(c.App.Writer, "%s has been decommissioned (permanently removed from the cluster)\n", sname)
-		} else {
-			fmt.Fprintf(c.App.Writer,
-				"%s is being decommissioned, please wait for cluster rebalancing to finish...\n", sname)
+
+	// report
+	for _, sname := range snames {
+		switch action {
+		case cmdStopMaint:
+			fmt.Fprintf(c.App.Writer, "%s is now active\n", sname)
+		case cmdNodeDecommission:
+			if skipRebalance {
+				fmt.Fprintf(c.App.Writer, "%s has been decommissioned (permanently removed from the cluster)\n", sname)
+			} else {
+				fmt.Fprintf(c.App.Writer,
+					"%s is being decommissioned, please wait for cluster rebalancing to finish...\n", sname)
+			}
+		case cmdShutdown:
+			if skipRebalance {
+				fmt.Fprintf(c.App.Writer, "%s has been shut down\n", sname)
+			} else {
+				fmt.Fprintf(c.App.Writer,
+					"%s is shutting down, please wait for cluster rebalancing to finish\n", sname)
+			}
+			fmt.Fprintf(c.App.Writer, "\nNote: the node %s is _not_ decommissioned - it remains in the cluster map and can be manually\n", sname)
+			fmt.Fprintf(c.App.Writer, "restarted at any later time (and subsequently activated via '%s' operation).\n", cmdStopMaint)
+		case cmdStartMaint:
+			fmt.Fprintf(c.App.Writer, "%s is now in maintenance mode\n", sname)
 		}
-	case cmdShutdown:
-		if skipRebalance || node.IsProxy() {
-			fmt.Fprintf(c.App.Writer, "%s has been shut down\n", sname)
-		} else {
-			fmt.Fprintf(c.App.Writer,
-				"%s is shutting down, please wait for cluster rebalancing to finish\n", sname)
-		}
-		fmt.Fprintf(c.App.Writer, "\nNote: the node %s is _not_ decommissioned - it remains in the cluster map and can be manually\n", sname)
-		fmt.Fprintf(c.App.Writer, "restarted at any later time (and subsequently activated via '%s' operation).\n", cmdStopMaint)
-	case cmdStartMaint:
-		fmt.Fprintf(c.App.Writer, "%s is now in maintenance mode\n", sname)
 	}
 	return nil
+}
+
+func softVersionHandler(c *cli.Context) error {
+	if c.NArg() != 0 {
+		return incorrectUsageMsg(c, "%s takes no arguments", cmdSoftVersion)
+	}
+	if flagIsSet(c, forceFlag) {
+		if err := api.SetSoftVersion(apiBP); err != nil {
+			return softVersionErr(c, err)
+		}
+	}
+	versions, err := api.GetSoftVersions(apiBP)
+	if err != nil {
+		return softVersionErr(c, err)
+	}
+	if flagIsSet(c, jsonFlag) {
+		return teb.Print(versions, "", teb.Jopts(true))
+	}
+
+	names := versions.Nodes.Keys()
+	slices.Sort(names)
+	tw := newTabWriter(c)
+	fmt.Fprintln(tw, "NODE\tSOFTWARE VERSION")
+	for _, name := range names {
+		ver := versions.Nodes[name]
+		if ver == "" {
+			ver = "unknown"
+		}
+		fmt.Fprintf(tw, "%s\t%s\n", name, ver)
+	}
+	tw.Flush()
+	if versions.Level != "" {
+		fmt.Fprintln(c.App.Writer, "Published in the cluster map: nodes older than", versions.Level, "cannot join")
+	} else {
+		fmt.Fprintln(c.App.Writer, "Observed by the primary, pending publication")
+	}
+	return nil
+}
+
+// failure path only: explain a pre-5.3 primary
+// TODO: same for a pre-5.3 gateway at AIS_ENDPOINT (it rejects the query without forwarding to primary)
+func softVersionErr(c *cli.Context, err error) error {
+	smap, errV := getClusterMap(c)
+	if errV != nil {
+		return err
+	}
+	if ver, errV := api.GetSoftwareVersion(apiBP, smap.Primary); errV == nil && !cos.VersionAtLeast(ver, cmn.Ver5_3) {
+		return fmt.Errorf("primary %s runs %s: '%s' requires v%s or later", smap.Primary.StringEx(), ver, cmdSoftVersion, cmn.Ver5_3)
+	}
+	return err
 }
 
 func setPrimaryHandler(c *cli.Context) error {
 	if c.NArg() == 0 {
 		return missingArgumentsError(c, c.Command.ArgsUsage)
 	}
+
+	toURL, errU := parsePrimaryURL(c)
+	if errU != nil {
+		return errU
+	}
+
+	force := flagIsSet(c, forceFlag)
 	node, sname, err := arg0Node(c)
 	if err != nil {
+		// (split brain)
+		if _, ok := err.(*errDoesNotExist); ok && force {
+			if toURL == "" {
+				return errors.New("force-joining source cluster to destination cluster requires destination primary URL")
+			}
+			pid := c.Args().Get(0)
+			sname = meta.Pname(pid)
+
+			if strings.HasPrefix(pid, meta.TnamePrefix) {
+				return incorrectUsageMsg(c, "expecting proxy ID or name, got target %s", pid)
+			}
+			if strings.HasPrefix(pid, meta.PnamePrefix) {
+				sname = pid
+				pid = meta.N2ID(sname)
+			}
+
+			smap, e := getClusterMap(c)
+			if e != nil {
+				return V(e)
+			}
+			actionWarnf(c, "about to force-join cluster (UUID=%s, primary=[%s, %s]) to a different cluster where primary=[%s, %s]\n"+
+				"Prerequisite: destination cluster rebalance must be disabled, e.g.:\n"+
+				"  AIS_ENDPOINT=%s ais config cluster rebalance.enabled false",
+				smap.UUID, smap.Primary.ID(), smap.Primary.PubNet.URL, pid, toURL, toURL,
+			)
+			if !confirm(c, "The operation cannot be undone. Proceed?") {
+				return nil
+			}
+			return psetForce(c, pid, sname, toURL)
+		}
 		return err
 	}
+
 	if !node.IsProxy() {
 		return incorrectUsageMsg(c, "%s is not a proxy", sname)
 	}
-
-	// force
-	var (
-		toURL = c.Args().Get(1)
-		force = flagIsSet(c, forceFlag)
-	)
 	if force {
-		if err := api.SetPrimary(apiBP, node.ID(), toURL, true /*force*/); err != nil {
-			return err
-		}
-		var s string
-		if toURL != "" {
-			s = " (at " + toURL + ")"
-		}
-		actionDone(c, fmt.Sprintf("%s%s is now a new primary", sname, s))
-		return nil
+		return psetForce(c, node.ID(), sname, toURL) // same cluster
 	}
 
 	// regular
@@ -560,10 +746,45 @@ func setPrimaryHandler(c *cli.Context) error {
 	}
 
 	if err := api.SetPrimary(apiBP, node.ID(), toURL, false /*force*/); err != nil {
-		return err
+		return V(err)
 	}
 
 	actionDone(c, sname+" is now a new primary")
+	return nil
+}
+
+func parsePrimaryURL(c *cli.Context) (string, error) {
+	if c.NArg() > 2 {
+		return "", incorrectUsageMsg(c, "too many arguments")
+	}
+	if c.NArg() < 2 {
+		return "", nil
+	}
+
+	raw := c.Args().Get(1)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid URL %q: expecting full URL, e.g. http://host:port", raw)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("invalid URL %q: expecting http:// or https://", raw)
+	}
+	return raw, nil
+}
+
+func psetForce(c *cli.Context, pid, sname, toURL string) error {
+	if err := cos.ValidateDaemonID(pid); err != nil {
+		return fmt.Errorf("set primary with force: %v", err)
+	}
+	if err := api.SetPrimary(apiBP, pid, toURL, true /*force*/); err != nil {
+		return V(err)
+	}
+
+	var s string
+	if toURL != "" {
+		s = " (at " + toURL + ")"
+	}
+	actionDonef(c, "%s%s is now a new primary (set with force)", sname, s)
 	return nil
 }
 
@@ -574,14 +795,37 @@ func startRebHandler(c *cli.Context) (err error) {
 	}
 
 	xargs := xact.ArgsMsg{Kind: apc.ActRebalance}
+
+	cleanup := flagIsSet(c, rebalanceCleanupModeFlag)
+
+	// --force is meaningful only in cleanup mode. Without it, an object whose HRW peer
+	// has a diverged copy (size/checksum/version mismatch) is kept locally; with it,
+	// the local (misplaced) copy is removed.
+	// See reb/cleanup.go (keepDiverged vs removeDiverged).
+
+	if !cleanup && flagIsSet(c, rebalanceForceFlag) {
+		return fmt.Errorf("%s is only valid with %s", qflprn(rebalanceForceFlag), qflprn(rebalanceCleanupModeFlag))
+	}
+	if cleanup {
+		if flagIsSet(c, latestVerFlag) || flagIsSet(c, syncFlag) {
+			return incorrectUsageMsg(c, "%s is incompatible with %s and %s",
+				qflprn(rebalanceCleanupModeFlag), qflprn(latestVerFlag), qflprn(syncFlag))
+		}
+		// any running rebalance blocks --cleanup, regardless of scope on either side
+		if running, xid := isRebRunning(); running {
+			return fmt.Errorf("cannot 'start rebalance --cleanup': %q is currently running", xid)
+		}
+		xargs.Flags |= xact.FlagRemoveMisplaced
+		xargs.Force = flagIsSet(c, rebalanceForceFlag)
+	}
+
 	if flagIsSet(c, latestVerFlag) {
 		xargs.Flags |= xact.FlagLatestVer
 	}
 	if flagIsSet(c, syncFlag) {
 		xargs.Flags |= xact.FlagSync
 		if xargs.Flags&xact.FlagLatestVer != 0 {
-			warn := fmt.Sprintf("%s implies %s (the latter is redundant)", qflprn(syncFlag), qflprn(latestVerFlag))
-			actionWarn(c, warn)
+			actionWarnf(c, "%s implies %s (the latter is redundant)", qflprn(syncFlag), qflprn(latestVerFlag))
 		}
 	}
 
@@ -639,7 +883,7 @@ func stopReb(c *cli.Context, xid string) error {
 	if err := xstop(&xargs); err != nil {
 		return V(err)
 	}
-	actionDone(c, fmt.Sprintf("Stopped %s[%s]\n", apc.ActRebalance, xid))
+	actionDonef(c, "Stopped %s[%s]\n", apc.ActRebalance, xid)
 	return nil
 }
 

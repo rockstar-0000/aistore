@@ -1,14 +1,13 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/exec"
 
 	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/authn"
@@ -27,8 +26,6 @@ func Init(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	// kubernetes
-	k8sDetected = detectK8s()
 
 	// auth
 	token := os.Getenv(env.AisAuthToken)
@@ -45,18 +42,11 @@ func Init(args []string) (err error) {
 
 	var (
 		cargs = cmn.TransportArgs{
-			DialTimeout: gcfg.Timeout.TCPTimeout,
-			Timeout:     gcfg.Timeout.HTTPTimeout,
+			DialTimeout:   gcfg.Timeout.TCPTimeout,
+			ClientTimeout: gcfg.Timeout.HTTPTimeout,
 		}
-		sargs = cmn.TLSArgs{
-			ClientCA:    gcfg.Cluster.ClientCA,
-			Certificate: gcfg.Cluster.Certificate,
-			Key:         gcfg.Cluster.CertKey,
-			SkipVerify:  gcfg.Cluster.SkipVerifyCrt,
-		}
+		sargs = clientTLSArgs()
 	)
-
-	cmn.EnvToTLS(&sargs)
 
 	apiBP = api.BaseParams{
 		URL:   clusterURL,
@@ -92,6 +82,17 @@ func Init(args []string) (err error) {
 		}
 	}
 	return nil
+}
+
+func clientTLSArgs() (sargs cmn.TLSArgs) {
+	sargs = cmn.TLSArgs{
+		ClientCA:    gcfg.Cluster.ClientCA,
+		Certificate: gcfg.Cluster.Certificate,
+		Key:         gcfg.Cluster.CertKey,
+		SkipVerify:  gcfg.Cluster.SkipVerifyCrt,
+	}
+	cmn.EnvToTLS(&sargs)
+	return
 }
 
 // resolving order:
@@ -130,12 +131,4 @@ func getClusterEndpoint(gcfg *config.Config) string {
 	}
 
 	return gcfg.Cluster.DefaultAISHost
-}
-
-func detectK8s() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), execLinuxCommandTime)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "which", "kubectl")
-	err := cmd.Run()
-	return err == nil
 }

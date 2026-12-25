@@ -1,7 +1,8 @@
 // Package archive: write, read, copy, append, list primitives
 // across all supported formats
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package archive
 
@@ -114,7 +115,7 @@ func NewReader(mime string, fh io.Reader, size ...int64) (ar Reader, err error) 
 	case ExtTgz, ExtTarGz:
 		ar = &tgzReader{}
 	case ExtZip:
-		debug.Assert(len(size) > 0 && size[0] > 0, "size required")
+		debug.AssertFunc(func() bool { return len(size) > 0 && size[0] > 0 }, "size required")
 		ar = &zipReader{size: size[0]}
 	case ExtTarLz4:
 		ar = &lz4Reader{}
@@ -138,7 +139,7 @@ func (m *matcher) init() (err error) {
 	}
 	switch m.mmode {
 	case MatchMode[_regexp]:
-		debug.Assert(!cos.MatchAll(m.regex)) // match-all("", "*") must use mmode == prefix
+		debug.AssertFunc(func() bool { return !cos.MatchAll(m.regex) }) // match-all("", "*") must use mmode == prefix
 		m.re, err = regexp.Compile(m.regex)
 	case MatchMode[_prefix], MatchMode[_suffix], MatchMode[_substr], MatchMode[_wdskey]:
 		// do nothing
@@ -163,7 +164,7 @@ func (m *matcher) do(filename string) bool {
 	case MatchMode[_substr]:
 		return strings.Contains(filename, m.regex)
 	default:
-		debug.Assert(m.mmode == MatchMode[_wdskey], m.mmode)
+		debug.AssertFunc(func() bool { return m.mmode == MatchMode[_wdskey] }, m.mmode)
 		return m.regex == cos.WdsKey(filename)
 	}
 }
@@ -192,7 +193,7 @@ func (tr *tarReader) ReadUntil(rcb ArchRCB, regex, mmode string) error {
 		if !matcher.do(hdr.Name) {
 			continue
 		}
-		csl := &cslLimited{LimitedReader: io.LimitedReader{R: tr.tr, N: hdr.Size}}
+		csl := &cslLimited{LimitedReader: io.LimitedReader{R: tr.tr, N: hdr.Size}, size: hdr.Size}
 		if stop, err := rcb.Call(hdr.Name, csl, hdr); stop || err != nil {
 			return err
 		}
@@ -210,7 +211,7 @@ func (tr *tarReader) ReadOne(filename string) (cos.ReadCloseSizer, error) {
 			return nil, err
 		}
 		if hdr.Name == filename || namesEq(hdr.Name, filename) {
-			return &cslLimited{LimitedReader: io.LimitedReader{R: tr.tr, N: hdr.Size}}, nil
+			return &cslLimited{LimitedReader: io.LimitedReader{R: tr.tr, N: hdr.Size}, size: hdr.Size}, nil
 		}
 	}
 }
@@ -271,8 +272,10 @@ func (zr *zipReader) ReadUntil(rcb ArchRCB, regex, mmode string) error {
 		if finfo.IsDir() {
 			continue
 		}
-		debug.Assertf(finfo.Size() == int64(f.FileHeader.UncompressedSize64),
-			"%d vs %d", finfo.Size(), f.FileHeader.UncompressedSize64)
+		debug.Func(func() {
+			debug.Assertf(finfo.Size() == int64(f.FileHeader.UncompressedSize64),
+				"%d vs %d", finfo.Size(), f.FileHeader.UncompressedSize64)
+		})
 
 		if !matcher.do(f.FileHeader.Name) {
 			continue
@@ -298,8 +301,10 @@ func (zr *zipReader) ReadOne(filename string) (reader cos.ReadCloseSizer, err er
 		if finfo.IsDir() {
 			continue
 		}
-		debug.Assertf(finfo.Size() == int64(f.FileHeader.UncompressedSize64),
-			"%d vs %d", finfo.Size(), f.FileHeader.UncompressedSize64)
+		debug.Func(func() {
+			debug.Assertf(finfo.Size() == int64(f.FileHeader.UncompressedSize64),
+				"%d vs %d", finfo.Size(), f.FileHeader.UncompressedSize64)
+		})
 
 		if f.FileHeader.Name == filename || namesEq(f.FileHeader.Name, filename) {
 			csf := &cslFile{size: finfo.Size()}
@@ -334,14 +339,20 @@ func (lzr *lz4Reader) ReadOne(filename string) (cos.ReadCloseSizer, error) {
 type (
 	cslLimited struct {
 		io.LimitedReader
+		size int64
 	}
 	cslClose struct {
 		gzr io.ReadCloser
 		R   io.Reader
 		N   int64
 	}
-	cslFile struct {
+	cslFile struct { // used only by zipReader
 		file io.ReadCloser
+		size int64
+	}
+	cslRange struct {
+		io.LimitedReader
+		r    cos.ReadCloseSizer
 		size int64
 	}
 )
@@ -350,8 +361,14 @@ type (
 // assorted 'limited' readers
 //
 
-func (csl *cslLimited) Size() int64 { return csl.N }
-func (*cslLimited) Close() error    { return nil } // NopCloser, unlike the other two (below)
+// total size, fixed at construction
+func (csl *cslLimited) Size() int64 { return csl.size }
+
+// number of bytes still unread - decremented by the embedded io.LimitedReader
+// (currently unused)
+func (csl *cslLimited) Len() int64 { return csl.N }
+
+func (*cslLimited) Close() error { return nil } // NopCloser, unlike the other two (below)
 
 func (csc *cslClose) Read(b []byte) (int, error) { return csc.R.Read(b) }
 func (csc *cslClose) Size() int64                { return csc.N }
@@ -363,10 +380,10 @@ func (csf *cslFile) Close() error               { return csf.file.Close() }
 
 // in re `--absolute-names` (simplified)
 func namesEq(n1, n2 string) bool {
-	if n1[0] == filepath.Separator {
+	if n1 != "" && n1[0] == filepath.Separator {
 		n1 = n1[1:]
 	}
-	if n2[0] == filepath.Separator {
+	if n2 != "" && n2[0] == filepath.Separator {
 		n2 = n2[1:]
 	}
 	return n1 == n2
@@ -407,3 +424,29 @@ func (drain *Drain) Call(_ string, r cos.ReadCloseSizer, _ any) (bool, error) {
 }
 
 func (drain *Drain) Totals() (size, num int64) { return drain.size, drain.num }
+
+//////////////
+// cslRange //
+//////////////
+
+func (csr *cslRange) Size() int64  { return csr.size }
+func (csr *cslRange) Len() int64   { return csr.N }
+func (csr *cslRange) Close() error { return csr.r.Close() }
+
+// return a reader for [off, off+length) over an already-open archived-file reader:
+// - range over the extracted file bytes, not over the containing archive bytes
+// - the returned range-reader owns and closes the original archived-file `r`
+// - on error, `r` is closed before returning
+func RangeReader(r cos.ReadCloseSizer, off, length int64) (cos.ReadCloseSizer, error) {
+	if off != 0 {
+		if _, err := io.CopyN(io.Discard, r, off); err != nil {
+			_ = r.Close()
+			return nil, err
+		}
+	}
+	return &cslRange{
+		LimitedReader: io.LimitedReader{R: r, N: length},
+		r:             r,
+		size:          length,
+	}, nil
+}

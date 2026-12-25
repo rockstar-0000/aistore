@@ -1,20 +1,51 @@
 #
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 import tarfile
 import unittest
 from io import BytesIO
+from unittest.mock import patch
 
+from aistore.sdk.batch.errors import BatchTruncatedError
 from aistore.sdk.errors import AISError
+from aistore.sdk.const import GB_IN, GB_MISSING_FILES_DIR
 
 from tests.integration import REMOTE_SET
 from tests.integration.sdk.parallel_test_base import ParallelTestBase
 from tests.utils import case_matrix
 
 
-class TestBatch(ParallelTestBase):
+class TestBatch(ParallelTestBase):  # pylint: disable=too-many-public-methods
     """Integration tests for Batch API with various modes and configurations."""
+
+    @case_matrix([(True, False), (False, False), (False, True)])
+    def test_close_batch_before_iteration(self, case):
+        """Close the HTTP response even when no batch entries are read."""
+        streaming_get, decode_as_stream = case
+        obj, _ = self._create_object_with_content()
+        batch = self.client.batch(objects=[obj], streaming_get=streaming_get)
+        request = batch.request_client.request
+
+        def capture_response(*args, **kwargs):
+            response = request(*args, **kwargs)
+            self.addCleanup(response.close)
+            responses.append(response)
+            return response
+
+        responses = []
+        with patch.object(
+            batch.request_client, "request", side_effect=capture_response
+        ):
+            result = batch.get(decode_as_stream=decode_as_stream)
+
+        response = responses[0]
+        with patch.object(response, "close", wraps=response.close) as close:
+            result.close()
+            result.close()
+            close.assert_called_once_with()
+        self.assertTrue(response.raw.closed)
 
     @case_matrix(
         [("multipart", False), ("multipart", True), ("stream", False), ("stream", True)]
@@ -185,37 +216,94 @@ class TestBatch(ParallelTestBase):
             "Opaque data should be returned unchanged",
         )
 
-    def test_batch_continue_on_error(self):
-        """Test batch with cont_on_err flag for missing objects."""
-        # Create one valid object
-        valid_obj, valid_content = self._create_object_with_content()
+    @case_matrix([".tar", ".zip"], [True, False])
+    def test_batch_continue_on_error(self, output_format, streaming):
+        """Report missing objects, shards, and archived files without flagging empty objects."""
+        valid_obj, valid_content = self._create_object_with_content(obj_size=64)
+        shard = self.bucket.object(f"{self.obj_prefix}.tar")
+        empty = self.bucket.object(f"{GB_MISSING_FILES_DIR}/{self.obj_prefix}")
+        self._register_for_post_test_cleanup(
+            names=[shard.name, empty.name], is_bucket=False
+        )
+        archive = BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            member = tarfile.TarInfo("file.txt")
+            member.size = len(valid_content)
+            tar.addfile(member, BytesIO(valid_content))
+        shard.get_writer().put_content(archive.getvalue())
+        empty.get_writer().put_content(b"")
 
-        # Create reference to non-existent object
-        missing_obj = self.bucket.object("non-existent-file.txt")
-
-        # Create batch with continue on error
         batch = self.client.batch(
-            bucket=self.bucket, streaming_get=False, cont_on_err=True
+            bucket=self.bucket,
+            output_format=output_format,
+            streaming_get=streaming,
+            cont_on_err=True,
+            only_obj_name=True,
         )
-        batch.add(missing_obj)
+        batch.add(f"{self.obj_prefix}-missing.txt")
+        batch.add(f"{self.obj_prefix}-missing.tar", archpath="file.txt")
+        batch.add(shard, archpath="missing.txt")
         batch.add(valid_obj)
-
+        batch.add(shard, archpath="file.txt")
+        batch.add(empty)
         results = list(batch.get())
-
-        # Should get 2 results (one with error, one successful)
-        self.assertEqual(len(results), 2, "Expected 2 results with cont_on_err=True")
-
-        # First result should indicate missing file
-        missing_response, _ = results[0]
-        self.assertIsNotNone(
-            missing_response.err_msg, "Missing object should have error message"
+        self.assertEqual(len(results), 6)
+        for path_kind, (metadata, content) in zip(
+            ("object", "whole shard", "archived file"), results[:3]
+        ):
+            with self.subTest(path=path_kind):
+                self.assertTrue(metadata.err_msg)
+                if streaming:
+                    self.assertEqual(
+                        metadata.err_msg, "Batch entry failed on the server"
+                    )
+                self.assertEqual(content, b"")
+        self.assertEqual([metadata.err_msg for metadata, _ in results[3:]], [None] * 3)
+        self.assertEqual(
+            [content for _, content in results[3:]], [valid_content, valid_content, b""]
         )
 
-        # Second result should be successful
-        valid_response, actual_content = results[1]
-        self.assertEqual(valid_response.obj_name, valid_obj.name)
-        self.assertEqual(actual_content, valid_content)
-        self.assertIsNone(valid_response.err_msg, "Valid object should not have error")
+    @case_matrix([".tar", ".zip"], [True, False])
+    def test_batch_truncated_archive(self, output_format, streaming):
+        """Raise on a short archive with cont_on_err=False; continue with cont_on_err=True."""
+        contents = self._create_objects(num_obj=3, obj_size=64)
+        names = list(contents)
+        request = self.client.batch(bucket=self.bucket).request_client.request
+
+        def omit_last(*args, **kwargs):
+            # Return a real short archive and metadata; keep the client's full request.
+            kwargs["json"] = {**kwargs["json"], GB_IN: kwargs["json"][GB_IN][:-1]}
+            return request(*args, **kwargs)
+
+        for cont_on_err in (False, True):
+            for decode_as_stream in (False,) if streaming else (False, True):
+                with self.subTest(
+                    cont_on_err=cont_on_err, decode_as_stream=decode_as_stream
+                ):
+                    batch = self.client.batch(
+                        names,
+                        self.bucket,
+                        output_format=output_format,
+                        streaming_get=streaming,
+                        cont_on_err=cont_on_err,
+                    )
+                    received = []
+                    with patch.object(
+                        batch.request_client, "request", side_effect=omit_last
+                    ):
+                        result = batch.get(decode_as_stream=decode_as_stream)
+                        if cont_on_err:
+                            received.extend(result)
+                        else:
+                            with self.assertRaisesRegex(
+                                BatchTruncatedError, "received 2 of 3"
+                            ):
+                                for item in result:
+                                    received.append(item)
+                    self.assertEqual(
+                        [content for _, content in received],
+                        [contents[name] for name in names[:-1]],
+                    )
 
     def test_batch_empty_error(self):
         """Test that empty batch raises appropriate error."""
@@ -369,12 +457,12 @@ class TestBatch(ParallelTestBase):
             "does not exist", error_str.lower(), "Error should mention bucket not found"
         )
 
-    @unittest.skip("Not Implemented")
     def test_batch_byte_ranges(self):
         """
-        Test batch retrieval with byte range requests.
+        Test batch retrieval with byte range requests (multipart mode).
 
-        Verifies that specific byte ranges can be requested from objects.
+        Verifies that specific byte ranges can be requested from an object and that
+        the returned MossOut.size reflects the requested range length.
         """
         # Create object with known content
         obj, content = self._create_object_with_content(obj_size=100)
@@ -388,15 +476,121 @@ class TestBatch(ParallelTestBase):
         results = list(batch.get())
         self.assertEqual(len(results), 3, "Should retrieve 3 byte ranges")
 
-        # Verify byte ranges
-        _, data1 = results[0]
+        # Verify byte ranges and per-entry size metadata
+        resp1, data1 = results[0]
         self.assertEqual(data1, content[:10], "First 10 bytes mismatch")
+        self.assertEqual(resp1.size, 10, "Size should equal the range length")
+
+        resp2, data2 = results[1]
+        self.assertEqual(data2, content[10:20], "Second 10 bytes mismatch")
+        self.assertEqual(resp2.size, 10, "Size should equal the range length")
+
+        resp3, data3 = results[2]
+        self.assertEqual(data3, content[90:100], "Last 10 bytes mismatch")
+        self.assertEqual(resp3.size, 10, "Size should equal the range length")
+
+    def test_batch_byte_ranges_streaming(self):
+        """
+        Test batch retrieval with byte range requests in streaming mode.
+
+        Verifies that ranged reads also work over the pure-archive streaming path.
+        """
+        obj, content = self._create_object_with_content(obj_size=100)
+
+        batch = self.client.batch(bucket=self.bucket, streaming_get=True)
+        batch.add(obj, start=5, length=20)
+        batch.add(obj, start=50, length=25)
+
+        results = list(batch.get())
+        self.assertEqual(len(results), 2, "Should retrieve 2 byte ranges")
+
+        _, data1 = results[0]
+        self.assertEqual(data1, content[5:25], "First range mismatch")
 
         _, data2 = results[1]
-        self.assertEqual(data2, content[10:20], "Second 10 bytes mismatch")
+        self.assertEqual(data2, content[50:75], "Second range mismatch")
 
-        _, data3 = results[2]
-        self.assertEqual(data3, content[90:100], "Last 10 bytes mismatch")
+    def test_batch_byte_range_full_then_ranged(self):
+        """
+        Test mixing a full-object read with a ranged read for the same object.
+        """
+        obj, content = self._create_object_with_content(obj_size=64)
+
+        batch = self.client.batch(bucket=self.bucket, streaming_get=False)
+        batch.add(obj)  # full object
+        batch.add(obj, start=8, length=16)  # sub-range
+
+        results = list(batch.get())
+        self.assertEqual(len(results), 2, "Should retrieve full object and range")
+
+        _, full_data = results[0]
+        self.assertEqual(full_data, content, "Full object content mismatch")
+
+        _, ranged_data = results[1]
+        self.assertEqual(ranged_data, content[8:24], "Ranged content mismatch")
+
+    def test_batch_byte_range_archpath(self):
+        """
+        Test ranged reads scoped to a file extracted from an archive (shard).
+
+        When archpath is set, the range applies to the extracted archived file.
+        """
+        sample_files = {
+            "file1.txt": b"0123456789abcdefghijklmnopqrstuvwxyz",
+            "dir/file2.txt": b"the quick brown fox jumps over the lazy dog",
+        }
+
+        # Build and upload a tar shard
+        tar_buffer = BytesIO()
+        with tarfile.open(fileobj=tar_buffer, mode="w") as tar:
+            for filename, content in sample_files.items():
+                tarinfo = tarfile.TarInfo(name=filename)
+                tarinfo.size = len(content)
+                tar.addfile(tarinfo, BytesIO(content))
+
+        archive_obj = self.bucket.object("range-archive.tar")
+        archive_obj.get_writer().put_content(tar_buffer.getvalue())
+        self._register_for_post_test_cleanup(names=[archive_obj.name], is_bucket=False)
+
+        batch = self.client.batch(bucket=self.bucket, streaming_get=False)
+        batch.add(archive_obj, archpath="file1.txt", start=0, length=10)
+        batch.add(archive_obj, archpath="dir/file2.txt", start=4, length=5)
+
+        results = list(batch.get())
+        self.assertEqual(len(results), 2, "Should retrieve 2 ranged archived files")
+
+        _, data1 = results[0]
+        self.assertEqual(
+            data1, sample_files["file1.txt"][:10], "Archived file1 range mismatch"
+        )
+
+        _, data2 = results[1]
+        self.assertEqual(
+            data2,
+            sample_files["dir/file2.txt"][4:9],
+            "Archived file2 range mismatch",
+        )
+
+    # Note: an out-of-bounds (unsatisfiable) range is intentionally not asserted
+    # here. The server's handling is object-placement dependent: a local object
+    # surfaces a hard 400 (ErrRangeNotSatisfiable), while a remote object's range
+    # error arrives at the designated target as a send-break/hole and is not
+    # reliably propagated as a client error - so there is no deterministic,
+    # topology-independent contract to assert at the SDK level. Client-side range
+    # validation is covered by test_batch_invalid_byte_range_client_side below.
+
+    def test_batch_invalid_byte_range_client_side(self):
+        """
+        Test that obviously invalid ranges are rejected client-side before any request.
+        """
+        obj, _ = self._create_object_with_content(obj_size=20)
+        batch = self.client.batch(bucket=self.bucket, streaming_get=False)
+
+        with self.assertRaises(ValueError):
+            batch.add(obj, start=-1, length=10)
+
+        with self.assertRaises(ValueError):
+            batch.add(obj, start=0, length=-5)
 
     def test_batch_no_default_bucket(self):
         """Test batch retrieval with no default bucket."""

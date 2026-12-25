@@ -1,6 +1,7 @@
 // Package mock provides a variety of mock implementations used for testing.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mock
 
@@ -28,7 +29,7 @@ func NewBaseBownerMock(bcks ...*meta.Bck) *BownerMock {
 		buckets    = make(meta.Buckets)
 	)
 	providers[apc.AIS] = namespaces
-	debug.Assert(cmn.NsGlobalUname == cmn.NsGlobal.Uname())
+	debug.AssertFunc(func() bool { return cmn.NsGlobalUname == cmn.NsGlobal.Uname() })
 	namespaces[cmn.NsGlobalUname] = buckets
 
 	owner := &BownerMock{BMD: meta.BMD{Version: 1, Providers: providers}}

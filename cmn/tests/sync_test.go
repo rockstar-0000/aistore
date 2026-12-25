@@ -1,6 +1,7 @@
 // Package test provides tests for common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tests_test
 
@@ -159,14 +160,12 @@ func TestDynSemaphore(t *testing.T) {
 
 	for range 10 * limit {
 		sema.Acquire()
-		wg.Add(1)
-		go func() {
+		wg.Go(func() {
 			ch <- i.Inc()
 			time.Sleep(time.Millisecond)
 			i.Dec()
 			sema.Release()
-			wg.Done()
-		}()
+		})
 	}
 
 	wg.Wait()

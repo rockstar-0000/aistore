@@ -1,6 +1,7 @@
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 
@@ -25,6 +26,7 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/fname"
 	"github.com/NVIDIA/aistore/cmn/jsp"
 	"github.com/NVIDIA/aistore/cmn/k8s"
@@ -67,12 +69,13 @@ func (n nodesCnt) satisfied(actual int) bool {
 func WaitNodePubAddrNotInUse(si *meta.Snode, timeout time.Duration) error {
 	var (
 		addr     = si.PubNet.TCPEndpoint()
+		netFam   = cmn.AddrToNetworkFamily(addr)
 		interval = controlPlaneSleep
 	)
 	tlog.Logfln("Waiting for %s to shutdown (and stop listening)", si.StringEx())
 	time.Sleep(interval) // not immediate
 	for elapsed := time.Duration(0); elapsed < timeout; elapsed += interval {
-		if _, err := net.DialTimeout("tcp4", addr, interval); err != nil {
+		if _, err := net.DialTimeout(netFam, addr, interval); err != nil {
 			time.Sleep(interval)
 			return nil
 		}
@@ -93,7 +96,7 @@ func RestoreTarget(t *testing.T, proxyURL string, target *meta.Snode) (rebID str
 	smap := GetClusterMap(t, proxyURL)
 	tlog.Logfln("Joining target %s (current %s)", target.StringEx(), smap.StringEx())
 	val := &apc.ActValRmNode{DaemonID: target.ID()}
-	rebID, err := api.StopMaintenance(BaseAPIParams(proxyURL), val)
+	rebID, err := StopMaintenance(BaseAPIParams(proxyURL), val)
 	tassert.CheckFatal(t, err)
 	newSmap, err = WaitForClusterState(
 		proxyURL,
@@ -107,38 +110,59 @@ func RestoreTarget(t *testing.T, proxyURL string, target *meta.Snode) (rebID str
 }
 
 func PromptWaitOnHerr(herr *cmn.ErrHTTP) {
-	const sleep = 30 * time.Second
+	const sleep = 10 * time.Second
 	tlog.Logfln("Warning: %v", herr)
 	tlog.Logfln("Warning: waiting %v and retrying...", sleep)
 	time.Sleep(sleep)
 }
 
-func StartMaintenance(bp api.BaseParams, actValue *apc.ActValRmNode) (xid string, err error) {
-	xid, err = api.StartMaintenance(bp, actValue)
-	if err == nil {
-		return
-	}
-	herr, ok := err.(*cmn.ErrHTTP)
-	if !ok {
-		return
-	}
-	if herr.TypeCode != "ErrLimitedCoexistence" {
-		return
-	}
+// start maintenance and log rebalance ID, if any
+func StartMaintenance(bp api.BaseParams, actValue *apc.ActValRmNode) (string, error) {
+	xid, err := api.StartMaintenance(bp, actValue)
+	return logRebID(bp, xid, err)
+}
 
-	PromptWaitOnHerr(herr)
-	return api.StartMaintenance(bp, actValue)
+// stop maintenance and log rebalance ID, if any
+func StopMaintenance(bp api.BaseParams, actValue *apc.ActValRmNode) (string, error) {
+	xid, err := api.StopMaintenance(bp, actValue)
+	return logRebID(bp, xid, err)
+}
+
+// start rebalance and log its ID
+func StartRebalance(bp api.BaseParams, args *xact.ArgsMsg, extra string) (string, error) {
+	debug.Assert(args.Kind == apc.ActRebalance)
+	xid, err := api.StartXaction(bp, args, extra)
+	return logRebID(bp, xid, err)
 }
 
 func ClearMaintenance(bp api.BaseParams, tsi *meta.Snode) {
 	val := &apc.ActValRmNode{DaemonID: tsi.ID(), SkipRebalance: true}
 	// it can fail if the node is not under maintenance but it is OK
-	_, _ = api.StopMaintenance(bp, val)
+	_, _ = StopMaintenance(bp, val)
 }
 
-// TODO: to handle ErrLimitedCoexistence add PromptWaitOnHerr + retry
-func DecommissionNode(bp api.BaseParams, actValue *apc.ActValRmNode) (xid string, err error) {
-	return api.DecommissionNode(bp, actValue)
+// decommission node(s) and log rebalance ID, if any
+func DecommissionNode(bp api.BaseParams, actValue *apc.ActValRmNode) (string, error) {
+	xid, err := api.DecommissionNode(bp, actValue)
+	return logRebID(bp, xid, err)
+}
+
+// set placement weights and log rebalance ID, if any
+func SetPlacementWeights(bp api.BaseParams, smap *meta.Smap) (string, error) {
+	xid, err := api.SetPlacementWeights(bp, smap)
+	return logRebID(bp, xid, err)
+}
+
+// set bucket props and log rebalance ID, if any
+func SetBucketProps(bp api.BaseParams, bck cmn.Bck, props *cmn.BpropsToSet) (string, error) {
+	xid, err := api.SetBucketProps(bp, bck, props)
+	return logRebID(bp, xid, err)
+}
+
+// reset bucket props and log rebalance ID, if any
+func ResetBucketProps(bp api.BaseParams, bck cmn.Bck) (string, error) {
+	xid, err := api.ResetBucketProps(bp, bck)
+	return logRebID(bp, xid, err)
 }
 
 func RandomProxyURL(ts ...*testing.T) (url string) {
@@ -310,6 +334,12 @@ func WaitForClusterState(proxyURL, reason string, origVer int64, pcnt, tcnt int,
 			if !expTgt.satisfied(smap.CountActiveTs()) || !expPrx.satisfied(smap.CountActivePs()) {
 				return nil, fmt.Errorf("%s updated and does not satisfy the state condition anymore", smap.StringEx())
 			}
+
+			xargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: RebalanceTimeout}
+			if ns, err := api.GetOneXactionStatus(bp, &xargs); err == nil {
+				tlog.Logfln("Warning: %s still running", ns.String())
+			}
+
 			return smap, nil
 		}
 		lastVer = smap.Version
@@ -345,16 +375,7 @@ func WaitForResilvering(t *testing.T, bp api.BaseParams, target *meta.Snode) {
 	} else {
 		time.Sleep(2 * controlPlaneSleep)
 	}
-	allFinished := func(snaps xact.MultiSnap) (done, resetProbeFreq bool) {
-		tid, xsnap, err := snaps.RunningTarget("")
-		tassert.CheckFatal(t, err)
-		if tid != "" {
-			tlog.Logfln("t[%s]: x-%s[%s] is running", tid, xsnap.Kind, xsnap.ID)
-			return false, false
-		}
-		return true, true
-	}
-	err := api.WaitForXactionNode(bp, &args, allFinished)
+	_, err := api.WaitForSnaps(bp, &args, args.NotRunning())
 	tassert.CheckFatal(t, err)
 }
 
@@ -410,6 +431,27 @@ func killProxyOrTargetK8s(bp api.BaseParams, node *meta.Snode, namespace ...stri
 	// In K8s deployments, the StatefulSet may restart the target so quickly that the kalive ping doesn't miss it and the cluster map version may not increment.
 	_, err = WaitForClusterState(bp.URL, "cluster to stabilize", 0, smap.CountActivePs(), smap.CountActiveTs())
 	return err
+}
+
+// Freeze a local node (SIGSTOP): the node keeps its connections but answers no request.
+// The returned function resumes the node (SIGCONT).
+func PauseNode(node *meta.Snode) (resume func() error, err error) {
+	pause, resume, err := NodePauser(node)
+	if err != nil {
+		return nil, err
+	}
+	return resume, pause()
+}
+
+// Find the process of a local node to freeze (SIGSTOP) and resume (SIGCONT) it later.
+func NodePauser(node *meta.Snode) (pause, resume func() error, err error) {
+	pid, err := getPID(node.PubNet.Port)
+	if err != nil {
+		return nil, nil, err
+	}
+	pause = func() error { return syscall.Kill(pid, syscall.SIGSTOP) }
+	resume = func() error { return syscall.Kill(pid, syscall.SIGCONT) }
+	return pause, resume, nil
 }
 
 // In Kubernetes mode, killing a pod will cause it to be automatically recreated by the StatefulSet.
@@ -475,6 +517,27 @@ func KillNode(bp api.BaseParams, node *meta.Snode) (cmd RestoreCmd, err error) {
 	return cmd, err
 }
 
+func CrashNode(node *meta.Snode) (cmd RestoreCmd, err error) {
+	restoreNodesOnce.Do(func() {
+		initNodeCmd()
+	})
+	var pid int
+	cmd.Node = node
+	if pid, cmd.Cmd, cmd.Args, err = getProcess(node.PubNet.Port); err != nil {
+		return cmd, err
+	}
+	if err = syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		return cmd, err
+	}
+	for to := time.Now().Add(processKillTimeout); time.Now().Before(to); {
+		time.Sleep(time.Second)
+		if _, _, _, errPs := getProcess(node.PubNet.Port); errPs != nil {
+			return cmd, nil
+		}
+	}
+	return cmd, fmt.Errorf("failed to 'kill -9' process (pid: %d, port: %s)", pid, node.PubNet.Port)
+}
+
 func ShutdownNode(bp api.BaseParams, node *meta.Snode) (pid int, cmd RestoreCmd, rebID string, err error) {
 	pid, cmd, rebID, err = _shutdownNode(bp, node)
 
@@ -519,6 +582,7 @@ func _shutdownNode(bp api.BaseParams, node *meta.Snode) (pid int, cmd RestoreCmd
 
 	actValue := &apc.ActValRmNode{DaemonID: daemonID}
 	rebID, err = api.ShutdownNode(bp, actValue)
+	logRebID(bp, rebID, err)
 
 	return pid, cmd, rebID, err
 }
@@ -545,6 +609,7 @@ func RestoreNode(cmd RestoreCmd, asPrimary bool, tag string) error {
 // (see: https://groups.google.com/forum/#!topic/golang-nuts/shST-SDqIp4)
 func startNode(cmd *RestoreCmd, asPrimary bool) (int, error) {
 	ncmd := exec.Command(cmd.Cmd, cmd.Args...) //nolint:gosec // used only in tests
+	ncmd.Dir = cmd.Dir
 	ncmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
@@ -562,7 +627,7 @@ func startNode(cmd *RestoreCmd, asPrimary bool) (int, error) {
 	return pid, err
 }
 
-func DeployNode(t *testing.T, node *meta.Snode, conf *cmn.Config, localConf *cmn.LocalConfig) int {
+func DeployNode(t *testing.T, node *meta.Snode, conf *cmn.Config, localConf *cmn.LocalConfig, extraArgs ...string) int {
 	conf.ConfigDir = t.TempDir()
 	conf.LogDir = t.TempDir()
 	conf.TestFSP.Root = t.TempDir()
@@ -581,16 +646,15 @@ func DeployNode(t *testing.T, node *meta.Snode, conf *cmn.Config, localConf *cmn
 	tassert.CheckFatal(t, err)
 
 	configFile := filepath.Join(conf.ConfigDir, "ais.json")
-	err = jsp.SaveMeta(configFile, &conf.ClusterConfig, nil)
+	err = jsp.Save(configFile, &conf.ClusterConfig, jsp.Plain(), nil)
 	tassert.CheckFatal(t, err)
 
-	var cmd = RestoreCmd{
-		Args: []string{
-			"-role=" + node.Type(),
-			"-daemon_id=" + node.ID(),
-			"-config=" + configFile,
-			"-local_config=" + localConfFile,
-		},
+	args := []string{"-role=" + node.Type(), "-config=" + configFile, "-local_config=" + localConfFile}
+	if id := node.ID(); id != "" {
+		args = append(args, "-daemon_id="+id)
+	}
+	cmd := RestoreCmd{
+		Args: append(args, extraArgs...),
 		Node: node,
 		Cmd:  getAISNodeCmd(t),
 	}
@@ -764,7 +828,7 @@ retry:
 		}
 		node := smap.GetNode(cmd.Node.ID())
 		if node != nil {
-			tassert.Errorf(t, node.Eq(cmd.Node),
+			tassert.Errorf(t, node.EqNetID(cmd.Node),
 				"%s %s changed, before %+v, after %+v", cmd.Node.Type(), node.ID(), cmd.Node, node)
 		} else {
 			tassert.Errorf(t, false, "%s %s not found in %s", cmd.Node.Type(), cmd.Node.ID(), smap.StringEx())
@@ -861,6 +925,7 @@ func _joinCluster(proxyURL string, node *meta.Snode, timeout time.Duration) (reb
 	if rebID, _, err = api.JoinCluster(bp, node, 0 /*node flags*/); err != nil {
 		return
 	}
+	logRebID(bp, rebID, nil)
 
 	// If node is already in cluster we should not wait for map version
 	// sync because update will not be scheduled

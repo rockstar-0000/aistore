@@ -1,5 +1,12 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import argparse
-import pkg_resources
+import json
+import sys
+from contextlib import redirect_stdout
+from importlib.metadata import version as package_version
 
 from pyaisloader.benchmark import PutGetMixedBenchmark, ListBenchmark
 from pyaisloader.pytorch_benchmark import AISDatasetBenchmark, AISIterDatasetBenchmark
@@ -11,8 +18,7 @@ from pyaisloader.utils.etl_utils import init_etl, cleanup_etls
 
 from aistore.sdk.provider import Provider
 
-
-VERSION = pkg_resources.require("pyaisloader")[0].version
+VERSION = package_version("pyaisloader")
 
 
 def prepend_default_arguments(parser):
@@ -45,6 +51,14 @@ def append_default_arguments(parser):
         required=False,
         help="The built-in ETL transformation (one of tar2tf, md5, or echo) that each object from aisloader GETs undergoes",
     )
+    parser.add_argument(
+        "-y", "--yes", action="store_true", help="Answer yes to confirmation prompts"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Write JSON statistics to stdout; progress goes to stderr",
+    )
 
     return parser
 
@@ -66,7 +80,8 @@ def main():
         title="types",
         description=(
             "Choose a benchmark type. Type 'PUT -h', 'GET -h', "
-            "'MIXED -h', or 'LIST -h' for more information about the specific benchmark."
+            "'MIXED -h', 'LIST -h', 'AIS_DATASET -h', or 'AIS_ITER_DATASET -h' "
+            "for more information about the specific benchmark."
         ),
     )
 
@@ -76,36 +91,42 @@ def main():
         help="100%% PUT benchmark",
         description="This command runs a 100%% PUT benchmark.",
     )
+    put_parser.set_defaults(benchmark="PUT")
     get_parser = subparsers.add_parser(
         "GET",
         aliases=["get", "G", "g"],
         help="100%% GET benchmark",
         description="This command runs a 100%% GET benchmark.",
     )
+    get_parser.set_defaults(benchmark="GET")
     mixed_parser = subparsers.add_parser(
         "MIXED",
         aliases=["mixed", "M", "m"],
         help="MIXED benchmark",
         description="This command runs a MIXED benchmark, with a customizable balance of PUT and GET operations.",
     )
+    mixed_parser.set_defaults(benchmark="MIXED")
     list_parser = subparsers.add_parser(
         "LIST",
         aliases=["list", "L", "l"],
         help="LIST objects benchmark",
         description="This command runs a LIST benchmark.",
     )
+    list_parser.set_defaults(benchmark="LIST")
     ais_dataset_parser = subparsers.add_parser(
         "AIS_DATASET",
         aliases=["ais_dataset"],
         help="Map-style AISDataset benchmark",
         description="This command runs an AISDataset benchmark",
     )
+    ais_dataset_parser.set_defaults(benchmark="AIS_DATASET")
     ais_iter_dataset_parser = subparsers.add_parser(
         "AIS_ITER_DATASET",
         aliases=["ais_iter_dataset"],
-        help="Iteratable-style AISIterDataset benchmark",
-        description="This command runs an AISDataset benchmark",
+        help="Iterable-style AISIterDataset benchmark",
+        description="This command runs an AISIterDataset benchmark",
     )
+    ais_iter_dataset_parser.set_defaults(benchmark="AIS_ITER_DATASET")
 
     put_parser = prepend_default_arguments(put_parser)
     get_parser = prepend_default_arguments(get_parser)
@@ -195,6 +216,13 @@ def main():
         type=parse_size,
         required=True,
         help=("Maximum size of objects to be PUT in bucket during the benchmark "),
+    )
+    mixed_parser.add_argument(
+        "-s",
+        "--totalsize",
+        type=parse_size,
+        required=False,
+        help="Total size to which the bucket should be filled prior to start",
     )
     mixed_parser.add_argument(
         "-d",
@@ -288,7 +316,7 @@ def main():
     if args.type is None:
         print(
             f"\nWelcome to {bold('pyaisloader')}, a CLI for running benchmarks that leverage the AIStore Python SDK. \n\n"
-            "Available benchmark types include: PUT, GET, MIXED, and LIST. \n\n"
+            "Available benchmark types include: PUT, GET, MIXED, LIST, AIS_DATASET, and AIS_ITER_DATASET. \n\n"
             "For more details about each benchmark type, use 'pyaisloader [benchmark_type] -h' \nor 'pyaisloader [benchmark_type] --help' "
             "(e.g. for more information about the PUT \nbenchmark, run 'pyaisloader PUT -h' or 'pyaisloader PUT --help').\n"
         )
@@ -306,6 +334,27 @@ def main():
                     "If pre-populating bucket, --totalsize, --minsize, and --maxsize are all required."
                 )
 
+    if args.json:
+        # Send progress and results tables to stderr so stdout carries only the JSON
+        with redirect_stdout(sys.stderr):
+            stats = run_benchmark(args)
+    else:
+        stats = run_benchmark(args)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "benchmark": args.benchmark,
+                    "bucket": args.bucket,
+                    **stats,
+                }
+            )
+        )
+
+
+def run_benchmark(args):
+    """Run the selected benchmark and return its calculated statistics."""
     # Instantiate bucket and etl objects for the benchmark
     provider, bck_name = args.bucket.split("://")
     bucket_model = client.bucket(bck_name, provider=Provider.parse(provider)).as_model()
@@ -337,6 +386,7 @@ def main():
                 etl_spec_type=etl_spec_type,
                 workers=args.workers,
                 cleanup=args.cleanup,
+                assume_yes=args.yes,
             )
         elif benchmark_type in ["get", "g"]:
             benchmark = PutGetMixedBenchmark(
@@ -350,6 +400,7 @@ def main():
                 etl_spec_type=etl_spec_type,
                 workers=args.workers,
                 cleanup=args.cleanup,
+                assume_yes=args.yes,
             )
         elif benchmark_type == "ais_dataset":
             benchmark = AISDatasetBenchmark(
@@ -358,8 +409,11 @@ def main():
                 duration=args.duration,
                 totalsize=args.totalsize,
                 bucket_model=bucket_model,
+                etl_name=etl_name,
+                etl_spec_type=etl_spec_type,
                 workers=args.workers,
                 cleanup=args.cleanup,
+                assume_yes=args.yes,
             )
         elif benchmark_type == "ais_iter_dataset":
             benchmark = AISIterDatasetBenchmark(
@@ -369,29 +423,11 @@ def main():
                 iterations=args.iterations,
                 totalsize=args.totalsize,
                 bucket_model=bucket_model,
+                etl_name=etl_name,
+                etl_spec_type=etl_spec_type,
                 workers=args.workers,
                 cleanup=args.cleanup,
-            )
-        elif benchmark_type == "ais_dataset":
-            benchmark = AISDatasetBenchmark(
-                minsize=args.minsize,
-                maxsize=args.maxsize,
-                duration=args.duration,
-                totalsize=args.totalsize,
-                bucket_model=bucket_model,
-                workers=args.workers,
-                cleanup=args.cleanup,
-            )
-        elif benchmark_type == "ais_iter_dataset":
-            benchmark = AISIterDatasetBenchmark(
-                minsize=args.minsize,
-                maxsize=args.maxsize,
-                duration=args.duration,
-                iterations=args.iterations,
-                totalsize=args.totalsize,
-                bucket_model=bucket_model,
-                workers=args.workers,
-                cleanup=args.cleanup,
+                assume_yes=args.yes,
             )
         else:
             benchmark = PutGetMixedBenchmark(
@@ -399,23 +435,27 @@ def main():
                 minsize=args.minsize,
                 maxsize=args.maxsize,
                 duration=args.duration,
+                totalsize=args.totalsize,
                 bucket_model=bucket_model,
                 etl_name=etl_name,
                 etl_spec_type=etl_spec_type,
                 workers=args.workers,
                 cleanup=args.cleanup,
+                assume_yes=args.yes,
             )
-        benchmark.run()
+        stats = benchmark.run()
     elif benchmark_type in ["list", "l"]:
         benchmark = ListBenchmark(
             num_objects=args.objects,
             bucket_model=bucket_model,
             workers=args.workers,
             cleanup=args.cleanup,
+            assume_yes=args.yes,
         )
-        benchmark.run()
+        stats = benchmark.run()
 
     cleanup_etls()
+    return stats
 
 
 if __name__ == "__main__":

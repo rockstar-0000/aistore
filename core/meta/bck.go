@@ -1,6 +1,7 @@
 // Package meta: cluster-level metadata
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package meta
 
@@ -8,8 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
-	"strings"
+	"sort"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -50,20 +50,38 @@ func (b *Bck) Bucket() *cmn.Bck { return (*cmn.Bck)(b) }
 // inline delegations => cmn.Bck
 //
 
-func (b *Bck) IsAIS() bool                  { return (*cmn.Bck)(b).IsAIS() }
-func (b *Bck) HasProvider() bool            { return (*cmn.Bck)(b).HasProvider() }
-func (b *Bck) IsHT() bool                   { return (*cmn.Bck)(b).IsHT() }
-func (b *Bck) IsCloud() bool                { return (*cmn.Bck)(b).IsCloud() }
-func (b *Bck) IsRemote() bool               { return (*cmn.Bck)(b).IsRemote() }
-func (b *Bck) IsRemoteAIS() bool            { return (*cmn.Bck)(b).IsRemoteAIS() }
-func (b *Bck) IsQuery() bool                { return (*cmn.Bck)(b).IsQuery() }
-func (b *Bck) RemoteBck() *cmn.Bck          { return (*cmn.Bck)(b).RemoteBck() }
-func (b *Bck) Validate() error              { return (*cmn.Bck)(b).Validate() }
-func (b *Bck) MakeUname(name string) []byte { return (*cmn.Bck)(b).MakeUname(name) }
-func (b *Bck) HashUname(s string) uint64    { return (*cmn.Bck)(b).HashUname(s) }
-func (b *Bck) Cname(name string) string     { return (*cmn.Bck)(b).Cname(name) }
-func (b *Bck) IsEmpty() bool                { return (*cmn.Bck)(b).IsEmpty() }
-func (b *Bck) HasVersioningMD() bool        { return (*cmn.Bck)(b).HasVersioningMD() }
+func (b *Bck) IsAIS() bool               { return (*cmn.Bck)(b).IsAIS() }
+func (b *Bck) HasProvider() bool         { return (*cmn.Bck)(b).HasProvider() }
+func (b *Bck) IsCloud() bool             { return (*cmn.Bck)(b).IsCloud() }
+func (b *Bck) IsRemote() bool            { return (*cmn.Bck)(b).IsRemote() }
+func (b *Bck) IsRemoteAIS() bool         { return (*cmn.Bck)(b).IsRemoteAIS() }
+func (b *Bck) IsQuery() bool             { return (*cmn.Bck)(b).IsQuery() }
+func (b *Bck) RemoteBck() *cmn.Bck       { return (*cmn.Bck)(b).RemoteBck() }
+func (b *Bck) Validate() error           { return (*cmn.Bck)(b).Validate() }
+func (b *Bck) HashUname(s string) uint64 { return (*cmn.Bck)(b).HashUname(s) }
+func (b *Bck) Cname(name string) string  { return (*cmn.Bck)(b).Cname(name) }
+func (b *Bck) IsEmpty() bool             { return (*cmn.Bck)(b).IsEmpty() }
+func (b *Bck) HasVersioningMD() bool     { return (*cmn.Bck)(b).HasVersioningMD() }
+
+func (b *Bck) MakeUname(name string, withExtraCap ...bool) []byte {
+	return (*cmn.Bck)(b).MakeUname(name, withExtraCap...)
+}
+
+// SysObjName returns the deterministic, collision-free object name for
+// storing content in a system bucket (.sys-*). name must be non-empty.
+//
+// System bucket object naming convention:
+// Objects in .sys-* buckets are named using bck.MakeUname(<source-name>),
+// which encodes (provider, namespace, bucket, source-name) into a single
+// flat, collision-free key.
+// Examples:
+//
+//	NBI:      bck.MakeUname(invName)              => stored in ais://.sys-inventory
+//	ShardIdx: bck.MakeUname(objName + ".idx")     => stored in ais://.sys-shardidx
+func (b *Bck) SysObjName(name string) string {
+	debug.Assert(name != "")
+	return string(b.MakeUname(name))
+}
 
 func (b *Bck) IsRemoteS3() bool {
 	if b.Provider == apc.AWS {
@@ -123,12 +141,12 @@ func (b *Bck) String() string {
 	const (
 		aisBID = cos.MSB64
 	)
-	var sb strings.Builder
-	sb.Grow(64)
+	var sb cos.SB
+	sb.Init(64)
 	b.Bucket().Str(&sb)
 	sb.WriteString("(0x")
-	sb.WriteString(strconv.FormatUint((b.Props.BID &^ aisBID), 16))
-	sb.WriteByte(')')
+	sb.WriteUint64Base(b.Props.BID&^aisBID, 16)
+	sb.WriteUint8(')')
 	return sb.String()
 }
 
@@ -204,7 +222,7 @@ func (b *Bck) InitFast(bowner Bowner) (err error) {
 		return
 	}
 	if backend := b.Backend(); backend != nil && backend.Props == nil {
-		debug.Assert(apc.IsRemoteProvider(backend.Provider))
+		debug.AssertFunc(func() bool { return apc.IsRemoteProvider(backend.Provider) })
 		err = backend.init(bmd)
 	}
 	return
@@ -244,14 +262,23 @@ func InitByNameOnly(bckName string, bowner Bowner) (bck *Bck, ecode int, err err
 			err = cmn.NewErrAisBckNotFound(bck.Bucket())
 			ecode = http.StatusNotFound
 		} else if backend := bck.Backend(); backend != nil && backend.Props == nil {
-			debug.Assert(apc.IsRemoteProvider(backend.Provider))
+			debug.AssertFunc(func() bool { return apc.IsRemoteProvider(backend.Provider) })
 			err = backend.init(bmd)
 		}
 	default:
-		err = fmt.Errorf("cannot unambiguously resolve bucket name %q to a single bucket (%v)", bckName, all)
+		err = newErrBckNameConflict(bckName, all, false)
 		ecode = http.StatusUnprocessableEntity
 	}
 	return bck, ecode, err
+}
+
+func newErrBckNameConflict(bckName string, all []Bck, creating bool) error {
+	cnames := make([]string, len(all))
+	for i := range all {
+		cnames[i] = all[i].Cname("")
+	}
+	sort.Strings(cnames)
+	return &cmn.ErrBckNameConflict{Name: bckName, Matches: cnames, Creating: creating}
 }
 
 func (b *Bck) CksumConf() (conf *cmn.CksumConf) { return &b.Props.Cksum }
@@ -331,7 +358,7 @@ func (b *Bck) NewFrontendRateLim(na int) (*cos.BurstRateLim, error) {
 
 func (b *Bck) NewBackendRateLim(nat int) *cos.AdaptRateLim {
 	conf := b.Props.RateLimit.Backend
-	if !conf.Enabled {
+	if !conf.On() {
 		return nil
 	}
 	if nat <= 0 {
@@ -368,6 +395,36 @@ func ParseUname(uname string, withObjname bool) (*Bck, string, error) {
 	case objName == "" && withObjname:
 		return nil, "", fmt.Errorf("parse-uname %q: missing object name in %q", uname, bck.Cname(""))
 	default:
+		if err := cos.ValidateWname(objName); err != nil {
+			return nil, "", err
+		}
 		return CloneBck(&bck), objName, nil
 	}
 }
+
+//
+// x-moss and ais/ml helper
+//
+
+func BckFromUBP(uname, bucket, provider string) (*Bck, error) {
+	// uname takes precedence
+	if uname != "" {
+		b, _, err := ParseUname(uname, false)
+		if err != nil {
+			return nil, err
+		}
+		return b, nil
+	}
+	if bucket == "" {
+		return nil, nil
+	}
+	np, err := cmn.NormalizeProvider(provider)
+	return &Bck{Name: bucket, Provider: np}, err
+}
+
+//
+// system buckets
+//
+
+func SysBckNBI() *Bck      { return &Bck{Provider: apc.AIS, Name: cmn.SysNBI} }
+func SysBckShardIdx() *Bck { return &Bck{Provider: apc.AIS, Name: cmn.SysShardIdx} }

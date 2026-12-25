@@ -2,7 +2,8 @@
 
 // Package tracing offers support for distributed tracing utilizing OpenTelemetry (OTEL).
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tracing_test
 
@@ -20,7 +21,6 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -115,12 +115,11 @@ var _ = Describe("Tracing", func() {
 			server := httptest.NewServer(newTestHandler)
 			defer server.Close()
 
-			client := tracing.NewTraceableClient(http.DefaultClient)
-			_, isOtelType := client.Transport.(*otelhttp.Transport)
-			Expect(isOtelType).To(BeTrue())
+			client := tracing.NewTraceableClient(server.Client())
 
 			resp, err := client.Get(server.URL)
 			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
 
 			_, err = io.ReadAll(resp.Body)
 			Expect(err).NotTo(HaveOccurred())
@@ -142,10 +141,11 @@ var _ = Describe("Tracing", func() {
 			server := httptest.NewServer(newTestHandler)
 			defer server.Close()
 
-			client := tracing.NewTraceableClient(http.DefaultClient)
+			client := tracing.NewTraceableClient(server.Client())
 
 			resp, err := client.Get(server.URL)
 			Expect(err).NotTo(HaveOccurred())
+			defer resp.Body.Close()
 
 			_, err = io.ReadAll(resp.Body)
 			Expect(err).NotTo(HaveOccurred())

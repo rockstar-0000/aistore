@@ -1,6 +1,7 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
@@ -143,7 +144,7 @@ func _binfo(reqParams *ReqParams, bck cmn.Bck, args *BinfoArgs) (xid string, p *
 		if err != nil {
 			return xid, p, info, err // unlikely
 		}
-		debug.Assertf(hdr.Get(apc.HdrXactionID) == xid, "%q vs %q", hdr.Get(apc.HdrXactionID), xid)
+		debug.Func(func() { debug.Assertf(hdr.Get(apc.HdrXactionID) == xid, "%q vs %q", hdr.Get(apc.HdrXactionID), xid) })
 
 		// callback w/ partial results
 		if args.Callback != nil && (status == http.StatusPartialContent || status == http.StatusOK) {
@@ -178,6 +179,9 @@ func GetBucketSummary(bp BaseParams, qbck cmn.QueryBcks, msg *apc.BsummCtrlMsg, 
 	if msg == nil {
 		msg = &apc.BsummCtrlMsg{ObjCached: true, BckPresent: true}
 	}
+	if args.DontWait && args.Callback != nil {
+		return "", nil, fmt.Errorf("%s: callback cannot be used with dont-wait", apc.ActSummaryBck)
+	}
 	q := qalloc()
 	bp.Method = http.MethodGet
 	reqParams := AllocRp()
@@ -189,7 +193,6 @@ func GetBucketSummary(bp BaseParams, qbck cmn.QueryBcks, msg *apc.BsummCtrlMsg, 
 		reqParams.Query = q
 	}
 	if args.DontWait {
-		debug.Assert(args.Callback == nil)
 		xid, err = _bsummDontWait(reqParams, msg, &res)
 	} else {
 		xid, err = _bsumm(reqParams, msg, &res, args)
@@ -211,16 +214,17 @@ func GetBucketSummary(bp BaseParams, qbck cmn.QueryBcks, msg *apc.BsummCtrlMsg, 
 // - _binfo
 // - _bsummDontWait
 func _bsumm(reqParams *ReqParams, msg *apc.BsummCtrlMsg, res *cmn.AllBsummResults, args BsummArgs) (xid string, _ error) {
-	var (
-		start, after int64
-		sleep        = xact.MinPollTime
-		actMsg       = apc.ActMsg{Action: apc.ActSummaryBck, Value: msg}
-	)
-	debug.Assert(msg.UUID == "")
-	if args.Callback != nil {
-		start = mono.NanoTime()
-		after = start + args.CallAfter.Nanoseconds()
+	actMsg := apc.ActMsg{Action: apc.ActSummaryBck, Value: msg}
+	xid, err := _summStart(reqParams, actMsg)
+	if err != nil {
+		return xid, err
 	}
+	msg.UUID = xid
+	reqParams.Body = cos.MustMarshal(apc.ActMsg{Action: apc.ActSummaryBck, Value: msg})
+	return xid, _summPoll(reqParams, res, args.CallAfter, args.Callback)
+}
+
+func _summStart(reqParams *ReqParams, actMsg apc.ActMsg) (xid string, err error) {
 	reqParams.Body = cos.MustMarshal(actMsg)
 	status, err := reqParams.doReqStr(&xid)
 	if err != nil {
@@ -229,28 +233,36 @@ func _bsumm(reqParams *ReqParams, msg *apc.BsummCtrlMsg, res *cmn.AllBsummResult
 	if status != http.StatusAccepted {
 		return xid, _invalidStatus(status)
 	}
-	if msg.UUID == "" {
-		msg.UUID = xid
-		reqParams.Body = cos.MustMarshal(actMsg)
-	}
+	return xid, nil
+}
 
+// _summPoll polls a prepared summary request; caller owns start and UUID body.
+func _summPoll[T any](reqParams *ReqParams, res *T, callAfter time.Duration, cb func(*T, bool)) (err error) {
+	var (
+		start, after int64
+		sleep        = xact.MinPollTime
+	)
+	if cb != nil {
+		start = mono.NanoTime()
+		after = start + callAfter.Nanoseconds()
+	}
 	time.Sleep(sleep / 2)
 	for i := 0; ; i++ {
-		status, err = reqParams.DoReqAny(res)
+		status, err := reqParams.DoReqAny(res)
 		if err != nil {
-			return xid, err
+			return err
 		}
 		// callback w/ partial results
-		if args.Callback != nil && (status == http.StatusPartialContent || status == http.StatusOK) {
+		if cb != nil && (status == http.StatusPartialContent || status == http.StatusOK) {
 			if after == start || mono.NanoTime() >= after {
-				args.Callback(res, status == http.StatusOK)
+				cb(res, status == http.StatusOK)
 			}
 		}
 		if status == http.StatusOK {
-			return xid, nil
+			return nil
 		}
 		if status != http.StatusPartialContent && status != http.StatusAccepted {
-			return xid, _invalidStatus(status)
+			return _invalidStatus(status)
 		}
 
 		time.Sleep(sleep)
@@ -264,13 +276,13 @@ func _bsumm(reqParams *ReqParams, msg *apc.BsummCtrlMsg, res *cmn.AllBsummResult
 }
 
 func _bsummDontWait(reqParams *ReqParams, msg *apc.BsummCtrlMsg, res *cmn.AllBsummResults) (xid string, err error) {
-	var (
-		actMsg = apc.ActMsg{Action: apc.ActSummaryBck, Value: msg}
-		status int
-		news   = msg.UUID == ""
-	)
+	return _summDontWait(reqParams, apc.ActMsg{Action: apc.ActSummaryBck, Value: msg}, msg.UUID, res)
+}
+
+func _summDontWait[T any](reqParams *ReqParams, actMsg apc.ActMsg, uuid string, res *T) (xid string, err error) {
 	reqParams.Body = cos.MustMarshal(actMsg)
-	if news {
+	if uuid == "" {
+		var status int
 		status, err = reqParams.doReqStr(&xid)
 		if err == nil {
 			if status != http.StatusAccepted {
@@ -279,10 +291,14 @@ func _bsummDontWait(reqParams *ReqParams, msg *apc.BsummCtrlMsg, res *cmn.AllBsu
 		}
 		return
 	}
+	return uuid, _summPollOnce(reqParams, res)
+}
 
-	status, err = reqParams.DoReqAny(res)
+// _summPollOnce polls a prepared summary request once.
+func _summPollOnce[T any](reqParams *ReqParams, res *T) (err error) {
+	status, err := reqParams.DoReqAny(res)
 	if err != nil {
-		return xid, err
+		return err
 	}
 	switch status {
 	case http.StatusOK:
@@ -291,7 +307,7 @@ func _bsummDontWait(reqParams *ReqParams, msg *apc.BsummCtrlMsg, res *cmn.AllBsu
 	default:
 		err = _invalidStatus(status)
 	}
-	return
+	return err
 }
 
 func _invalidStatus(status int) error {

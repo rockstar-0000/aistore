@@ -10,17 +10,17 @@ jobs:
   test:
     strategy:
       matrix:
-        go-version: ['1.25.x']
+        go-version: ['1.27.x']
         os: [ubuntu-latest]
         # TODO: provide support for MacOS (revisit !7808)
-        python-version: ['3.8','3.9','3.10','3.11','3.12','3.13','3.14']
+        python-version: ['3.10','3.11','3.12','3.13','3.14','3.15']
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ matrix.go-version }}
 
@@ -37,13 +37,17 @@ jobs:
         run: |
           sudo sysctl -w vm.swappiness=10
 
+      # Promote sources are restricted to /var/lib/ais/promote (see apc.PromoteRoot).
+      - name: Create promote source root
+        run: sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /var/lib/ais/promote
+
       - name: Run AIStore
         run: |
           export GOPATH="$(go env GOPATH)"
           AIS_SPACE_LOWWM=90 AIS_SPACE_HIGHWM=96 AIS_SPACE_OOS=99 scripts/clean_deploy.sh --target-cnt 1 --proxy-cnt 1 --mountpath-cnt 1
 
       - name: Setup Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -52,3 +56,23 @@ jobs:
           cd python
           make python_sdk_tests
           make python_botocore_tests
+
+  windows-sdk-import:
+    name: Windows SDK import
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Python SDK
+        run: python -m pip install ./python
+
+      - name: Import the Python SDK
+        run: python -I -c "from aistore import Client"

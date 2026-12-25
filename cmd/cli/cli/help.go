@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -21,6 +22,18 @@ import (
 
 	"github.com/urfave/cli"
 )
+
+// TODO: NAME vs DESCRIPTION inconsistency across help templates        --------------------
+//
+// subcommandHelpTemplate / subcommandColoredHelpTemplate currently use "NAME:" for commands
+// that may either:
+// - require completion via a subcommand (e.g. `ais bucket props`), or
+// - be runnable on their own with or without subcommands (e.g. `ais show cluster`).
+//
+// Ideally, split cli.Command.Usage (short one-liner used in listings) from
+// cli.Command.Description (extended help with examples), and render them under
+// separate "NAME:" and "DESCRIPTION:" sections (but that requires auditing 500+ Usage: fields)
+// -----------------------------------------------------------------------------------------
 
 // custom cli.AppHelpTemplate
 const (
@@ -133,7 +146,7 @@ const (
    {{.HelpName}} - {{if .Description}}{{.Description}}{{else}}{{.Usage}}{{end}}
 
 USAGE:
-   {{if .UsageText}}{{.UsageText}}{{else}}{{.HelpName}} command {{if .ArgsUsage}}{{.ArgsUsage}}{{else}}[arguments...]{{end}} {{if .VisibleFlags}} [command options]{{end}}{{end}}
+   {{if .UsageText}}{{.UsageText}}{{else}}{{.HelpName}} {{if .ArgsUsage}}{{.ArgsUsage}}{{else}}command [arguments...]{{end}} {{if .VisibleFlags}} [command options]{{end}}{{end}}
 
 COMMANDS:{{range .VisibleCategories}}{{if .Name}}
 
@@ -151,7 +164,7 @@ OPTIONS:
    {{colorStr .HelpName}} - {{if .Description}}{{.Description}}{{else}}{{.Usage}}{{end}}
 
 USAGE:
-   {{if .UsageText}}{{.UsageText}}{{else}}{{.HelpName}} command {{if .ArgsUsage}}{{.ArgsUsage}}{{else}}[arguments...]{{end}} {{if .VisibleFlags}} [command options]{{end}}{{end}}
+   {{if .UsageText}}{{.UsageText}}{{else}}{{.HelpName}} {{if .ArgsUsage}}{{.ArgsUsage}}{{else}}command [arguments...]{{end}} {{if .VisibleFlags}} [command options]{{end}}{{end}}
 
 COMMANDS:{{range .VisibleCategories}}{{if .Name}}
 
@@ -255,7 +268,7 @@ func helpErrMessage(template string, data any) string {
 
 func getFlagUsage(flag cli.Flag) string {
 	v := reflect.ValueOf(flag)
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 	usageFld := v.FieldByName("Usage")

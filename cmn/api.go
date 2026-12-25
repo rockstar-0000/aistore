@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -9,15 +10,20 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+
+	jsoniter "github.com/json-iterator/go"
 )
 
 // In this source: bucket props and assorted control messages that contain buckets, including:
@@ -44,14 +50,23 @@ const (
 	PropBackendBck         = "backend_bck"
 	PropBackendBckName     = PropBackendBck + ".name"
 	PropBackendBckProvider = PropBackendBck + ".provider"
+
+	// 5.0 add namespace
+	PropBackendBckNsUUID = PropBackendBck + ".namespace.uuid"
+	PropBackendBckNsName = PropBackendBck + ".namespace.name"
+
+	PropPlacementWeighting = "placement.weighting"
 )
+
+// bucket placement override (v5.2)
+const WeightingUniform = "uniform" // ignore target weights
 
 type (
 	Bprops struct {
 		BackendBck  Bck             `json:"backend_bck,omitempty"`            // makes a remote bucket out of a given ais://
 		WritePolicy WritePolicyConf `json:"write_policy"`                     // write object metadata (immediate | delayed | never)
 		Provider    string          `json:"provider" list:"readonly"`         // backend provider
-		Renamed     string          `list:"omit"`                             // DEPRECATED: non-empty iff the bucket has been renamed
+		Renamed     string          `list:"omit"`                             // Deprecated: non-empty iff the bucket has been renamed
 		Cksum       CksumConf       `json:"checksum"`                         // this bucket's checksum (for supported enum, see cmn/cos.cksum)
 		Extra       ExtraProps      `json:"extra,omitempty" list:"omitempty"` // e.g., AWS.Endpoint for this bucket
 		RateLimit   RateLimitConf   `json:"rate_limit"`                       // frontend and backend rate limiting - bursty and adaptive, respectively
@@ -64,17 +79,42 @@ type (
 		BID         uint64          `json:"bid,string" list:"omit"`           // unique ID
 		Created     int64           `json:"created,string" list:"readonly"`   // creation timestamp
 		Versioning  VersionConf     `json:"versioning"`                       // see "inherit"
+
+		// added in v5.2: nil follows target weights; not inherited
+		Placement *PlacementConf `json:"placement,omitempty" list:"omitempty"`
+
+		// added in v5.3: on-disk format - one nibble per subsystem (see OdfShift*); zero selects the existing layouts (see ais/soft_ver)
+		OnDiskFormat uint64 `json:"on_disk_format,string,omitempty" list:"omit"`
+	}
+
+	// bucket placement (compare w/ meta.PlacementConf)
+	PlacementConf struct {
+		Weighting string `json:"weighting,omitempty"` // "" | WeightingUniform
+	}
+	PlacementConfToSet struct {
+		Weighting *string `json:"weighting,omitempty"` // +gen:optional
 	}
 
 	ExtraProps struct {
-		HTTP ExtraPropsHTTP `json:"http,omitempty" list:"omitempty"`
-		HDFS ExtraPropsHDFS `json:"hdfs,omitempty" list:"omitempty"` // NOTE: obsolete; rm with meta-version
-		AWS  ExtraPropsAWS  `json:"aws,omitempty" list:"omitempty"`
+		AWS ExtraPropsAWS `json:"aws,omitempty" list:"omitempty"`
+		GCP ExtraPropsGCP `json:"gcp,omitempty" list:"omitempty"`
+		OCI ExtraPropsOCI `json:"oci,omitempty" list:"omitempty"`
+		// e.g. "team=alpha;project=beta;id=123"
+		Custom string `json:"custom,omitempty"`
 	}
+	// ExtraToSet is the partial-update counterpart of ExtraProps.
+	// Carries provider-specific bucket extras - only the block matching
+	// the bucket's provider is interpreted.
 	ExtraToSet struct { // ref. bpropsFilterExtra
-		AWS  *ExtraPropsAWSToSet  `json:"aws"`
-		HTTP *ExtraPropsHTTPToSet `json:"http"`
-		HDFS *ExtraPropsHDFSToSet `json:"hdfs"` // ditto
+		// AWS/S3 extras.
+		AWS *ExtraPropsAWSToSet `json:"aws,omitempty"` // +gen:optional
+		// Google Cloud Storage extras.
+		GCP *ExtraPropsGCPToSet `json:"gcp,omitempty"` // +gen:optional
+		// Oracle Cloud Infrastructure object storage extras.
+		OCI *ExtraPropsOCIToSet `json:"oci,omitempty"` // +gen:optional
+		// Opaque user-defined extras (JSON-encoded). Any change to
+		// this field triggers a version bump and cluster-wide metasync.
+		Custom *string `json:"custom,omitempty"` // +gen:optional
 	}
 
 	ExtraPropsAWS struct {
@@ -103,52 +143,111 @@ type (
 		// - NOTE: the threshold is, effectively, one of the **performance tunables**
 		MultiPartSize cos.SizeIEC `json:"multipart_size,omitempty"`
 	}
+	// ExtraPropsAWSToSet is the partial-update counterpart of ExtraPropsAWS.
 	ExtraPropsAWSToSet struct {
-		CloudRegion   *string      `json:"cloud_region,omitempty"`
-		Endpoint      *string      `json:"endpoint,omitempty"`
-		Profile       *string      `json:"profile,omitempty"`
-		MaxPageSize   *int64       `json:"max_pagesize,omitempty"`
-		MultiPartSize *cos.SizeIEC `json:"multipart_size,omitempty"`
+		// AWS region for this bucket (e.g. `"us-east-1"`).
+		CloudRegion *string `json:"cloud_region,omitempty"` // +gen:optional
+		// S3 endpoint URL (hostname or fully qualified URI) that
+		// overrides the default AWS-generated endpoint.
+		Endpoint *string `json:"endpoint,omitempty"` // +gen:optional
+		// AWS shared-config profile to use for this bucket. When
+		// empty, falls back to `AWS_PROFILE` / `AWS_DEFAULT_PROFILE`
+		// and the default SDK provider chain.
+		Profile *string `json:"profile,omitempty"` // +gen:optional
+		// Server-side pagination limit for list-objects requests.
+		// `0` selects the provider default (S3: `1000`, Swift: `10000`).
+		MaxPageSize *int64 `json:"max_pagesize,omitempty"` // +gen:optional
+		// Object-size threshold (bytes) above which uploads are split
+		// into multipart parts; also used as the part size. Must be
+		// at least 5 MiB. Falls back to the AIS-provided default when
+		// omitted. Primarily a performance tunable.
+		MultiPartSize *cos.SizeIEC `json:"multipart_size,omitempty"` // +gen:optional
 	}
 
-	ExtraPropsHTTP struct {
-		// Original URL prior to hashing.
-		OrigURLBck string `json:"original_url,omitempty" list:"readonly"`
+	ExtraPropsGCP struct {
+		// GCP service-account credentials JSON file.
+		// Overrides the global GOOGLE_APPLICATION_CREDENTIALS environment.
+		ApplicationCreds string `json:"application_creds,omitempty"`
 	}
-	ExtraPropsHTTPToSet struct {
-		OrigURLBck *string `json:"original_url"`
-	}
-
-	ExtraPropsHDFS struct {
-		// Reference directory.
-		RefDirectory string `json:"ref_directory,omitempty"`
-	}
-	ExtraPropsHDFSToSet struct {
-		RefDirectory *string `json:"ref_directory"`
+	// ExtraPropsGCPToSet is the partial-update counterpart of ExtraPropsGCP.
+	ExtraPropsGCPToSet struct {
+		// Path to a GCP service-account credentials JSON file.
+		// Overrides the `GOOGLE_APPLICATION_CREDENTIALS` environment
+		// variable.
+		ApplicationCreds *string `json:"application_creds,omitempty"` // +gen:optional
 	}
 
-	// Once validated, BpropsToSet are copied to Bprops.
-	// The struct may have extra fields that do not exist in Bprops.
-	// Add tag 'copy:"skip"' to ignore those fields when copying values.
+	ExtraPropsOCI struct {
+		// OCI region for this bucket.
+		// Overrides the global OCI_REGION environment / CLI config default.
+		Region string `json:"region,omitempty"`
+	}
+	// ExtraPropsOCIToSet is the partial-update counterpart of ExtraPropsOCI.
+	ExtraPropsOCIToSet struct {
+		// OCI region for this bucket. Overrides the `OCI_REGION`
+		// environment variable and CLI config default.
+		Region *string `json:"region,omitempty"` // +gen:optional
+	}
+
+	// BpropsToSet is the partial-update counterpart of Bprops - the
+	// request body for both ActCreateBck (create a new bucket with
+	// these non-default properties) and ActSetBprops (update an
+	// existing bucket's properties).
+	//
+	// Only the fields the caller wants to specify need to be set:
+	//   - on create, fields omitted here inherit from the cluster-wide
+	//     configuration
+	//   - on update, fields omitted here leave the current value
+	//     unchanged
 	BpropsToSet struct {
-		BackendBck  *BackendBckToSet      `json:"backend_bck,omitempty"`
-		Versioning  *VersionConfToSet     `json:"versioning,omitempty"`
-		Cksum       *CksumConfToSet       `json:"checksum,omitempty"`
-		LRU         *LRUConfToSet         `json:"lru,omitempty"`
-		Mirror      *MirrorConfToSet      `json:"mirror,omitempty"`
-		Chunks      *ChunksConfToSet      `json:"chunks,omitempty"`
-		EC          *ECConfToSet          `json:"ec,omitempty"`
-		Access      *apc.AccessAttrs      `json:"access,string,omitempty"`
-		RateLimit   *RateLimitConfToSet   `json:"rate_limit,omitempty"`
-		Features    *feat.Flags           `json:"features,string,omitempty"`
-		WritePolicy *WritePolicyConfToSet `json:"write_policy,omitempty"`
-		Extra       *ExtraToSet           `json:"extra,omitempty"`
-		Force       bool                  `json:"force,omitempty" copy:"skip" list:"omit"`
+		// Remote backend bucket that this `ais://` bucket mirrors.
+		BackendBck *BackendBckToSet `json:"backend_bck,omitempty"` // +gen:optional
+		// Object versioning controls.
+		Versioning *VersionConfToSet `json:"versioning,omitempty"` // +gen:optional
+		// Checksum type and validation policy.
+		Cksum *CksumConfToSet `json:"checksum,omitempty"` // +gen:optional
+		// LRU-based space reclamation.
+		LRU *LRUConfToSet `json:"lru,omitempty"` // +gen:optional
+		// N-way mirroring (intra-cluster replication).
+		Mirror *MirrorConfToSet `json:"mirror,omitempty"` // +gen:optional
+		// Large-object chunking.
+		Chunks *ChunksConfToSet `json:"chunks,omitempty"` // +gen:optional
+		// Erasure coding (data and parity slices).
+		EC *ECConfToSet `json:"ec,omitempty"` // +gen:optional
+		// Bitwise access-permission mask. See `apc.AccessAttrs` for
+		// the flag definitions.
+		Access *apc.AccessAttrs `json:"access,string,omitempty"` // +gen:optional
+		// Per-bucket rate limiting for HTTP verbs (GET, PUT, etc.).
+		RateLimit *RateLimitConfToSet `json:"rate_limit,omitempty"` // +gen:optional
+		// Bitwise feature flags scoped to this bucket. See `feat.Flags`
+		// for the flag definitions.
+		Features *feat.Flags `json:"features,string,omitempty"` // +gen:optional
+		// When to persist metadata and data writes.
+		WritePolicy *WritePolicyConfToSet `json:"write_policy,omitempty"` // +gen:optional
+		// Provider-specific extras (S3, GCS, Azure, OCI).
+		Extra *ExtraToSet `json:"extra,omitempty"` // +gen:optional
+		// Placement override: "uniform" ignores target weights; "" resets.
+		Placement *PlacementConfToSet `json:"placement,omitempty"` // +gen:optional
+
+		// Skip safety validations that would otherwise reject the update.
+		// Currently, the flag is used exclusively for EC, for the following two distinct use cases:
+		// - change ec.objsize_limit while EC remains enabled;
+		// - accept not-enough-targets warning when enabling EC (ie., when D + P + 1 > num-targets).
+		Force bool `json:"force,omitempty" copy:"skip" list:"omit"` // +gen:optional
 	}
 
+	// BackendBckToSet identifies a remote backend bucket that an
+	// `ais://` bucket mirrors (proxies). Both fields are typically
+	// specified together.
 	BackendBckToSet struct {
-		Name     *string `json:"name"`
-		Provider *string `json:"provider"`
+		// Remote bucket name.
+		Name *string `json:"name"` // +gen:optional
+		// Remote provider: one of `"aws"`, `"gcp"`, `"azure"`, or `"oci"`.
+		Provider *string `json:"provider"` // +gen:optional
+
+		// Remote bucket namespace. When specified, replaces the complete
+		// namespace; nil leaves the existing namespace unchanged.
+		Ns *Ns `json:"namespace,omitempty"` // +gen:optional
 	}
 )
 
@@ -164,50 +263,66 @@ type (
 // * Inherited defaults include checksum, LRU, etc. configurations - see below.
 // * By default, LRU is disabled for AIS (`ais://`) buckets.
 //
+// TODO: pointerize/sparsify BMD, similar to cluster config. Note, however:
+// DefaultProps is a one-time snapshot - once in BMD, each section belongs to
+// the bucket, and later cluster-config or code-default changes must not alter
+// its meaning.
+//
 // See also:
 //   - github.com/NVIDIA/aistore/blob/main/docs/bucket.md#bucket-properties
 //   - BpropsToSet (above)
 //   - bckPropsArgs.inheritMerge()
 func (bck *Bck) DefaultProps(c *ClusterConfig) *Bprops {
-	lru := c.LRU
+	debug.Assert(c.Mirror != nil && c.EC != nil && c.Chunks != nil)
+	debug.Assert(c.Cksum != nil && c.WritePolicy != nil && c.RateLimit != nil)
+	debug.Assert(c.LRU != nil)
+
+	// IsAIS() branch to (definitely) disable LRU
+	lru := *c.LRU
 	if bck.IsAIS() {
 		lru.Enabled = false
 	}
-	cksum := c.Cksum
-	if cksum.Type == "" { // tests with empty cluster config
-		cksum.Type = cos.ChecksumCesXxh
-	}
-	wp := c.WritePolicy
-	if wp.MD.IsImmediate() {
-		wp.MD = apc.WriteImmediate
-	}
-	if wp.Data.IsImmediate() {
-		wp.Data = apc.WriteImmediate
-	}
+	cksum := *c.Cksum
+	wp := *c.WritePolicy
 
 	// inherit cluster defaults (w/ override via api.CreateBucket and api.SetBucketProps)
 	return &Bprops{
 		Cksum:       cksum,
 		LRU:         lru,
-		Mirror:      c.Mirror,
+		Mirror:      *c.Mirror,
 		Versioning:  c.Versioning,
 		Access:      apc.AccessAll,
-		EC:          c.EC,
-		Chunks:      c.Chunks,
+		EC:          *c.EC,
+		Chunks:      *c.Chunks,
 		WritePolicy: wp,
-		RateLimit:   c.RateLimit,
+		RateLimit:   *c.RateLimit,
 		Features:    c.Features,
 	}
 }
 
 func (bp *Bprops) SetProvider(provider string) {
-	debug.Assert(apc.IsProvider(provider))
+	debug.AssertFunc(func() bool { return apc.IsProvider(provider) })
 	bp.Provider = provider
 }
 
+// on-disk format nibbles (Bprops.OnDiskFormat); remaining nibbles are reserved
+const (
+	OdfShiftEC   = 0
+	OdfShiftFntl = 4
+
+	odfMask = 0xf
+)
+
+func (bp *Bprops) ECFormat() uint64   { return (bp.OnDiskFormat >> OdfShiftEC) & odfMask }
+func (bp *Bprops) FntlFormat() uint64 { return (bp.OnDiskFormat >> OdfShiftFntl) & odfMask }
+
 func (bp *Bprops) Clone() *Bprops {
 	to := *bp
-	debug.Assert(bp.Equal(&to))
+	if bp.Placement != nil {
+		pc := *bp.Placement
+		to.Placement = &pc
+	}
+	debug.AssertFunc(func() bool { return bp.Equal(&to) })
 	return &to
 }
 
@@ -220,7 +335,7 @@ func (bp *Bprops) Equal(other *Bprops) (eq bool) {
 }
 
 func (bp *Bprops) Validate(targetCnt int) error {
-	debug.Assert(apc.IsProvider(bp.Provider))
+	debug.AssertFunc(func() bool { return apc.IsProvider(bp.Provider) })
 	if !bp.BackendBck.IsEmpty() {
 		if bp.Provider != apc.AIS {
 			return fmt.Errorf("invalid provider %q: only ais:// buckets can have remote backend (%q)", bp.Provider, bp.BackendBck.String())
@@ -250,10 +365,23 @@ func (bp *Bprops) Validate(targetCnt int) error {
 			err = pv.ValidateAsProps()
 		}
 		if err != nil {
-			if !IsErrWarning(err) {
+			// defer insufficient-target validation error;
+			// the caller may override it with --force
+			if !IsErrNotEnoughTargets(err) {
 				return err
 			}
 			softErr = err
+		}
+	}
+
+	// normalize default placement to nil
+	if bp.Placement != nil {
+		switch w := bp.Placement.Weighting; w {
+		case "":
+			bp.Placement = nil
+		case WeightingUniform:
+		default:
+			return fmt.Errorf("invalid %s %q (expecting %q or %q)", PropPlacementWeighting, w, "", WeightingUniform)
 		}
 	}
 
@@ -278,6 +406,10 @@ func (bp *Bprops) Validate(targetCnt int) error {
 func (bp *Bprops) Apply(propsToSet *BpropsToSet) {
 	err := CopyProps(propsToSet, bp, apc.Daemon)
 	debug.AssertNoErr(err)
+
+	if propsToSet.BackendBck != nil {
+		bp.BackendBck.Props = nil
+	}
 }
 
 //
@@ -303,23 +435,151 @@ func NewBpropsToSet(nvs cos.StrKVs) (props *BpropsToSet, err error) {
 	return
 }
 
-func (c *ExtraProps) ValidateAsProps(arg ...any) error {
+const (
 	// part sizes to allow for multipart upload, consistent with Amazon S3 limits
-	const (
-		maxPartSizeAWS = 5 * cos.GiB
-		minPartSizeAWS = 5 * cos.MiB
-	)
+	minPartSizeAWS = 5 * cos.MiB
+	maxPartSizeAWS = 5 * cos.GiB
+
+	maxAWSProfileLen = 256
+	maxAWSRegionLen  = 64
+	maxOCIRegionLen  = 64
+
+	maxCustomLen = 128
+)
+
+// TODO: remove in 5.2 or later
+// [backward compatibility] provider extras removed with HDFS (v4.3) and HTTP (v5.0)
+func (c *ExtraProps) UnmarshalJSON(data []byte) error {
+	type Alias ExtraProps // not to recurs
+	var tmp Alias
+	errCurr := cos.JSON.Unmarshal(data, &tmp)
+	if errCurr == nil {
+		*c = ExtraProps(tmp)
+		return nil
+	}
+
+	type legacy struct {
+		Alias
+		HDFS jsoniter.RawMessage `json:"hdfs,omitempty"`
+		HTTP jsoniter.RawMessage `json:"http,omitempty"`
+	}
+	var old legacy
+	if errLegacy := cos.JSON.Unmarshal(data, &old); errLegacy != nil {
+		return fmt.Errorf("failed to unmarshal bucket ExtraProps (current: %v; legacy: %v)", errCurr, errLegacy)
+	}
+	*c = ExtraProps(old.Alias)
+	return nil
+}
+
+func (c *ExtraProps) ValidateAsProps(arg ...any) error {
 	provider, ok := arg[0].(string)
 	debug.Assert(ok)
-	switch provider {
-	case apc.HT:
-		if c.HTTP.OrigURLBck == "" {
-			return errors.New("original bucket URL must be set for an HTTP provider bucket")
+
+	// custom
+	if s := c.Custom; s != "" {
+		if len(s) > maxCustomLen {
+			return fmt.Errorf("invalid extra.custom: too long (%d > %d)", len(s), maxCustomLen)
 		}
+		for i, r := range s {
+			if unicode.IsControl(r) {
+				return fmt.Errorf("invalid extra.custom: control character at byte position %d", i)
+			}
+		}
+	}
+
+	switch provider {
 	case apc.AWS:
-		size := c.AWS.MultiPartSize
-		if size != -1 && size != 0 && (size < minPartSizeAWS || size > maxPartSizeAWS) {
-			return fmt.Errorf("invalid aws.multipart_size %d (expecting -1 (single-part), 0 (default), or range 5MiB to 5GiB)", size)
+		return c.AWS.validate()
+	case apc.GCP:
+		return c.GCP.validate()
+	case apc.OCI:
+		return c.OCI.validate()
+	}
+	return nil
+}
+
+func (conf *ExtraPropsAWS) validate() error {
+	// multipart_size
+	size := conf.MultiPartSize
+	if size != -1 && size != 0 && (size < minPartSizeAWS || size > maxPartSizeAWS) {
+		a, b := cos.IEC(minPartSizeAWS, 0), cos.IEC(maxPartSizeAWS, 0)
+		return fmt.Errorf("invalid extra.aws.multipart_size %d (expecting -1 (single-part), 0 (default), or range %s to %s)", size, a, b)
+	}
+
+	// max_pagesize
+	// - 0 means default (backend-specific)
+	// - allow up to AIS max (SwiftStack etc. can do 10k)
+	if v := conf.MaxPageSize; v < 0 || v > apc.MaxPageSizeAIS {
+		return fmt.Errorf("invalid extra.aws.max_pagesize %d (expecting 0 (default) or range 1..%d)", v, apc.MaxPageSizeAIS)
+	}
+
+	// profile
+	if p := conf.Profile; p != "" {
+		if strings.TrimSpace(p) != p {
+			return errors.New("invalid extra.aws.profile: leading/trailing whitespace")
+		}
+		if len(p) > maxAWSProfileLen {
+			return fmt.Errorf("invalid extra.aws.profile: too long (%d > %d)", len(p), maxAWSProfileLen)
+		}
+	}
+
+	// cloud_region
+	if r := conf.CloudRegion; r != "" {
+		if strings.TrimSpace(r) != r {
+			return errors.New("invalid extra.aws.cloud_region: leading/trailing whitespace")
+		}
+		if len(r) > maxAWSRegionLen {
+			return fmt.Errorf("invalid extra.aws.cloud_region: too long (%d > %d)", len(r), maxAWSRegionLen)
+		}
+	}
+
+	// endpoint
+	if ep := conf.Endpoint; ep != "" {
+		const etag = "invalid extra.aws.endpoint"
+		if strings.TrimSpace(ep) != ep {
+			return fmt.Errorf("%s %q: leading/trailing whitespace", etag, ep)
+		}
+		u, err := url.Parse(ep)
+		if err != nil {
+			return fmt.Errorf("%s %q: %v", etag, ep, err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("%s %q: unsupported scheme %q (expecting http or https)", etag, ep, u.Scheme)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("%s %q", etag, ep)
+		}
+	}
+	return nil
+}
+
+func (conf *ExtraPropsGCP) validate() error {
+	const (
+		etag = "invalid extra.gcp.application_creds"
+	)
+	path := conf.ApplicationCreds
+	if path == "" {
+		return nil
+	}
+	if err := cos.ValidatePrefix(etag, path); err != nil { // no "." or ".." components
+		return err
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("%s %q must be absolute", etag, path)
+	}
+	if clean := filepath.Clean(path); clean != path {
+		return fmt.Errorf("%s %q: expecting clean path %q", etag, path, clean)
+	}
+	return nil
+}
+
+func (conf *ExtraPropsOCI) validate() error {
+	if r := conf.Region; r != "" {
+		if strings.TrimSpace(r) != r {
+			return errors.New("invalid extra.oci.region: leading/trailing whitespace")
+		}
+		if len(r) > maxOCIRegionLen {
+			return fmt.Errorf("invalid extra.oci.region: too long (%d > %d)", len(r), maxOCIRegionLen)
 		}
 	}
 	return nil
@@ -333,6 +593,8 @@ type (
 	BsummResult struct {
 		Bck
 		apc.BsummResult
+		// per-target results keyed by target ID (see apc.BsummCtrlMsg.PerTarget)
+		Targets map[string]*apc.BsummResult `json:"per_target,omitempty"`
 	}
 	AllBsummResults []*BsummResult
 )
@@ -344,15 +606,37 @@ func (s AllBsummResults) Len() int           { return len(s) }
 func (s AllBsummResults) Less(i, j int) bool { return s[i].Bck.Less(&s[j].Bck) }
 func (s AllBsummResults) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
 
-func (s AllBsummResults) Aggregate(from *BsummResult) AllBsummResults {
+// aggregate across targets; non-empty tid also keeps a copy of the target's result
+func (s AllBsummResults) Aggregate(from *BsummResult, tid string) AllBsummResults {
+	var tres *apc.BsummResult
+	if tid != "" {
+		tres = &apc.BsummResult{}
+		*tres = from.BsummResult
+		if tres.ObjSize.Min == math.MaxInt64 {
+			tres.ObjSize.Min = 0
+		}
+	}
 	for _, to := range s {
 		if to.Bck.Equal(&from.Bck) {
 			aggr(from, to)
+			to.addTarget(tid, tres)
 			return s
 		}
 	}
+	from.Targets = nil
+	from.addTarget(tid, tres)
 	s = append(s, from)
 	return s
+}
+
+func (r *BsummResult) addTarget(tid string, tres *apc.BsummResult) {
+	if tres == nil {
+		return
+	}
+	if r.Targets == nil {
+		r.Targets = make(map[string]*apc.BsummResult, 4)
+	}
+	r.Targets[tid] = tres
 }
 
 // across targets
@@ -393,19 +677,22 @@ func (s AllBsummResults) Finalize(dsize map[string]uint64, testingEnv bool) {
 //
 
 type (
-	// ArchiveBckMsg contains parameters to archive multiple objects from the specified (source) bucket.
-	// Destination bucket may the same as the source or a different one.
-	// --------------------  NOTE on terminology:   ---------------------
-	// "archive" is any (.tar, .tgz/.tar.gz, .zip, .tar.lz4) formatted object often also called "shard"
+	// ArchiveBckMsg is the payload for archiving multiple source-bucket objects
+	// into a single archive object (also called a "shard"), formatted as a
+	// .tar, .tgz/.tar.gz, .zip, or .tar.lz4 file. The destination bucket may
+	// be the same as the source.
 	//
-	// See also: apc.PutApndArchArgs
+	// The single-object append variant is apc.PutApndArchArgs.
 	ArchiveBckMsg struct {
-		ToBck Bck `json:"tobck"`
+		ToBck Bck `json:"tobck"` // Destination bucket that will receive the archive object.
 		apc.ArchiveMsg
 	}
 
-	//  Multi-object copy & transform (see also: TCBMsg)
+	// TCOMsg is the wire payload for multi-object copy & transform. Source
+	// objects are selected via the embedded ListRange (see apc.TCOMsg).
+	// See also: cmn.TCBMsg for the bucket-to-bucket variant.
 	TCOMsg struct {
+		// Destination bucket that receives copied or transformed objects.
 		ToBck Bck `json:"tobck"`
 		apc.TCOMsg
 	}

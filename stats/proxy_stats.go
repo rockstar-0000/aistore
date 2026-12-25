@@ -1,7 +1,8 @@
 // Package stats provides methods and functionality to register, track, log,
 // and export metrics that, for the most part, include "counter" and "latency" kinds.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package stats
 
@@ -14,11 +15,27 @@ import (
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
+	"github.com/NVIDIA/aistore/core/meta"
 )
 
-const numProxyStats = 24 // approx. initial
+const numProxyStats = 35 // approx. initial
 
-// NOTE: currently, proxy's stats == common and hardcoded
+// Authentication and Authorization metrics
+const (
+	AuthTotalCount        = "auth.total.n"
+	AuthSuccessCount      = "auth.success.n"
+	AuthFailCount         = "auth.fail.n"
+	AuthNoTokenCount      = "auth.notoken.n"
+	AuthInvalidTokenCount = "auth.invalidtoken.n"
+	AuthInvalidIssCount   = "auth.invalidiss.n"
+	AuthInvalidKidCount   = "auth.invalidkid.n"
+	AuthExpiredTokenCount = "auth.expiredtoken.n"
+	ACLTotalCount         = "acl.total.n"
+	ACLDeniedCount        = "acl.denied.n"
+
+	AuthIssHist  = "auth.iss"
+	AuthJWKSHist = "auth.jwks"
+)
 
 type Prunner struct {
 	runner
@@ -43,6 +60,7 @@ func (r *Prunner) Init(p core.Node) *atomic.Bool {
 	r.core.init(numProxyStats)
 
 	r.regCommon(p.Snode()) // common metrics
+	r.regAuth(p.Snode())
 
 	r.core.statsTime = cmn.GCO.Get().Periodic.StatsTime.D()
 	r.ctracker = make(copyTracker, numProxyStats)
@@ -54,6 +72,71 @@ func (r *Prunner) Init(p core.Node) *atomic.Bool {
 
 	r.sorted = make([]string, 0, numProxyStats)
 	return &r.runner.startedUp
+}
+
+func (r *Prunner) regAuth(snode *meta.Snode) {
+	r.reg(snode, AuthTotalCount, KindCounter,
+		&Extra{
+			Help: "total number of token validation attempts",
+		},
+	)
+	r.reg(snode, AuthSuccessCount, KindCounter,
+		&Extra{
+			Help: "total number of successful authentications",
+		},
+	)
+	r.reg(snode, AuthFailCount, KindCounter,
+		&Extra{
+			Help: "total number of failed authentication attempts",
+		},
+	)
+	r.reg(snode, AuthNoTokenCount, KindCounter,
+		&Extra{
+			Help: "authentication failures due to missing token",
+		},
+	)
+	r.reg(snode, AuthInvalidTokenCount, KindCounter,
+		&Extra{
+			Help: "authentication failures due to invalid token",
+		},
+	)
+	r.reg(snode, AuthInvalidIssCount, KindCounter,
+		&Extra{
+			Help: "authentication failures due to invalid token issuer",
+		},
+	)
+	r.reg(snode, AuthInvalidKidCount, KindCounter,
+		&Extra{
+			Help: "authentication failures due to invalid token key ID",
+		},
+	)
+	r.reg(snode, AuthExpiredTokenCount, KindCounter,
+		&Extra{
+			Help: "authentication failures due to expired token",
+		},
+	)
+	r.reg(snode, ACLTotalCount, KindCounter,
+		&Extra{
+			Help: "total number of ACL permission checks",
+		},
+	)
+	r.reg(snode, ACLDeniedCount, KindCounter,
+		&Extra{
+			Help: "total number of ACL permission denials",
+		},
+	)
+	r.reg(snode, AuthIssHist, KindHistogram,
+		&Extra{
+			Help:    "histogram of request latency for dynamic issuers, in seconds",
+			Buckets: []float64{.05, 0.2, 5},
+		},
+	)
+	r.reg(snode, AuthJWKSHist, KindHistogram,
+		&Extra{
+			Help:    "histogram of request latency for JWKS fetches, in seconds",
+			Buckets: []float64{.05, 0.2, 5},
+		},
+	)
 }
 
 //
@@ -72,7 +155,7 @@ func (r *Prunner) log(now int64, uptime time.Duration, config *cmn.Config) {
 		r.write(s.sgl, false /*target*/, idle)
 		if l := s.sgl.Len(); l > 3 { // skip '{}'
 			line := string(s.sgl.Bytes())
-			debug.Assert(l < s.sgl.Slab().Size(), l, " vs slab ", s.sgl.Slab().Size())
+			debug.Func(func() { debug.Assert(l < s.sgl.Slab().Size(), l, " vs slab ", s.sgl.Slab().Size()) })
 			if line != r.prev {
 				nlog.Infoln(line)
 				r.prev = line

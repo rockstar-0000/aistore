@@ -1,8 +1,18 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
+
+// TODO:
+// - failed encode: slices of the new generation may remain on peers (no cleanup without commit acks);
+//   the previous generation is invalidated (see invalidate)
+// - deferred commits: bounded by count (burst), not by staged bytes
+// - back pressure: slow down senders when deferred commits back up (occupancy, ErrBusy expirations);
+//   receive callbacks never block (shared streams), so the signal must be explicit (see xact/t2tctrl.go)
+// - count dropped CTs (deferred commit expired or rejected) per bucket as degraded redundancy,
+//   to indicate when to run ec-encode with recover
 
 import (
 	"bytes"
@@ -10,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -31,16 +42,15 @@ import (
 
 type (
 	encodeCtx struct {
-		lom          *core.LOM        // replica
-		md           *Metadata        //
-		lh           *core.LomHandle  // lom handle for the replica
-		sliceSize    int64            // calculated slice size
-		padSize      int64            // zero tail of the last object's data slice
-		dataSlices   int              // the number of data slices
-		paritySlices int              // the number of parity slices
-		cksums       []*cos.CksumHash // checksums of parity slices (filled by reed-solomon)
-		slices       []*slice         // all EC slices (in the order of slice IDs)
-		targets      []*meta.Snode    // target list (in the order of slice IDs: targets[i] receives slices[i])
+		lom          *core.LOM           // replica
+		md           *Metadata           //
+		lh           cos.LomReaderOpener // lom handle for the replica
+		sliceSize    int64               // calculated slice size
+		padSize      int64               // zero tail of the last object's data slice
+		dataSlices   int                 // the number of data slices
+		paritySlices int                 // the number of parity slices
+		slices       []*slice            // all EC slices (in the order of slice IDs)
+		targets      []*meta.Snode       // target list (in the order of slice IDs: targets[i] receives slices[i])
 	}
 
 	// a mountpath putJogger: processes PUT/DEL requests to one mountpath
@@ -54,6 +64,13 @@ type (
 		xactCh chan *request // low priority operation (ec-encode)
 		stopCh cos.StopCh    // jogger management channel: to stop it
 
+		commitMu    sync.Mutex
+		commits     []*writeCtx
+		commitN     int // queued and taken; keep the slot through retries and completion
+		commitCh    chan struct{}
+		commitTimer *time.Timer // re-signal commitCh when all queued commits are busy
+		stopping    bool
+
 		ntotal int64
 		adv    load.Advice // throttle
 
@@ -65,6 +82,7 @@ var (
 	encCtxPool         sync.Pool
 	emptyCtx           encodeCtx
 	errSliceSendFailed = errors.New("failed to send slice")
+	errJoggerStopped   = errors.New("ec commit jogger stopped")
 )
 
 func allocCtx() (ctx *encodeCtx) {
@@ -97,6 +115,8 @@ func (c *putJogger) run(wg *sync.WaitGroup) {
 		case req := <-c.xactCh:
 			c.do(req)
 			freeReq(req)
+		case <-c.commitCh:
+			c.commitPending()
 		case <-c.stopCh.Listen():
 			c.freeResources()
 			return
@@ -105,6 +125,9 @@ func (c *putJogger) run(wg *sync.WaitGroup) {
 }
 
 func (c *putJogger) freeResources() {
+	if c.commitTimer != nil {
+		c.commitTimer.Stop()
+	}
 	c.slab.Free(c.buffer)
 	c.buffer = nil
 	c.slab = nil
@@ -120,7 +143,7 @@ func (c *putJogger) do(req *request) {
 	}
 	c.parent.IncPending()
 
-	c._do(req, lom)
+	err = c._do(req, lom)
 
 	if req.Callback != nil {
 		req.Callback(lom, err)
@@ -129,13 +152,16 @@ func (c *putJogger) do(req *request) {
 	c.parent.DecPending()
 }
 
-func (c *putJogger) _do(req *request, lom *core.LOM) {
+func (c *putJogger) _do(req *request, lom *core.LOM) error {
 	if req.Action == ActSplit {
 		if err := lom.Load(false /*cache it*/, false /*locked*/); err != nil {
 			if cmn.Rom.V(4, cos.ModEC) {
 				nlog.Warningln(err)
 			}
-			return
+			if cos.IsNotExist(err) {
+				return errSkipped
+			}
+			return err
 		}
 		ecConf := lom.Bprops().EC
 		memRequired := lom.Lsize() * int64(ecConf.DataSlices+ecConf.ParitySlices) / int64(ecConf.ParitySlices)
@@ -147,33 +173,169 @@ func (c *putJogger) _do(req *request, lom *core.LOM) {
 	req.tm = now
 
 	err := c.ec(req, lom)
-	if err != nil {
+	switch {
+	case err == nil:
+	case cos.IsNotExist(err):
+		err = errSkipped // e.g., deleted while queued
+	case errors.Is(err, ErrorNewerGeneration):
+		if cmn.Rom.V(4, cos.ModEC) {
+			nlog.Infoln(c.parent.Name(), req.Action, lom.Cname(), "superseded:", err)
+		}
+		err = errSkipped
+	default:
 		err = cmn.NewErrFailedTo(core.T, req.Action, lom.Cname(), err)
 		c.parent.AddErr(err, 0)
 	}
 	c.ntotal++
-	if err == nil && c.adv.ShouldCheck(c.ntotal) {
-		c.adv.Refresh()
-		if c.adv.Sleep > 0 {
-			time.Sleep(c.adv.Sleep)
-		}
+	if err == nil {
+		c.adv.Throttle(c.ntotal)
 	}
+	return err
 }
 
 func (c *putJogger) stop() {
 	nlog.Infoln("stop [", c.parent.bck.Cname(""), c.mi.String(), "]")
+	c.commitMu.Lock()
+	c.stopping = true
+	commits := c.commits
+	c.commits = nil
+	c.commitN -= len(commits)
+	c.commitMu.Unlock()
 	c.stopCh.Close()
+	for _, pending := range commits {
+		pending.finish(errJoggerStopped)
+		c.parent.DecPending()
+	}
+}
+
+// never block the receive callback on either the object lock or a full work queue
+func (c *putJogger) queueCommit(pending *writeCtx) error {
+	deadline := mono.NanoTime() + int64(deferredCommitWait())
+	c.commitMu.Lock()
+	if c.stopping {
+		c.commitMu.Unlock()
+		pending.finish(errJoggerStopped)
+		return errJoggerStopped
+	}
+	// same bound as putCh and xactCh; over it, remove staged files and fail the receive
+	if n := c.commitN; n >= cap(c.putCh) {
+		c.commitMu.Unlock()
+		err := fmt.Errorf("ec commit jogger: too many deferred commits (%d)", n)
+		pending.finish(err)
+		return err
+	}
+	pending.deadline = deadline
+	c.commitN++
+	c.parent.IncPending()
+	c.commits = append(c.commits, pending)
+	c.commitMu.Unlock()
+	c.signalCommit()
+	return nil
+}
+
+func deferredCommitWait() time.Duration {
+	return cos.ClampDuration(cmn.GCO.Get().Timeout.SendFile.D(), deferredCommitMin, deferredCommitMax)
+}
+
+func (c *putJogger) signalCommit() {
+	select {
+	case c.commitCh <- struct{}{}:
+	default:
+	}
+}
+
+// return to the run loop after one entry so putCh and xactCh can be served;
+// never wait on the object lock:
+// - take the first entry due for a (re)try
+// - busy: requeue at the tail and retry until its deadline; then fail (cmn.ErrBusy)
+// - deadline bounds busy-lock retries (queue occupancy), not CT validity: commit() revalidates
+// - none due: re-signal by timer
+// - stop() cancels those still queued
+func (c *putJogger) commitPending() {
+	now := mono.NanoTime()
+	c.commitMu.Lock()
+	if c.stopping || len(c.commits) == 0 {
+		c.commitMu.Unlock()
+		return
+	}
+	i := slices.IndexFunc(c.commits, func(w *writeCtx) bool { return w.retryAt <= now })
+	if i < 0 {
+		next := c.commits[0].retryAt
+		for _, w := range c.commits[1:] {
+			next = min(next, w.retryAt)
+		}
+		c.commitMu.Unlock()
+		c.armCommitTimer(time.Duration(next - now))
+		return
+	}
+	pending := c.commits[i]
+	c.commits = slices.Delete(c.commits, i, i+1)
+	c.commitMu.Unlock()
+
+	if !pending.ct.TryLock(true) {
+		if now < pending.deadline {
+			pending.retryAt = now + int64(cos.PollSleepShort)
+			c.commitMu.Lock()
+			if !c.stopping {
+				c.commits = append(c.commits, pending)
+				c.commitMu.Unlock()
+				c.signalCommit()
+				return
+			}
+			c.commitMu.Unlock()
+			c.finishCommit(pending, errJoggerStopped)
+			return
+		}
+		c.finishCommit(pending, cmn.NewErrBusy("object", pending.ct.Cname()))
+		return
+	}
+	err := errJoggerStopped
+	if !c.isStopping() {
+		err = pending.commit()
+	}
+	pending.ct.Unlock(true)
+	c.finishCommit(pending, err)
+}
+
+func (c *putJogger) finishCommit(pending *writeCtx, err error) {
+	pending.finish(err)
+	c.parent.DecPending()
+	c.commitMu.Lock()
+	c.commitN--
+	debug.Assert(c.commitN >= 0)
+	more := len(c.commits) > 0
+	c.commitMu.Unlock()
+	if more {
+		c.signalCommit()
+	}
+}
+
+// (run-loop goroutine only)
+func (c *putJogger) armCommitTimer(d time.Duration) {
+	if c.commitTimer == nil {
+		c.commitTimer = time.AfterFunc(d, c.signalCommit)
+	} else {
+		c.commitTimer.Reset(d)
+	}
+}
+
+func (c *putJogger) isStopping() bool {
+	c.commitMu.Lock()
+	stopping := c.stopping
+	c.commitMu.Unlock()
+	return stopping
 }
 
 func (c *putJogger) ec(req *request, lom *core.LOM) (err error) {
 	switch req.Action {
 	case ActSplit:
-		if err = c.encode(req, lom); err != nil {
-			ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
-			errRm := cos.RemoveFile(ctMeta.FQN())
-			debug.AssertNoErr(errRm)
+		err = c.encode(req, lom)
+		// deleted while queued or superseded: skipped (see _do), not failed
+		failed := err != nil && !cos.IsNotExist(err) && !errors.Is(err, ErrorNewerGeneration)
+		if failed {
+			c.invalidate(lom)
 		}
-		c.parent.stats.updateEncodeTime(time.Since(req.tm), err != nil)
+		c.parent.stats.updateEncodeTime(time.Since(req.tm), failed)
 	case ActDelete:
 		err = c.cleanup(lom)
 		c.parent.stats.updateDeleteTime(time.Since(req.tm), err != nil)
@@ -188,81 +350,60 @@ func (c *putJogger) ec(req *request, lom *core.LOM) (err error) {
 }
 
 func (c *putJogger) replicate(ctx *encodeCtx) error {
-	err := c.createCopies(ctx)
-	if err != nil {
-		ctx.freeReplica()
-		c.cleanup(ctx.lom)
-	}
-	return err
+	return c.createCopies(ctx)
 }
 
 func (c *putJogger) splitAndDistribute(ctx *encodeCtx) error {
-	err := initializeSlices(ctx)
-	if err == nil {
-		err = c.sendSlices(ctx)
-	}
+	initializeSlices(ctx, ctx.lom.Lsize())
+	err := c.sendSlices(ctx)
 	if err != nil {
-		ctx.freeReplica()
+		// on errSliceSendFailed, the slices were dispatched and the transport owns
+		// both `ctx.lh` and the slices (see sendSlices)
 		if err != errSliceSendFailed {
+			ctx.freeReplica()
 			freeSlices(ctx.slices)
 		}
-		c.cleanup(ctx.lom)
 	}
 	return err
 }
 
 // calculates and stores data and parity slices
 func (c *putJogger) encode(req *request, lom *core.LOM) error {
-	if cmn.Rom.V(4, cos.ModEC) {
-		nlog.Infof("Encoding %q...", lom)
+	lom.Lock(false)
+	defer lom.Unlock(false)
+	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+		return err
 	}
-	var (
-		ecConf     = lom.Bprops().EC
-		reqTargets = ecConf.ParitySlices + 1
-		smap       = core.T.Sowner().Get()
-	)
+	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
+	generation, err := nextGeneration(ctMeta)
+	if err != nil {
+		return err
+	}
+	ecConf := lom.Bprops().EC
+	req.IsCopy = IsECCopy(lom.Lsize(), &ecConf)
+	reqTargets := ecConf.ParitySlices + 1
 	if !req.IsCopy {
 		reqTargets += ecConf.DataSlices
 	}
-	targetCnt := smap.CountActiveTs()
-	if targetCnt < reqTargets {
-		return fmt.Errorf("%v: given EC config (d=%d, p=%d), %d targets required to encode %s (have %d, %s)",
-			cmn.ErrNotEnoughTargets, ecConf.DataSlices, ecConf.ParitySlices, reqTargets, lom, targetCnt, smap.StringEx())
-	}
-	targets, err := smap.HrwTargetList(lom.UnamePtr(), reqTargets)
+	smap := core.T.Sowner().Get()
+	targets, err := smap.HrwObjTargetList(lom.Bck(), lom.Digest(), reqTargets)
 	if err != nil {
 		return err
 	}
-
-	var (
-		ctMeta                = core.NewCTFromLOM(lom, fs.ECMetaCT)
-		generation            = mono.NanoTime()
-		cksumType, cksumValue = lom.Checksum().Get()
-	)
 	md := &Metadata{
-		MDVersion:   MDVersionLast,
-		Generation:  generation,
-		Size:        lom.Lsize(),
-		Data:        ecConf.DataSlices,
-		Parity:      ecConf.ParitySlices,
-		IsCopy:      req.IsCopy,
-		ObjCksum:    cksumValue,
-		CksumType:   cksumType,
-		FullReplica: core.T.SID(),
-		Daemons:     make(cos.MapStrUint16, reqTargets),
+		MDVersion: MDVersionLast, Generation: generation, Size: lom.Lsize(),
+		Data: ecConf.DataSlices, Parity: ecConf.ParitySlices, IsCopy: req.IsCopy,
+		FullReplica: core.T.SID(), ObjVersion: lom.Version(), Daemons: make(cos.MapStrUint16, reqTargets),
 	}
-
+	md.CksumType, md.ObjCksum = lom.Checksum().Get()
 	c.parent.LomAdd(lom)
-
-	lom.Lock(false)
 	ctx, err := c.newCtx(lom, md)
 	defer c.freeCtx(ctx)
 	if err != nil {
-		lom.Unlock(false)
 		return err
 	}
 	ctx.targets = targets[1:]
-	md.Daemons[targets[0].ID()] = 0 // main or full replica always on the first target
+	md.Daemons[targets[0].ID()] = 0
 	for i, tgt := range ctx.targets {
 		sliceID := uint16(i + 1)
 		if md.IsCopy {
@@ -270,25 +411,33 @@ func (c *putJogger) encode(req *request, lom *core.LOM) error {
 		}
 		md.Daemons[tgt.ID()] = sliceID
 	}
-
 	if md.IsCopy {
 		err = c.replicate(ctx)
 	} else {
 		err = c.splitAndDistribute(ctx)
 	}
-	lom.Unlock(false)
 	if err != nil {
 		return err
 	}
-	metaBuf := bytes.NewReader(md.NewPack())
-	if err := ctMeta.Write(metaBuf, -1, "" /*work fqn*/); err != nil {
+
+	return finalizeMeta(lom, ctMeta, md)
+}
+
+// write metafile while still rlocked (do not wait for transmission):
+// other metafile writers require wlock; readers see tmp+rename
+func finalizeMeta(lom *core.LOM, ctMeta *core.CT, md *Metadata) error {
+	if old, err := (CT{ctMeta}).LoadMetafile(); err == nil && old.Generation > md.Generation {
+		return ErrorNewerGeneration // superseded during the operation
+	}
+	if err := ctMeta.Write(bytes.NewReader(md.NewPack()), -1, ""); err != nil {
 		return err
 	}
-	if _, exists := core.T.Bowner().Get().Get(ctMeta.Bck()); !exists {
-		if errRm := cos.RemoveFile(ctMeta.FQN()); errRm != nil {
-			nlog.Errorf("nested error: encode -> remove metafile: %v", errRm)
+	// bucket destruction does not take the object lock: recheck (bucket, BID) in the current BMD
+	if err := recheckBck(lom.Bck(), lom.Cname()); err != nil {
+		if rmErr := cos.RemoveFile(ctMeta.FQN()); rmErr != nil {
+			nlog.Errorln("ec-encode cleanup:", rmErr)
 		}
-		return fmt.Errorf("%s metafile saved while bucket %s was being destroyed", ctMeta.ObjectName(), ctMeta.Bucket())
+		return err
 	}
 	return nil
 }
@@ -300,13 +449,16 @@ func (*putJogger) newCtx(lom *core.LOM, md *Metadata) (ctx *encodeCtx, err error
 	ctx.paritySlices = lom.Bprops().EC.ParitySlices
 	ctx.md = md
 
-	totalCnt := ctx.paritySlices + ctx.dataSlices
-	ctx.sliceSize = SliceSize(ctx.lom.Lsize(), ctx.dataSlices)
-	ctx.slices = make([]*slice, totalCnt)
-	ctx.padSize = ctx.sliceSize*int64(ctx.dataSlices) - ctx.lom.Lsize()
-	debug.Assert(ctx.padSize >= 0)
-
-	ctx.lh, err = lom.NewHandle(false /*loaded*/)
+	snapshot := lom.Clone()
+	reader, err := snapshot.NewHandle(true /*loaded*/)
+	if err != nil {
+		core.FreeLOM(snapshot)
+		return ctx, err
+	}
+	// worker and transport own separate rlocks
+	lom.Lock(false)
+	lif := lom.LIF()
+	ctx.lh = newSendROC(reader, func() { lif.Unlock(false); core.FreeLOM(snapshot) })
 	return ctx, err
 }
 
@@ -326,21 +478,74 @@ func (c *putJogger) ctSendCallback(hdr *transport.ObjHdr, _ io.ReadCloser, _ any
 // Remove slices and replicas across the cluster: remove local metafile
 // if exists and broadcast the request to other targets
 func (c *putJogger) cleanup(lom *core.LOM) error {
-	ctMeta := core.NewCTFromLOM(lom, fs.ECMetaCT)
-	md, err := LoadMetadata(ctMeta.FQN())
+	lom.Lock(true)
+	// a later PUT may have completed before this queued delete
+	if _, err := os.Stat(lom.FQN); err == nil {
+		lom.Unlock(true)
+		return nil
+	} else if !cos.IsNotExist(err) {
+		lom.Unlock(true)
+		return err
+	}
+	fqn := lom.GenFQN(fs.ECMetaCT)
+	md, err := LoadMetafile(fqn)
+	if err == nil {
+		err = cos.RemoveFile(fqn)
+	}
+	lom.Unlock(true)
 	if err != nil {
 		if cos.IsNotExist(err) {
-			// Metafile does not exist = nothing to clean up
-			err = nil
+			return nil
 		}
 		return err
 	}
-	nodes := md.RemoteTargets()
-	if err := cos.RemoveFile(ctMeta.FQN()); err != nil {
-		return err
-	}
+	return c.delRemote(lom, md)
+}
 
-	request := newIntraReq(reqDel, nil, lom.Bck()).NewPack(g.smm)
+// failed encode: remove the previous generation when it describes another version,
+// so that restore fails rather than returns stale data
+func (c *putJogger) invalidate(lom *core.LOM) {
+	lom.Lock(true)
+	fqn := lom.GenFQN(fs.ECMetaCT)
+	md, err := LoadMetafile(fqn)
+	if err == nil {
+		errL := lom.Load(false /*cache it*/, true /*locked*/)
+		switch {
+		case errL == nil:
+			// equal lengths alone cannot identify an unversioned, unchecked object
+			if (md.ObjVersion != "" || md.ObjCksum != "") && md.matchesLOM(lom) {
+				lom.Unlock(true)
+				return
+			}
+		case !cos.IsNotExist(errL):
+			// cannot read the object's identity (e.g., EIO): keep the generation
+			lom.Unlock(true)
+			nlog.Warningln("ec-encode invalidate: keep", lom.Cname()+":", errL)
+			return
+		}
+		// remember the old generation even if the encode failed before allocating a new one
+		g.gen.next(md.Generation, time.Now().UnixNano())
+		err = cos.RemoveFile(fqn)
+	}
+	lom.Unlock(true)
+	if err != nil {
+		if !cos.IsNotExist(err) {
+			nlog.Warningln("ec-encode invalidate:", lom.Cname(), err)
+		}
+		return
+	}
+	if err := c.delRemote(lom, md); err != nil {
+		nlog.Warningln("ec-encode invalidate:", lom.Cname(), err)
+	}
+}
+
+// delete the given generation's slices and replicas on other targets (holders skip newer ones)
+func (c *putJogger) delRemote(lom *core.LOM, md *Metadata) error {
+	nodes := md.RemoteTargets()
+	if len(nodes) == 0 {
+		return nil // (nil nodes would broadcast)
+	}
+	request := newIntraReq(reqDel, md, lom.Bck()).NewPack(g.smm)
 	o := transport.AllocSend()
 	o.Hdr = transport.ObjHdr{ObjName: lom.ObjName, Opaque: request, Opcode: reqDel}
 	o.Hdr.Bck.Copy(lom.Bucket())
@@ -368,91 +573,99 @@ func (c *putJogger) createCopies(ctx *encodeCtx) error {
 	return c.parent.writeRemote(nodes, ctx.lom, src, nil)
 }
 
-func checksumDataSlices(ctx *encodeCtx, cksmReaders []io.Reader, cksumType string) error {
-	debug.Assert(cksumType != "") // caller checks for 'none'
-	for i, reader := range cksmReaders {
-		_, cksum, err := cos.CopyAndChecksum(io.Discard, reader, nil, cksumType)
-		if err != nil {
-			return err
-		}
-		ctx.slices[i].cksum = cksum.Clone()
-	}
-	return nil
-}
-
 // generateSlicesToMemory gets FQN to the original file and encodes it into EC slices
 // writers are slices created by EC encoding process(memory is allocated)
 func generateSlicesToMemory(ctx *encodeCtx) error {
 	var (
-		cksumType    = ctx.lom.CksumType()
-		initSize     = min(ctx.sliceSize, cos.MiB)
-		sliceWriters = make([]io.Writer, ctx.paritySlices)
+		cksumType = ctx.lom.CksumType()
+		initSize  = min(ctx.sliceSize, cos.MiB)
+		writers   = make([]io.Writer, ctx.paritySlices)
 	)
 	for i := range ctx.paritySlices {
 		writer := g.pmm.NewSGL(initSize)
 		ctx.slices[i+ctx.dataSlices] = &slice{obj: writer}
-		if cksumType == cos.ChecksumNone {
-			sliceWriters[i] = writer
-		} else {
-			ctx.cksums[i] = cos.NewCksumHash(cksumType)
-			sliceWriters[i] = cos.NewWriterMulti(writer, ctx.cksums[i].H)
-		}
+		writers[i] = writer
 	}
-
-	return finalizeSlices(ctx, sliceWriters)
+	return finalizeSlices(ctx, writers, cksumType)
 }
 
-func initializeSlices(ctx *encodeCtx) (err error) {
+// `size` is always ctx.lom.Lsize(); parameter here only for unit tests
+func initializeSlices(ctx *encodeCtx, size int64) {
+	ctx.sliceSize = SliceSize(size, ctx.dataSlices)
+	ctx.padSize = ctx.sliceSize*int64(ctx.dataSlices) - size
+	debug.Assert(ctx.padSize >= 0)
+	ctx.slices = make([]*slice, ctx.dataSlices+ctx.paritySlices)
+
 	// readers are slices of original object(no memory allocated)
-	cksmReaders := make([]io.Reader, ctx.dataSlices)
-	sizeLeft := ctx.lom.Lsize()
+	sizeLeft := size
 	for i := range ctx.dataSlices {
 		var (
-			reader     cos.ReadOpenCloser
-			cksmReader cos.ReadOpenCloser
-			offset     = int64(i) * ctx.sliceSize
+			reader cos.ReadOpenCloser
+			offset = int64(i) * ctx.sliceSize
 		)
 		if sizeLeft < ctx.sliceSize {
 			reader = cos.NewSectionHandle(ctx.lh, offset, sizeLeft, ctx.padSize)
-			cksmReader = cos.NewSectionHandle(ctx.lh, offset, sizeLeft, ctx.padSize)
 		} else {
 			reader = cos.NewSectionHandle(ctx.lh, offset, ctx.sliceSize, 0)
-			cksmReader = cos.NewSectionHandle(ctx.lh, offset, ctx.sliceSize, 0)
 		}
-		ctx.slices[i] = &slice{obj: ctx.lh, reader: reader}
-		cksmReaders[i] = cksmReader
+		ctx.slices[i] = &slice{reader: reader}
 		sizeLeft -= ctx.sliceSize
 	}
-
-	// We have established readers of data slices, we can already start calculating hashes for them
-	// during calculating parity slices and their hashes
-	if cksumType := ctx.lom.CksumType(); cksumType != cos.ChecksumNone {
-		ctx.cksums = make([]*cos.CksumHash, ctx.paritySlices)
-		err = checksumDataSlices(ctx, cksmReaders, cksumType)
-	}
-	return
 }
 
-func finalizeSlices(ctx *encodeCtx, writers []io.Writer) error {
+func finalizeSlices(ctx *encodeCtx, writers []io.Writer, cksumType string) error {
 	stream, err := reedsolomon.NewStreamC(ctx.dataSlices, ctx.paritySlices, true, true)
 	if err != nil {
 		return err
 	}
 
-	// Calculate parity slices and their checksums
-	readers := make([]io.Reader, ctx.dataSlices)
+	// Encode parity while checksumming all slices in the same pass.
+	// Keep wrappers local so the disk path can close its original files.
+	var (
+		readers      = make([]io.Reader, ctx.dataSlices)
+		dataCksums   = make([]*cos.CksumHashSize, ctx.dataSlices)
+		parityCksums []*cos.CksumHash
+	)
 	for i := range ctx.dataSlices {
 		readers[i] = ctx.slices[i].reader
+		dataCksums[i] = &cos.CksumHashSize{}
+		dataCksums[i].Init(cksumType)
+		readers[i] = io.TeeReader(readers[i], dataCksums[i])
+	}
+	if cksumType != cos.ChecksumNone {
+		parityCksums = make([]*cos.CksumHash, len(writers))
+		wrapped := make([]io.Writer, len(writers))
+		for i, w := range writers {
+			parityCksums[i] = cos.NewCksumHash(cksumType)
+			wrapped[i] = cos.NewWriterMulti(w, parityCksums[i].H)
+		}
+		writers = wrapped
 	}
 	if err := stream.Encode(readers, writers); err != nil {
 		return err
 	}
 
-	if cksumType := ctx.lom.CksumType(); cksumType != cos.ChecksumNone {
-		for i := range ctx.cksums {
-			ctx.cksums[i].Finalize()
-			ctx.slices[i+ctx.dataSlices].cksum = ctx.cksums[i].Clone()
+	// reedsolomon only cross-checks shard sizes against each other (ErrShardSize);
+	// with ctx.dataSlices == 1 there is nothing to compare against,
+	// and a short read (io.ErrUnexpectedEOF) would otherwise yield a corruption
+	for i, cksum := range dataCksums {
+		if cksum.Size != ctx.sliceSize {
+			return fmt.Errorf("%w: data slice %d hashed %d bytes, expected %d",
+				io.ErrUnexpectedEOF, i, cksum.Size, ctx.sliceSize)
 		}
+	}
+
+	if cksumType == cos.ChecksumNone {
+		return nil
+	}
+
+	for i, cksum := range dataCksums {
+		cksum.Finalize()
+		ctx.slices[i].cksum = cksum.Clone()
+	}
+	for i, cksum := range parityCksums {
+		cksum.Finalize()
+		ctx.slices[i+ctx.dataSlices].cksum = cksum.Clone()
 	}
 	return nil
 }
@@ -460,7 +673,6 @@ func finalizeSlices(ctx *encodeCtx, writers []io.Writer) error {
 // generateSlicesToDisk gets FQN to the original file and encodes it into EC slices
 func generateSlicesToDisk(ctx *encodeCtx) error {
 	writers := make([]io.Writer, ctx.paritySlices)
-	sliceWriters := make([]io.Writer, ctx.paritySlices)
 
 	defer func() {
 		for _, wr := range writers {
@@ -482,15 +694,9 @@ func generateSlicesToDisk(ctx *encodeCtx) error {
 		}
 		ctx.slices[i+ctx.dataSlices] = &slice{writer: writer, workFQN: workFQN}
 		writers[i] = writer
-		if cksumType == cos.ChecksumNone {
-			sliceWriters[i] = writer
-		} else {
-			ctx.cksums[i] = cos.NewCksumHash(cksumType)
-			sliceWriters[i] = cos.NewWriterMulti(writer, ctx.cksums[i].H)
-		}
 	}
 
-	return finalizeSlices(ctx, sliceWriters)
+	return finalizeSlices(ctx, writers, cksumType)
 }
 
 func (c *putJogger) sendSlice(ctx *encodeCtx, data *slice, node *meta.Snode, idx int) error {
@@ -542,6 +748,9 @@ func (c *putJogger) sendSlices(ctx *encodeCtx) (err error) {
 	if err != nil {
 		return err
 	}
+
+	// `ctx.lh` is owned by the shared dataSlice and released once per data slice
+	debug.Assert(len(ctx.targets) >= ctx.dataSlices, "targets ", len(ctx.targets), " < data slices ", ctx.dataSlices)
 
 	dataSlice := &slice{refCnt: *atomic.NewInt32(int32(ctx.dataSlices)), obj: ctx.lh}
 	// If the slice is data one - no immediate cleanup is required because this

@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -21,7 +22,6 @@ import (
 	"github.com/NVIDIA/aistore/ec"
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/sys"
-	"github.com/NVIDIA/aistore/transport/bundle"
 )
 
 const (
@@ -54,7 +54,7 @@ type (
 	palive struct {
 		p          *proxy
 		stoppedCh  chan struct{}
-		toRemoveCh chan string
+		toRemoveCh chan *meta.Snode
 		keepalive
 	}
 	keepalive struct {
@@ -62,11 +62,13 @@ type (
 		hb           hbTracker
 		statsT       stats.Tracker
 		controlCh    chan controlSignal
+		retryStop    *cos.StopCh // closed on suspend or stop
+		ctrlMu       sync.Mutex
 		startedUp    *atomic.Bool
 		name         string
 		interval     time.Duration // config.Keepalive.Target.Interval or config.Keepalive.Proxy.Interval (10s)
 		inProgress   atomic.Bool
-		tickerPaused atomic.Bool
+		tickerPaused atomic.Bool // suspended (not set when stopped)
 	}
 	controlSignal struct {
 		err error
@@ -75,7 +77,7 @@ type (
 
 	hbTracker interface {
 		HeardFrom(id string, now int64) int64 // callback for 'id' to respond
-		TimedOut(id string) bool              // true if 'id` didn't keepalive or called (via "heard") within the interval (above)
+		TimedOut(id string) bool              // true if 'id' didn't keepalive or called (via "heard") within the interval (above)
 
 		reg(id string)
 		set(interval time.Duration) bool
@@ -124,11 +126,8 @@ func (*talive) cfg(config *cmn.Config) *cmn.KeepaliveTrackerConf {
 	return &config.Keepalive.Target
 }
 
-func (tkr *talive) cluUptime(now int64) (elapsed time.Duration) {
-	if at := tkr.t.startup.cluster.Load(); at > 0 {
-		elapsed = time.Duration(now - at)
-	}
-	return
+func (tkr *talive) cluUptime(now int64) time.Duration {
+	return tkr.t.cluUptime(now)
 }
 
 func (tkr *talive) sendKalive(smap *smapX, timeout time.Duration, _ int64, fast bool) (pid string, status int, err error) {
@@ -140,7 +139,7 @@ func (tkr *talive) sendKalive(smap *smapX, timeout time.Duration, _ int64, fast 
 	}
 	if fast {
 		debug.Assert(ec.ECM != nil)
-		pid, _, err = t.fastKalive(smap, timeout, ec.ECM.IsActive(), bundle.SDM.IsActive())
+		pid, _, err = t.fastKalive(smap, timeout, ec.ECM.IsActive())
 		return pid, 0, err
 	}
 	return t.slowKalive(smap, tkr.t, timeout)
@@ -187,29 +186,20 @@ func (*palive) cfg(config *cmn.Config) *cmn.KeepaliveTrackerConf {
 	return &config.Keepalive.Proxy
 }
 
-func (pkr *palive) cluUptime(now int64) (elapsed time.Duration) {
-	if at := pkr.p.startup.cluster.Load(); at > 0 {
-		elapsed = time.Duration(now - at)
-	}
-	return
+func (pkr *palive) cluUptime(now int64) time.Duration {
+	return pkr.p.cluUptime(now)
 }
 
 func (pkr *palive) sendKalive(smap *smapX, timeout time.Duration, now int64, fast bool) (string, int, error) {
-	debug.Assert(!smap.isPrimary(pkr.p.si))
+	debug.AssertFunc(func() bool { return !smap.isPrimary(pkr.p.si) })
 
 	if fast {
-		last, dmActive := pkr.p.dm.nonpResetActive()
-		pid, hdr, err := pkr.p.fastKalive(smap, timeout, false, dmActive /*shared streams*/)
+		pid, hdr, err := pkr.p.fastKalive(smap, timeout, false)
 		if err == nil {
 			// (shared streams; EC streams)
 			if pkr.p.ec.isActive(hdr) {
 				pkr.p.ec.setActive(now)
 			}
-			if pkr.p.dm.isActive(hdr) {
-				pkr.p.dm.setActive(now)
-			}
-		} else if dmActive {
-			pkr.p.dm.nonpUndo(last) // (unlikely)
 		}
 		return pid, 0, err
 	}
@@ -249,7 +239,7 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 		cnt  = smap.Count()
 	)
 	pkr.openCh(cnt)
-	wg := cos.NewLimitedWaitGroup(sys.MaxParallelism(), cnt) // limit parallelism
+	wg := cos.NewClusterWaitGroup(sys.NumCPU(), cnt) // limit parallelism
 	for _, nm := range []meta.NodeMap{smap.Tmap, smap.Pmap} {
 		for sid, si := range nm {
 			if sid == p.SID() {
@@ -264,6 +254,13 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 			// use apc.ActRmNodeUnsafe to remove, if need be
 			if si.InMaintOrDecomm() {
 				continue
+			}
+
+			// suspended or stopped (when unreachable, each direct call below takes `cplane_operation`)
+			if pkr.retryStop.Stopped() {
+				wg.Wait()
+				pkr.closeCh()
+				return true
 			}
 
 			// direct call first
@@ -316,7 +313,7 @@ func (pkr *palive) goping(si *meta.Snode, wg cos.WG, smap *smapX, config *cmn.Co
 		pkr.stoppedCh <- struct{}{}
 	}
 	if !ok {
-		pkr.toRemoveCh <- si.ID()
+		pkr.toRemoveCh <- si
 	}
 	wg.Done()
 }
@@ -352,7 +349,7 @@ func (pkr *palive) _pingRetry(si *meta.Snode, smap *smapX, config *cmn.Config) (
 func (pkr *palive) openCh(daemonCnt int) {
 	if pkr.stoppedCh == nil || cap(pkr.stoppedCh) < daemonCnt {
 		pkr.stoppedCh = make(chan struct{}, daemonCnt*2)
-		pkr.toRemoveCh = make(chan string, daemonCnt*2)
+		pkr.toRemoveCh = make(chan *meta.Snode, daemonCnt*2)
 	}
 	debug.Assert(len(pkr.stoppedCh) == 0)
 	debug.Assert(len(pkr.toRemoveCh) == 0)
@@ -364,33 +361,46 @@ func (pkr *palive) closeCh() {
 	pkr.stoppedCh, pkr.toRemoveCh = nil, nil
 }
 
+// after keepalive retries fail, remove only the node incarnations we probed
 func (pkr *palive) _pre(ctx *smapModifier, clone *smapX) error {
 	ctx.smap = pkr.p.owner.smap.get()
 	if !ctx.smap.isPrimary(pkr.p.si) {
 		return newErrNotPrimary(pkr.p.si, ctx.smap)
 	}
-	metaction := "keepalive: removing ["
-	cnt := 0
+
+	var (
+		cnt int
+		sb  cos.SB
+	)
+	sb.Grow(96)
+	sb.WriteString("keepalive: removing [")
 loop:
 	for {
 		select {
-		case sid := <-pkr.toRemoveCh:
-			metaction += " ["
+		case probed := <-pkr.toRemoveCh:
+			sid := probed.ID()
+			// a re-registration may have replaced the node during retries
+			if si := clone.GetNode(sid); si != nil && (!si.EqNetID(probed) || !si.SameIncarnation(probed)) {
+				continue
+			}
+			sb.WriteString(" [")
 			switch {
 			case clone.GetProxy(sid) != nil:
 				clone.delProxy(sid)
 				clone.staffIC()
-				metaction += apc.Proxy
+				sb.WriteString(apc.Proxy)
 				cnt++
 			case clone.GetTarget(sid) != nil:
 				clone.delTarget(sid)
-				metaction += apc.Target
+				sb.WriteString(apc.Target)
 				cnt++
 			default:
-				metaction += unknownDaemonID
+				sb.WriteString(unknownDaemonID) // (unlikely)
 				nlog.Warningf("node %s not present in the %s (old %s)", sid, clone, ctx.smap)
 			}
-			metaction += ":" + sid + "] "
+			sb.WriteUint8(':')
+			sb.WriteString(sid)
+			sb.WriteString("] ")
 
 			// Remove reverse proxy entry for the node.
 			pkr.p.rproxy.nodes.Delete(sid)
@@ -398,7 +408,8 @@ loop:
 			break loop
 		}
 	}
-	metaction += "]"
+	sb.WriteUint8(']')
+	metaction := sb.String()
 	if cnt == 0 {
 		return fmt.Errorf("%s: nothing to do [%s, %s]", pkr.p.si, ctx.smap.StringEx(), metaction)
 	}
@@ -406,10 +417,12 @@ loop:
 	return nil
 }
 
+// after keepalive removes nodes, distribute the Smap and update any new IC members
 func (pkr *palive) _final(ctx *smapModifier, clone *smapX) {
 	msg := pkr.p.newAmsg(ctx.msg, nil)
 	debug.Assert(clone._sgl != nil)
 	_ = pkr.p.metasyncer.sync(revsPair{clone, msg})
+	pkr.p.syncNewICOwners(ctx.smap, clone)
 }
 
 // NOTE: total number of keepalive failures prior to removing a node from Smap: (1 + 1 + kaNumRetries)
@@ -429,10 +442,12 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 				smap    = pkr.p.owner.smap.get()
 			)
 			_, status, err := pkr.p.reqHealth(si, tout, nil, smap, true /*retry via pub-addr, if different*/)
+			if pkr.retryStop.Stopped() {
+				return false, true
+			}
 			if err == nil {
 				now := mono.NanoTime()
 				pkr.statsT.Add(stats.KeepAliveLatency, now-started)
-				pkr.hb.HeardFrom(si.ID(), now) // effectively, yes
 				return true, false
 			}
 
@@ -450,10 +465,8 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 				continue
 			}
 			nlog.Warningf("unexpected error %v(%d) from %s", err, status, si.StringEx())
-		case sig := <-pkr.controlCh:
-			if sig.msg == kaStopMsg {
-				return false, true
-			}
+		case <-pkr.retryStop.Listen():
+			return false, true
 		}
 	}
 }
@@ -470,6 +483,7 @@ func (k *keepalive) init(keepaliver keepaliver, statsT stats.Tracker, startedUp 
 	k.statsT = statsT
 	k.startedUp = startedUp
 	k.controlCh = make(chan controlSignal) // unbuffered on purpose
+	k.retryStop = cos.NewStopCh()
 	k.interval = ival
 	k.hb = newHB(ival)
 }
@@ -498,11 +512,9 @@ func (k *keepalive) _wait(ticker *time.Ticker) (stopped bool) {
 			if k.startedUp.Load() { // i.e., `statsRunner.startedUp`
 				return false
 			}
-		case sig := <-k.controlCh:
-			switch sig.msg {
-			case kaStopMsg:
+		case _, ok := <-k.controlCh:
+			if !ok {
 				return true
-			default:
 			}
 		}
 	}
@@ -525,7 +537,9 @@ func (k *keepalive) _run() {
 		ticker    = time.NewTicker(k.interval)
 		lastCheck int64
 	)
-	k.tickerPaused.Store(false)
+	if k.paused() { // suspended during startup
+		ticker.Stop()
+	}
 	for {
 		select {
 		case <-ticker.C:
@@ -533,25 +547,22 @@ func (k *keepalive) _run() {
 			config := cmn.GCO.Get()
 			k.k.do(config)
 			k.configUpdate(k.k.cfg(config))
-		case sig := <-k.controlCh:
-			switch sig.msg {
-			case kaResumeMsg:
-				if k.tickerPaused.CAS(true, false) {
-					ticker.Reset(k.interval)
-				}
-			case kaSuspendMsg:
-				if k.tickerPaused.CAS(false, true) {
-					ticker.Stop()
-				}
-			case kaStopMsg:
+		case sig, ok := <-k.controlCh:
+			if !ok {
 				ticker.Stop()
 				return
+			}
+			switch sig.msg {
+			case kaResumeMsg:
+				ticker.Reset(k.interval)
+			case kaSuspendMsg:
+				ticker.Stop()
 			case kaErrorMsg:
 				config := cmn.GCO.Get()
-				if mono.Since(lastCheck) >= cmn.KeepaliveRetryDuration(config) {
+				if !k.paused() && mono.Since(lastCheck) >= cmn.KeepaliveRetryDuration(config) {
 					lastCheck = mono.NanoTime()
 					nlog.Infoln("triggered by", sig.err)
-					if stopped := k.k.do(config); stopped {
+					if stopped := k.k.do(config); stopped && !k.paused() {
 						ticker.Stop()
 						return
 					}
@@ -591,7 +602,12 @@ func (k *keepalive) do(smap *smapX, si *meta.Snode, config *cmn.Config) (stopped
 
 	k.statsT.Inc(stats.ErrKaliveCount)
 
-	debug.Assert(cpid == pid && cpid != si.ID())
+	if isErrKaliveRejected(err) {
+		nlog.Warningln(sname, "=>", meta.Pname(cpid), err)
+		return false
+	}
+
+	debug.AssertFunc(func() bool { return cpid == pid && cpid != si.ID() })
 	nlog.Warningln(sname, "=>", pname, "failure - retrying: [", fast, tout, err, status, "]")
 
 	//
@@ -610,15 +626,18 @@ func (k *keepalive) do(smap *smapX, si *meta.Snode, config *cmn.Config) (stopped
 			i++
 			started := mono.NanoTime()
 			pid, status, err = k.k.sendKalive(nil, tout, started, false /*fast*/)
-			if pid == si.ID() {
-				return false // elected as primary
+			if pid == si.ID() || k.retryStop.Stopped() {
+				return false // elected or interrupted during the request
 			}
 			pname = meta.Pname(pid)
 			if err == nil {
 				now := mono.NanoTime()
 				k.statsT.Add(stats.KeepAliveLatency, now-started)
-				k.hb.HeardFrom(pid, now) // effectively, yes
 				nlog.Infoln(sname, "=>", pname, "OK after", i, "attempt"+cos.Plural(i), "tout", tout)
+				return false
+			}
+			if isErrKaliveRejected(err) {
+				nlog.Warningln(sname, "=>", pname, err)
 				return false
 			}
 			// repeat up to `kaNumRetries` times with max-keepalive timeout
@@ -637,10 +656,8 @@ func (k *keepalive) do(smap *smapX, si *meta.Snode, config *cmn.Config) (stopped
 			err = fmt.Errorf("%s: unexpected response from %s: %w(%d)", sname, pname, err, status)
 			debug.AssertNoErr(err)
 			nlog.Warningln(err)
-		case sig := <-k.controlCh:
-			if sig.msg == kaStopMsg {
-				return true
-			}
+		case <-k.retryStop.Listen():
+			return false // interrupted locally, no election
 		}
 	}
 }
@@ -651,11 +668,36 @@ func (k *keepalive) timeToPing(sid string) bool {
 
 func (k *keepalive) Stop(err error) {
 	nlog.Infof("Stopping %s, err: %v", k.Name(), err)
-	k.controlCh <- controlSignal{msg: kaStopMsg}
-	close(k.controlCh)
+	k.ctrl(kaStopMsg)
 }
 
 func (k *keepalive) ctrl(msg string) {
+	// only the runner receives control messages. suspend waits for all retries
+	// to return before resume can replace retryStop.
+	k.ctrlMu.Lock()
+	defer k.ctrlMu.Unlock()
+	if k.retryStop.Stopped() && !k.paused() {
+		return // stopped
+	}
+	switch msg {
+	case kaStopMsg:
+		k.tickerPaused.Store(false)
+		k.retryStop.Close()
+		close(k.controlCh)
+		return
+	case kaSuspendMsg:
+		if k.paused() {
+			return
+		}
+		k.tickerPaused.Store(true)
+		k.retryStop.Close()
+	case kaResumeMsg:
+		if !k.paused() {
+			return
+		}
+		k.retryStop = cos.NewStopCh()
+		k.tickerPaused.Store(false)
+	}
 	nlog.Infof("Sending %q on the control channel", msg)
 	k.controlCh <- controlSignal{msg: msg}
 }

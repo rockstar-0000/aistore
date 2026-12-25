@@ -8,57 +8,107 @@
 #      "extra.aws.max_pagesize"
 #      "extra.aws.multipart_size"
 
-cat > $AIS_CONF_FILE <<EOL
+# AIS auth configuration:
+# - JWT validation -- see authn_config.sh for AuthN service config
+# - intra-cluster request protection
+#
+# NOTE: auth.intra_cluster is **independent of** auth.client_auth_required.
+# The two examples below separately enable one or the other:
+# Example #1: AIS_AUTHN_ENABLED=true AIS_AUTHN_ALLOWED_ISS='https://issuer-one.example, https://issuer-two.example' make deploy
+# Example #2: AIS_AUTH_INTRA_CLUSTER_REQUEST_AUTH=true make deploy
+
+make_auth_intra_cluster_conf() {
+	local conf=""
+
+	if [[ "${AIS_AUTH_INTRA_CLUSTER_REQUEST_AUTH:-false}" == "true" ]]; then
+		conf='"request_auth": true'
+	fi
+	if [[ -n "$AIS_AUTH_INTRA_CLUSTER_TTL" ]]; then
+		conf="${conf:+${conf}, }\"ttl\": \"${AIS_AUTH_INTRA_CLUSTER_TTL}\""
+	fi
+	if [[ -n "$AIS_AUTH_INTRA_CLUSTER_NONCE_WINDOW" ]]; then
+		conf="${conf:+${conf}, }\"nonce_window\": \"${AIS_AUTH_INTRA_CLUSTER_NONCE_WINDOW}\""
+	fi
+	if [[ -n "$AIS_AUTH_INTRA_CLUSTER_ROTATION_GRACE" ]]; then
+		conf="${conf:+${conf}, }\"rotation_grace\": \"${AIS_AUTH_INTRA_CLUSTER_ROTATION_GRACE}\""
+	fi
+	if [[ -n "$AIS_AUTH_INTRA_CLUSTER_NODE_JOIN_SECRET_PATH" ]]; then
+		conf="${conf:+${conf}, }\"node_join_secret_path\": \"${AIS_AUTH_INTRA_CLUSTER_NODE_JOIN_SECRET_PATH}\""
+	fi
+
+	echo "{${conf}}"
+}
+
+make_auth_conf() {
+	local conf=""
+
+	if [[ -n "$AIS_AUTHN_SECRET_KEY" ]]; then
+		conf='"signature": {"method": "HMAC"}'
+	elif [[ -n "$AIS_AUTHN_PUBLIC_KEY" ]]; then
+		conf='"signature": {"method": "RSA"}'
+	elif [[ -n "$AIS_AUTHN_ALLOWED_ISS" ]]; then
+		local json_arr
+		json_arr=$(printf '%s\n' "$AIS_AUTHN_ALLOWED_ISS" | awk -F',' '{
+			printf "["
+			n = 0
+			for (i=1; i<=NF; i++) {
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+				if ($i == "") continue
+				gsub(/\\/, "\\\\", $i)
+				gsub(/"/, "\\\"", $i)
+				if (n++ > 0) printf ","
+				printf "\"%s\"", $i
+			}
+			printf "]"
+		}')
+		if [[ "$json_arr" != "[]" ]]; then
+			conf="\"oidc\": {\"allowed_iss\": ${json_arr}}"
+		fi
+	fi
+
+	if [[ "${AIS_AUTHN_ENABLED:-false}" == "true" && \
+	      -z "$AIS_AUTHN_SECRET_KEY" && \
+	      -z "$AIS_AUTHN_PUBLIC_KEY" && \
+	      -z "$AIS_AUTHN_ALLOWED_ISS" ]]; then
+		echo "Warning: AIS_AUTHN_ENABLED=true requires AIS_AUTHN_SECRET_KEY, AIS_AUTHN_PUBLIC_KEY, or AIS_AUTHN_ALLOWED_ISS" >&2
+	fi
+
+	if [[ -n "$AIS_AUTH_INTRA_CLUSTER_REQUEST_AUTH" || \
+	      -n "$AIS_AUTH_INTRA_CLUSTER_TTL" || \
+	      -n "$AIS_AUTH_INTRA_CLUSTER_NONCE_WINDOW" || \
+	      -n "$AIS_AUTH_INTRA_CLUSTER_ROTATION_GRACE" || \
+	      -n "$AIS_AUTH_INTRA_CLUSTER_NODE_JOIN_SECRET_PATH" ]]; then
+		conf="${conf:+${conf}, }\"intra_cluster\": $(make_auth_intra_cluster_conf)"
+	fi
+	if [[ "${AIS_AUTHN_ENABLED:-false}" == "true" ]]; then
+		conf="${conf:+${conf}, }\"client_auth_required\": true"
+	fi
+
+	echo "{${conf}}"
+}
+
+##
+## NOTE: AIS_SPACE_* environment variables are used by constrained GitHub/GitLab CI environments
+## NOTE: AIS_FEATURES: numeric cluster feature flags (see cmn/feat)
+##
+cat > "$AIS_CONF_FILE" <<EOL
 {
+	"features": "${AIS_FEATURES:-0}",
 	"backend": $(make_backend_conf),
-	"mirror": {
-		"copies":       2,
-		"burst_buffer": 128,
-		"enabled":      ${AIS_MIRROR_ENABLED:-false}
-	},
 	$(make_tracing_conf)
-	"ec": {
-		"objsize_limit":	${AIS_OBJ_SIZE_LIMIT:-262144},
-		"compression":		"${AIS_EC_COMPRESSION:-never}",
-		"bundle_multiplier":	${AIS_EC_BUNDLE_MULTIPLIER:-2},
-		"data_slices":		${AIS_DATA_SLICES:-1},
-		"parity_slices":	${AIS_PARITY_SLICES:-1},
-		"enabled":		${AIS_EC_ENABLED:-false},
-		"disk_only":		false
-	},
-        "chunks": {
-                "objsize_limit":    "0",
-                "chunk_size":       "1GiB",
-                "checkpoint_every": 0,
-                "flags":            0
-        },
-	"log": {
-		"level":      "${AIS_LOG_LEVEL:-3}",
-		"max_size":   "10mb",
-		"max_total":  "256mb",
-		"flush_time": "60s",
-		"stats_time": "60s"
-	},
-	"periodic": {
-		"stats_time":        "10s",
-		"notif_time":        "30s",
-		"retry_sync_time":   "2s"
-	},
 	"timeout": {
 		"cplane_operation":     "2s",
-		"max_keepalive":        "4s",
+		"max_keepalive":        "5s",
 		"cold_get_conflict":    "5s",
 		"max_host_busy":        "20s",
-		"startup_time":         "1m",
-		"join_startup_time":    "3m",
+		"startup_time":         "${AIS_STARTUP_TIME:-1m}",
+		"join_startup_time":    "${AIS_JOIN_STARTUP_TIME:-3m}",
 		"send_file_time":       "5m",
 		"ec_streams_time":	"10m",
 		"object_md":            "2h"
 	},
-	"client": {
-		"client_timeout":      "10s",
-		"client_long_timeout": "10m",
-		"list_timeout":        "1m"
+	"transport": {
+		"rx_timeout": "${AIS_TRANSPORT_RX_TIMEOUT:-0s}"
 	},
 	"proxy": {
 		"primary_url":   "${AIS_PRIMARY_URL}",
@@ -74,43 +124,8 @@ cat > $AIS_CONF_FILE <<EOL
 		"batch_size":        32768,
 		"dont_cleanup_time": "120m"
 	},
-	"lru": {
-		"dont_evict_time":   "120m",
-		"capacity_upd_time": "10m",
-		"batch_size":        32768,
-		"enabled":           true
-	},
-	"disk":{
-	    "iostat_time_long":   "${AIS_IOSTAT_TIME_LONG:-2s}",
-	    "iostat_time_short":  "${AIS_IOSTAT_TIME_SHORT:-100ms}",
-	    "iostat_time_smooth": "8s",
-	    "disk_util_low_wm":   20,
-	    "disk_util_high_wm":  80,
-	    "disk_util_max_wm":   95
-	},
-	"rebalance": {
-		"dest_retry_time":	"2m",
-		"compression":     	"${AIS_REBALANCE_COMPRESSION:-never}",
-		"bundle_multiplier":	${AIS_REBALANCE_BUNDLE_MULTIPLIER:-2},
-		"enabled":         	true
-	},
 	"resilver": {
 		"enabled": true
-	},
-	"checksum": {
-		"type":			"xxhash2",
-		"validate_cold_get":	false,
-		"validate_warm_get":	false,
-		"validate_obj_move":	false,
-		"enable_read_range":	false
-	},
-	"transport": {
-		"max_header":		4096,
-		"burst_buffer":		512,
-		"idle_teardown":	"${AIS_TRANSPORT_IDLE_TEARDOWN:-4s}",
-		"quiescent":		"${AIS_TRANSPORT_QUIESCENT:-10s}",
-		"lz4_block":		"${AIS_TRANSPORT_LZ4_BLOCK:-256kb}",
-		"lz4_frame_checksum":	${AIS_TRANSPORT_LZ4_FRAME_CHECKSUM:-false}
 	},
 	"memsys": {
 		"min_free":		"2gb",
@@ -127,7 +142,7 @@ cat > $AIS_CONF_FILE <<EOL
 	"net": {
 		"l4": {
 			"proto":              "tcp",
-			"sndrcv_buf_size":    ${SNDRCV_BUF_SIZE:-131072}
+			"sndrcv_buf_size":    ${SNDRCV_BUF_SIZE:--1}
 		},
 		"http": {
 			"use_https":          ${AIS_USE_HTTPS:-false},
@@ -143,83 +158,10 @@ cat > $AIS_CONF_FILE <<EOL
 			"read_buffer_size":   ${HTTP_READ_BUFFER_SIZE:-0},
 			"chunked_transfer":   ${AIS_HTTP_CHUNKED_TRANSFER:-true},
 			"skip_verify":        ${AIS_SKIP_VERIFY_CRT:-false}
-		}
-	},
-	"fshc": {
-		"test_files":     4,
-		"error_limit":    2,
-		"io_err_limit":   10,
-		"io_err_time":    "10s",
-		"enabled":        true
-	},
-	"auth": {
-	  "signature": {
-	    "key": "$AIS_AUTHN_SECRET_KEY",
-	    "method": "HMAC"
-	  },
-		"enabled":     ${AIS_AUTHN_ENABLED:-false}
-	},
-	"keepalivetracker": {
-		"proxy": {
-			"interval": "10s",
-			"name":     "heartbeat",
-			"factor":   3
 		},
-		"target": {
-			"interval": "10s",
-			"name":     "heartbeat",
-			"factor":   3
-		},
-		"num_retries":    3,
-		"retry_factor":   4
+		"use_ipv6":          ${AIS_USE_IPv6:-false}
 	},
-	"downloader": {
-		"timeout": "1h"
-	},
-	"distributed_sort": {
-		"duplicated_records":    "ignore",
-		"missing_shards":        "ignore",
-		"ekm_malformed_line":    "abort",
-		"ekm_missing_key":       "abort",
-		"default_max_mem_usage": "80%",
-		"call_timeout":          "10m",
-		"dsorter_mem_threshold": "100GB",
-		"compression":           "${AIS_DSORT_COMPRESSION:-never}",
-		"bundle_multiplier":	 ${AIS_DSORT_BUNDLE_MULTIPLIER:-4}
-	},
-	"tcb": {
-		"compression":		"never",
-		"bundle_multiplier":	2
-	},
-	"tco": {
-		"compression":		"never",
-		"bundle_multiplier":	2
-	},
-	"arch": {
-		"compression":		"never",
-		"bundle_multiplier":	2
-	},
-	"write_policy": {
-		"data": "${WRITE_POLICY_DATA:-}",
-		"md": "${WRITE_POLICY_MD:-}"
-	},
-	"rate_limit": {
-		"backend": {
-			"num_retries":       3,
-			"interval":          "1m",
-			"per_op_max_tokens": "",
-			"max_tokens":        1000,
-			"enabled":           false
-		},
-		"frontend": {
-			"burst_size":        375,
-			"interval":          "1m",
-			"per_op_max_tokens": "",
-			"max_tokens":        1000,
-			"enabled":           false
-		}
-	},
-	"features": "0"
+	"auth": $(make_auth_conf)
 }
 EOL
 

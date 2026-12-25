@@ -1,13 +1,23 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
 from typing import Optional, Tuple, Dict
 
 import requests
 
-from aistore.sdk.const import HTTP_METHOD_GET, HTTP_METHOD_HEAD, HEADER_RANGE
-from aistore.sdk.obj.object_attributes import ObjectAttributes
+from aistore.sdk.const import (
+    HTTP_METHOD_GET,
+    HTTP_METHOD_HEAD,
+    HEADER_RANGE,
+    QPARAM_ARCHMODE,
+    QPARAM_ARCHPATH,
+    QPARAM_ARCHREGX,
+    QPARAM_ETL_NAME,
+    QPARAM_PROPS,
+)
+from aistore.sdk.obj.object_attributes import ObjectAttributes, get_object_headers
 from aistore.sdk.request_client import RequestClient
 from aistore.sdk.errors import ErrObjNotFound
 
@@ -53,6 +63,29 @@ class ObjectClient:
             str: The URL path for the object.
         """
         return self._request_path
+
+    def can_get_at_offset(self) -> bool:
+        """
+        Whether AIS serves this client's GET at a byte offset.
+        May issue a HEAD request, as presence can impact range-read support.
+        """
+        params = self._request_params
+        archive = any(
+            params.get(param)
+            for param in (QPARAM_ARCHPATH, QPARAM_ARCHREGX, QPARAM_ARCHMODE)
+        )
+        range_start, range_end = self._byte_range or (None, None)
+        suffix_range = range_start is None and range_end is not None
+
+        # An archive selection and an inline transform are never served at an offset.
+        # If the range only specifies the end, its start is not predictable.
+        if archive or params.get(QPARAM_ETL_NAME) or suffix_range:
+            return False
+
+        # A remote object that is not cached must start over. Required even on clean short
+        # EOF: under Streaming-Cold-GET the object may not be fully cached yet, and a range
+        # resume can hang.
+        return self.head().present
 
     def _initialize_target_client(self, force: bool = False):
         """
@@ -121,6 +154,31 @@ class ObjectClient:
                 )
             raise
 
+    def get_content(self) -> bytes:
+        """
+        Fetch the object content, or its selected byte range, into memory.
+
+        Returns:
+            bytes: The object content.
+
+        Raises:
+            ErrObjNotFound: If the object is not found and cannot be retried.
+            requests.RequestException: For network-related errors.
+        """
+        headers = self._request_headers.copy() if self._request_headers else {}
+        try:
+            return self._request_client.request_content(
+                HTTP_METHOD_GET, self._request_path, self._request_params, headers
+            )
+        except ErrObjNotFound:
+            if not self._uname:
+                raise
+            # Same retry as _make_get_request; this replaces self._request_client
+            self._initialize_target_client(force=True)
+            return self._request_client.request_content(
+                HTTP_METHOD_GET, self._request_path, self._request_params, headers
+            )
+
     def get(self, stream: bool, offset: Optional[int] = None) -> requests.Response:
         """
         Fetch object content from AIS, applying an optional offset.
@@ -151,16 +209,18 @@ class ObjectClient:
 
         return self._make_get_request(headers, stream)
 
-    def get_chunk(self, start: int, end: int) -> bytes:
+    def get_chunk(self, start: int, end: int) -> requests.Response:
         """
-        Fetch a specific byte range of the object as a chunk.
+        Fetch a specific byte range of the object as a streaming response.
+
+        Use response.iter_content() to read the data in small pieces.
 
         Args:
             start (int): Start byte offset (inclusive).
             end (int): End byte offset (exclusive).
 
         Returns:
-            bytes: The chunk content.
+            requests.Response: Streaming response. Caller should close it.
 
         Raises:
             ErrObjNotFound: If the object is not found and cannot be retried.
@@ -168,17 +228,27 @@ class ObjectClient:
         """
         headers = self._request_headers.copy() if self._request_headers else {}
         headers[HEADER_RANGE] = f"bytes={start}-{end - 1}"
-        return self._make_get_request(headers, stream=False).content
+        return self._make_get_request(headers, stream=True)
 
-    def head(self) -> ObjectAttributes:
+    def head(self, props: str = "checksum,atime,version,custom") -> ObjectAttributes:
         """
-        Make a head request to AIS to update and return only object attributes.
+        Make a selective HEAD request and return object attributes.
+
+        Args:
+            props: Comma-separated properties to retrieve. Supported values are
+                name, size, version, checksum, atime, copies, ec, custom,
+                location, chunked, last-modified, and etag. Presence is returned
+                automatically. Defaults to the attributes returned by the
+                previous `ObjectClient.head()` implementation.
 
         Returns:
             `ObjectAttributes` containing metadata for this object.
 
         """
+        params = self._request_params.copy()
+        params[QPARAM_PROPS] = props if props else "name,size"
+
         resp = self._request_client.request(
-            HTTP_METHOD_HEAD, path=self._request_path, params=self._request_params
+            HTTP_METHOD_HEAD, path=self._request_path, params=params
         )
-        return ObjectAttributes(resp.headers)
+        return ObjectAttributes(get_object_headers(resp))

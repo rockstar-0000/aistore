@@ -1,16 +1,15 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
-import tempfile
 from typing import List
-from pathlib import Path
 
 import pytest
 
 from aistore.sdk.const import UTF_ENCODING
 from aistore.sdk.authn.types import AccessAttr
 from tests.integration.sdk.authn.authn_test_base import AuthNTestBase
-from tests.utils import random_string
+from tests.utils import cleanup_local, promote_test_dir, random_string
 
 
 class TestAuthNAccess(AuthNTestBase):  # pylint: disable=too-many-public-methods
@@ -42,6 +41,22 @@ class TestAuthNAccess(AuthNTestBase):  # pylint: disable=too-many-public-methods
         """Test object get permission."""
         client = self._create_client_with_access([AccessAttr.GET])
         client.bucket(self.bck.name).object(self.object.name).get_reader().read_all()
+
+    @pytest.mark.authn
+    def test_initialize_with_object_get_only(self):
+        """Version discovery must not prevent an authorized object read."""
+        client = self._create_client_with_access([AccessAttr.GET])
+        self.addCleanup(client.close)
+        self._assert_forbidden(client.cluster().get_info)
+        client.initialize()
+        self.assertIsNone(client.version)
+        content = (
+            client.bucket(self.bck.name)
+            .object(self.object.name)
+            .get_reader()
+            .read_all()
+        )
+        self.assertEqual(content, b"Test-Data")
 
     @pytest.mark.authn
     def test_access_obj_put(self):
@@ -119,19 +134,29 @@ class TestAuthNAccess(AuthNTestBase):  # pylint: disable=too-many-public-methods
 
     @pytest.mark.authn
     def test_access_obj_promote(self):
-        """Test object promote permission."""
-        client = self._create_client_with_access(access_attrs=[AccessAttr.PROMOTE])
+        """Test object promote permission: PROMOTE is required; sources under the promote root."""
+        tmpdir = promote_test_dir()
+        self.addCleanup(cleanup_local, str(tmpdir))
 
-        with tempfile.TemporaryDirectory() as dirname:
-            tmpdir = Path(dirname)
-            local_file_path = tmpdir.joinpath("test_promote_file.txt").absolute()
-            local_file_content = "Test content for promotion"
-            with open(local_file_path, "w", encoding=UTF_ENCODING) as file:
-                file.write(local_file_content)
+        local_file_path = tmpdir.joinpath("test_promote_file.txt").absolute()
+        local_file_content = "Test content for promotion"
+        with open(local_file_path, "w", encoding=UTF_ENCODING) as file:
+            file.write(local_file_content)
 
-            client.bucket(self.bck.name).object("promoted_test_file").promote(
-                str(local_file_path)
+        # ACCESS_RW alone is not enough
+        rw_client = self._create_client_with_access(access_attrs=[AccessAttr.ACCESS_RW])
+        self._assert_forbidden(
+            lambda: (
+                rw_client.bucket(self.bck.name)
+                .object("promoted_rw")
+                .promote(str(local_file_path))
             )
+        )
+
+        client = self._create_client_with_access(access_attrs=[AccessAttr.PROMOTE])
+        client.bucket(self.bck.name).object("promoted_test_file").promote(
+            str(local_file_path)
+        )
 
     @pytest.mark.authn
     def test_access_move_bucket(self):
@@ -171,7 +196,7 @@ class TestAuthNAccess(AuthNTestBase):  # pylint: disable=too-many-public-methods
     def test_access_ro_cluster_wide(self):
         """Test cluster-wide role with read-only permissions."""
         client = self._create_client_with_access(
-            access_attrs=[AccessAttr.ACCESS_RO], scoped=False
+            access_attrs=[AccessAttr.CLUSTER_ACCESS_RO], scoped=False
         )
         client.cluster().list_buckets()
 
@@ -196,7 +221,7 @@ class TestAuthNAccess(AuthNTestBase):  # pylint: disable=too-many-public-methods
     def test_access_rw_cluster_wide(self):
         """Test cluster-wide role with read-write permissions."""
         client = self._create_client_with_access(
-            access_attrs=[AccessAttr.ACCESS_RW], scoped=False
+            access_attrs=[AccessAttr.CLUSTER_ACCESS_RW], scoped=False
         )
         client.cluster().list_buckets()
 

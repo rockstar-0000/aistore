@@ -1,20 +1,23 @@
 #
-# Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
 #
 
+import warnings
 from io import BufferedIOBase
-from typing import Optional, Generator, Any
+from typing import Optional, Generator, Any, Union
 
 import requests
 
 from aistore.sdk.obj.content_iterator import (
     ContentIterProvider,
+    ParallelBuffer,
     ParallelContentIterProvider,
 )
 from aistore.sdk.obj.object_client import ObjectClient
 from aistore.sdk.obj.obj_file.object_file import ObjectFileReader
 from aistore.sdk.const import DEFAULT_CHUNK_SIZE
-from aistore.sdk.obj.object_attributes import ObjectAttributes
+from aistore.sdk.obj.object_attributes import ObjectAttributes, get_object_headers
 
 
 class ObjectReader:
@@ -32,7 +35,7 @@ class ObjectReader:
     def __init__(
         self,
         object_client: ObjectClient,
-        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        chunk_size: Optional[int] = None,
         num_workers: Optional[int] = None,
     ):
         self._object_client = object_client
@@ -41,7 +44,7 @@ class ObjectReader:
         self._content_provider = (
             ParallelContentIterProvider(object_client, chunk_size, num_workers)
             if num_workers
-            else ContentIterProvider(object_client, chunk_size)
+            else ContentIterProvider(object_client, chunk_size or DEFAULT_CHUNK_SIZE)
         )
 
     def head(self) -> ObjectAttributes:
@@ -66,7 +69,7 @@ class ObjectReader:
             The response object from the request.
         """
         resp = self._object_client.get(stream=stream)
-        self._attributes = ObjectAttributes(resp.headers)
+        self._attributes = ObjectAttributes(get_object_headers(resp))
         return resp
 
     @property
@@ -81,31 +84,61 @@ class ObjectReader:
             self._attributes = self.head()
         return self._attributes
 
-    def read_all(self) -> bytes:
+    def read_all(self) -> Union[bytes, ParallelBuffer]:
         """
-        Read all byte data directly from the object response without using a stream.
-
-        This requires all object content to fit in memory at once and downloads all content before returning.
+        Read all object content into memory.
 
         Returns:
-            bytes: Object content as bytes.
+            bytes: When called without `num_workers` (single-stream GET).
+            ParallelBuffer: When called with `num_workers` set (parallel
+                download).  A view backed by shared memory — the
+                caller **must** call `result.close()` or use it as a context
+                manager to release the shared memory segment when done.
         """
-        return self._make_request(stream=False).content
+        return self._content_provider.read_all()
 
+    def stream(self) -> requests.Response:
+        """
+        Return the full response with an open stream of object content.
+
+        The caller must close the response when finished, preferably using a
+        context manager. Access headers, raw bytes via response.raw, or chunks
+        via response.iter_content().
+
+        Returns:
+            requests.Response: Response requested with stream=True.
+
+        Example:
+            >>> with obj.get_reader().stream() as response:
+            ...     data = response.raw.read()
+        """
+        return self._make_request(stream=True)
+
+    # Deprecated: use stream(). Remove raw() and its compatibility tests in 3.0.
     def raw(self) -> Any:
         """
         Return the raw byte stream of the object content.
 
+        Deprecated:
+            Will be removed in 3.0. Use stream() instead to access the full
+            response and response.raw.
+
         Returns:
             requests.Response.raw: Raw byte stream of the object content.
         """
-        return self._make_request(stream=True).raw
+        warnings.warn(
+            "ObjectReader.raw() is deprecated and will be removed in 3.0; "
+            "use ObjectReader.stream() and access response.raw instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.stream().raw
 
     # pylint: disable=unused-argument
     def as_file(
         self,
         buffer_size: Optional[int] = None,
-        max_resume: Optional[int] = 5,
+        max_resume: int = 5,
     ) -> BufferedIOBase:
         """
         Create a read-only, non-seekable `ObjectFileReader` instance for streaming object data in chunks.
@@ -116,8 +149,8 @@ class ObjectReader:
         Args:
             buffer_size (int, optional): Currently unused; retained for backward compatibility and future
                                          enhancements.
-            max_resume (int, optional): Total number of retry attempts allowed to resume the stream in case of
-                                        interruptions. Defaults to 5.
+            max_resume (int, optional): Maximum consecutive attempts to resume the stream after interruptions
+                                        without forward progress. Defaults to 5.
 
         Returns:
             BufferedIOBase: A read-only, non-seekable file-like object for streaming object content.
@@ -137,6 +170,6 @@ class ObjectReader:
         Make a request to get a stream from the provided object and yield chunks of the stream content.
 
         Returns:
-            Generator[bytes, None, None]: An iterator over each chunk of bytes in the object.
+            Generator[bytes, None, None]: An iterator over each chunk of bytes in the object
         """
         return self._content_provider.create_iter()

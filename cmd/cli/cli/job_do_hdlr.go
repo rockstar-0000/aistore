@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles commands that control running jobs in the cluster.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -22,8 +23,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ext/dload"
-	"github.com/NVIDIA/aistore/ext/dsort"
-	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/xact"
 
 	jsoniter "github.com/json-iterator/go"
@@ -41,7 +40,8 @@ const prefetchUsage = "Prefetch one remote bucket, multiple remote buckets, or\n
 	indent1 + "\t- 'prefetch gs://abc --template images/'\t- same as above;\n" +
 	indent1 + "\t- 'prefetch gs://abc/images/'\t- same as above;\n" +
 	indent1 + "\t- 'prefetch gs://abc --template \"shard-{0000..9999}.tar.lz4\"'\t- prefetch the matching range (prefix + brace expansion);\n" +
-	indent1 + "\t- 'prefetch \"gs://abc/shard-{0000..9999}.tar.lz4\"'\t- same as above (notice double quotes)"
+	indent1 + "\t- 'prefetch \"gs://abc/shard-{0000..9999}.tar.lz4\"'\t- same as above (notice double quotes);\n" +
+	indent1 + "\t- 'prefetch gs://abc --targets t[abc],t[xyz]'\t- prefetch only the objects that the two specified targets own;"
 
 const blobDownloadUsage = "Download a large object or multiple objects from remote storage, e.g.:\n" +
 	indent1 + "\t- 'blob-download s3://ab/largefile --chunk-size=2mb --progress'\t- download one blob at a given chunk size\n" +
@@ -62,7 +62,7 @@ const downloadUsage = "Download files and objects from remote sources, e.g.:\n" 
 	indent1 + "\t- 'ais download --hf-dataset squad --hf-file train-v1.1.json ais://local/ --hf-auth'\t- download dataset file with authentication;\n" +
 	indent1 + "\t- 'ais download --hf-model bert-large-uncased ais://local/ --blob-threshold 100MB'\t- download model with size-based routing (large files get individual jobs)."
 
-const resilverUsage = "Resilver user data on a given target (or all targets in the cluster).\n" +
+const resilverUsage = "Resilver user data on a given target.\n" +
 	indent1 + "Resilvering entails:\n" +
 	indent1 + "\t- restoring data redundancy with respect to bucket configuration (mirrors, EC);\n" +
 	indent1 + "\t- relocating misplaced objects (or their respective chunks) to their canonical locations;\n" +
@@ -74,7 +74,6 @@ const resilverUsage = "Resilver user data on a given target (or all targets in t
 	indent1 + "\t- reconciling data layout after interrupted maintenance.\n" +
 	indent1 + "\n" +
 	indent1 + "Usage examples:\n" +
-	indent1 + "\t- 'ais job start resilver'\t- start cluster-wide resilvering (all targets);\n" +
 	indent1 + "\t- 'ais start resilver t[XYZ]'\t- resilver a specific target;\n" +
 	indent1 + "\t- 'ais start resilver t[XYZ] --wait'\t- wait for resilver completion;\n" +
 	indent1 + "\t- 'ais job start resilver t[XYZ] --timeout 30m'\t- wait up to 30 minutes;\n" +
@@ -124,6 +123,8 @@ var (
 			verbObjPrefixFlag,
 			latestVerFlag,
 			syncFlag,
+			rebalanceCleanupModeFlag,
+			rebalanceForceFlag,
 		},
 		cmdDownload: {
 			dloadTimeoutFlag,
@@ -145,10 +146,6 @@ var (
 			hfRevisionFlag,
 			hfAuthFlag,
 		},
-		cmdDsort: {
-			specFlag,
-			verboseFlag,
-		},
 		commandPrefetch: append(
 			listRangeProgressWaitFlags,
 			dryRunFlag,
@@ -156,9 +153,12 @@ var (
 			latestVerFlag,
 			nonRecursFlag, // (embedded prefix dopOLTP)
 			blobThresholdFlag,
+			blobChunkSizeFlag,
+			blobNumWorkersFlag,
 			yesFlag,
 			numWorkersFlag,
 			dontHeadRemoteFlag,
+			targetsFlag,
 		),
 		cmdBlobDownload: {
 			refreshFlag,
@@ -189,7 +189,7 @@ var (
 	jobStartResilver = cli.Command{
 		Name:         commandResilver,
 		Usage:        resilverUsage,
-		ArgsUsage:    optionalTargetIDArgument,
+		ArgsUsage:    targetIDArgument,
 		Flags:        sortFlags(startCommonFlags),
 		Action:       startResilverHandler,
 		BashComplete: suggestTargets,
@@ -201,7 +201,7 @@ var (
 		ArgsUsage:    bucketObjectOrTemplateMultiArg,
 		Flags:        sortFlags(startSpecialFlags[commandPrefetch]),
 		Action:       startPrefetchHandler,
-		BashComplete: bucketCompletions(bcmplop{multiple: true}),
+		BashComplete: prefetchCompletions,
 	}
 	blobDownloadCmd = cli.Command{
 		Name:         cmdBlobDownload,
@@ -218,6 +218,10 @@ var (
 		Subcommands: []cli.Command{
 			prefetchStartCmd,
 			blobDownloadCmd,
+			makeAlias(&shardIndexBuildCmd, &mkaliasOpts{
+				newName: commandShardIndex,
+				replace: cos.StrKVs{"ais bucket shard-index build": "ais job start shard-index"},
+			}),
 			{
 				Name:      cmdDownload,
 				Usage:     downloadUsage,
@@ -225,7 +229,6 @@ var (
 				Flags:     sortFlags(startSpecialFlags[cmdDownload]),
 				Action:    startDownloadHandler,
 			},
-			dsortStartCmd,
 			{
 				Name:         cmdLRU,
 				Usage:        "Run LRU eviction",
@@ -306,20 +309,12 @@ var (
 				Action:       removeDownloadHandler,
 				BashComplete: downloadIDFinishedCompletions,
 			},
-			{
-				Name:         cmdDsort,
-				Usage:        "remove finished dsort job(s)",
-				ArgsUsage:    optionalJobIDArgument,
-				Flags:        sortFlags(removeCmdsFlags),
-				Action:       removeDsortHandler,
-				BashComplete: dsortIDFinishedCompletions,
-			},
 		},
 	}
 )
 
 func appendJobSub(jobcmd *cli.Command) {
-	debug.Assert(jobcmd.Subcommands[0].Name == commandStart)
+	debug.AssertFunc(func() bool { return jobcmd.Subcommands[0].Name == commandStart })
 
 	// append to `jobStartSub`, add to `ais start` (== `ais job start`)
 	cmds := jobcmd.Subcommands[0].Subcommands
@@ -340,14 +335,15 @@ outer:
 			kind, _ := xact.GetKindName(xname)
 			// CLI is allowed to make it even shorter..
 			if strings.HasPrefix(xname, cmd.Name) || strings.HasPrefix(kind, cmd.Name) {
-				// the following x-s, even through startable, have their own custom CLI handlers:
+				// the following xactions, even though startable (as per xact/api_table),
+				// have their own custom CLI handlers:
 				// - cleanup-store
 				// - ec-encode
 				// - lru
 				// - make-n-copies
 				// - prefetch-listrange
 				// - blob-download
-				// - rebalance
+				// - rebalance (startRebHandler)
 				// - resilver
 				continue outer
 			}
@@ -415,14 +411,14 @@ func startXactionKind(c *cli.Context, xname string) (err error) {
 }
 
 func startResilverHandler(c *cli.Context) error {
-	var tid string
-	if c.NArg() > 0 {
-		tsi, _, err := getNode(c, c.Args().Get(0))
-		if err != nil {
-			return err
-		}
-		tid = tsi.ID()
+	if c.NArg() == 0 {
+		return missingArgumentsError(c, c.Command.ArgsUsage)
 	}
+	tsi, _, err := getNode(c, c.Args().Get(0))
+	if err != nil {
+		return err
+	}
+	tid := tsi.ID()
 
 	// check for running resilver
 	xargs := xact.ArgsMsg{Kind: apc.ActResilver, DaemonID: tid, OnlyRunning: true}
@@ -461,23 +457,31 @@ func startXaction(c *cli.Context, xargs *xact.ArgsMsg, extra string) error {
 		return err
 	}
 	if xid == "" {
-		warn := fmt.Sprintf("The operation returned an empty UUID (a no-op?). %s\n",
+		actionWarnf(c, "The operation returned an empty UUID (a no-op?). %s\n",
 			toShowMsg(c, "", "To investigate", false))
-		actionWarn(c, warn)
 		return nil
 	}
 
-	debug.Assert(xact.IsValidUUID(xid), xid)
+	debug.AssertFunc(func() bool { return xact.IsValidUUID(xid) }, xid)
 
 	switch xargs.Kind {
 	case apc.ActRebalance:
-		actionDone(c, "Started global rebalance. To monitor the progress, run 'ais show rebalance'")
+		var s string
+		if xargs.Flags&xact.FlagRemoveMisplaced != 0 {
+			s = " (cleanup mode)"
+		}
+		actionDonef(c, "Started rebalance[%s]%s. To monitor the progress, run 'ais show rebalance'", xid, s)
+
 	case apc.ActResilver:
 		const add = " To monitor the progress, run 'ais show job " + apc.ActResilver + "'"
+		var s string
+		if xid != "" {
+			s = "[" + xid + "]"
+		}
 		if xargs.DaemonID != "" {
-			actionDone(c, fmt.Sprintf("Started %s on %s."+add, apc.ActResilver, meta.Tname(xargs.DaemonID)))
+			actionDonef(c, "Started %s%s on %s."+add, apc.ActResilver, s, meta.Tname(xargs.DaemonID))
 		} else {
-			actionDone(c, fmt.Sprintf("Started %s[%s] simultaneously on all targets."+add, apc.ActResilver, xid))
+			actionDonef(c, "Started %s%s simultaneously on all targets."+add, apc.ActResilver, s)
 		}
 	default:
 		actionX(c, xargs, "")
@@ -577,9 +581,8 @@ func parseDownloadRequest(c *cli.Context) (*downloadRequest, error) {
 		if !cmn.IsStatusNotFound(err) {
 			return nil, err
 		}
-		warn := fmt.Sprintf("destination bucket %s doesn't exist. Bucket with default properties will be created.",
+		actionWarnf(c, "destination bucket %s doesn't exist. Bucket with default properties will be created.",
 			basePayload.Bck.Cname(""))
-		actionWarn(c, warn)
 	}
 
 	return &downloadRequest{
@@ -786,9 +789,9 @@ func newHFDownloadJobDef(c *cli.Context, req *downloadRequest) (*HFDownloadJobDe
 	}
 
 	if isDataset {
-		actionDone(c, fmt.Sprintf("Found %d parquet files in dataset '%s'", len(files), identifier))
+		actionDonef(c, "Found %d parquet files in dataset '%s'", len(files), identifier)
 	} else {
-		actionDone(c, fmt.Sprintf("Found %d files in model '%s'", len(files), identifier))
+		actionDonef(c, "Found %d files in model '%s'", len(files), identifier)
 	}
 
 	return &HFDownloadJobDef{
@@ -853,9 +856,8 @@ func createBackendDownloadJobDefinition(c *cli.Context, req *downloadRequest) (J
 			return nil, V(err)
 		}
 		if !p.BackendBck.Equal(&req.source.backend.bck) {
-			warn := fmt.Sprintf("%s does not have Cloud bucket %s as its *backend* - proceeding to download anyway.",
+			actionWarnf(c, "%s does not have Cloud bucket %s as its *backend* - proceeding to download anyway.",
 				req.basePayload.Bck.String(), req.source.backend.bck.String())
-			actionWarn(c, warn)
 			return newSingleDownloadJobDef(req), nil
 		}
 		return newBackendDownloadJobDef(c, req), nil
@@ -1028,7 +1030,7 @@ func singleJobProgress(c *cli.Context, id string) error {
 func checkJobCompletion(c *cli.Context, jobID string, completed map[string]struct{}) {
 	resp, err := api.DownloadStatus(apiBP, jobID, false /*onlyActive*/)
 	if err != nil {
-		actionWarn(c, fmt.Sprintf("Failed to check status for job %s: %v", jobID, err))
+		actionWarnf(c, "Failed to check status for job %s: %v", jobID, err)
 		return
 	}
 
@@ -1048,8 +1050,7 @@ func wtDownload(c *cli.Context, id string) error {
 	}
 	if resp.ErrorCnt != 0 {
 		msg := toShowMsg(c, id, "For details", true)
-		warn := fmt.Sprintf("%d of %d download jobs failed. %s", resp.ErrorCnt, resp.ScheduledCnt, msg)
-		actionWarn(c, warn)
+		actionWarnf(c, "%d of %d download jobs failed. %s", resp.ErrorCnt, resp.ScheduledCnt, msg)
 	} else {
 		actionDownloaded(c, resp.FinishedCnt)
 	}
@@ -1087,8 +1088,7 @@ func bgDownload(c *cli.Context, id string) (err error) {
 	switch {
 	case resp.ErrorCnt != 0:
 		msg := toShowMsg(c, id, "For details", true)
-		warn := fmt.Sprintf("%d of %d download jobs failed. %s", resp.ErrorCnt, resp.ScheduledCnt, msg)
-		actionWarn(c, warn)
+		actionWarnf(c, "%d of %d download jobs failed. %s", resp.ErrorCnt, resp.ScheduledCnt, msg)
 	case resp.FinishedTime.UnixNano() != 0:
 		actionDownloaded(c, resp.FinishedCnt)
 	default:
@@ -1150,9 +1150,7 @@ func stopJobHandler(c *cli.Context) error {
 		return missingArgumentsError(c, c.Command.ArgsUsage)
 	}
 	if daemonID != "" {
-		warn := fmt.Sprintf("node ID %q will be ignored (stopping job on a given node not supported)\n",
-			daemonID)
-		actionWarn(c, warn)
+		actionWarnf(c, "node ID %q will be ignored (stopping job on a given node not supported)\n", daemonID)
 	}
 
 	// warn
@@ -1171,10 +1169,10 @@ func stopJobHandler(c *cli.Context) error {
 	if warn != "" {
 		switch {
 		case xid != "":
-			actionWarn(c, fmt.Sprintf("ignoring %s in presence of %s argument ('%s')", warn, jobIDArgument, xid))
+			actionWarnf(c, "ignoring %s in presence of %s argument ('%s')", warn, jobIDArgument, xid)
 		case name == commandRebalance:
 			actionWarn(c, "global rebalance is _global_ - ignoring"+warn)
-		case regex != "" && name != cmdDownload && name != cmdDsort:
+		case regex != "" && name != cmdDownload:
 			actionWarn(c, "ignoring "+warn+" -"+NIY)
 		}
 	}
@@ -1236,11 +1234,6 @@ func stopJobHandler(c *cli.Context) error {
 			return stopDownloadRegex(c, regex)
 		}
 		return stopDownloadHandler(c, xid)
-	case cmdDsort:
-		if xid == "" {
-			return stopDsortRegex(c, regex)
-		}
-		return stopDsortHandler(c, xid)
 	case commandETL:
 		return stopETLs(c, otherID /*etl name*/)
 	case commandRebalance:
@@ -1286,7 +1279,7 @@ func stopJobHandler(c *cli.Context) error {
 	if err := xstop(&args); err != nil {
 		return err
 	}
-	actionDone(c, fmt.Sprintf("Stopped %s\n", msg))
+	actionDonef(c, "Stopped %s\n", msg)
 	return nil
 }
 
@@ -1302,7 +1295,7 @@ func stopXactionKindOrAll(c *cli.Context, xactKind, xname string, bck cmn.Bck) e
 		if xname != "" {
 			what = " '" + xname + "'"
 		}
-		actionDone(c, fmt.Sprintf("No running%s jobs, nothing to do", what))
+		actionDonef(c, "No running%s jobs, nothing to do", what)
 		return nil
 	}
 	for _, cname := range cnames {
@@ -1313,7 +1306,7 @@ func stopXactionKindOrAll(c *cli.Context, xactKind, xname string, bck cmn.Bck) e
 		}
 		args := xact.ArgsMsg{ID: xactID, Kind: xactKind, Bck: bck}
 		if err := xstop(&args); err != nil {
-			actionWarn(c, fmt.Sprintf("failed to stop %s: %v", cname, err))
+			actionWarnf(c, "failed to stop %s: %v", cname, err)
 		} else {
 			actionDone(c, "Stopped "+cname)
 		}
@@ -1338,7 +1331,6 @@ func formatXactMsg(xactID, xactKind string, bck cmn.Bck) string {
 	}
 }
 
-//nolint:dupl // stop downloads and dsorts: different API methods justify seemingly duplicated code
 func stopDownloadRegex(c *cli.Context, regex string) error {
 	dlList, err := api.DownloadGetList(apiBP, regex, true /*onlyActive*/)
 	if err != nil {
@@ -1351,7 +1343,7 @@ func stopDownloadRegex(c *cli.Context, regex string) error {
 			actionDone(c, "Stopped download job "+dl.ID)
 			cnt++
 		} else {
-			actionWarn(c, fmt.Sprintf("failed to stop download job %q: %v", dl.ID, err))
+			actionWarnf(c, "failed to stop download job %q: %v", dl.ID, err)
 		}
 	}
 	if err != nil {
@@ -1367,40 +1359,7 @@ func stopDownloadHandler(c *cli.Context, id string) (err error) {
 	if err = api.AbortDownload(apiBP, id); err != nil {
 		return
 	}
-	actionDone(c, fmt.Sprintf("Stopped download job %s\n", id))
-	return
-}
-
-//nolint:dupl // stop downloads and dsorts: different API methods justify seemingly duplicated code
-func stopDsortRegex(c *cli.Context, regex string) error {
-	dsortLst, err := api.ListDsort(apiBP, regex, true /*onlyActive*/)
-	if err != nil {
-		return V(err)
-	}
-
-	var cnt int
-	for _, dsort := range dsortLst {
-		if err = api.AbortDsort(apiBP, dsort.ID); err == nil {
-			actionDone(c, "Stopped dsort job "+dsort.ID)
-			cnt++
-		} else {
-			actionWarn(c, fmt.Sprintf("failed to stop dsort job %q: %v", dsort.ID, err))
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if cnt == 0 {
-		actionDone(c, "No running dsort jobs, nothing to do")
-	}
-	return nil
-}
-
-func stopDsortHandler(c *cli.Context, id string) (err error) {
-	if err = api.AbortDsort(apiBP, id); err != nil {
-		return
-	}
-	actionDone(c, fmt.Sprintf("Stopped dsort job %s\n", id))
+	actionDonef(c, "Stopped download job %s\n", id)
 	return
 }
 
@@ -1422,7 +1381,7 @@ func waitJobHandler(c *cli.Context) error {
 		return missingArgumentsError(c, c.Command.ArgsUsage)
 	}
 	if daemonID != "" {
-		actionWarn(c, fmt.Sprintf("node ID %q will be ignored (waiting for a single target not supported)\n", daemonID))
+		actionWarnf(c, "node ID %q will be ignored (waiting for a single target not supported)\n", daemonID)
 	}
 
 	if name == "" && xid != "" {
@@ -1438,17 +1397,11 @@ func waitJobHandler(c *cli.Context) error {
 
 func waitJob(c *cli.Context, name, xid string, bck cmn.Bck) error {
 	// special wait
-	switch name {
-	case cmdDownload:
+	if name == cmdDownload {
 		if xid == "" {
 			return missingArgumentsError(c, jobIDArgument)
 		}
 		return waitDownloadHandler(c, xid /*job ID*/)
-	case cmdDsort:
-		if xid == "" {
-			return missingArgumentsError(c, jobIDArgument)
-		}
-		return waitDsortHandler(c, xid /*job ID*/)
 	}
 
 	// shared wait parameters
@@ -1481,16 +1434,15 @@ func waitJob(c *cli.Context, name, xid string, bck cmn.Bck) error {
 	if flagIsSet(c, refreshFlag) {
 		return waitJobWithRefresh(c, &xargs, xname, bck)
 	} else if flagIsSet(c, progressFlag) {
-		warn := fmt.Sprintf("ignoring flag %s  - not fully implemented yet", qflprn(progressFlag))
-		actionWarn(c, warn)
+		actionWarnf(c, "ignoring flag %s  - not fully implemented yet", qflprn(progressFlag))
 	}
 
 	msg := formatXactMsg(xargs.ID, xname, bck)
 	fmt.Fprintln(c.App.Writer, "Waiting for "+msg+" ...")
-	err := waitXact(&xargs)
-	if err == nil {
-		actionDone(c, "Done.")
+	if err := waitXact(&xargs); err != nil {
+		return err
 	}
+	actionDone(c, "Done.")
 	return nil
 }
 
@@ -1529,6 +1481,9 @@ func waitJobWithRefresh(c *cli.Context, xargs *xact.ArgsMsg, xname string, bck c
 		}
 	}
 
+	if err := checkXactErrs(xargs, nil); err != nil {
+		return err
+	}
 	actionDone(c, "Done.")
 	return nil
 }
@@ -1577,62 +1532,10 @@ func waitDownloadHandler(c *cli.Context, id string) error {
 	return nil
 }
 
-func waitDsortHandler(c *cli.Context, id string) error {
-	refreshRate := _refreshRate(c)
-	if flagIsSet(c, progressFlag) {
-		dsortResult, err := newDsortPB(apiBP, id, refreshRate).run()
-		if err != nil {
-			return err
-		}
-		actionDone(c, dsortResult.String())
-		return nil
-	}
-
-	// poll at refresh rate
-	var (
-		total   time.Duration
-		timeout time.Duration
-		qn      = xact.Cname(cmdDsort, id)
-	)
-	if flagIsSet(c, waitJobXactFinishedFlag) {
-		timeout = parseDurationFlag(c, waitJobXactFinishedFlag)
-	}
-	for {
-		resp, err := api.MetricsDsort(apiBP, id)
-		if err != nil {
-			return V(err)
-		}
-		finished := true
-		for _, targetMetrics := range resp {
-			if targetMetrics.Metrics.Aborted.Load() {
-				if total > wasFast {
-					fmt.Fprintln(c.App.Writer)
-				}
-				return fmt.Errorf("%s was aborted", qn)
-			}
-			finished = finished && targetMetrics.Metrics.Creation.Finished
-		}
-		if finished {
-			break
-		}
-		time.Sleep(refreshRate)
-		total += refreshRate
-		if timeout != 0 && total > timeout {
-			return fmt.Errorf("timed out waiting for %s", qn)
-		}
-	}
-	if total > wasFast {
-		fmt.Fprintln(c.App.Writer)
-	}
-	actionDone(c, qn+" finished")
-	return nil
-}
-
 //
 // job remove
 //
 
-//nolint:dupl // remove download and dsort jobs: different API methods justify seemingly duplicated code
 func removeDownloadHandler(c *cli.Context) error {
 	regex := parseStrFlag(c, regexJobsFlag)
 	if flagIsSet(c, allFinishedJobsFlag) || regex != "" {
@@ -1649,7 +1552,7 @@ func removeDownloadHandler(c *cli.Context) error {
 	if err := api.RemoveDownload(apiBP, id); err != nil {
 		return V(err)
 	}
-	actionDone(c, fmt.Sprintf("Removed finished download job %q", id))
+	actionDonef(c, "Removed finished download job %q", id)
 	return nil
 }
 
@@ -1666,10 +1569,10 @@ func removeDownloadRegex(c *cli.Context, regex string) error {
 		}
 		err = api.RemoveDownload(apiBP, dl.ID)
 		if err == nil {
-			actionDone(c, fmt.Sprintf("Removed download job %q", dl.ID))
+			actionDonef(c, "Removed download job %q", dl.ID)
 			cnt++
 		} else {
-			actionWarn(c, fmt.Sprintf("failed to remove download job %q: %v", dl.ID, err))
+			actionWarnf(c, "failed to remove download job %q: %v", dl.ID, err)
 		}
 	}
 	if err != nil {
@@ -1677,56 +1580,6 @@ func removeDownloadRegex(c *cli.Context, regex string) error {
 	}
 	if cnt == 0 {
 		actionDone(c, "No finished download jobs, nothing to do")
-	}
-	return nil
-}
-
-//nolint:dupl // remove download and dsort jobs: different API methods justify seemingly duplicated code
-func removeDsortHandler(c *cli.Context) error {
-	regex := parseStrFlag(c, regexJobsFlag)
-	if flagIsSet(c, allFinishedJobsFlag) || regex != "" {
-		return removeDsortRegex(c, regex)
-	}
-
-	// by job ID
-	if c.NArg() < 1 {
-		msg := fmt.Sprintf("Expecting either %s argument or %s option (with or without regular expression)",
-			jobIDArgument, qflprn(allFinishedJobsFlag))
-		return cannotExecuteError(c, errors.New("missing "+jobIDArgument), msg)
-	}
-	id := c.Args().Get(0)
-	if err := api.RemoveDsort(apiBP, id); err != nil {
-		return V(err)
-	}
-
-	actionDone(c, fmt.Sprintf("Removed finished dsort job %q", id))
-	return nil
-}
-
-func removeDsortRegex(c *cli.Context, regex string) error {
-	dsortLst, err := api.ListDsort(apiBP, regex, false /*onlyActive*/)
-	if err != nil {
-		return V(err)
-	}
-
-	var cnt int
-	for _, dsort := range dsortLst {
-		if dsort.IsRunning() {
-			continue
-		}
-		err = api.RemoveDsort(apiBP, dsort.ID)
-		if err == nil {
-			actionDone(c, fmt.Sprintf("Removed dsort job %q", dsort.ID))
-			cnt++
-		} else {
-			actionWarn(c, fmt.Sprintf("failed to remove dsort job %q: %v", dsort.ID, err))
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if cnt == 0 {
-		actionDone(c, "No finished dsort jobs, nothing to do")
 	}
 	return nil
 }
@@ -1751,7 +1604,7 @@ func jobArgs(c *cli.Context, shift int, ignoreDaemonID bool) (name, xid, daemonI
 
 	if name == commandList {
 		name = apc.ActList
-	} else if name != "" && name != apc.ActDsort {
+	} else if name != "" {
 		if xactKind, xactName := xact.GetSimilar(name); xactKind == "" {
 			daemonID = xid
 			xid = name
@@ -1796,7 +1649,7 @@ func jobArgs(c *cli.Context, shift int, ignoreDaemonID bool) (name, xid, daemonI
 }
 
 // 1. support assorted system job prefixes via multi-match
-// 2. disambiguate download/dsort/etl job ID vs xaction UUID
+// 2. disambiguate download/etl job ID vs xaction UUID
 func xid2Name(xid string) (name, otherID string, multimatch bool) {
 	switch xid {
 	case "evict", "prefetch", "delete":
@@ -1810,15 +1663,11 @@ func xid2Name(xid string) (name, otherID string, multimatch bool) {
 	}
 
 	switch {
-	case strings.HasPrefix(xid, dload.PrefixJobID):
+	case strings.HasPrefix(xid, xact.PrefixDnlID):
 		if _, err := api.DownloadStatus(apiBP, xid, false /*onlyActive*/); err == nil {
 			name = cmdDownload
 		}
-	case strings.HasPrefix(xid, dsort.PrefixJobID):
-		if _, err := api.MetricsDsort(apiBP, xid); err == nil {
-			name = cmdDsort
-		}
-	case strings.HasPrefix(xid, etl.PrefixXactID):
+	case strings.HasPrefix(xid, xact.PrefixEtlID):
 		if l := findETL("", xid); l != nil {
 			name = commandETL
 			otherID = l.Name

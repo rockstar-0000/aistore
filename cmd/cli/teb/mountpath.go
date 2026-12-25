@@ -1,6 +1,7 @@
 // Package teb contains templates and (templated) tables to format CLI output.
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package teb
 
@@ -29,7 +30,7 @@ const (
 	colCapStatus = "CAP STATUS"
 )
 
-func NewMpathCapTab(st StstMap, c *PerfTabCtx, showMpaths bool) *Table {
+func NewMpathCapTab(st NodeStatusMap, c *PerfTabCtx, showMpaths bool) *Table {
 	var cols []*header
 
 	// 1. columns
@@ -126,7 +127,7 @@ func NewMpathCapTab(st StstMap, c *PerfTabCtx, showMpaths bool) *Table {
 
 func mpathRow(c *PerfTabCtx, cols []*header, mpath string, cdf *fs.CDF, row []string) []string {
 	if _idx(cols, colMountpath) >= 0 {
-		debug.Assert(_idx(cols, colNumMpaths) < 0)
+		debug.AssertFunc(func() bool { return _idx(cols, colNumMpaths) < 0 })
 		row = append(row, mpath)
 	}
 	if _idx(cols, colCapUsed) >= 0 {
@@ -154,7 +155,7 @@ func mpathRow(c *PerfTabCtx, cols []*header, mpath string, cdf *fs.CDF, row []st
 func numMpathsRow(ds *stats.NodeStatus, c *PerfTabCtx, cols []*header, row []string) []string {
 	tcdf := ds.Tcdf
 	if _idx(cols, colNumMpaths) >= 0 {
-		debug.Assert(_idx(cols, colMountpath) < 0)
+		debug.AssertFunc(func() bool { return _idx(cols, colMountpath) < 0 })
 		row = append(row, strconv.Itoa(len(tcdf.Mountpaths)))
 	}
 	if _idx(cols, colUsedAvgMax) >= 0 {
@@ -204,7 +205,7 @@ func _fmtMpathDisks(cdfs map[string]*fs.CDF, idx int) (s string) {
 	return sb.String()
 }
 
-func _inclStatus(st StstMap) bool {
+func _inclStatus(st NodeStatusMap) bool {
 	for _, ds := range st {
 		if ds.Status != NodeOnline || ds.Tcdf.CsErr != "" {
 			return true

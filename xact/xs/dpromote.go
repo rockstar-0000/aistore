@@ -1,13 +1,14 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
+	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -32,8 +33,9 @@ type (
 		args *apc.PromoteArgs
 	}
 	XactDirPromote struct {
-		p    *proFactory
-		smap *meta.Smap
+		p       *proFactory
+		smap    *meta.Smap
+		srcRoot *os.Root
 		xact.BckJog
 		confirmedFshare bool // set separately in the commit phase prior to Run
 	}
@@ -57,10 +59,12 @@ func (*proFactory) New(args xreg.Args, bck *meta.Bck) xreg.Renewable {
 
 func (p *proFactory) Start() error {
 	var (
-		xctn = &XactDirPromote{p: p}
+		r      = &XactDirPromote{p: p}
+		opts   = mpather.JgroupOpts{Parent: r}
+		config = cmn.GCO.Get()
 	)
-	xctn.BckJog.Init(p.Args.UUID /*global xID*/, apc.ActPromote, p.Bck, &mpather.JgroupOpts{}, cmn.GCO.Get())
-	p.xctn = xctn
+	r.BckJog.Init(p.Args.UUID /*global xid*/, apc.ActPromote, p.Bck, &opts, config)
+	p.xctn = r
 	return nil
 }
 
@@ -78,8 +82,8 @@ func (*proFactory) WhenPrevIsRunning(xreg.Renewable) (xreg.WPR, error) {
 func (r *XactDirPromote) SetFshare(v bool) { r.confirmedFshare = v } // is called before Run()
 
 func (r *XactDirPromote) CtlMsg() string {
-	var sb strings.Builder
-	sb.Grow(128)
+	var sb cos.SB
+	sb.Init(ctlMsgBufSize)
 	r.p.args.Str(&sb)
 	return sb.String()
 }
@@ -91,15 +95,15 @@ func (r *XactDirPromote) Run(wg *sync.WaitGroup) {
 	nlog.Infof("%s(%s)", r.Name(), dir)
 
 	r.smap = core.T.Sowner().Get()
-	var (
-		err  error
-		opts = &fs.WalkOpts{Dir: dir, Callback: r.walk, Sorted: false}
-	)
-	if r.p.args.Recursive {
-		err = fs.Walk(opts) // godirwalk
-	} else {
-		err = fs.WalkDir(dir, r.walk) // Go filepath.WalkDir
+	root, err := os.OpenRoot(apc.PromoteRoot)
+	if err != nil {
+		r.AddErr(err)
+		r.Finish()
+		return
 	}
+	defer root.Close()
+	r.srcRoot = root
+	err = fs.WalkRoot(root, dir, r.p.args.Recursive, r.walk)
 	if err != nil {
 		r.AddErr(err)
 	}
@@ -110,7 +114,7 @@ func (r *XactDirPromote) walk(fqn string, de fs.DirEntry) error {
 	if de.IsDir() {
 		return nil
 	}
-	debug.Assert(filepath.IsAbs(fqn))
+	debug.AssertFunc(func() bool { return filepath.IsAbs(fqn) })
 	bck := r.Bck()
 
 	// promote
@@ -121,7 +125,7 @@ func (r *XactDirPromote) walk(fqn string, de fs.DirEntry) error {
 	}
 	// file share == true: promote only the part of the namespace that "lands" locally
 	if r.confirmedFshare {
-		si, err := r.smap.HrwName2T(bck.MakeUname(objName))
+		si, err := r.smap.HrwObjName2T(bck, objName)
 		if err != nil {
 			return err
 		}
@@ -130,9 +134,10 @@ func (r *XactDirPromote) walk(fqn string, de fs.DirEntry) error {
 		}
 	}
 	params := core.PromoteParams{
-		Bck:    bck,
-		Xact:   r,
-		Config: r.Config,
+		Bck:     bck,
+		Xact:    r,
+		Config:  r.Config,
+		SrcRoot: r.srcRoot,
 		PromoteArgs: apc.PromoteArgs{
 			SrcFQN:       fqn,
 			ObjName:      objName,

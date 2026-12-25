@@ -34,12 +34,12 @@ fi
 bucket="ais://@remais/abc"
 
 ## aisloader command line
-minsize="10MiB"
-maxsize="1GiB"
-totalsize="10GiB"
+minsize="1MiB"
+maxsize="256MiB"
+totalsize="2GiB"
 
 ## permutating (1mb, 2mb, 3mb) unless explicitly given in the command line
-chunksize="1MB"
+chunksize="2MB"
 
 ## put some limit to it
 max_num_downloads=30 ########## ---------------------------------------------------------------------
@@ -113,6 +113,9 @@ ais ls $bucket --all --limit 4
 echo "..."
 files=$(ais ls $bucket --prefix=$subdir/ --name-only -H --no-footers --all | awk '{print $1}')
 
+echo "Wait for updated BMD to propagate..."
+sleep 2
+
 count=0 ## up to max_num_downloads
 
 ## first, run as xaction
@@ -120,8 +123,8 @@ echo
 echo "2. Run blob-download jobs"
 numworkers=$numworkers_initial
 for f in $files; do
-  xid=$(ais blob-download $bucket/$f --chunk-size $chunksize --num-workers $numworkers --nv || exit $?)
-  ais wait $xid >/dev/null || exit $?
+  xid=$(ais blob-download "$bucket/$f" --chunk-size $chunksize --num-workers $numworkers --nv) || exit $?
+  [[ -z "$xid" ]] || ais wait "$xid" >/dev/null || exit $?
   count=`expr $count + 1`
   if [ $count -ge $max_num_downloads ]; then
      break
@@ -133,7 +136,11 @@ for f in $files; do
   chunk_size
 done
 
+echo "2.a. All downloads must finish -----------------------------------------"
+ais show job blob-download
+
 ## show some tails
+echo "2.b. Show some tails -----------------------------------------"
 echo "..."
 ais show job blob-download --all | tail
 echo "..."
@@ -158,7 +165,15 @@ for f in $files; do
   chunk_size
 done
 
+## uncomment if need be
+## ais show job blob-download | grep Running
+
+## each GET blocks until its blob-download finishes
+echo "3.a. All downloads must finish -----------------------------------------"
+ais show job blob-download
+
 ## ditto
+echo "3.b. Show some tails -----------------------------------------"
 echo "..."
 ais show job blob-download --all | tail
 echo "..."

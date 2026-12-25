@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -33,6 +34,24 @@ func (args *TransportArgs) ServerControl(c syscall.RawConn) {
 }
 
 func (args *TransportArgs) clientControl() cntlFunc {
+	if args.Egress != EgressAny {
+		return args.guardEgress
+	}
+	return args.sockControl()
+}
+
+// TransportArgs.Egress checks the resolved destination
+func (args *TransportArgs) guardEgress(network, address string, c syscall.RawConn) error {
+	if err := checkEgress(network, address, args.Egress == EgressAllowPrivate); err != nil {
+		return err
+	}
+	if ctrl := args.sockControl(); ctrl != nil {
+		return ctrl(network, address, c)
+	}
+	return nil
+}
+
+func (args *TransportArgs) sockControl() cntlFunc {
 	switch {
 	case args.SndRcvBufSize > 0 && args.LowLatencyToS:
 		return args.setSockSndRcvToS
@@ -48,7 +67,7 @@ func (args *TransportArgs) clientControl() cntlFunc {
 //--------------------------- low level internals
 //
 
-func (args *TransportArgs) setSockSndRcv(_, _ string, c syscall.RawConn) (err error) {
+func (args *TransportArgs) setSockSndRcv(_, _ string, c syscall.RawConn) error {
 	return c.Control(args._sndrcv)
 }
 
@@ -61,28 +80,30 @@ func (args *TransportArgs) _sndrcv(fd uintptr) {
 	_croak(err)
 }
 
-func (args *TransportArgs) setSockToS(_, _ string, c syscall.RawConn) (err error) {
+func (args *TransportArgs) setSockToS(_, _ string, c syscall.RawConn) error {
 	return c.Control(args._tos)
 }
 
-func (*TransportArgs) _tos(fd uintptr) {
-	err := syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, lowDelayToS)
+func (args *TransportArgs) _tos(fd uintptr) {
+	var err error
+	if args.PreferIPv6 {
+		err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS, lowDelayToS)
+		if err == nil {
+			return
+		}
+		// dual-stack dialer may have created a v4 socket — fall through
+	}
+	err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, lowDelayToS)
 	_croak(err)
 }
 
-func (args *TransportArgs) setSockSndRcvToS(_, _ string, c syscall.RawConn) (err error) {
+func (args *TransportArgs) setSockSndRcvToS(_, _ string, c syscall.RawConn) error {
 	return c.Control(args._sndrcvtos)
 }
 
 func (args *TransportArgs) _sndrcvtos(fd uintptr) {
-	err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, args.SndRcvBufSize)
-	_croak(err)
-
-	err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, args.SndRcvBufSize)
-	_croak(err)
-
-	err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, lowDelayToS)
-	_croak(err)
+	args._sndrcv(fd)
+	args._tos(fd)
 }
 
 func _croak(err error) {

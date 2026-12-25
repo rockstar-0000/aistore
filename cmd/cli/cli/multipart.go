@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file handles object operations.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -45,7 +46,11 @@ func (m *multipartUpload) init(c *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	uploadID, err := api.CreateMultipartUpload(apiBP, m.bck, m.objName)
+	uploadID, err := api.CreateMultipartUpload(&api.MptArgs{
+		BaseParams: apiBP,
+		Bck:        m.bck,
+		ObjName:    m.objName,
+	})
 	if err != nil {
 		return fmt.Errorf("failed to create multipart upload: %w", err)
 	}
@@ -85,7 +90,15 @@ func (m *multipartUpload) do(c *cli.Context) error {
 		}
 	}
 
-	return api.CompleteMultipartUpload(apiBP, m.bck, m.objName, m.uploadID, m.partNums)
+	return api.CompleteMultipartUpload(&api.CompleteMptArgs{
+		MptArgs: api.MptArgs{
+			BaseParams: apiBP,
+			Bck:        m.bck,
+			ObjName:    m.objName,
+		},
+		UploadID:    m.uploadID,
+		PartNumbers: m.partNums,
+	})
 }
 
 // uploadChunk uploads a single chunk of the file
@@ -144,13 +157,21 @@ func uploadFileInChunks(c *cli.Context, filePath string, fileSize, chunkSize int
 
 	if err := upload.do(c); err != nil {
 		// Abort multipart upload on error
-		if abortErr := api.AbortMultipartUpload(apiBP, upload.bck, upload.objName, upload.uploadID); abortErr != nil {
+		abortArgs := &api.AbortMptArgs{
+			MptArgs: api.MptArgs{
+				BaseParams: apiBP,
+				Bck:        upload.bck,
+				ObjName:    upload.objName,
+			},
+			UploadID: upload.uploadID,
+		}
+		if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 			fmt.Fprintf(c.App.ErrWriter, "Warning: failed to abort multipart upload: %v\n", abortErr)
 		}
 		return err
 	}
 
-	actionDone(c, fmt.Sprintf("PUT in chunks %q => %s\n", filePath, bck.Cname(objName)))
+	actionDonef(c, "PUT in chunks %q => %s\n", filePath, bck.Cname(objName))
 
 	return nil
 }
@@ -192,11 +213,11 @@ func promptForChunking(c *cli.Context, fileSize int64, fileName string) (int64, 
 		if chunkSize > fileSize {
 			return 0, false, fmt.Errorf("chunk size (%s) larger than file size (%s)", cos.IEC(chunkSize, 0), fileSizeStr)
 		}
-		if chunkSize < chunkSizeMin {
-			return 0, false, fmt.Errorf("chunk size (%s) smaller than minimum (%s)", cos.IEC(chunkSize, 0), cos.IEC(chunkSizeMin, 0))
+		if chunkSize < cmn.ChunkSizeMin {
+			return 0, false, fmt.Errorf("chunk size (%s) is below the system minimum (%s)", cos.IEC(chunkSize, 0), cos.IEC(cmn.ChunkSizeMin, 0))
 		}
-		if chunkSize > chunkSizeMax {
-			return 0, false, fmt.Errorf("chunk size (%s) larger than maximum (%s)", cos.IEC(chunkSize, 0), cos.IEC(chunkSizeMax, 0))
+		if chunkSize > cmn.ChunkSizeMax {
+			return 0, false, fmt.Errorf("chunk size (%s) exceeds system maximum (%s)", cos.IEC(chunkSize, 0), cos.IEC(cmn.ChunkSizeMax, 0))
 		}
 		fmt.Fprintf(c.App.Writer, "Using custom chunk size: %s\n", cos.IEC(chunkSize, 0))
 		return chunkSize, true, nil

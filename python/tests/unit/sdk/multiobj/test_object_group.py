@@ -1,3 +1,7 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: MIT
+#
 import unittest
 from unittest.mock import Mock, patch, call
 
@@ -11,6 +15,7 @@ from aistore.sdk.const import (
     ACT_EVICT_OBJECTS,
     HTTP_METHOD_POST,
     ACT_PREFETCH_OBJECTS,
+    QPARAM_TID,
     ACT_COPY_OBJECTS,
     ACT_TRANSFORM_OBJECTS,
     ACT_ARCHIVE_OBJECTS,
@@ -19,11 +24,12 @@ from aistore.sdk.const import (
 from aistore.sdk.provider import Provider
 from aistore.sdk.etl.etl_const import DEFAULT_ETL_TIMEOUT
 from aistore.sdk.multiobj import ObjectGroup, ObjectRange
-from aistore.sdk.types import Namespace, BucketModel, ArchiveMultiObj
+from aistore.sdk.types import Namespace, BucketModel, ArchiveMultiObj, Snode
 from aistore.sdk.etl import ETLConfig
 
 
 # pylint: disable=unused-variable,too-many-instance-attributes
+# pylint: disable=too-many-public-methods
 class TestObjectGroup(unittest.TestCase):
     def setUp(self) -> None:
         self.mock_bck = Mock()
@@ -49,6 +55,12 @@ class TestObjectGroup(unittest.TestCase):
         self.expected_value["objnames"] = self.obj_names
 
     def test_object_group_parameters(self):
+        for selection in ({"obj_names": []}, {"obj_template": ""}):
+            with self.subTest(selection=selection):
+                with self.assertRaisesRegex(ValueError, "selection must not be empty"):
+                    ObjectGroup(self.mock_bck, **selection)
+        self.mock_bck.make_request.assert_not_called()
+
         obj_names = ["list", "of", "names"]
         obj_range = ObjectRange(prefix=PREFIX_NAME)
         obj_template = "prefix-{0..3}"
@@ -79,7 +91,7 @@ class TestObjectGroup(unittest.TestCase):
         action,
         expected_value,
         expect_list=False,
-        **kwargs
+        **kwargs,
     ):
         resp = object_group_function(**kwargs)
         if expect_list:
@@ -140,6 +152,30 @@ class TestObjectGroup(unittest.TestCase):
             num_workers=3,
         )
 
+    def test_prefetch_with_targets(self):
+        prefetch_expected_val = self.expected_value.copy()
+        prefetch_expected_val["coer"] = False
+        prefetch_expected_val["latest-ver"] = False
+        self.mock_bck.qparam = {"provider": "aws"}
+
+        resp = self.object_group.prefetch(
+            targets=["t1", Snode(daemon_id="t2", daemon_type="target")]
+        )
+
+        self.assertEqual(self.mock_response_text, resp)
+        self.mock_bck.make_request.assert_called_with(
+            HTTP_METHOD_POST,
+            ACT_PREFETCH_OBJECTS,
+            value=prefetch_expected_val,
+            params={"provider": "aws", QPARAM_TID: ["t1", "t2"]},
+        )
+
+    def test_prefetch_targets_str(self):
+        for targets in ("t1", ""):
+            with self.assertRaises(TypeError):
+                self.object_group.prefetch(targets=targets)
+        self.mock_bck.make_request.assert_not_called()
+
     def test_copy(self):
         self.expected_value["prefix"] = ""
         self.expected_value["prepend"] = ""
@@ -184,12 +220,39 @@ class TestObjectGroup(unittest.TestCase):
 
     @patch("aistore.sdk.multiobj.object_group.logging")
     def test_copy_dry_run(self, mock_logging):
+        """Verify copy dry-run logs the compact object selection."""
         mock_logger = Mock()
         mock_logging.getLogger.return_value = mock_logger
 
         self.object_group.copy(to_bck=self.dest_bucket, dry_run=True)
 
-        mock_logger.info.assert_called()
+        mock_logger.info.assert_called_once()
+        self.assertEqual(
+            {"objnames": self.obj_names}, mock_logger.info.call_args.args[-1]
+        )
+
+    @patch("aistore.sdk.multiobj.object_group.logging")
+    def test_range_dry_run_does_not_expand_selection(self, mock_logging):
+        """Verify range dry-runs log their template without enumerating names."""
+        mock_logger = Mock()
+        mock_logging.getLogger.return_value = mock_logger
+        obj_range = ObjectRange(prefix="obj-", min_index=0, max_index=1_000_000)
+        object_group = ObjectGroup(self.mock_bck, obj_range=obj_range)
+        expected_selection = {"template": "obj-{0..1000000..1}"}
+
+        with patch.object(
+            ObjectRange,
+            "__iter__",
+            side_effect=AssertionError("dry-run expanded the object range"),
+        ):
+            object_group.copy(to_bck=self.dest_bucket, dry_run=True)
+            object_group.transform(
+                to_bck=self.dest_bucket, etl_name=ETL_NAME, dry_run=True
+            )
+
+        self.assertEqual(2, mock_logger.info.call_count)
+        for log_call in mock_logger.info.call_args_list:
+            self.assertEqual(expected_selection, log_call.args[-1])
 
     def test_transform(self):
         self.expected_value["prefix"] = ""
@@ -242,6 +305,7 @@ class TestObjectGroup(unittest.TestCase):
 
     @patch("aistore.sdk.multiobj.object_group.logging")
     def test_transform_dry_run(self, mock_logging):
+        """Verify transform dry-run logs the compact object selection."""
         mock_logger = Mock()
         mock_logging.getLogger.return_value = mock_logger
 
@@ -249,7 +313,33 @@ class TestObjectGroup(unittest.TestCase):
             to_bck=self.dest_bucket, etl_name=ETL_NAME, dry_run=True
         )
 
-        mock_logger.info.assert_called()
+        mock_logger.info.assert_called_once()
+        self.assertEqual(
+            {"objnames": self.obj_names}, mock_logger.info.call_args.args[-1]
+        )
+
+    def test_inspect(self):
+        expected_value = self.expected_value.copy()
+        expected_value["prefix"] = ""
+        expected_value["prepend"] = ""
+        expected_value["dry_run"] = True
+        expected_value["force"] = False
+        expected_value["id"] = ETL_NAME
+        expected_value["pipeline"] = None
+        expected_value["request_timeout"] = DEFAULT_ETL_TIMEOUT
+        expected_value["coer"] = True
+        expected_value["tobck"] = self.mock_bck_model.model_dump()
+        expected_value["latest-ver"] = True
+        expected_value["synchronize"] = False
+
+        self.object_group_test_helper(
+            self.object_group.inspect,
+            HTTP_METHOD_POST,
+            ACT_TRANSFORM_OBJECTS,
+            expected_value,
+            etl_name=ETL_NAME,
+            latest=True,
+        )
 
     def test_list_names(self):
         self.assertEqual(self.obj_names, self.object_group.list_names())
@@ -318,6 +408,21 @@ class TestObjectGroup(unittest.TestCase):
     def test_list_all_objects_iter(self):
         res = self.object_group.list_all_objects_iter(props=None)
         self.assertEqual(len(list(res)), len(self.obj_names))
+        self.mock_bck.object.return_value.head.assert_not_called()
+
+        res = self.object_group.list_all_objects_iter(props="checksum")
+        self.assertEqual(len(list(res)), len(self.obj_names))
+        self.mock_bck.object.return_value.head.assert_has_calls(
+            [call("checksum"), call("checksum")]
+        )
+
+    def test_list_urls_prefix(self):
+        """list_urls documents a prefix, so it has to narrow the group like its sibling."""
+        self.assertEqual(
+            len(list(self.object_group.list_urls(prefix="obj"))), len(self.obj_names)
+        )
+        self.assertEqual(len(list(self.object_group.list_urls(prefix="obj-1"))), 1)
+        self.assertEqual(len(list(self.object_group.list_urls(prefix="ojb"))), 0)
 
     def test_prefixes(self):
         objs = list(self.object_group.list_all_objects_iter(prefix="obj"))

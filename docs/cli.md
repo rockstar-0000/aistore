@@ -3,18 +3,17 @@ initial bootstrap to day‑to-day operations, and from single-object I/O to dist
 
 In addition, CLI provides dataset management commands, performance monitoring, advanced operations, and more.
 
-The entire (diverse and growing) command set is partitioned into top-level _namespaces_:
+With shell completion installed, press `<TAB-TAB>` to discover commands. Output below is a snapshot; use `ais --help` and `ais <command> --help` for your installed version:
 
 ```console
 $ ais <TAB-TAB>
-
-advanced         config           get              object           scrub            tls
-alias            cp               help             performance      search           wait
-archive          create           job              prefetch         show
-auth             download         log              put              space-cleanup
-blob-download    dsort            ls               remote-cluster   start
-bucket           etl              ml               rmb              stop
-cluster          evict            mpu              rmo              storage
+advanced	config		help		object		scrub		tls
+alias		cp		job		performance	search		wait
+archive		create		log		prefetch	show
+auth		download	ls		put		space-cleanup
+blob-download	etl		ml		remote-cluster	start
+bucket		evict		mpu		rmb		stop
+cluster		get		nbi		rmo		storage
 ```
 
 ### CLI namespaces
@@ -24,19 +23,22 @@ Hit `<TAB>` after typing `ais ` and Bash/Zsh completion reveals *namespaces* �
 
 Drill into any namespace with `<TAB>` and `--help` to discover its verbs, flags, and usage examples.
 
+Commands that accept name/value assignments share [assignment and escaping rules](#namevalue-arguments).
+
 ### `ais show`
 
 Given an existing AIS instance, maybe the very first command you run would be `ais show cluster`. For example:
 
 ```console
 $ ais show cluster
-PROXY            MEM USED(%)     MEM AVAIL       LOAD AVERAGE    UPTIME          K8s POD         STATUS
-p[DlPmJiRU]      0.01%           366.36GiB       [0.1 0.3 0.3]   526h28m20s      ais-proxy-5     online
-p[JedAkLgG][P]   0.02%           366.52GiB       [0.7 0.3 0.3]   526h27m30s      ais-proxy-7     online
+PROXY            MEM USED(%)     MEM AVAIL       SYS CPU(%)      UPTIME          K8s POD         STATUS
+p[DlPmJiRU]      0.01%           366.36GiB       1%              526h28m20s      ais-proxy-5     online
+p[JedAkLgG][P]   0.02%           366.52GiB       2%              526h27m30s      ais-proxy-7     online
 ...
 
-TARGET         MEM USED(%)     MEM AVAIL     CAP USED(%)   CAP AVAIL     LOAD AVERAGE    REBALANCE     UPTIME        K8s POD         STATUS
-t[KoplySra]    0.03%           366.37GiB     52%           8.324TiB      [0.1 0.3 0.3]   -             526h26m10s    ais-target-1    online
+TARGET         MEM USED(%)  MEM AVAIL  CAP USED(%)   CAP AVAIL   SYS CPU(%)  UPTIME       K8s POD       STATUS
+t[KoplySra]    0.03%        366.37GiB  52%           8.324TiB    7%          526h26m10s   ais-target-1  online
+...
 ...
 
 Summary:
@@ -51,11 +53,16 @@ Summary:
    Build:               ...
 ```
 
-> Press <TAB-TAB> to see all `ais show` subcommands:
+> Use `--verbose` to additionally show `LOAD AVERAGE` columns.
+
+> Use `<TAB-TAB>` or `ais show --help` to discover subcommands:
+
 ```
 $ ais show <TAB>
-auth         bucket       performance      rebalance    remote-cluster   log      etl
-object       cluster      storage          config       job              tls
+
+auth         cluster          storage          remote-cluster   log        nbi
+object       dashboard        rebalance        remote           tls
+bucket       performance      config           job              etl
 ```
 
 Next, monitoring-wise, you'd maybe run `ais show performance`, etc.
@@ -71,6 +78,7 @@ Next, monitoring-wise, you'd maybe run `ais show performance`, etc.
 - [Backend Provider](#backend-provider)
 - [Verbose errors](#verbose-errors)
 - [Special keywords](#special-keywords)
+- [Name/value arguments](#namevalue-arguments)
 - [CLI Help Paging](#cli-help-paging)
 
 AIS command-line interface (CLI) is a tool to easily manage and monitor every aspect of the AIS clusters' lifecycle.
@@ -132,19 +140,16 @@ The recommended and quickest way to get started with CLI is to type `ais` and pr
 
 ```console
 $ ais <TAB-TAB>
-
-advanced         cluster          etl              ls               remote-cluster   space-cleanup
-alias            config           evict            ml               rmb              start
-archive          cp               get              object           rmo              stop
-auth             create           help             performance      scrub            storage
-blob-download    download         job              prefetch         search           tls
-bucket           dsort            log              put              show             wait
+advanced	config		help		object		scrub		tls
+alias		cp		job		performance	search		wait
+archive		create		log		prefetch	show
+auth		download	ls		put		space-cleanup
+blob-download	etl		ml		remote-cluster	start
+bucket		evict		mpu		rmb		stop
+cluster		get		nbi		rmo		storage
 ```
 
-These are the current set of top-level commands. Each command has its own extended help (the `--help` option) and, usually, multiple sub-commands
-(which, in turn, have their respective inline helps and subcommands).
-
-The list of top-level commands provides an overview of the supported functionality and functional grouping. The following is a brief (non-exhaustive and possibly slightly outdated) **summary**:
+Each command has `--help` for its subcommands and flags. The following is a brief **summary**:
 
 | Command | Use Case |
 |---------|----------|
@@ -181,7 +186,6 @@ Other CLI documentation:
 - [Mountpath (disk) management](/docs/cli/storage.md)
 - [Attach, detach, and monitor remote clusters](/docs/cli/cluster.md)
 - [Start, stop, and monitor downloads](/docs/cli/download.md)
-- [Distributed shuffle](/docs/cli/dsort.md)
 - [User account and access management](/docs/cli/auth.md)
 - [Jobs](/docs/cli/job.md)
 
@@ -200,7 +204,7 @@ Notice:
 
 When used the very first time, *or* if the `$HOME/.config/ais/cli/cli.json` does not exist, the latter will be created with default parameters:
 
-```json
+```console
 $ ais config cli --json
 
 {
@@ -221,21 +225,23 @@ $ ais config cli --json
         "url": "http://127.0.0.1:52001"
     },
     "aliases": {
-        "dsort": "job start dsort",
-        "prefetch": "object prefetch",
-        "rmo": "object rm",
-        "get": "object get",
-        "ls": "bucket ls",
-        "wait": "job wait",
-        "create": "bucket create",
-        "download": "job start download",
-        "start": "job start",
-        "stop": "job stop",
-        "blob-download": "job start blob-download",
-        "cp": "bucket cp",
         "evict": "bucket evict",
+        "ls": "bucket ls",
+        "prefetch": "object prefetch",
+        "download": "job start download",
+        "get": "object get",
+        "blob-download": "job start blob-download",
+        "create": "bucket create",
         "put": "object put",
-        "rmb": "bucket rm"
+        "space-cleanup": "storage cleanup",
+        "stop": "job stop",
+        "wait": "job wait",
+        "cp": "bucket cp",
+        "mpu": "object multipart-upload",
+        "rmb": "bucket rm",
+        "rmo": "object rm",
+        "scrub": "storage validate",
+        "start": "job start"
     },
     "default_provider": "ais",
     "no_color": false,
@@ -268,7 +274,22 @@ In addition, environment can be used to **override** client-side TLS (aka, HTTPS
 | `AIS_CRT`             | X.509 certificate | "cluster.client_crt" |
 | `AIS_CRT_KEY`         | X.509 certificate's private key | "cluster.client_crt_key"|
 | `AIS_CLIENT_CA`       | Certificate authority that authorized (signed) the certificate | "cluster.client_ca_tls" |
-| `AIS_SKIP_VERIFY_CRT` | true: skip X.509 cert verification (usually enabled to circumvent limitations of self-signed certs) | "cluster.skip_verify_crt" |
+| `AIS_SKIP_VERIFY_CRT` | true: bypass server certificate verification (insecure; use a trusted CA instead) | "cluster.skip_verify_crt" |
+
+### Load balancer endpoints
+
+The CLI keeps the configured endpoint as the base URL for HTTP and HTTPS API calls after reading the cluster map, even when the primary proxy advertises a different public URL. Set `AIS_ENDPOINT` or `cluster.url` to the load balancer address; `AIS_ENDPOINT` takes precedence.
+
+This behavior also applies when the configured endpoint is an individual proxy. The CLI continues using that proxy across primary changes. Requests requiring the primary may incur a forwarding hop; other requests can be handled by the receiving proxy. The configured endpoint must remain reachable: the CLI does not automatically switch to the primary's advertised URL.
+
+For HTTPS with a private CA:
+
+```sh
+AIS_ENDPOINT=https://ais-lb.example.com:443 AIS_CLIENT_CA=/path/to/ca.crt \
+  AIS_SKIP_VERIFY_CRT=false ais show cluster
+```
+
+For TLS requirements on proxy forwarding and other node-to-node connections, see [Node-to-Node TLS](/docs/networking.md#node-to-node-tls).
 
 ### Further references
 
@@ -276,9 +297,9 @@ In addition, environment can be used to **override** client-side TLS (aka, HTTPS
 - [Deploying: 4 targets, 1 gateway, 6 mountpaths, AWS backend](/docs/https.md#deploying-4-targets-1-gateway-6-mountpaths-aws-backend)
 - [Accessing HTTPS-based cluster](/docs/https.md#accessing-https-based-cluster)
 - [Testing with self-signed certificates](/docs/https.md#testing-with-self-signed-certificates)
-- [Observability: TLS related alerts]((/docs/https.md#observability-tls-related-alerts)
+- [Observability: TLS related alerts](/docs/https.md#observability-tls-related-alerts)
 - [Updating and reloading X.509 certificates](/docs/https.md#updating-and-reloading-x509-certificates)
-- [Switching cluster between HTTP and HTTPS](/docs/https.md#switching-cluster-between-http-and-https)
+- [Switching cluster between HTTP and HTTPS](/docs/switch_https.md)
 
 ## First steps
 
@@ -322,19 +343,18 @@ $ ais ls ais://bck --props all --no-color
 
 The syntax `provider://BUCKET_NAME` (referred to as `BUCKET` in help messages) works across all commands.
 For more details, please refer to each specific command's documentation.
-`provider://` can be omitted if the `default_provider` config value is set (in such case the config value will be used implicitly).
+For ordinary bucket and object commands, include `provider://` in the URI. The CLI does not currently substitute its `default_provider` setting when parsing these arguments. Bucket-query forms, such as listing across providers without specifying a provider, are separate and can omit it.
 
 Supported backend providers currently include:
 * `ais://` - AIStore provider
 * `aws://` or `s3://` - Amazon Web Services
 * `azure://` or `az://` - Azure Blob Storage
 * `gcp://` or `gs://` - Google Cloud Storage
-* `ht://` - HTTP(S) datasets
 
 See also:
 
 > [Backend Providers](/docs/providers.md)
-> [Buckets: definition, operations, properties](/docs/bucket.md)
+> [Buckets: design, operations, properties](/docs/bucket.md)
 
 ## Verbose errors
 
@@ -369,6 +389,188 @@ Error: {"tcode":"ErrBckNotFound","message":"bucket \"ais://ddd\" does not exist"
 4. slices (a.k.a. multi-value fields) embedded in nested configuration structures (e.g., "auth.required_claims.aud", "auth.oidc.allowed_iss", etc.).
 
 and more.
+
+## Name/value arguments
+
+Commands that set cluster, node, or CLI configuration, bucket properties, object custom
+metadata, mountpaths, remote-cluster aliases, or target placement weights share the
+same name/value syntax.
+
+### Assignment forms
+
+The following are equivalent:
+
+```console
+ais config cluster log.level=4
+ais config cluster log.level 4
+ais config cluster log.level= 4
+ais config cluster log.level =4
+ais config cluster log.level = 4
+ais config cluster "log.level = 4"
+```
+
+Whitespace around `=` is ignored. Separate assignments with whitespace; forms can be
+mixed within one command:
+
+```console
+ais config cluster log.level=4 space.highwm 90 checksum.type = md5
+ais bucket props set ais://bucket mirror.enabled=true mirror.copies 2 checksum.type=md5
+```
+
+Commas are part of a value, as in `log.modules=ec,xs`; they do not separate
+assignments.
+
+### Quoting and spaces
+
+The shell removes quotes and keeps each quoted string together as one argument, so
+names and values may contain spaces. Quote the value, the name, or the entire
+assignment:
+
+```console
+ais bucket props set ais://bucket extra.custom="owner: team-a; project: research"
+ais object set-custom ais://bucket/obj "display name"="two words" owner=team-a
+ais object set-custom ais://bucket/obj "display name" "two words"
+ais object set-custom ais://bucket/obj "display name = two words"
+```
+
+All three `set-custom` commands store the name `display name` with the value
+`two words`.
+
+### Values containing `=`
+
+The first unescaped `=` separates the name and value. Additional `=` characters in
+the value are literal:
+
+```console
+ais object set-custom ais://bucket/obj query="a=1&b=2"
+ais object set-custom ais://bucket/obj query "a=1&b=2"
+ais cluster remote-attach remais=https://remais.example.com:51080
+```
+
+To include `=` in a name, escape it with a backslash:
+
+```console
+ais object set-custom ais://bucket/obj 'name\=with\ spaces=value\=with\ spaces'
+```
+
+This stores the name `name=with spaces` and value `value=with spaces`. The parser
+recognizes `\=`, backslash followed by whitespace, and `\\` (a literal backslash).
+Other backslash sequences are retained. Escaped whitespace at the beginning or end
+of a name or value is retained; unescaped boundary whitespace is ignored.
+
+Use single quotes to keep these backslashes from being consumed by the shell, or
+escape the backslashes themselves. Shell quoting alone cannot protect `=` in a name:
+`'name=value'` still reaches the CLI as an assignment.
+
+Object-metadata HEAD responses currently use unescaped `key=value` headers, so
+metadata names containing `=` cannot be read back faithfully through HEAD. Use
+spaces in metadata names and keep literal `=` in their values until that format
+supports escaping; CLI parsing does not change the response format.
+
+### Empty values
+
+Use an empty value to clear a property that supports resetting:
+
+```console
+ais bucket props set s3://bucket extra.aws.endpoint=
+ais bucket props set s3://bucket extra.aws.endpoint ""
+ais bucket props set s3://bucket extra.aws.endpoint="" checksum.type=md5
+```
+
+`name= other=value` means an empty `name` value followed by a second assignment.
+For a single value containing `=`, use `name other=value`, `name = other=value`, or
+escape that `=` when continuing after `name=`. To reset a value before another
+space-separated pair, use an explicit empty argument: `name "" other value`.
+
+Configuration and bucket-property commands treat a known property assignment that
+follows a bare name as a missing value: `checksum.type mirror.enabled=true` reports
+a missing `checksum.type` value. To store such text literally, keep it in the same
+argument as its name: `extra.custom=checksum.type=md5`.
+
+### List values
+
+Feature flags, log modules, and bucket access permissions accept several members.
+Separate members with commas or whitespace within one argument, or pass them as
+separate arguments:
+
+```console
+ais config cluster log.modules="ec xs"
+ais config cluster log.modules=ec,xs
+ais config cluster log.modules ec xs log.level=4
+ais config cluster features="S3-API-via-Root Disable-Cold-GET"
+ais bucket props set ais://bucket access="GET PUT HEAD-OBJECT" checksum.type=md5
+ais bucket props set ais://bucket access GET PUT checksum.type md5
+```
+
+Use `none` to reset a list:
+
+```console
+ais config cluster log.modules=none
+ais config cluster features=none
+```
+
+When members are separate arguments, the list ends at the next property name.
+Configuration and bucket-property commands reject any other argument that is not a
+member of the list, e.g. `invalid access value "HEAD"`.
+
+### Assignments in a flag
+
+A flag such as `--props` takes several assignments in one string. The string is
+split at unescaped whitespace, so escape spaces that belong to a value; JSON values
+are kept whole:
+
+```console
+ais bucket create ais://bucket --props "checksum.type=md5 mirror.enabled=true mirror.copies=2"
+ais bucket create ais://bucket --props 'checksum.type = md5 extra.custom=owner:\ team-a'
+ais bucket create ais://bucket --props 'extra.custom={"team": "a b"} checksum.type=md5'
+```
+
+### JSON
+
+Bucket-property and object-metadata commands also accept a single JSON object
+instead of name/value pairs:
+
+```console
+ais bucket props set ais://bucket '{"mirror":{"enabled":true,"copies":2},"checksum":{"type":"md5"}}'
+ais bucket create ais://bucket --props '{"checksum":{"type":"md5"}}'
+ais object set-custom ais://bucket/obj '{"owner":"team-a","query":"a=1&b=2"}'
+```
+
+Cluster configuration accepts JSON values for a section or sub-section. The name is
+a path, and the JSON value is applied at that path:
+
+```console
+ais config cluster checksum='{"type":"md5","validate_warm_get":true}'
+ais config cluster space '{"highwm":92,"lowwm":80}'
+ais config cluster net.http='{"idle_conns":64}'
+```
+
+When JSON paths overlap, the more specific path overrides its enclosing section, regardless of argument order.
+
+Leaf names take plain values: `checksum.type=md5`, not `checksum.type='{"type":"md5"}'`.
+JSON and plain values cannot be mixed in one command. Node configuration accepts
+plain values only.
+
+Elsewhere, a JSON value is opaque: its quotes and backslashes are preserved as is.
+For example, the following stores the JSON text verbatim as object metadata:
+
+```console
+ais object set-custom ais://bucket/obj labels='{"team":"a b","tier":"hot"}'
+```
+
+### Placement weights, mountpaths, remote clusters
+
+The same forms apply to node IDs and aliases. Quote node IDs, since `[...]` is a
+glob pattern in most shells:
+
+```console
+ais cluster placement set-weights 't[abc]=3' 't[def]' 1 rest=2
+ais storage mountpath attach 't[abc]=/mnt/disk1'
+ais storage mountpath attach 't[abc]' /mnt/disk1 't[def]=/mnt/disk2'
+ais cluster remote-attach remais https://remais.example.com:51080
+```
+
+Placement weights are scalar: each target takes exactly one value.
 
 ## CLI Help Paging
 

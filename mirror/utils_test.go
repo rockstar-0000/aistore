@@ -1,6 +1,7 @@
 // Package mirror provides local mirroring and replica management
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package mirror_test
 
@@ -42,9 +43,9 @@ var _ = Describe("Mirror", func() {
 	config.TestFSP.Count = 1
 	cmn.GCO.CommitUpdate(config)
 
-	fs.TestNew(nil)
-	_, _ = fs.Add(mpath, "daeID")
-	_, _ = fs.Add(mpath2, "daeID")
+	fs.NewTestMFS(nil)
+	_, _ = fs.AddTestMpath(mpath, "daeID")
+	_, _ = fs.AddTestMpath(mpath2, "daeID")
 
 	var (
 		props = &cmn.Bprops{
@@ -93,7 +94,8 @@ var _ = Describe("Mirror", func() {
 			lom.Lock(true)
 			defer lom.Unlock(true)
 			copyFQN := mi2.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-			clone, err := lom.Copy2FQN(copyFQN, nil)
+			clone := newBasicLom(copyFQN)
+			err := lom.CopyTo(clone, nil)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(expectedCopyFQN).To(BeARegularFile())
 			Expect(clone.Lsize(true)).To(BeEquivalentTo(testObjectSize))
@@ -122,9 +124,37 @@ var _ = Describe("Mirror", func() {
 			copyCksum, err := copyLOM.ComputeSetCksum(true)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(copyCksum.Value()).To(Equal(newLOM.Checksum().Value()))
-			Expect(copyLOM.HrwFQN).To(BeEquivalentTo(lom.HrwFQN))
+			Expect(copyLOM.IsHRW()).To(BeFalse())
 			Expect(copyLOM.IsCopy()).To(BeTrue())
 			Expect(copyLOM.HasCopies()).To(BeTrue())
+		})
+
+		It("should remove old copies when monolithic object becomes chunked", func() {
+			// monolithic w/ copy
+			createTestFile(bucketPath, testObjectName, testObjectSize)
+			lom := newBasicLom(defaultObjFQN)
+			Expect(lom.IsHRW()).To(BeTrue())
+			lom.SetSize(testObjectSize)
+			lom.SetAtimeUnix(time.Now().UnixNano())
+			Expect(lom.Persist()).NotTo(HaveOccurred())
+
+			lom.Lock(true)
+			copyLOM := newBasicLom(expectedCopyFQN)
+			err := lom.CopyTo(copyLOM, nil)
+			lom.Unlock(true)
+			Expect(err).ShouldNot(HaveOccurred())
+
+			Expect(expectedCopyFQN).To(BeARegularFile())
+
+			prev := newBasicLom(defaultObjFQN)
+			Expect(prev.Load(false, false)).NotTo(HaveOccurred())
+			Expect(prev.NumCopies()).To(Equal(2))
+
+			// same object => chunked (CompleteUfest)
+			chunked := createChunkedMirrorLOM(defaultObjFQN, 2)
+			Expect(chunked.IsChunked()).To(BeTrue())
+			Expect(chunked.HasCopies()).To(BeFalse())
+			Expect(expectedCopyFQN).NotTo(BeAnExistingFile())
 		})
 
 		It("should correctly copy chunked mirror object", func() {
@@ -137,7 +167,8 @@ var _ = Describe("Mirror", func() {
 			lom.Lock(true)
 			defer lom.Unlock(true)
 			copyFQN := mi2.MakePathFQN(lom.Bucket(), fs.ObjCT, lom.ObjName)
-			clone, err := lom.Copy2FQN(copyFQN, nil)
+			clone := newBasicLom(copyFQN)
+			err := lom.CopyTo(clone, nil)
 			Expect(err).ShouldNot(HaveOccurred())
 			Expect(expectedCopyFQN).To(BeARegularFile())
 

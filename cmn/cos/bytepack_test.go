@@ -1,6 +1,7 @@
-// Package cos provides common low-level types and utilities for all aistore projects
+// Package cos_test: unit tests
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos_test
 
@@ -112,6 +113,14 @@ var _ = Describe("BytePacker", func() {
 				Expect(ok).To(BeTrue())
 				Expect(val).To(Equal(v))
 			}
+		}
+	})
+	It("rejects invalid MapStrU16 counts", func() {
+		for _, count := range []int32{-1, 1<<31 - 1} {
+			packer := cos.NewPacker(nil, cos.SizeofI32)
+			packer.WriteInt32(count)
+			_, err := cos.NewUnpacker(packer.Bytes()).ReadMapStrUint16()
+			Expect(err).To(HaveOccurred())
 		}
 	})
 })

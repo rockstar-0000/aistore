@@ -1,6 +1,7 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
@@ -9,8 +10,10 @@ import (
 	"net/url"
 
 	"github.com/NVIDIA/aistore/api/apc"
+	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/stats"
 
 	jsoniter "github.com/json-iterator/go"
@@ -65,7 +68,7 @@ func GetClusterStats(bp BaseParams) (res stats.Cluster, err error) {
 // node ----------------------
 //
 
-func anyStats(bp BaseParams, sid, what string, out any) (err error) {
+func _nodeStats(bp BaseParams, sid, what string, out any) (err error) {
 	bp.Method = http.MethodGet
 	reqParams := AllocRp()
 	{
@@ -74,7 +77,14 @@ func anyStats(bp BaseParams, sid, what string, out any) (err error) {
 		reqParams.Query = url.Values{apc.QparamWhat: []string{what}}
 		reqParams.Header = http.Header{apc.HdrNodeID: []string{sid}}
 	}
+
+	// always msgpack stats.NodeStatus and stats.Node
+	reqParams.Header.Set(cos.HdrAccept, cos.ContentMsgPack)
+	reqParams.buf = allocMbuf()
+
 	_, err = reqParams.DoReqAny(out)
+
+	freeMbuf(reqParams.buf)
 	FreeRp(reqParams)
 	return err
 }
@@ -82,15 +92,27 @@ func anyStats(bp BaseParams, sid, what string, out any) (err error) {
 // NOTE: direct call used only in tests (remove?)
 func GetDaemonStats(bp BaseParams, node *meta.Snode) (ds *stats.Node, err error) {
 	ds = &stats.Node{}
-	err = anyStats(bp, node.ID(), apc.WhatNodeStats, ds)
+	err = _nodeStats(bp, node.ID(), apc.WhatNodeStats, ds)
 	return ds, err
 }
 
 // returns both node's stats (as above) and extended status
 func GetStatsAndStatus(bp BaseParams, node *meta.Snode) (ds *stats.NodeStatus, err error) {
 	ds = &stats.NodeStatus{}
-	err = anyStats(bp, node.ID(), apc.WhatNodeStatsAndStatus, ds)
+	err = _nodeStats(bp, node.ID(), apc.WhatNodeStatsAndStatus, ds)
 	return ds, err
+}
+
+// GetSoftwareVersion returns the software version reported by a specific node.
+func GetSoftwareVersion(bp BaseParams, node *meta.Snode) (version string, err error) {
+	err = getNodeReverseStr(bp, node, apc.WhatSoftwareVersion, &version)
+	return
+}
+
+func GetDiskRWUtilCap(bp BaseParams, tid string) (out *fs.TcdfExt, err error) {
+	out = &fs.TcdfExt{}
+	err = _nodeStats(bp, tid, apc.WhatDiskRWUtilCap, out)
+	return out, err
 }
 
 func GetAnyStats(bp BaseParams, sid, what string) (out []byte, err error) {
@@ -106,7 +128,7 @@ func GetAnyStats(bp BaseParams, sid, what string) (out []byte, err error) {
 	if err != nil {
 		return nil, err
 	}
-	out, err = cos.ReadAllN(resp.Body, resp.ContentLength)
+	out, err = cmn.ReadAllN(resp.Body, resp.ContentLength)
 	cos.DrainReader(resp.Body)
 	resp.Body.Close()
 	FreeRp(reqParams)

@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -47,9 +48,10 @@ const bmdCopies = 2 // local copies
 
 type (
 	bucketMD struct {
-		cksum *cos.Cksum  // BMD checksum
-		_sgl  *memsys.SGL // jsp-formatted
-		vstr  string      // itoa(Version), to have it handy for http redirects
+		cksum              *cos.Cksum  // BMD checksum
+		_sgl               *memsys.SGL // jsp-formatted
+		vstr               string      // itoa(Version), to have it handy for http redirects
+		minVer, requiredBy string      // join requirement (proxy only)
 		meta.BMD
 	}
 	bmdOwner interface {
@@ -61,13 +63,13 @@ type (
 		put(bmd *bucketMD)
 		putPersist(bmd *bucketMD, payload msPayload) error
 		persist(clone *bucketMD, payload msPayload) error
-		modify(*bmdModifier) (*bucketMD, error)
 	}
 	bmdOwnerBase struct {
 		bmd ratomic.Pointer[bucketMD]
 		sync.Mutex
 	}
 	bmdOwnerPrx struct {
+		pgc *pgc
 		bmdOwnerBase
 		fpath string
 	}
@@ -82,13 +84,16 @@ type (
 		propsToUpdate *cmn.BpropsToSet // update existing props
 		revertProps   *cmn.BpropsToSet // props to revert
 		setProps      *cmn.Bprops      // new props to set
+		rmdCtx        *rmdModifier     // placement change: persist RMD before BMD, distribute together
 
 		txnID string // transaction UUID
 		bcks  []*meta.Bck
 
 		wait         bool
+		lockSmap     bool // serialize the version check and BMD update with joins
 		needReMirror bool
 		needReEC     bool
+		needReChunks bool
 		terminate    bool
 		singleTarget bool
 	}
@@ -110,14 +115,10 @@ func newBucketMD() *bucketMD {
 	namespaces := make(meta.Namespaces, 1)
 	providers[apc.AIS] = namespaces
 	buckets := make(meta.Buckets, 16)
-	debug.Assert(cmn.NsGlobalUname == cmn.NsGlobal.Uname())
+	debug.AssertFunc(func() bool { return cmn.NsGlobalUname == cmn.NsGlobal.Uname() })
 	namespaces[cmn.NsGlobalUname] = buckets
 
 	return &bucketMD{BMD: meta.BMD{Providers: providers, UUID: ""}}
-}
-
-func newClusterUUID() (uuid, created string) {
-	return cos.GenUUID(), time.Now().String()
 }
 
 //////////////
@@ -125,7 +126,7 @@ func newClusterUUID() (uuid, created string) {
 //////////////
 
 func (m *bucketMD) add(bck *meta.Bck, p *cmn.Bprops) bool {
-	debug.Assert(apc.IsProvider(bck.Provider))
+	debug.AssertFunc(func() bool { return apc.IsProvider(bck.Provider) })
 	if _, present := m.Get(bck); present {
 		return false
 	}
@@ -153,15 +154,16 @@ func (m *bucketMD) del(bck *meta.Bck) (deleted bool) {
 }
 
 func (m *bucketMD) set(bck *meta.Bck, p *cmn.Bprops) {
-	debug.Assert(apc.IsProvider(bck.Provider))
+	debug.AssertFunc(func() bool { return apc.IsProvider(bck.Provider) })
 	prevProps, present := m.Get(bck)
 	if !present {
-		debug.Assertf(false, "%s: not present", bck.String())
+		debug.Func(func() { debug.Assertf(false, "%s: not present", bck.String()) })
 	}
 	debug.Assert(prevProps.BID != 0)
 
 	p.SetProvider(bck.Provider)
 	p.BID = prevProps.BID
+	p.OnDiskFormat = prevProps.OnDiskFormat
 
 	// make sure bck.backend, if exists, references backend's own props in the BMD
 	if p.BackendBck.Name != "" && p.BackendBck.Props == nil {
@@ -201,6 +203,28 @@ func (m *bucketMD) clone() *bucketMD {
 	return dst
 }
 
+// compute once before publishing the BMD
+func (m *bucketMD) requiredSoftVer() (minVer, what string) {
+	var placement, rlOnDemand *meta.Bck
+	m.RangeProps(func(name, provider string, ns cmn.Ns, props *cmn.Bprops) bool {
+		if props.RateLimit.Backend.OnDemand {
+			rlOnDemand = meta.NewBck(name, provider, ns, props)
+			return true // highest requirement
+		}
+		if props.Placement != nil && placement == nil {
+			placement = meta.NewBck(name, provider, ns, props)
+		}
+		return false
+	})
+	if rlOnDemand != nil {
+		return cmn.Ver5_3, "bucket " + rlOnDemand.Cname("") + " backend on-demand rate limiting"
+	}
+	if placement != nil {
+		return cmn.Ver5_2, "bucket " + placement.Cname("") + " placement override"
+	}
+	return "", ""
+}
+
 func (m *bucketMD) validateUUID(nbmd *bucketMD, si, nsi *meta.Snode, sender string) (err error) {
 	if nbmd == nil || nbmd.Version == 0 || m.Version == 0 {
 		return
@@ -220,7 +244,7 @@ func (m *bucketMD) validateUUID(nbmd *bucketMD, si, nsi *meta.Snode, sender stri
 	hname := si.Name()
 	// FATAL: cluster integrity error (cie)
 	s := fmt.Sprintf("%s: BMDs have different UUIDs: (%s, %s) vs (%s, %s)",
-		ciError(40), hname, m.StringEx(), nsiname, nbmd.StringEx())
+		ciError(cieBmdUUID), hname, m.StringEx(), nsiname, nbmd.StringEx())
 	err = &errPrxBmdUUIDDiffer{s}
 	return
 }
@@ -285,8 +309,15 @@ func (*bmdOwnerBase) persistBytes(payload msPayload, fpath string) (done bool) {
 // bmdOwnerPrx //
 /////////////////
 
-func newBMDOwnerPrx(config *cmn.Config) *bmdOwnerPrx {
-	return &bmdOwnerPrx{fpath: filepath.Join(config.ConfigDir, fname.Bmd)}
+func newBMDOwnerPrx(config *cmn.Config, pgc *pgc) *bmdOwnerPrx {
+	return &bmdOwnerPrx{pgc: pgc, fpath: filepath.Join(config.ConfigDir, fname.Bmd)}
+}
+
+// all proxy BMD updates terminate the listings of removed buckets
+func (bo *bmdOwnerPrx) put(bmd *bucketMD) {
+	bmd.minVer, bmd.requiredBy = bmd.requiredSoftVer()
+	bo.bmdOwnerBase.put(bmd)
+	bo.pgc.bmdChanged(bmd)
 }
 
 func (bo *bmdOwnerPrx) init() (prev bool) {
@@ -320,20 +351,21 @@ func (bo *bmdOwnerPrx) putPersist(bmd *bucketMD, payload msPayload) (err error) 
 
 func (*bmdOwnerPrx) persist(_ *bucketMD, _ msPayload) (err error) { debug.Assert(false); return }
 
-// under lock
-func (bo *bmdOwnerPrx) _pre(ctx *bmdModifier) (clone *bucketMD, err error) {
-	clone = bo.get().clone()
-	if err = ctx.pre(ctx, clone); err != nil || ctx.terminate {
-		return
+// lock order: Smap -> BMD -> RMD (placement); release before metasync
+func (p *proxy) modifyBMD(ctx *bmdModifier) (clone *bucketMD, err error) {
+	bo := p.owner.bmd
+	if ctx.lockSmap {
+		p.owner.smap.mu.Lock()
 	}
-	err = bo.putPersist(clone, nil)
-	return
-}
-
-func (bo *bmdOwnerPrx) modify(ctx *bmdModifier) (clone *bucketMD, err error) {
 	bo.Lock()
-	clone, err = bo._pre(ctx)
+	clone = bo.get().clone()
+	if err = ctx.pre(ctx, clone); err == nil && !ctx.terminate {
+		err = bo.putPersist(clone, nil)
+	}
 	bo.Unlock()
+	if ctx.lockSmap {
+		p.owner.smap.mu.Unlock()
+	}
 	if err != nil || ctx.terminate {
 		if clone._sgl != nil {
 			clone._sgl.Free()
@@ -412,11 +444,6 @@ func (*bmdOwnerTgt) persist(clone *bucketMD, payload msPayload) (err error) {
 	err = fmt.Errorf("failed to store %s on any of the mountpaths (%d)", clone, availCnt)
 	nlog.Errorln(err)
 	return
-}
-
-func (*bmdOwnerTgt) modify(_ *bmdModifier) (*bucketMD, error) {
-	debug.Assert(false)
-	return nil, nil
 }
 
 //nolint:dupl // BMD vs EtlMD: similar code, different types
@@ -531,8 +558,8 @@ func (*bckPropsArgs) merge(props *cmn.Bprops, header http.Header) *cmn.Bprops {
 		props.Extra.AWS.CloudRegion = header.Get(apc.HdrS3Region)
 		props.Extra.AWS.Endpoint = header.Get(apc.HdrS3Endpoint)
 		props.Extra.AWS.Profile = header.Get(apc.HdrS3Profile)
-	case apc.HT:
-		props.Extra.HTTP.OrigURLBck = header.Get(apc.HdrOrigURLBck)
+	case apc.OCI:
+		props.Extra.OCI.Region = header.Get(apc.HdrOCIRegion)
 	}
 
 	if verStr := header.Get(apc.HdrBucketVerEnabled); verStr != "" {

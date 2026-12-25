@@ -1,15 +1,17 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
 import "syscall"
 
+//msgp:ignore FsID
 type FS struct {
-	Fs     string // usually, a block device (or its partition) formatted with a given filesystem (e.g., xfs)
-	FsType string
-	FsID   FsID
+	Fs     string `msg:"f"` // usually, a block device (or its partition) formatted with a given filesystem (e.g., xfs)
+	FsType string `msg:"t"`
+	FsID   FsID   `msg:"i"`
 }
 
 func (fs *FS) String() string { return fs.Fs + "(" + fs.FsType + ")" }

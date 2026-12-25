@@ -1,4 +1,6 @@
-AIStore v3.28 introduces a unified **rate-limiting** capability that works at both the frontend (client-facing) and backend (cloud-facing) layers. It enables proactive control to prevent hitting limits and reactive handling when limits are encountered — all configurable at both the cluster and bucket levels, with zero performance overhead when disabled.
+AIStore rate-limits traffic at two layers: frontend (client-facing) and backend (cloud-facing). It paces requests to stay within limits, and backs off and retries when limits are encountered anyway — all configurable at both the cluster and bucket levels, with zero performance overhead when disabled.
+
+> Rate limiting was introduced in v3.28; v5.3 added the on-demand backend mode (see [Backend Activation Modes](#backend-activation-modes)).
 
 <img src="/docs/images/rate-limit.png" alt="Dual-layer Rate Limiting" width="80%">
 
@@ -7,11 +9,12 @@ This text explains how it all fits together.
 ## Table of Contents
 1. [Background](#1-background)
 2. [Elements](#2-elements)
-   - [Proactive vs. Reactive](#21-proactive-vs-reactive)
+   - [Pacing and Retries](#21-pacing-and-retries)
    - [Frontend vs. Backend](#22-frontend-vs-backend)
 3. [Configuration](#3-configuration)
    - [Configuration: Summary Table](#31-configuration-summary-table)
 4. [Unified Rate-Limiting Logic](#4-unified-rate-limiting-logic)
+   - [Backend Activation Modes](#backend-activation-modes)
 5. [Handling Batch Jobs](#5-handling-batch-jobs)
 6. [Use Cases](#6-use-cases)
    - [Handling Backend-Imposed Limits](#61-handling-backend-imposed-limits)
@@ -30,19 +33,19 @@ The original motivation was to **gracefully handle** rate-limited cloud storage 
 
 One common misconception is that integrating with systems that impose their own rate constraints boils down to simply retrying failed requests with exponential backoff.
 
-Not true! In reality, such integrations are always a balancing act: the goal is to **minimize retries** while running at the **maximum allowed speed** — which further requires configuration, runtime state, and a few more elements explained below.
+Not true! In reality, such integrations are always a balancing act: the goal is to **minimize retries** while running at the **maximum allowed speed** - which further requires configuration, runtime state, and a few more elements explained below.
 
 ---
 
 ## 2. Elements
 
-### 2.1 Proactive vs. Reactive
+### 2.1 Pacing and Retries
 
-**Proactive Rate Limiting** aims to keep requests within permitted throughput before hitting any system-imposed limits—cloud or otherwise. By governing the flow of requests in real time, we reduce the need for retries.
+**Pacing** keeps requests within permitted throughput before hitting any system-imposed limits—cloud or otherwise. By governing the flow of requests in real time, we reduce the need for retries.
 
-**Reactive Rate Limiting** comes into play when the external service or remote storage actually enforces a limit (returning [429](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/429) or [503](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/503)).
+**Retries** come into play when the external service or remote storage actually enforces a limit (returning [429](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/429) or [503](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/503)).
 
-When that happens, we respond with adaptive backoff and retry logic — **but only** if the corresponding bucket has its rate-limiting policy enabled. This gives us a self-adjusting mechanism that converges on the maximum permissible speed with minimal overhead.
+When that happens, we respond with adaptive backoff and retry logic - **but only** if the corresponding bucket has its backend rate limiter configured: bucket-configured (`enabled`) or on-demand (`on_demand`); see [Backend Activation Modes](#backend-activation-modes). This gives us a self-adjusting mechanism that converges on the maximum permissible speed with minimal overhead.
 
 ---
 
@@ -65,8 +68,7 @@ When that happens, we respond with adaptive backoff and retry logic — **but on
 
 ## 3. Configuration
 
-Version 3.28 introduces **per-bucket configuration**, with **inheritable defaults** set at the **cluster level**. Buckets automatically inherit the global settings, but each bucket can override them at creation time or any point thereafter. For reference, see the updated configuration definitions in
-[cmn/config.go (lines 676–733)](https://github.com/NVIDIA/aistore/blob/main/cmn/config.go#L676-L733).
+Rate limiting is configured **per bucket**, with **inheritable defaults** set at the **cluster level**. Buckets automatically inherit the global settings, but each bucket can override them at creation time or any point thereafter. For reference, see `RateLimitConf` in [cmn/config.go](https://github.com/NVIDIA/aistore/blob/main/cmn/config.go).
 
 ```console
 $ ais config cluster rate_limit --json
@@ -120,11 +122,14 @@ rate_limit.frontend.per_op_max_tokens
 | Parameter | Description |
 |-----------|-------------|
 | `enabled` | Enables/disables rate limiting for frontend or backend |
+| `on_demand` | (Backend only) On-demand: no pacing until the first backend `429`/`503`. Mutually exclusive with `enabled`. Defaults to `false`. |
 | `interval` | Time window for token replenishment (e.g., "1m", "10s") |
 | `max_tokens` | Maximum number of operations allowed in the interval |
 | `burst_size` | (Frontend only) Maximum burst allowed above steady rate |
 | `num_retries` | (Backend only) Maximum number of retry attempts when handling `429` or `503` |
 | `per_op_max_tokens` | Optional per-operation (GET/PUT/DELETE) token configuration |
+
+Cluster defaults apply to newly created buckets, while existing buckets retain their properties and can be configured independently.
 
 ---
 
@@ -136,11 +141,28 @@ Although frontend and backend differ in their specific mechanisms (bursty vs. sh
 
 - **Backend**: Each target enforces the configured limit for outbound calls. This is wrapped by a dedicated `ais/rlbackend` layer that shapes traffic to remote AIS clusters or external clouds (e.g., S3, GCS).
 
-Here's a simplified snippet of logic with (4) inline comments:
+### Backend Activation Modes
+
+The backend limiter runs in one of two mutually exclusive modes:
+
+| `enabled` | `on_demand` | Mode |
+|-----------|-------------|------|
+| `false` | `false` | Off |
+| `true` | `false` | **Bucket-configured**: paces requests from the start |
+| `false` | `true` | **On-demand**: no pacing until the first `429`/`503` for a given bucket and operation on a target; that response activates the limiter |
+| `true` | `true` | Rejected |
+
+- Once active, both modes pace requests and retry rate-limit errors using the bucket's `max_tokens`, `interval`, and `num_retries`.
+- An explicitly enabled (bucket-configured) limiter takes precedence: setting both `enabled` and `on_demand` to `true` fails, in cluster configuration and bucket properties alike.
+- The check applies to the resulting (merged) configuration: for instance, setting `on_demand=true` on a bucket that already has `enabled=true` fails as well.
+- On-demand activation is one-way: once activated, the limiter keeps pacing, while its learned rate recovers gradually as the remote stops throttling.
+- Switching `on_demand` off and back on does not reset the learned rate; a limiter that stays idle for several hours is discarded.
+
+Here's a simplified snippet of bucket-configured logic (`enabled=true`) with (4) inline comments:
 
 ```go
 func (bp *rlbackend) GetObj() (int, error) {
-	// 1. find or create rate limiter instance; proactively apply to optimize out error handling
+	// 1. find or create rate limiter instance; pace up front to optimize out error handling
 	arl := bp.acquire(bucket, http.MethodGet)
 
 	// 2. fast path
@@ -164,6 +186,18 @@ func (bp *rlbackend) GetObj() (int, error) {
 
 - **Lazy Pruning**: Over time, not all buckets remain active, so the system utilizes common [housekeeping](https://github.com/NVIDIA/aistore/blob/main/hk/common_durations.go) mechanism to lazily prune stale rate-limiter instances.
 
+### Backend Retry Waits
+
+Once active, `rlbackend` acquires a token once before each operation. After a backend `429` or `503`, retries use backoff without acquiring additional tokens; errors still contribute to the shared limiter's error statistics.
+
+- Each wait starts from the larger of the previous retry sleep and the current token-derived interval.
+- The error percentage determines the multiplier: **2x** at 30% or below, **4x** above 30%, and **8x** above 50%. With fewer than three recorded requests, the multiplier is 2x.
+- Before jitter, each sleep is capped at the larger of **6 seconds** (`DfltRateMaxWait / DfltRateMaxRetries`) and the current token-derived interval. Retries remain bounded by `num_retries` (at most 10) and a one-minute retry-sleep budget.
+- Each wait applies approximately +/-3% jitter after capping, so it can slightly exceed that base cap, but never falls below the token-derived interval. The resulting sleep is carried forward to the next retry.
+- The previous sleep belongs only to the current operation. A later operation starts without that accumulated delay.
+
+Ignoring jitter, for one isolated operation with a fresh limiter, a 10ms base interval, and every attempt returning `429`, ten retries sleep for **20ms, 40ms, 80ms, 160ms, 320ms, 640ms, 1.28s, 2.56s, 5.12s, 6s** (16.22s total). A successful retry or a non-rate-limit error ends the retry loop.
+
 ---
 
 ## 5. Handling Batch Jobs
@@ -180,7 +214,11 @@ AIStore supports numerous batch jobs that read and transform data across buckets
 At first, the permutations may seem too numerous, but in reality it is easy to state a single rule:
 
 - Frontend rate-limiting is enforced by a given running job and is _conjunctive_ (source and/or destination wise). When both limits are defined one of them will most likely "absorb" the other.
-- Backend is controlled by the corresponding `(bucket, verb)` rate limiter that keeps adjusting its runtime state based on the responses from remote storage.
+- Backend is controlled by the corresponding `(bucket, verb)` rate limiter that keeps adjusting its runtime state based on the responses from remote storage. The same limiter serves client requests and all jobs, in either mode (see [Backend Activation Modes](#backend-activation-modes)).
+
+Remote LIST pagination in prefix-based prefetch, copy/transform, archive, and evict/delete jobs follows this same bucket policy. Configure `rate_limit.backend.on_demand=true` for pacing only after a rate-limit error, or `rate_limit.backend.enabled=true` for pacing from the start. `rlbackend` owns the retry budget and backoff.
+
+With both settings `false`, a backend LIST error propagates to the job without an AIS retry. The initial backend call's normal SDK retry policy is unchanged; SDK retries are disabled on calls retried by `rlbackend`.
 
 ---
 
@@ -277,7 +315,7 @@ When running a copy or transform job between these buckets, AIStore automaticall
 
 There are statistics and Prometheus metrics to [monitor](/docs/monitoring-overview.md) all performance-related aspects including (but not limited to) rate-limiting.
 
-Below are two tables — one for `GET`, another for `PUT` — that illustrate how the performance monitoring might look for an AIStore cluster under the described rate-limited scenario.
+Below are two tables - one for `GET`, another for `PUT` - that illustrate how the performance monitoring might look for an AIStore cluster under the described rate-limited scenario.
 
 ---
 
@@ -340,10 +378,10 @@ In practice, you’d adjust the rate-limit `interval` and `max_tokens` (and pote
 
 ## 8. Recap
 
-The objective for v3.28 was to maintain linear scalability and high performance while safeguarding against external throttling or internal overload.
+The objective is to maintain linear scalability and high performance while safeguarding against external throttling or internal overload.
 
 The solution features:
 
 - **Bursty** (frontend) and **adaptive** (backend) rate limiters configurable on a per-bucket basis.
-- **Proactive** controls, to keep runtime errors and retries to a minimum.
-- **Reactive** logic, to gracefully handle 429s and 503s from remote storages.
+- **Pacing**, to keep runtime errors and retries to a minimum.
+- **Adaptive backoff and retries**, to gracefully handle 429s and 503s from remote storages.

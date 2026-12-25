@@ -1,25 +1,31 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
 	"net/url"
 	"os"
+	"os/signal"
 	"runtime"
-	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/k8s"
+	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/fs"
@@ -27,7 +33,6 @@ import (
 	"github.com/NVIDIA/aistore/space"
 	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/tracing"
-	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
 
 	"golang.org/x/sys/unix"
@@ -41,6 +46,7 @@ type (
 		version   string // major.minor.build (see cmd/aisnode)
 		buildTime string // YYYY-MM-DD HH:MM:SS-TZ
 		EP        string // env "AIS_PRIMARY_EP"
+		runAt     int64  // mono.NanoTime() when the runners start
 		resilver  struct {
 			reason   string // Reason why resilver needs to be run.
 			required bool   // Determines if the resilver needs to be started.
@@ -52,6 +58,7 @@ type (
 		globalConfigPath string // path to global config
 		role             string // proxy | target
 		daemonID         string // daemon ID to assign
+		daemonIDSource   string // node ID derivation mode
 		confCustom       string // "key1=value1,key2=value2" formatted to override selected entries in config
 		primary          struct {
 			ntargets    int  // expected number of targets in a starting-up cluster
@@ -83,7 +90,9 @@ var daemon = daemonCtx{}
 func initFlags(flset *flag.FlagSet) {
 	// role aka `DaeType`
 	flset.StringVar(&daemon.cli.role, "role", "", "_role_ of this aisnode: 'proxy' OR 'target'")
-	flset.StringVar(&daemon.cli.daemonID, "daemon_id", "", "user-specified node ID (advanced usage only!)")
+	flset.StringVar(&daemon.cli.daemonID, daemonIDFlag, "", "user-specified node ID (advanced usage only!)")
+	flset.StringVar(&daemon.cli.daemonIDSource, daemonIDSourceFlag, "",
+		"node ID source: k8s-pod or k8s-pod:<scope> (overrides "+daemonIDSourceEnv+")")
 
 	// config itself and its command line overrides
 	flset.StringVar(&daemon.cli.globalConfigPath, "config", "",
@@ -140,6 +149,9 @@ func initDaemon(version, buildTime string) cos.Runner {
 	if daemon.cli.role != apc.Proxy && daemon.cli.role != apc.Target {
 		cos.ExitLogf("invalid node's role %q, expecting %q or %q", daemon.cli.role, apc.Proxy, apc.Target)
 	}
+	if err := validatePodIDSource(); err != nil {
+		cos.ExitLog(err)
+	}
 	if daemon.cli.globalConfigPath == "" {
 		cos.ExitLogf(erfm, "config")
 	}
@@ -147,7 +159,7 @@ func initDaemon(version, buildTime string) cos.Runner {
 		cos.ExitLogf(erfm, "local-config")
 	}
 
-	// config
+	// config; once loaded can use nlog
 	config = &cmn.Config{}
 	if err := cmn.LoadConfig(daemon.cli.globalConfigPath, daemon.cli.localConfigPath, daemon.cli.role, config); err != nil {
 		cos.ExitLog(err)
@@ -187,8 +199,10 @@ func initDaemon(version, buildTime string) cos.Runner {
 	}
 
 	daemon.version, daemon.buildTime = version, buildTime
-	loghdr := _loghdr()
-	sys.GoEnvMaxprocs()
+
+	contForced := config.Features.IsSet(feat.ForceContainerCPUMem)
+	contTag := sys.Init(contForced)
+	loghdr := _loghdr(contTag)
 
 	daemon.rg = &rungroup{rs: make(map[string]cos.Runner, 6)}
 	hk.Init(true /*run*/)
@@ -196,9 +210,6 @@ func initDaemon(version, buildTime string) cos.Runner {
 
 	// K8s
 	k8s.Init()
-
-	// declared xactions, as per xact/api.go
-	xreg.Init()
 
 	// primary 'host[:port]' endpoint or URL from the environment
 	if daemon.EP = os.Getenv(env.AisPrimaryEP); daemon.EP != "" {
@@ -232,7 +243,7 @@ func initDaemon(version, buildTime string) cos.Runner {
 	// fork (proxy | target)
 	co := newConfigOwner(config)
 	if daemon.cli.role == apc.Proxy {
-		xs.Preg()
+		xs.Pinit()
 		p := newProxy(co)
 		p.init(config)
 		title := _loghdr2(p.si, loghdr)
@@ -240,7 +251,7 @@ func initDaemon(version, buildTime string) cos.Runner {
 
 		// aux plumbing
 		nlog.SetTitle(title)
-		cmn.Init(p.si.Name(), nil)
+		cmn.Init(p.si.Name(), nil, p.toggleSignVerify)
 
 		// init distributed tracing
 		tracing.Init(config.Tracing, p.si, nil, version)
@@ -255,7 +266,7 @@ func initDaemon(version, buildTime string) cos.Runner {
 	t.init(config)
 
 	// reg xaction factories
-	xs.Treg(t)
+	xs.Tinit(t)
 	space.Xreg()
 
 	title := _loghdr2(t.si, loghdr)
@@ -263,12 +274,10 @@ func initDaemon(version, buildTime string) cos.Runner {
 
 	// aux plumbing
 	nlog.SetTitle(title)
-	cmn.Init(t.si.Name(), fs.CleanPathErr)
+	cmn.Init(t.si.Name(), fs.CleanPathErr, t.toggleSignVerify)
 
 	// init distributed tracing
 	tracing.Init(config.Tracing, t.si, nil, version)
-
-	cmn.InitObjProps2Hdr()
 
 	// check ulimits
 	checkUlimits(apc.UlimitTarget, config.TestingEnv())
@@ -278,10 +287,10 @@ func initDaemon(version, buildTime string) cos.Runner {
 
 func _loghdr2(si *meta.Snode, loghdr string) string {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = 5 + len(si.Name()) + 2 + len(loghdr) + 2
 	)
-	sb.Grow(l)
+	sb.Init(l)
 	sb.WriteString("Node ")
 	sb.WriteString(si.Name())
 	sb.WriteString(", ")
@@ -290,12 +299,12 @@ func _loghdr2(si *meta.Snode, loghdr string) string {
 	return sb.String()
 }
 
-func _loghdr() (loghdr string) {
+func _loghdr(contTag string) (loghdr string) {
 	var (
-		sb strings.Builder
-		l  = 128
+		sb cos.SB
+		l  = 160
 	)
-	sb.Grow(l)
+	sb.Init(l)
 	sb.WriteString("Version ")
 	sb.WriteString(daemon.version)
 	if debug.ON() {
@@ -304,16 +313,19 @@ func _loghdr() (loghdr string) {
 		sb.WriteString(", build ")
 	}
 	sb.WriteString(daemon.buildTime)
+	sb.WriteString(", ")
+	sb.WriteString(runtime.Version())
 
 	cpus := sys.NumCPU()
 	sb.WriteString(", CPUs(")
-	sb.WriteString(strconv.Itoa(cpus))
+	sb.WriteInt(cpus)
 	sb.WriteString(", runtime=")
-	sb.WriteString(strconv.Itoa(runtime.NumCPU()))
-	sb.WriteByte(')')
+	sb.WriteInt(runtime.NumCPU())
+	sb.WriteUint8(')')
 
-	if sys.Containerized() {
-		sb.WriteString(", containerized")
+	if contTag != "" {
+		sb.WriteString(", container:")
+		sb.WriteString(contTag)
 	}
 	loghdr = sb.String()
 	nlog.Infoln(loghdr) // redundant (see below), prior to start/init
@@ -356,7 +368,10 @@ func checkUlimits(expectMax uint64, testingEnv bool) {
 
 // Run is the 'main' where everything gets started
 func Run(version, buildTime string) int {
+	signal.Ignore(syscall.SIGHUP) // see also runAll below
+
 	rmain := initDaemon(version, buildTime)
+	daemon.runAt = mono.NanoTime()
 	err := daemon.rg.runAll(rmain)
 
 	// stop traceprovider, if running.
@@ -386,7 +401,7 @@ func Run(version, buildTime string) int {
 //////////////
 
 func (g *rungroup) add(r cos.Runner) {
-	debug.Assert(r.Name() != "")
+	debug.AssertFunc(func() bool { return r.Name() != "" })
 	_, exists := g.rs[r.Name()]
 	debug.Assert(!exists)
 
@@ -404,19 +419,35 @@ func (g *rungroup) run(r cos.Runner) {
 func (g *rungroup) runAll(mainRunner cos.Runner) error {
 	g.errCh = make(chan runRet, len(g.rs))
 
+	termCh := make(chan os.Signal, 1)
+	signal.Notify(termCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+
 	// run all, housekeeper first
 	go g.run(hk.HK)
 	runtime.Gosched()
 	hk.WaitStarted()
 	for _, r := range g.rs {
-		if r.Name() == hk.HK.Name() {
-			continue
+		if r.Name() != hk.HK.Name() {
+			go g.run(r)
 		}
-		go g.run(r)
 	}
 
+	var (
+		ret     runRet
+		pending = len(g.rs) // runner completions still to collect
+	)
+	select {
+	case ret = <-g.errCh:
+		pending--
+	case s := <-termCh:
+		ret = runRet{
+			err:  cos.NewSignalError(s.(syscall.Signal)),
+			name: "signal",
+		}
+	}
+	signal.Stop(termCh)
+
 	// Stop all runners, target (or proxy) first.
-	ret := <-g.errCh
 	nlog.SetStopping()
 	if ret.name != mainRunner.Name() {
 		mainRunner.Stop(ret.err)
@@ -426,8 +457,8 @@ func (g *rungroup) runAll(mainRunner cos.Runner) error {
 			r.Stop(ret.err)
 		}
 	}
-	// Wait for all terminations.
-	for range len(g.rs) - 1 {
+
+	for range pending {
 		<-g.errCh
 	}
 	return ret.err
@@ -438,8 +469,66 @@ func (g *rungroup) runAll(mainRunner cos.Runner) error {
 ///////////////
 
 const (
-	daemonIDEnv = "AIS_DAEMON_ID"
+	daemonIDEnv  = "AIS_DAEMON_ID"
+	daemonIDFlag = "daemon_id"
+
+	daemonIDSourceEnv  = "AIS_DAEMON_ID_SOURCE"
+	daemonIDSourceFlag = "daemon_id_source"
 )
+
+func podIDSource() (source, option string) {
+	source, option = daemon.cli.daemonIDSource, "-"+daemonIDSourceFlag
+	if source == "" {
+		source, option = os.Getenv(daemonIDSourceEnv), daemonIDSourceEnv
+	}
+	return source, option
+}
+
+// validate syntax at startup, whether or not derivation is needed
+func validatePodIDSource() error {
+	source, option := podIDSource()
+	if source == "" {
+		return nil
+	}
+	if _, ok := parsePodIDSource(source); !ok {
+		return fmt.Errorf("invalid %s %q: expected k8s-pod or k8s-pod:<scope>", option, source)
+	}
+	return nil
+}
+
+func podDaemonID(daemonType string) (id string) {
+	source, option := podIDSource()
+	if source == "" {
+		return ""
+	}
+	scope, ok := parsePodIDSource(source)
+	debug.Assert(ok, source) // see validatePodIDSource
+	pod, ns := os.Getenv(env.AisK8sPod), os.Getenv(env.AisK8sNamespace)
+	if pod == "" || ns == "" {
+		cos.ExitLogf("%s requires %s and %s", option, env.AisK8sPod, env.AisK8sNamespace)
+	}
+
+	id = derivePodID(daemonType, ns, pod, scope)
+	name := meta.Pname(id)
+	if daemonType == apc.Target {
+		name = meta.Tname(id)
+	}
+	nlog.Infof("derived %s from %s=%q (pod %s/%s)", name, option, source, ns, pod)
+	return id
+}
+
+// parse "k8s-pod" or "k8s-pod:<scope>"
+func parsePodIDSource(source string) (scope string, ok bool) {
+	mode, scope, scoped := strings.Cut(source, ":")
+	return scope, mode == "k8s-pod" && (!scoped || scope != "")
+}
+
+// keep the encoding stable across restarts and upgrades
+// (same length and alphabet as cos.GenDaemonID)
+func derivePodID(daemonType, ns, pod, scope string) string {
+	sum := sha256.Sum256([]byte("ais-k8s-pod-v1\x00" + daemonType + "\x00" + ns + "\x00" + pod + "\x00" + scope))
+	return cos.HashDaemonID(binary.BigEndian.Uint64(sum[:cos.SizeofI64]))
+}
 
 func envDaemonID(daemonType string) (daemonID string) {
 	if daemon.cli.daemonID != "" {

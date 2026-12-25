@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -22,10 +23,15 @@ import (
 	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/mono"
 	"github.com/NVIDIA/aistore/cmn/nlog"
+	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/stats"
+)
 
-	jsoniter "github.com/json-iterator/go"
+const (
+	maxDeleteXMLSize     = 8 * cos.MiB // 1000 entries: 6x-escaped 1KiB key, 1KiB version ID, XML tags
+	maxVersioningXMLSize = 4 * cos.KiB // Status and optional MFADelete only; ample XML headroom
 )
 
 var (
@@ -36,21 +42,36 @@ var (
 
 // [METHOD] /s3
 func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
+	if !p.cluStartedWithRetry() {
+		err := errors.New(http.StatusText(http.StatusServiceUnavailable))
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusServiceUnavailable})
+		return
+	}
 	if cmn.Rom.V(5, cos.ModS3) {
 		nlog.Infoln("s3Handler", p.String(), r.Method, r.URL)
 	}
 
-	// TODO: Fix the hack, https://github.com/tensorflow/tensorflow/issues/41798
-	cos.ReparseQuery(r)
+	// legacy TensorFlow workaround is opt-in only
+	// https://github.com/tensorflow/tensorflow/issues/41798
+	if cmn.Rom.Features().IsSet(feat.S3TensorFlowQuery) {
+		cos.ReparseQuery(r)
+	}
 	apiItems, err := p.parseURL(w, r, apc.URLPathS3.L, 0, true)
 	if err != nil {
+		return
+	}
+
+	// reject empty path components
+	if strings.Contains(r.URL.Path, "//") {
+		err := fmt.Errorf("invalid URL %q: consecutive slashes (\"//\") are not supported", r.URL.Path)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
 		return
 	}
 
 	switch r.Method {
 	case http.MethodHead:
 		if len(apiItems) == 0 {
-			s3.WriteErr(w, r, errS3Req, 0)
+			s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Req})
 			return
 		}
 		if len(apiItems) == 1 {
@@ -62,11 +83,12 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 		p.headObjS3(w, r, apiItems)
 	case http.MethodGet:
 		if len(apiItems) == 0 {
+			// Keep in sync with t.s3Handler; update its root-path handling if ListBuckets is delegated.
 			// list all buckets; NOTE: compare with `p.easyURLHandler` and see
 			// "list buckets for a given provider" comment there
 			// perms: apc.AceListBuckets
-			if err := p.access(r.Context(), r.Header, nil, apc.AceListBuckets); err != nil {
-				s3.WriteErr(w, r, err, http.StatusForbidden)
+			if err := p.access(r, nil, apc.AceListBuckets); err != nil {
+				s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 				return
 			}
 			p.bckNamesFromBMD(w)
@@ -100,7 +122,7 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 		p.getObjS3(w, r, apiItems, q, listMultipart)
 	case http.MethodPut:
 		if len(apiItems) == 0 {
-			s3.WriteErr(w, r, errS3Req, 0)
+			s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Req})
 			return
 		}
 		if len(apiItems) == 1 {
@@ -123,18 +145,18 @@ func (p *proxy) s3Handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(apiItems) != 1 {
-			s3.WriteErr(w, r, errS3Req, 0)
+			s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Req})
 			return
 		}
 		if _, multiple := q[s3.QparamMultiDelete]; !multiple {
-			s3.WriteErr(w, r, errS3Req, 0)
+			s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Req})
 			return
 		}
 		// perms: apc.AceObjDELETE
 		p.delMultipleObjs(w, r, apiItems[0])
 	case http.MethodDelete:
 		if len(apiItems) == 0 {
-			s3.WriteErr(w, r, errS3Req, 0)
+			s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Req})
 			return
 		}
 		if len(apiItems) == 1 {
@@ -164,8 +186,8 @@ func (p *proxy) bckNamesFromBMD(w http.ResponseWriter) {
 		bmd  = p.owner.bmd.get()
 		resp = s3.NewListBucketResult() // https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html
 	)
-	bmd.Range(nil /*any provider*/, nil /*any namespace*/, func(bck *meta.Bck) bool {
-		resp.Add(bck)
+	bmd.RangeProps(func(name, provider string, _ cmn.Ns, props *cmn.Bprops) bool {
+		resp.Add(name, provider, props.Created)
 		return false
 	})
 	sgl := p.gmm.NewSGL(0)
@@ -178,8 +200,8 @@ func (p *proxy) bckNamesFromBMD(w http.ResponseWriter) {
 // +gen:endpoint PUT /s3/{bucket-name}
 // Create a new S3 bucket
 func (p *proxy) putBckS3(w http.ResponseWriter, r *http.Request, bucket string) {
-	if err := p.access(r.Context(), r.Header, nil, apc.AceCreateBucket); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, nil, apc.AceCreateBucket); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	msg := apc.ActMsg{Action: apc.ActCreateBck}
@@ -188,11 +210,18 @@ func (p *proxy) putBckS3(w http.ResponseWriter, r *http.Request, bucket string) 
 	}
 	bck := meta.NewBck(bucket, apc.AIS, cmn.NsGlobal)
 	if err := bck.Validate(); err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
+
+	if err := meta.CheckCanCreateByNameOnly(bucket, p.owner.bmd); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+		return
+	}
+
 	if err := p.createBucket(&msg, bck, nil); err != nil {
-		s3.WriteErr(w, r, err, crerrStatus(err))
+		status := crerrStatus(err)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: status})
 	}
 }
 
@@ -204,8 +233,8 @@ func (p *proxy) delBckS3(w http.ResponseWriter, r *http.Request, bucket string) 
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceDestroyBucket); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AceDestroyBucket); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	msg := apc.ActMsg{Action: apc.ActDestroyBck}
@@ -219,7 +248,7 @@ func (p *proxy) delBckS3(w http.ResponseWriter, r *http.Request, bucket string) 
 			nlog.Infof("%s: %s already %q-ed, nothing to do", p, bck.String(), msg.Action)
 			return
 		}
-		s3.WriteErr(w, r, err, ecode)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
 	}
 }
 
@@ -227,51 +256,51 @@ func (p *proxy) delBckS3(w http.ResponseWriter, r *http.Request, bucket string) 
 // Handle S3 multipart upload operations
 func (p *proxy) handleMptUpload(w http.ResponseWriter, r *http.Request, items []string) {
 	if len(items) < 2 {
-		s3.WriteErr(w, r, errS3BckObj, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: errS3BckObj})
 		return
 	}
 	bck := p.initByNameOnly(w, r, items[0] /*bucket*/)
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AcePUT); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AcePUT); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
-	objName := s3.ObjName(items)
-	if err := cos.ValidOname(objName); err != nil {
-		s3.WriteErr(w, r, err, 0)
+	objName, errN := s3.JoinValidateOname(w, r, items)
+	if errN != nil {
 		return
 	}
 
 	smap := p.owner.smap.get()
-	tsi, netPub, err := smap.HrwMultiHome(bck.MakeUname(objName))
+	tsi, netPub, err := smap.HrwObjMultiHome(bck, objName)
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
-	started := time.Now()
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraData, netPub)
-	p.s3Redirect(w, r, tsi, redurl, bck.Name)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
+	p.s3Redirect(w, r, tsi, smap, redurl, bck.Name)
 }
 
 // DELETE /s3/<bucket-name>?delete
 // +gen:endpoint DELETE /s3/{bucket-name} [s3.QparamMultiDelete=string] payload=s3-delete-multiple
-// +gen:payload s3-delete-multiple=<?xml version="1.0" encoding="UTF-8"?><Delete><Object><Key>file1.txt</Key></Object><Object><Key>file2.txt</Key></Object></Delete>
+// +gen:payload s3-delete-multiple=<?xml version="1.0" encoding="UTF-8"?><Delete>\
+// <Object><Key>file1.txt</Key></Object>\
+// <Object><Key>file2.txt</Key></Object>\
+// </Delete>
 // Delete a list of objects from an S3 bucket
 func (p *proxy) delMultipleObjs(w http.ResponseWriter, r *http.Request, bucket string) {
 	bck := p.initByNameOnly(w, r, bucket)
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceObjDELETE); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AceObjDELETE); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
-	decoder := xml.NewDecoder(r.Body)
 	lst := &s3.Delete{}
-	if err := decoder.Decode(lst); err != nil {
-		s3.WriteErr(w, r, err, 0)
+	if ecode, err := s3.DecodeBodyXML(r, lst, maxDeleteXMLSize, "multi-object delete body"); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
 		return
 	}
 	if len(lst.Object) == 0 {
@@ -284,25 +313,19 @@ func (p *proxy) delMultipleObjs(w http.ResponseWriter, r *http.Request, bucket s
 		evdMsg   = &apc.EvdMsg{}
 	)
 	for _, obj := range lst.Object {
+		if err := cos.ValidateOname(obj.Key); err != nil {
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+			return
+		}
 		objNames = append(objNames, obj.Key)
 	}
+
 	evdMsg.ObjNames = objNames
 	msg.Value = evdMsg
 
-	// marshal+unmarshal to convince `p.listrange` to treat `listMsg` as `map[string]interface`
-	var (
-		msg2  apc.ActMsg
-		bt    = cos.MustMarshal(&msg)
-		query = make(url.Values, 1)
-	)
-	query.Set(apc.QparamProvider, apc.AIS)
-	if err := jsoniter.Unmarshal(bt, &msg2); err != nil {
-		err = fmt.Errorf(cmn.FmtErrUnmarshal, p, "list-range action message", cos.BHead(bt), err)
-		s3.WriteErr(w, r, err, 0)
-		return
-	}
-	if _, err := p.bcastMultiobj(http.MethodDelete, bucket, &msg2, query); err != nil {
-		s3.WriteErr(w, r, err, 0)
+	query := bck.AddToQuery(nil)
+	if _, err := p.bcastBckAction(http.MethodDelete, bucket, &msg, query); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 	}
 	// TODO: The client wants the response containing two lists:
 	//    - Successfully deleted objects
@@ -329,8 +352,8 @@ func (p *proxy) headBckS3(w http.ResponseWriter, r *http.Request, bucket string)
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceBckHEAD); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AceBckHEAD); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	// From https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html:
@@ -346,24 +369,24 @@ func (p *proxy) headBckS3(w http.ResponseWriter, r *http.Request, bucket string)
 	w.Header().Set(cos.S3HdrBckRegion, s3.AISRegion)
 }
 
-// +gen:endpoint GET /s3/{bucket-name} [s3.QparamMaxKeys=string,s3.QparamPrefix=string,s3.QparamContinuationToken=string,s3.QparamStartAfter=string,s3.QparamDelimiter=string]
+// +gen:endpoint GET /s3/{bucket-name} [s3.QparamMaxKeys=string,s3.QparamPrefix=string,\
+// s3.QparamContinuationToken=string,s3.QparamStartAfter=string,s3.QparamDelimiter=string]
 // List objects in an S3 bucket
 func (p *proxy) listObjectsS3(w http.ResponseWriter, r *http.Request, bucket string, q url.Values) {
 	bck := p.initByNameOnly(w, r, bucket)
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceObjLIST); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	smap := p.owner.smap.get()
+	if err := smap.validate(); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusServiceUnavailable})
 		return
 	}
-	amsg := &apc.ActMsg{Action: apc.ActList}
-
-	// currently, always forwarding
-	if p.forwardCP(w, r, amsg, lsotag+" "+bck.String()) {
+	c := &lsoCtx{w: w, r: r, p: p, bck: bck, smap: smap}
+	if err := p.access(r, bck, apc.AceObjLIST); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
-
 	// e.g. <LastModified>2009-10-12T17:50:30.000Z</LastModified>
 	lsmsg := &apc.LsoMsg{TimeFormat: time.RFC3339, Flags: apc.LsIsS3}
 
@@ -371,82 +394,142 @@ func (p *proxy) listObjectsS3(w http.ResponseWriter, r *http.Request, bucket str
 	// NOTE (s3 api limitation): hard-coded props w/ apc.GetPropsCustom always included
 	//
 	lsmsg.AddProps(apc.GetPropsSize, apc.GetPropsChecksum, apc.GetPropsAtime, apc.GetPropsCustom)
-	amsg.Value = lsmsg
 
 	// as per API_ListObjectsV2.html, optional:
 	// - "max-keys"
 	// - "prefix"
 	// - "start-after"
 	// - "delimiter" (TODO: limited support: no recursion)
-	// - "continuation-token" (NOTE: base64 encoded, as in: base64.StdEncoding.DecodeString(token)
+	// - "continuation-token"
 	// TODO:
 	// - "fetch-owner"
 	// - "encoding-type"
-	s3.FillLsoMsg(q, lsmsg)
-
-	lst, err := p.lsAllPagesS3(bck, amsg, lsmsg, r.Header)
-	if cmn.Rom.V(5, cos.ModS3) {
-		nlog.Infoln("lsoS3", bck.Cname(""), len(lst.Entries), err)
-	}
+	// - ListObjects "v1" ("marker"/"NextMarker")
+	maxKeys, err := s3.FillLsoMsg(q, lsmsg, bck.MaxPageSize())
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		p.statsT.IncBck(stats.ErrListCount, bck.Bucket())
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusBadRequest, Code: s3.ErrCodeInvalidArgument})
 		return
 	}
 
-	// NOTE:
-	// - the following few lines of code translate (using additional memory) list-objects
-	//   results into S3 format, and then use xml encoding to serialize the entire thing;
-	// - compare with native Go-based API that utilizes message pack encoding with
-	//   (certainly) no translations;
-	// - the implication: if, when working with very large remote datasets, list-objects performance
-	//   becomes an issue - consider using native API.
+	// decode x-list UUID and original continuation token, while keeping the client-sent token
+	// for the response (see below)
+	token := lsmsg.ContinuationToken
+	lsmsg.UUID, lsmsg.ContinuationToken = s3.DecodeToken(token)
+	c.lsmsg, c.s3tok = lsmsg, &token
 
-	resp := s3.NewListObjectResult(bucket)
-	resp.ContinuationToken = lsmsg.ContinuationToken
-	resp.FromLsoResult(lst)
+	// via NBI
+	if err := _setupNBI(r.Header, lsmsg); err != nil {
+		c.writeErr(err)
+		return
+	}
+
+	// Zero-size S3 requests echo the wire token without starting a listing.
+	if maxKeys > 0 {
+		var psi *meta.Snode
+		psi, err = c.owner()
+		if err != nil {
+			c.writeErr(err)
+			return
+		}
+		if psi != nil {
+			c.forwardLSO(psi)
+			return
+		}
+	}
+	c.s3Page()
+}
+
+// execute lsPageS3 locally or on behalf of a peer (compare with lsoCtx.nativePage)
+func (c *lsoCtx) s3Page() {
+	var (
+		p       = c.p
+		bck     = c.bck
+		lsmsg   = c.lsmsg
+		token   = *c.s3tok
+		maxKeys = lsmsg.PageSize
+		lst     *cmn.LsoRes
+	)
+	// when max-keys is omitted, s3.FillLsoMsg defaults it to min(bck.MaxPageSize(), 1000);
+	// when max-keys is present and is 0 (zero) - skip this next-page block, but still return ListBucketResult w/ bucket name, etc.
+	if maxKeys > 0 {
+		var err error
+		if lst, err = c.lsPageS3(); err != nil {
+			c.writeErr(err)
+			return
+		}
+		if cmn.Rom.V(5, cos.ModS3) {
+			nlog.Infoln("lsoS3", bck.Cname(""), len(lst.Entries), lst.ContinuationToken)
+		}
+	}
+
+	// Note:
+	// - resp.FromLsoResult translates (using additional memory) list-objects
+	//   results into S3 format, and then use xml encoding to serialize the entire thing;
+	// - compare with native Go-based API that optimally utilizes message pack encoding with
+	//   no translations;
+	// - the implication: if, when working with very large remote datasets, list-objects performance
+	//   may become an issue - consider using native API.
+
+	resp := s3.NewListObjectResult(bck.Name, maxKeys)
+	resp.FromLsoResult(lst, token)
+
+	// encode x-list UUID and next continuation token
+	resp.NextContinuationToken = s3.EncodeToken(lsmsg.UUID, resp.NextContinuationToken)
+
 	sgl := p.gmm.NewSGL(0)
 	resp.MustMarshal(sgl)
-	w.Header().Set(cos.HdrContentType, cos.ContentXML)
-	sgl.WriteTo2(w)
+	c.w.Header().Set(cos.HdrContentType, cos.ContentXML)
+	sgl.WriteTo2(c.w)
 	sgl.Free()
 
 	// GC
-	clear(lst.Entries)
-	lst.Entries = lst.Entries[:0]
-	lst.Entries = nil
+	if lst != nil {
+		clear(lst.Entries)
+		lst.Entries = nil
+	}
 }
 
-func (p *proxy) lsAllPagesS3(bck *meta.Bck, amsg *apc.ActMsg, lsmsg *apc.LsoMsg, hdr http.Header) (lst *cmn.LsoRes, _ error) {
-	smap := p.owner.smap.get()
-	for pageNum := 1; ; pageNum++ {
-		beg := mono.NanoTime()
-		page, err := p.lsPage(bck, amsg, lsmsg, hdr, smap)
-		if err != nil {
-			return lst, err
+func _setupNBI(hdr http.Header, lsmsg *apc.LsoMsg) error {
+	var (
+		invName = hdr.Get(apc.HdrInvName)
+		invUse  = hdr.Get(apc.HdrInventory)
+	)
+	if invName == "" {
+		if !cos.IsParseBool(invUse) {
+			return nil
 		}
-
-		vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
-		p.statsT.IncWith(stats.ListCount, vlabs)
-		p.statsT.AddWith(
-			cos.NamedVal64{Name: stats.ListLatency, Value: mono.SinceNano(beg), VarLabs: vlabs},
-		)
-		if pageNum == 1 {
-			lst = page
-			lsmsg.UUID = page.UUID
-			debug.Assert(cos.IsValidUUID(lst.UUID), lst.UUID)
-		} else {
-			lst.Entries = append(lst.Entries, page.Entries...)
-			lst.ContinuationToken = page.ContinuationToken
-			debug.Assert(lst.UUID == page.UUID, lst.UUID, page.UUID)
-			lst.Flags |= page.Flags
+	} else {
+		if invUse != "" && !cos.IsParseBool(invUse) {
+			return fmt.Errorf("conflicting headers: '%s=%s' vs '%s=%s'", apc.HdrInventory, invUse, apc.HdrInvName, invName)
 		}
-		if page.ContinuationToken == "" { // listed all pages
-			break
+		if err := cos.CheckAlphaPlus(invName, "inventory name"); err != nil {
+			return err
 		}
-		lsmsg.ContinuationToken = page.ContinuationToken
-		amsg.Value = lsmsg
 	}
-	return lst, nil
+
+	if err := lsmsg.ValidateNBI(); err != nil {
+		return err
+	}
+
+	lsmsg.SetFlag(apc.LsNBI)
+	return nil
+}
+
+func (c *lsoCtx) lsPageS3() (*cmn.LsoRes, error) {
+	p, bck := c.p, c.bck
+	beg := mono.NanoTime()
+	page, err := c.lsPage()
+	if err != nil {
+		return nil, err
+	}
+
+	vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
+	p.statsT.IncWith(stats.ListCount, vlabs)
+	p.statsT.AddWith(
+		cos.NamedVal64{Name: stats.ListLatency, Value: mono.SinceNano(beg), VarLabs: vlabs},
+	)
+	return page, nil
 }
 
 // +gen:endpoint PUT /s3/{bucket-name}/{object-name}
@@ -462,20 +545,22 @@ func (p *proxy) putObjS3(w http.ResponseWriter, r *http.Request, items []string)
 // PUT /s3/<bucket-name>/<object-name> - with HeaderObjSrc in the request header
 // (compare with p.directPutObjS3)
 func (p *proxy) copyObjS3(w http.ResponseWriter, r *http.Request, items []string) {
-	src := r.Header.Get(cos.S3HdrObjSrc)
-	src = strings.Trim(src, "/")
-	parts := strings.SplitN(src, "/", 2)
-	if len(parts) < 2 {
-		s3.WriteErr(w, r, errS3Obj, 0)
+	srcBck, objName, versionID, err := s3.ParseCopyObjSrc(r.Header.Get(cos.S3HdrObjSrc))
+	if err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Code: s3.ErrCodeInvalidArgument})
+		return
+	}
+	if versionID != "" {
+		s3.WriteErr(w, r, s3.ErrCopyVersion(versionID))
 		return
 	}
 	// src
-	bckSrc := p.initByNameOnly(w, r, parts[0])
+	bckSrc := p.initByNameOnly(w, r, srcBck)
 	if bckSrc == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bckSrc, apc.AceGET); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bckSrc, apc.AceGET); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	// dst
@@ -483,24 +568,23 @@ func (p *proxy) copyObjS3(w http.ResponseWriter, r *http.Request, items []string
 	if bckDst == nil {
 		return
 	}
-	if err := bckDst.Allow(apc.AcePUT); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bckDst, apc.AcePUT); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 
-	objName := strings.Trim(parts[1], "/")
 	smap := p.owner.smap.get()
-	tsi, err := smap.HrwName2T(bckSrc.MakeUname(objName))
+	tsi, err := smap.HrwObjName2T(bckSrc, objName)
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
 	if cmn.Rom.V(5, cos.ModS3) {
 		nlog.Infoln("COPY:", r.Method, bckSrc.Cname(objName), "=>", bckDst.Cname(""), items, tsi.StringEx())
 	}
-	started := time.Now()
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
-	p.s3Redirect(w, r, tsi, redurl, bckDst.Name)
+	// signed redirect (target /s3 on pub and intra-data); bind the parsed source bucket
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, "", srcBck)
+	p.s3Redirect(w, r, tsi, smap, redurl, bckDst.Name)
 }
 
 // PUT /s3/<bucket-name>/<object-name> - with empty `cos.S3HdrObjSrc`
@@ -510,33 +594,32 @@ func (p *proxy) directPutObjS3(w http.ResponseWriter, r *http.Request, items []s
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AcePUT); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AcePUT); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	if len(items) < 2 {
-		s3.WriteErr(w, r, errS3Obj, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Obj})
 		return
 	}
-	objName := s3.ObjName(items)
-	if err := cos.ValidOname(objName); err != nil {
-		s3.WriteErr(w, r, err, 0)
+	objName, errN := s3.JoinValidateOname(w, r, items)
+	if errN != nil {
 		return
 	}
 
 	smap := p.owner.smap.get()
-	tsi, netPub, err := smap.HrwMultiHome(bck.MakeUname(objName))
+	tsi, netPub, err := smap.HrwObjMultiHome(bck, objName)
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
 	if cmn.Rom.V(5, cos.ModS3) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
-	started := time.Now()
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraData, netPub)
-	p.s3Redirect(w, r, tsi, redurl, bck.Name)
+	// signed redirect (and NOTE: target /s3 listens on pub and intra-data)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
+	p.s3Redirect(w, r, tsi, smap, redurl, bck.Name)
 }
 
 // +gen:endpoint GET /s3/{bucket-name}/{object-name}
@@ -546,8 +629,8 @@ func (p *proxy) getObjS3(w http.ResponseWriter, r *http.Request, items []string,
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceGET); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AceGET); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	if listMultipart {
@@ -555,72 +638,105 @@ func (p *proxy) getObjS3(w http.ResponseWriter, r *http.Request, items []string,
 		return
 	}
 	if len(items) < 2 {
-		s3.WriteErr(w, r, errS3Obj, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: errS3Obj})
 		return
 	}
-	objName := s3.ObjName(items)
-	if err := cos.ValidOname(objName); err != nil {
-		s3.WriteErr(w, r, err, 0)
+	objName, errN := s3.JoinValidateOname(w, r, items)
+	if errN != nil {
 		return
 	}
 
 	smap := p.owner.smap.get()
-	tsi, netPub, err := smap.HrwMultiHome(bck.MakeUname(objName))
+	tsi, netPub, err := smap.HrwObjMultiHome(bck, objName)
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
 	if cmn.Rom.V(5, cos.ModS3) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
-	started := time.Now()
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraData, netPub)
-	p.s3Redirect(w, r, tsi, redurl, bck.Name)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
+	p.s3Redirect(w, r, tsi, smap, redurl, bck.Name)
 }
 
 // GET /s3/<bucket-name>/<object-name> with `s3.QparamMptUploads`
 func (p *proxy) listMultipart(w http.ResponseWriter, r *http.Request, bck *meta.Bck, q url.Values) {
-	smap := p.owner.smap.get()
-	if smap.CountActiveTs() == 1 {
-		si, err := smap.HrwName2T(bck.MakeUname(""))
-		if err != nil {
-			s3.WriteErr(w, r, err, 0)
-			return
-		}
-		started := time.Now()
-		redurl := p.redurl(r, si, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
-		p.s3Redirect(w, r, si, redurl, bck.Name)
+	keyMarker := q.Get(s3.QparamMptKeyMarker)
+	uploadIDMarker := q.Get(s3.QparamMptUploadIDMarker)
+	maxUploads, err := s3.ParseMptMaxUploads(q.Get(s3.QparamMptMaxUploads))
+	if err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusBadRequest, Code: s3.ErrCodeInvalidArgument})
 		return
 	}
-	// bcast & aggregate
-	all := &s3.ListMptUploadsResult{}
-	for _, si := range smap.Tmap {
-		var (
-			url   = si.URL(cmn.NetPublic)
-			cargs = allocCargs()
-		)
-		cargs.si = si
-		cargs.req = cmn.HreqArgs{Method: http.MethodGet, Base: url, Path: r.URL.Path, Query: q}
-		res := p.call(cargs, smap)
-		b, err := res.bytes, res.err
-		freeCargs(cargs)
-		freeCR(res)
-		if err == nil {
-			results := &s3.ListMptUploadsResult{}
-			if err := xml.Unmarshal(b, results); err == nil {
-				if len(results.Uploads) > 0 {
-					if len(all.Uploads) == 0 {
-						*all = *results
-						all.Uploads = make([]s3.UploadInfoResult, 0)
-					}
-					all.Uploads = append(all.Uploads, results.Uploads...)
-				}
-			}
+	smap := p.owner.smap.get()
+	if err := smap.validate(); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusServiceUnavailable})
+		return
+	}
+
+	// NOTE:
+	// Target-side /s3 is served on the public and intra-data networks - not intra-control.
+	// Although ListMultipartUploads is metadata-only, both the single-target redirect and
+	// the internal fanout below must use intra-data when addressing a target's /s3 endpoint.
+	if smap.CountActiveTs() == 1 {
+		si, err := smap.HrwObjName2T(bck, "")
+		if err != nil {
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err})
+			return
 		}
+		redurl := p.redurl(r, si, smap.Version, cmn.NetIntraData, "")
+		p.s3Redirect(w, r, si, smap, redurl, bck.Name)
+		return
+	}
+
+	// Each target's first maxUploads matching entries contain every candidate
+	// for the cluster-wide page. Keep the client filters and markers intact.
+
+	args := allocBcArgs()
+	args.req = cmn.HreqArgs{Method: http.MethodGet, Path: r.URL.Path, Query: q}
+	args.network = cmn.NetIntraData
+	args.smap = smap
+	args.to = core.Targets
+	results := p.bcastGroup(args)
+	freeBcArgs(args)
+	defer freeBcastRes(results)
+
+	all := make([]s3.UploadInfoResult, 0, len(results)*maxUploads)
+	var truncated bool
+	for _, res := range results {
+		if res.err != nil {
+			err := res.toErr()
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusServiceUnavailable})
+			return
+		}
+		result := &s3.ListMptUploadsResult{}
+		if err := xml.Unmarshal(res.bytes, result); err != nil {
+			err = fmt.Errorf("failed to decode multipart uploads from %s: %w", res.si, err)
+			s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusInternalServerError})
+			return
+		}
+		all = append(all, result.Uploads...)
+		truncated = truncated || result.IsTruncated
+	}
+
+	result := s3.PageUploads(all, s3.ListMptUploadsParams{
+		BckName:    bck.Name,
+		Prefix:     q.Get(s3.QparamPrefix),
+		MaxUploads: maxUploads,
+	})
+	// Targets already applied the markers. Restore the response fields without
+	// filtering again, and account for entries omitted by a target's limit.
+	result.KeyMarker = keyMarker
+	result.UploadIDMarker = uploadIDMarker
+	if truncated {
+		result.IsTruncated = true
+		last := result.Uploads[len(result.Uploads)-1]
+		result.NextKeyMarker = last.Key
+		result.NextUploadIDMarker = last.UploadID
 	}
 	sgl := p.gmm.NewSGL(0)
-	all.MustMarshal(sgl)
+	result.MustMarshal(sgl)
 	w.Header().Set(cos.HdrContentType, cos.ContentXML)
 	sgl.WriteTo2(w)
 	sgl.Free()
@@ -630,74 +746,82 @@ func (p *proxy) listMultipart(w http.ResponseWriter, r *http.Request, bck *meta.
 // Retrieve S3 object metadata and headers
 func (p *proxy) headObjS3(w http.ResponseWriter, r *http.Request, items []string) {
 	if len(items) < 2 {
-		s3.WriteErr(w, r, errS3BckObj, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: errS3BckObj})
 		return
 	}
 	bck := p.initByNameOnly(w, r, items[0] /*bucket*/)
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceObjHEAD); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AceObjHEAD); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
-	objName := s3.ObjName(items)
-	if err := cos.ValidOname(objName); err != nil {
-		s3.WriteErr(w, r, err, 0)
+
+	objName, errN := s3.JoinValidateOname(w, r, items)
+	if errN != nil {
 		return
 	}
+
 	smap := p.owner.smap.get()
-	tsi, err := smap.HrwName2T(bck.MakeUname(objName))
+	tsi, netPub, err := smap.HrwObjMultiHome(bck, objName)
 	if err != nil {
-		s3.WriteErr(w, r, err, http.StatusInternalServerError)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusInternalServerError})
 		return
 	}
+
 	if cmn.Rom.V(5, cos.ModS3) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", tsi.StringEx())
 	}
 
-	// forward using data net (to reach target's /s3)
-	//
-	// TODO -- FIXME: eliminate reverse
-	// (make p.s3Redirect() work, otherwise - direct call)
-	parsedURL, err := url.Parse(tsi.URL(cmn.NetIntraData))
-	debug.AssertNoErr(err)
-	p.reverseRequest(w, r, tsi.ID(), parsedURL)
+	if cmn.Rom.Features().IsSet(feat.S3RedirectRebuild) {
+		// HEAD responses do not carry the XML <Endpoint> required by clients
+		// that reconstruct redirected requests.
+		// See also:
+		// - s3Redirect below
+		// - https://github.com/NVIDIA/aistore/blob/main/docs/s3compat.md#s3-clients-two-distinct-types
+		p.s3ReverseRequest(w, r, tsi, smap)
+		return
+	}
+
+	// signed redirect (and NOTE: target /s3 listens on pub and intra-data)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, netPub)
+	p.s3Redirect(w, r, tsi, smap, redurl, bck.Name)
 }
 
 // +gen:endpoint DELETE /s3/{bucket-name}/{object-name}
 // Delete an S3 object
 func (p *proxy) delObjS3(w http.ResponseWriter, r *http.Request, items []string) {
 	if len(items) < 2 {
-		s3.WriteErr(w, r, errS3BckObj, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: errS3BckObj})
 		return
 	}
 	bck := p.initByNameOnly(w, r, items[0] /*bucket*/)
 	if bck == nil {
 		return
 	}
-	if err := p.access(r.Context(), r.Header, bck, apc.AceObjDELETE); err != nil {
-		s3.WriteErr(w, r, err, http.StatusForbidden)
+	if err := p.access(r, bck, apc.AceObjDELETE); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
-	objName := s3.ObjName(items)
-	if err := cos.ValidOname(objName); err != nil {
-		s3.WriteErr(w, r, err, 0)
+
+	objName, errN := s3.JoinValidateOname(w, r, items)
+	if errN != nil {
 		return
 	}
 
 	smap := p.owner.smap.get()
-	tsi, err := smap.HrwName2T(bck.MakeUname(objName))
+	tsi, err := smap.HrwObjName2T(bck, objName)
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
 	if cmn.Rom.V(5, cos.ModS3) {
 		nlog.Infoln(r.Method, bck.Cname(objName), "=>", tsi.StringEx())
 	}
-	started := time.Now()
-	redurl := p.redurl(r, tsi, smap.Version, started.UnixNano(), cmn.NetIntraControl, "")
-	p.s3Redirect(w, r, tsi, redurl, bck.Name)
+	// signed redirect (target /s3 on pub and intra-data)
+	redurl := p.redurl(r, tsi, smap.Version, cmn.NetIntraData, "")
+	p.s3Redirect(w, r, tsi, smap, redurl, bck.Name)
 }
 
 // +gen:endpoint GET /s3/{bucket-name} [s3.QparamVersioning=string]
@@ -705,6 +829,10 @@ func (p *proxy) delObjS3(w http.ResponseWriter, r *http.Request, items []string)
 func (p *proxy) getBckVersioningS3(w http.ResponseWriter, r *http.Request, bucket string) {
 	bck := p.initByNameOnly(w, r, bucket)
 	if bck == nil {
+		return
+	}
+	if err := p.access(r, bck, apc.AceBckHEAD); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
 		return
 	}
 	resp := s3.NewVersioningConfiguration(bck.Props.Versioning.Enabled)
@@ -718,7 +846,7 @@ func (p *proxy) getBckVersioningS3(w http.ResponseWriter, r *http.Request, bucke
 // GET /s3/<bucket-name>?lifecycle|cors|policy|acl
 func (p *proxy) unsupported(w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, ecode, err := meta.InitByNameOnly(bucket, p.owner.bmd); err != nil {
-		s3.WriteErr(w, r, err, ecode)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
 		return
 	}
 	w.WriteHeader(http.StatusNotImplemented)
@@ -736,10 +864,14 @@ func (p *proxy) putBckVersioningS3(w http.ResponseWriter, r *http.Request, bucke
 	if bck == nil {
 		return
 	}
-	decoder := xml.NewDecoder(r.Body)
+	if err := p.access(r, bck, apc.AcePATCH); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: http.StatusForbidden})
+		return
+	}
+
 	vconf := &s3.VersioningConfiguration{}
-	if err := decoder.Decode(vconf); err != nil {
-		s3.WriteErr(w, r, err, 0)
+	if ecode, err := s3.DecodeBodyXML(r, vconf, maxVersioningXMLSize, "bucket versioning body"); err != nil {
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
 		return
 	}
 	enabled := vconf.Enabled()
@@ -749,11 +881,11 @@ func (p *proxy) putBckVersioningS3(w http.ResponseWriter, r *http.Request, bucke
 	// make and validate new props
 	nprops, err := p.makeNewBckProps(bck, &propsToUpdate)
 	if err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 		return
 	}
 	if _, err := p.setBprops(msg, bck, nprops); err != nil {
-		s3.WriteErr(w, r, err, 0)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err})
 	}
 }
 
@@ -764,58 +896,116 @@ func (p *proxy) putBckVersioningS3(w http.ResponseWriter, r *http.Request, bucke
 func (p *proxy) initByNameOnly(w http.ResponseWriter, r *http.Request, bucket string) *meta.Bck {
 	bck, ecode, err := meta.InitByNameOnly(bucket, p.owner.bmd)
 	if err != nil {
-		s3.WriteErr(w, r, err, ecode)
+		s3.WriteErr(w, r, s3.ErrInfo{Err: err, Status: ecode})
 		return nil
 	}
 	debug.Assert(bck != nil)
 	return bck
 }
 
-// either reverse-proxy call _or_ HTTP-redirect to a designated node
-// see also: docs/s3compat.md
-func (p *proxy) s3Redirect(w http.ResponseWriter, r *http.Request, si *meta.Snode, redurl, bucket string) {
+// NOTE:
+// 1. AuthN and intra-cluster signing do NOT require feat.S3ReverseProxy (see below) -
+//    signed redirects let AIS targets verify proxy admission (while data flows directly client <=> target).
+//    Clients must preserve redirected Location;  body-carrying requests (e.g., PUT(object))
+//    also require replay support (net/http.GetBody).
+//    Enable reverse proxy IFF the client or deployment requires it.
+//
+// 2. python/aistore/botocore_patch follows the Location header verbatim (never parses <Endpoint>)
+//    so patched botocore/boto3 needs no change; the escaped <Endpoint> serves other XML-reading S3 clients.
+//
+// 3. when intra-cluster sign/verify enabled the proxy returns the signed target URL in both the HTTP Location header
+//    and the XML <Endpoint> field. Both include the signature needed by the target to verify the redirected request.
+//
+// See docs/s3compat.md for redirect compatibility and feature flags.
+
+func (p *proxy) s3Redirect(w http.ResponseWriter, r *http.Request, si *meta.Snode, smap *smapX, redurl, bucket string) {
+	// Deprecated: reverse-proxy S3 API call to a designated target
 	if cmn.Rom.Features().IsSet(feat.S3ReverseProxy) {
-		// [intra-cluster communications]
-		// instead of regular HTTP redirect (below) reverse-proxy S3 API call to a designated target
-		// forward using pub net
-		parsedURL, err := url.Parse(si.URL(cmn.NetPublic))
-		debug.AssertNoErr(err)
-		p.reverseRequest(w, r, si.ID(), parsedURL)
+		p.s3ReverseRequest(w, r, si, smap)
 		return
 	}
 
-	h := w.Header()
-	h.Set(cos.HdrLocation, redurl)
-	h.Set(cos.HdrContentType, "text/xml; charset=utf-8")
-	h.Set(cos.HdrServer, s3.AISServer)
+	// redirect
+	endpoint := redurl
+	if cmn.Rom.Features().IsSet(feat.S3RedirectRebuild) {
+		// making exception to support clients that reconstruct S3 endpoints
+		// see https://github.com/NVIDIA/aistore/blob/main/docs/s3compat.md#s3-clients-two-distinct-types
+		endpoint = extractEndpoint(redurl)
+	}
 
+	const xmlOverhead = 160 // XML literals below
 	var (
-		ep = extractEndpoint(redurl)
-		ll = max(256, 175+len(ep)+len(bucket)-27)
-		bb = bytes.NewBuffer(make([]byte, ll)) // TODO: consider using smm (small-size allocator) - here and elsewhere
+		ll        = max(256, xmlOverhead+len(endpoint)+strings.Count(endpoint, "&")*4+len(bucket))
+		size      = max(memsys.DefaultSmallBufSize /*1KB*/, ll)
+		buf, slab = p.smm.AllocSize(int64(size))
+		bb        = bytes.NewBuffer(buf[:0])
 	)
-	bb.Reset()
+
 	bb.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
 	bb.WriteString("<Error><Code>TemporaryRedirect</Code><Message>Redirect</Message>")
 	bb.WriteString("<Endpoint>")
-	bb.WriteString(ep)
+	xmlEscAmp(bb, endpoint)
 	bb.WriteString("</Endpoint>")
 	bb.WriteString("<Bucket>")
 	bb.WriteString(bucket)
 	bb.WriteString("</Bucket></Error>")
 
+	// for conforming HTTP clients:
+	hdr := w.Header()
+	hdr.Set(cos.HdrLocation, redurl)
+	hdr.Set(cos.HdrContentType, "text/xml; charset=utf-8")
+	hdr.Set(cos.HdrServer, s3.AISServer)
+
 	w.WriteHeader(http.StatusTemporaryRedirect)
 	w.Write(bb.Bytes())
+
+	slab.Free(buf)
 }
 
-// extractEndpoint extracts an S3 endpoint from the full URL path.
-// Endpoint is a host name with port and root URL path (if exists).
-// E.g. for AIS `http://localhost:8080/s3/bck1/obj1` the endpoint
-// would be `localhost:8080/s3`
-func extractEndpoint(path string) string {
-	ep := path
+// forward using intra-data net (object payloads; see also reverseNodeRequest);
+// stamp/sign via intra headers - svReq.payload() excludes query/host/scheme,
+// so the URL rewrite below cannot invalidate the signature
+func (p *proxy) s3ReverseRequest(w http.ResponseWriter, r *http.Request, si *meta.Snode, smap *smapX) {
+	p.setIntraHdrs(r, smap, si != nil)
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		w = s3ResponseWriter{w} // user metadata
+	}
+	p.reverseRequest(w, r, si.ID(), si.URL(cmn.NetIntraData), p.rpErrHandlerS3)
+}
+
+// lowercase x-amz-meta-* after ReverseProxy copies (and canonicalizes) response headers
+type s3ResponseWriter struct{ http.ResponseWriter }
+
+func (w s3ResponseWriter) WriteHeader(status int) {
+	s3.LowercaseMetadataHeaders(w.Header())
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w s3ResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// escape `&` for XML content; signed redurl query separators
+func xmlEscAmp(bb *bytes.Buffer, s string) {
+	for {
+		i := strings.IndexByte(s, '&')
+		if i < 0 {
+			bb.WriteString(s)
+			return
+		}
+		bb.WriteString(s[:i])
+		bb.WriteString("&amp;")
+		s = s[i+1:]
+	}
+}
+
+// extractEndpoint returns the legacy XML <Endpoint> form used with
+// feat.S3RedirectRebuild, for clients that reconstruct redirected requests
+// instead of following Location verbatim.
+//
+// For http://host:port/s3/bck/obj?... it returns host:port/s3.
+func extractEndpoint(redurl string) string {
+	ep := redurl
 	if idx := strings.Index(ep, "/"+apc.S3); idx > 0 {
-		ep = ep[:idx+3]
+		ep = ep[:idx+len(apc.S3)+1]
 	}
 	ep = strings.TrimPrefix(ep, "http://")
 	ep = strings.TrimPrefix(ep, "https://")

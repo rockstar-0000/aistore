@@ -10,12 +10,16 @@ issues:
   max-same-issues: 0
 
 linters:
-  default: standard  ## TODO: 'none|standard|all'; enable
+  default: standard  ## 'none|standard|all'; enable
   disable:
     - errcheck
     - gosec
+    - wsl
+    - wsl_v5
   enable:
+    - asasalint
     - asciicheck
+    - bidichk
     - bodyclose
     - canonicalheader
     - copyloopvar
@@ -25,8 +29,11 @@ linters:
     - dupword
     - durationcheck
     # errcheck
-    # errorlint   ## TODO (wrapped errors; non-wrapping)
+    - errorlint   ## excluding "wrapped errors"
+    # exptostd    ## irrelevant/not-applicable
+    # exhaustive  ## missing cases in switch of type
     - fatcontext
+    - gocheckcompilerdirectives
     - gochecksumtype
     - gocritic
     - goheader
@@ -37,15 +44,18 @@ linters:
     - importas
     - ineffassign
     - intrange
+    - makezero
     - modernize
     - musttag
     - misspell
+    - mirror
     - nakedret
     - nilnesserr
     - noctx
     - nolintlint
     - perfsprint
     - prealloc
+    # predeclared  ## redundant vs revive
     - protogetter
     - reassign
     - revive
@@ -57,9 +67,9 @@ linters:
     - usetesting
     - wastedassign
     - whitespace
-    # containedctx ## (TODO: revisit this group)
-    # ginkgolinter
-    # recvcheck ## (config below)
+    # containedctx ## ("found a struct that contains a context.Context field")
+    # ginkgolinter ## (TODO: use it to cleanup unit tests)
+    # recvcheck    ## (config below)
 
 # See: https://golangci-lint.run/usage/linters/
   settings:
@@ -70,8 +80,10 @@ linters:
       # ignore-generated-header: true
       severity: warning
       rules:
-        # name: import-shadowing ## (e.g., url)
-        # name: unhandled-error  ## TODO (wtp)
+        # name: import-shadowing
+        # name: time-naming
+        # name: unhandled-error
+        # name: var-naming
         - name: blank-imports
         - name: context-as-argument
         - name: context-keys-type
@@ -82,15 +94,12 @@ linters:
         - name: increment-decrement
         - name: indent-error-flow
         - name: modifies-value-receiver
-        # name: package-comments  TODO (wtp)
         - name: range
         - name: receiver-naming
         - name: redefines-builtin-id
         - name: string-of-int
         - name: superfluous-else
-        # name: time-naming
         - name: time-date
-        - name: var-naming
         - name: var-declaration
         - name: unconditional-recursion
         - name: unexported-naming
@@ -115,7 +124,7 @@ linters:
     govet:
       enable-all: true
       disable:
-        - fieldalignment ## TODO (wtp)
+        - fieldalignment ## (fieldalignment -fix path)
         - shadow         ## ditto
 
     gocritic:
@@ -156,6 +165,9 @@ linters:
       # By default, all analyzers are enabled.
       disable:
         - omitzero
+        - stringscut
+        - embedlit
+        - slicesbackward
 
     depguard:
       rules:
@@ -190,6 +202,15 @@ linters:
           - noctx
           - govet
           - modernize
+          - prealloc
+          - nolintlint
+      - path: _gen\.go
+        linters:
+          - nakedret
+          - dupl
+          - gocritic
+          - govet
+          - goimports
       - path: bench/
         linters:
           - nakedret
@@ -201,18 +222,23 @@ linters:
           - noctx
           - govet
           - modernize
+          - prealloc
 
-      # Exclude some `staticcheck` messages.
+      # Exclude certain staticcheck warnings, e.g.: "remove embedded field DemandBase", "Deprecated" - TODO remove
       - linters:
           - staticcheck
         text: "QF1008:"
-      # linters:
-      #   - staticcheck
-      # text: "ST1005:"
       - linters:
-          - revive
-        text: "avoid meaningless package names"
-        source: "package api"
+          - staticcheck
+        text: "SA1019:"
+
+      # Exclude errorlint "wrapped errors. Use errors.Is" and "non-wrapping format ... Use `%w` to format error"
+      - linters:
+          - errorlint
+        text: "wrapped errors"
+      - linters:
+          - errorlint
+        text: "non-wrapping format"
 
 formatters:
   enable:
@@ -231,7 +257,7 @@ formatters:
       # test/testdata
 
 run:
-  go: '1.25'
+  go: '1.27'
   tests: true # Enable linting test files.
   concurrency: 8
   timeout: 8m
@@ -245,4 +271,5 @@ run:
     - azure
     - gcp
     - oci
+    - aisloader
     # - nethttp

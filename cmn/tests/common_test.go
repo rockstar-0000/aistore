@@ -1,6 +1,7 @@
 // Package test provides tests for common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tests_test
 
@@ -61,10 +62,10 @@ var _ = Describe("Common file", func() {
 		)
 
 		It("should correctly copy empty struct", func() {
-			var emptySructResult struct{}
-			cos.CopyStruct(&emptySructResult, &struct{}{})
+			var emptyStructResult struct{}
+			cos.CopyStruct(&emptyStructResult, &struct{}{})
 
-			Expect(reflect.DeepEqual(struct{}{}, emptySructResult)).To(BeTrue())
+			Expect(reflect.DeepEqual(struct{}{}, emptyStructResult)).To(BeTrue())
 		})
 
 		It("should correctly copy self-referencing struct", func() {
@@ -80,7 +81,7 @@ var _ = Describe("Common file", func() {
 			Expect(loopNode).NotTo(Equal(copyLoopNode))
 		})
 
-		It("should correctly copy nested structs, perisiting references", func() {
+		It("should correctly copy nested structs, preserving references", func() {
 			left := Tree{nil, nil, 0}
 			right := Tree{nil, nil, 1}
 			root := Tree{&left, &right, 2}
@@ -103,12 +104,14 @@ var _ = Describe("Common file", func() {
 			var nonPrimitiveCopy NonPrimitiveStruct
 			cos.CopyStruct(&nonPrimitiveCopy, &nonPrimitive)
 
-			Expect(nonPrimitive).To(Equal(nonPrimitive))
+			Expect(nonPrimitiveCopy).To(Equal(nonPrimitive))
 
+			// shallow copy: map and slice are shared
 			nonPrimitive.m["one"] = 0
 			nonPrimitive.s[0] = 0
 
-			Expect(nonPrimitive).To(Equal(nonPrimitive))
+			Expect(nonPrimitiveCopy.m["one"]).To(Equal(0))
+			Expect(nonPrimitiveCopy.s[0]).To(Equal(0))
 		})
 	})
 
@@ -306,23 +309,6 @@ var _ = Describe("Common file", func() {
 				Expect(err).To(HaveOccurred())
 			}
 		})
-	})
-
-	Context("StrSlicesEqual", func() {
-		DescribeTable("parse quantity with error",
-			func(lhs, rhs []string, expected bool) {
-				Expect(cos.StrSlicesEqual(lhs, rhs)).To(Equal(expected))
-			},
-			Entry("empty slices", []string{}, []string{}, true),
-			Entry("single item", []string{"one"}, []string{"one"}, true),
-			Entry("multiple items", []string{"one", "two", "three"}, []string{"one", "two", "three"}, true),
-			Entry("multiple items in different order", []string{"two", "three", "one"}, []string{"one", "two", "three"}, true),
-
-			Entry("empty and single item", []string{"one"}, []string{}, false),
-			Entry("empty and single item (swapped)", []string{}, []string{"one"}, false),
-			Entry("same number of elements but different content", []string{"two", "three", "four"}, []string{"one", "two", "three"}, false),
-			Entry("same number of elements but different content (swapped)", []string{"two", "three", "one"}, []string{"four", "two", "three"}, false),
-		)
 	})
 
 	Context("ExpandPath", func() {

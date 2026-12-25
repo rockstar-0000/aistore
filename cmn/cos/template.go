@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -12,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/NVIDIA/aistore/cmn/debug"
 )
 
 const (
@@ -19,9 +22,8 @@ const (
 	EmptyMatchAll    = ""
 )
 
-const (
-	maxTemplateExpansion = 10_000_000 // see Expand()
-)
+// Shared bound for in-memory expansion and exhaustive server-side iteration.
+const maxTemplateExpansion = 10_000_000
 
 func MatchAll(template string) bool { return template == EmptyMatchAll || template == WildcardMatchAll }
 
@@ -108,9 +110,9 @@ func (e *errTemplateInvalid) Error() string { return e.msg }
 //   • **Range templates**.
 //     Valid range syntax returns `(pt, nil)` with `pt.Ranges` populated.
 //
-// The function does **not** expand the template.  Call `pt.Expand()` (or
-// `pt.InitIter()` + `pt.Next()`) to enumerate concrete object names.  Expansion
-// is capped (`maxTemplateExpansion`) to prevent runaway memory use.
+// The function does **not** expand the template. Call pt.Expand() to enumerate
+// concrete object names with an automatic safety limit. Callers that iterate
+// directly via InitIter and Next must first call CheckCount.
 //
 // Example:
 //     pt, err := cos.NewParsedTemplate("img_{0001..0100}.jpg")
@@ -149,6 +151,22 @@ func (pt *ParsedTemplate) CheckIsRange() (err error) {
 	return
 }
 
+// CheckCount validates ranges and rejects full iteration beyond the expansion safety limit.
+func (pt *ParsedTemplate) CheckCount() error {
+	total := int64(1)
+	for _, tr := range pt.Ranges {
+		if tr.Start < 0 || tr.Start > tr.End || tr.Step <= 0 || tr.DigitCount < 0 {
+			return fmt.Errorf("parsed-template: invalid range {%d..%d..%d}", tr.Start, tr.End, tr.Step)
+		}
+		count := (tr.End-tr.Start)/tr.Step + 1
+		if count > maxTemplateExpansion || total > maxTemplateExpansion/count {
+			return fmt.Errorf("parsed-template: too many values (more than %d max)", maxTemplateExpansion)
+		}
+		total *= count
+	}
+	return nil
+}
+
 func (pt *ParsedTemplate) Clone() *ParsedTemplate {
 	if pt == nil {
 		return nil
@@ -158,12 +176,31 @@ func (pt *ParsedTemplate) Clone() *ParsedTemplate {
 }
 
 func (pt *ParsedTemplate) Count() int64 {
-	count := int64(1)
+	totalCount := int64(1)
 	for _, tr := range pt.Ranges {
-		step := (tr.End-tr.Start)/tr.Step + 1
-		count *= step
+		debug.Assert(tr.Step > 0, "parsing rejects non-positive step, see: nonPositiveStep")
+		rangeCount := (tr.End-tr.Start)/tr.Step + 1
+		totalCount *= rangeCount
 	}
-	return count
+	return totalCount
+}
+
+func validateCount(ranges []TemplateRange) error {
+	totalCount := int64(1)
+	for _, tr := range ranges {
+		debug.Assert(tr.Step > 0, "parsing rejects non-positive step, see: nonPositiveStep")
+		wholeSteps := (tr.End - tr.Start) / tr.Step
+		if wholeSteps == math.MaxInt64 {
+			return fmt.Errorf("range [%d..%d..%d] is too large to expand", tr.Start, tr.End, tr.Step)
+		}
+		rangeCount := wholeSteps + 1
+		debug.Assert(rangeCount > 0, "range must contain at least one value, see: startAfterEnd, nonPositiveStep")
+		if totalCount > math.MaxInt64/rangeCount {
+			return errors.New("combined ranges are too large to expand")
+		}
+		totalCount *= rangeCount
+	}
+	return nil
 }
 
 func (pt *ParsedTemplate) Expand(limit ...int) ([]string, error) {
@@ -211,7 +248,8 @@ func (pt *ParsedTemplate) Next() (string, bool) {
 		return pt.buf.String(), false
 	}
 
-	pt.buf.Reset()
+	buf := &pt.buf
+	buf.Reset()
 	for i := pt.rangesCount - 1; i >= 0; i-- {
 		if pt.at[i] > pt.Ranges[i].End {
 			if i == 0 {
@@ -221,12 +259,12 @@ func (pt *ParsedTemplate) Next() (string, bool) {
 			pt.at[i-1] += pt.Ranges[i-1].Step
 		}
 	}
-	pt.buf.WriteString(pt.Prefix)
+	buf.WriteString(pt.Prefix)
 	for i, tr := range pt.Ranges {
-		pt.buf.WriteString(fmt.Sprintf("%0*d%s", tr.DigitCount, pt.at[i], tr.Gap))
+		fmt.Fprintf(buf, "%0*d%s", tr.DigitCount, pt.at[i], tr.Gap)
 	}
 	pt.at[pt.rangesCount-1] += pt.Ranges[pt.rangesCount-1].Step
-	return pt.buf.String(), true
+	return buf.String(), true
 }
 
 //
@@ -280,6 +318,23 @@ func ParseFmtTemplate(template string) (pt ParsedTemplate, _ error) {
 	}, nil
 }
 
+func parseBashRangeNumbers(numbers []string) (start, end, step int64, digitCount int, err error) {
+	if start, err = strconv.ParseInt(numbers[0], 10, 64); err != nil {
+		return
+	}
+	if end, err = strconv.ParseInt(numbers[1], 10, 64); err != nil {
+		return
+	}
+	step = 1
+	if len(numbers) == 3 {
+		if step, err = strconv.ParseInt(numbers[2], 10, 64); err != nil {
+			return
+		}
+	}
+	digitCount = min(len(numbers[0]), len(numbers[1]))
+	return
+}
+
 // examples
 // - single-range: "prefix{0001..0010}suffix"
 // - multi-range:  "prefix-{00001..00010..2}-gap-{001..100..2}-suffix"
@@ -316,32 +371,12 @@ func ParseBashTemplate(template string) (pt ParsedTemplate, _ error) {
 		inside := template[left+1 : right]
 
 		numbers := strings.Split(inside, "..")
-
-		switch {
-		case len(numbers) < 2 || len(numbers) > 3:
+		if len(numbers) < 2 || len(numbers) > 3 {
 			return pt, newErrTemplateInvalid(invalidBash, template)
-		case len(numbers) == 2: // {0001..0999} case
-			var err error
-			if tr.Start, err = strconv.ParseInt(numbers[0], 10, 64); err != nil {
-				return pt, err
-			}
-			if tr.End, err = strconv.ParseInt(numbers[1], 10, 64); err != nil {
-				return pt, err
-			}
-			tr.Step = 1
-			tr.DigitCount = min(len(numbers[0]), len(numbers[1]))
-		case len(numbers) == 3: // {0001..0999..2} case
-			var err error
-			if tr.Start, err = strconv.ParseInt(numbers[0], 10, 64); err != nil {
-				return pt, err
-			}
-			if tr.End, err = strconv.ParseInt(numbers[1], 10, 64); err != nil {
-				return pt, err
-			}
-			if tr.Step, err = strconv.ParseInt(numbers[2], 10, 64); err != nil {
-				return pt, err
-			}
-			tr.DigitCount = min(len(numbers[0]), len(numbers[1]))
+		}
+		var err error
+		if tr.Start, tr.End, tr.Step, tr.DigitCount, err = parseBashRangeNumbers(numbers); err != nil {
+			return pt, err
 		}
 
 		if err := validateBoundaries("bash", template, tr.Start, tr.End, tr.Step); err != nil {
@@ -360,6 +395,9 @@ func ParseBashTemplate(template string) (pt ParsedTemplate, _ error) {
 		pt.Ranges = append(pt.Ranges, tr)
 	}
 
+	if err := validateCount(pt.Ranges); err != nil {
+		return pt, err
+	}
 	return pt, nil
 }
 
@@ -378,14 +416,14 @@ func ParseAtTemplate(template string) (pt ParsedTemplate, _ error) {
 			err    error
 			tr     = TemplateRange{}
 			left   = strings.IndexByte(template, '@')
-			sb     strings.Builder
+			sb     SB
 			number string
 		)
 		if left == -1 {
 			break
 		}
 		for left++; len(template) > left && unicode.IsDigit(rune(template[left])); left++ {
-			sb.WriteByte(template[left])
+			sb.WriteUint8(template[left])
 		}
 		number = sb.String()
 
@@ -402,9 +440,9 @@ func ParseAtTemplate(template string) (pt ParsedTemplate, _ error) {
 
 		// apply gap (either to next range or end of the template)
 		template = template[left:]
-		right := strings.IndexByte(template, '@')
-		if right >= 0 {
-			tr.Gap = template[:right]
+		before, _, ok := strings.Cut(template, "@")
+		if ok {
+			tr.Gap = before
 		} else {
 			tr.Gap = template
 		}
@@ -412,6 +450,9 @@ func ParseAtTemplate(template string) (pt ParsedTemplate, _ error) {
 		pt.Ranges = append(pt.Ranges, tr)
 	}
 
+	if err := validateCount(pt.Ranges); err != nil {
+		return pt, err
+	}
 	return pt, nil
 }
 

@@ -1,6 +1,7 @@
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 
@@ -9,8 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +27,14 @@ import (
 )
 
 const (
-	defaultProxyURL = "http://localhost:8080"      // the url for the cluster's proxy (local)
-	dockerEnvFile   = "/tmp/docker_ais/deploy.env" // filepath of Docker deployment config
+	dockerEnvFile = "/tmp/docker_ais/deploy.env" // filepath of Docker deployment config
 )
 
 const (
 	registerTimeout = time.Minute * 2
+
+	// alias prefix for the shared mock remote ais server
+	MockRemoteAISAliasPrefix = "lsoctx-"
 )
 
 type (
@@ -40,6 +43,7 @@ type (
 		Node *meta.Snode
 		Cmd  string
 		Args []string
+		Dir  string
 		PID  int
 	}
 	ClusterType string
@@ -63,11 +67,13 @@ var (
 
 	currSmap *meta.Smap
 
+	errAISUnreachable = errors.New("AIS is unreachable")
+
 	restoreNodesOnce sync.Once             // Ensures that the initialization happens only once.
 	restoreNodes     map[string]RestoreCmd // initial proxy and target nodes => command to restore them
 
 	transportArgs = cmn.TransportArgs{
-		Timeout:         600 * time.Second,
+		ClientTimeout:   600 * time.Second,
 		UseHTTPProxyEnv: true,
 
 		// Allow a lot of idle connections so they can be reused when making huge
@@ -104,26 +110,6 @@ func init() {
 	}
 }
 
-func NewClientWithProxy(proxyURL string) *http.Client {
-	var (
-		transport      = cmn.NewTransport(transportArgs)
-		parsedURL, err = url.Parse(proxyURL)
-	)
-	cos.AssertNoErr(err)
-	transport.Proxy = http.ProxyURL(parsedURL)
-
-	if parsedURL.Scheme == "https" {
-		cos.AssertMsg(cos.IsHTTPS(proxyURL), proxyURL)
-		tlsConfig, err := cmn.NewTLS(tlsArgs, false /*intra-cluster*/)
-		cos.AssertNoErr(err)
-		transport.TLSClientConfig = tlsConfig
-	}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   transportArgs.Timeout,
-	}
-}
-
 // InitLocalCluster initializes AIS cluster that must be either:
 //  1. deployed locally using `make deploy` command and accessible @ localhost:8080, or
 //  2. deployed in local docker environment, or
@@ -138,12 +124,38 @@ func InitLocalCluster() {
 		primaryHostIP, port = envVars["PRIMARY_HOST_IP"], envVars["PORT"]
 
 		clusterType = ClusterTypeLocal
-		proxyURL    = defaultProxyURL
-	)
 
+		// primary endpoint & URL
+		ep       = os.Getenv(env.AisEndpoint)
+		useIPv6  = os.Getenv(env.AisUseIPv6)
+		proxyURL string
+	)
+	switch {
+	case ep != "":
+		if strings.HasPrefix(ep, "http") {
+			proxyURL = ep
+		} else {
+			proxyURL = "http://" + ep
+		}
+	default:
+		tlog.Logfln("Warning: env %q not set - using hardcoded http:// and :8080", env.AisEndpoint)
+		if cos.IsParseBool(useIPv6) {
+			proxyURL = "http://[::1]:8080"
+		} else {
+			proxyURL = "http://localhost:8080"
+		}
+	}
+
+	// FIXME:
+	// - hardcoded schema
+	// - use cmn.HostPort instead
 	if docker.IsRunning() {
 		clusterType = ClusterTypeDocker
 		proxyURL = "http://" + primaryHostIP + ":" + port
+	}
+
+	if v := os.Getenv(env.AisUseIPv6); cos.IsParseBool(v) {
+		transportArgs.PreferIPv6 = true
 	}
 
 	// This is needed for testing on Kubernetes if we want to run 'make test-XXX'
@@ -163,10 +175,10 @@ func InitLocalCluster() {
 	tlog.Logfln("Error: %s\n", strings.TrimSuffix(err.Error(), "\n"))
 
 	switch {
-	case strings.Contains(err.Error(), "token"):
+	case api.HTTPStatus(err) == http.StatusUnauthorized:
 		tlog.Logfln("Hint: make sure to provide access token via %s environment or the default config location",
 			env.AisAuthTokenFile)
-	case strings.Contains(err.Error(), "unreachable"):
+	case errors.Is(err, errAISUnreachable):
 		tlog.Logfln("Hint: make sure that cluster is running and/or specify its endpoint via %s environment",
 			env.AisEndpoint)
 	default:
@@ -203,13 +215,8 @@ func initProxyURL() error {
 		Action:   "reach AIS at " + proxyURLReadOnly,
 		IsClient: true,
 	}
-	ecode, err := args.Do()
-	if err != nil {
-		err = errors.New("AIS is unreachable at " + proxyURLReadOnly)
-		if ecode != 0 {
-			err = fmt.Errorf("%v (%d)", err, ecode)
-		}
-		return err
+	if _, err := args.Do(); err != nil {
+		return fmt.Errorf("%w at %s", errAISUnreachable, proxyURLReadOnly)
 	}
 
 	if testClusterType == ClusterTypeK8s {
@@ -223,7 +230,7 @@ func initProxyURL() error {
 	// Find the current primary.
 	primary, err := GetPrimaryProxy(proxyURLReadOnly)
 	if err != nil {
-		err = fmt.Errorf("failed to get primary proxy info from %s; err %v", proxyURLReadOnly, err)
+		err = fmt.Errorf("failed to get primary proxy info from %s; err %w", proxyURLReadOnly, err)
 		return err
 	}
 	proxyURLReadOnly = primary.URL(cmn.NetPublic)
@@ -248,7 +255,14 @@ func initRemAis() {
 		}
 		return
 	}
-	cos.AssertMsg(len(all.A) < 2, "multi-remote clustering is not implemented yet")
+	// an interrupted test can leave its mock attached
+	all.A = slices.DeleteFunc(all.A, func(remais *meta.RemAis) bool {
+		return strings.HasPrefix(remais.Alias, MockRemoteAISAliasPrefix) && (remais.Smap == nil || remais.Smap.Primary == nil)
+	})
+	if len(all.A) > 1 {
+		fmt.Fprintln(os.Stderr, "multiple remote AIS clusters are configured for testing")
+		os.Exit(1)
+	}
 	if len(all.A) == 1 {
 		remais := all.A[0]
 		RemoteCluster.UUID = remais.UUID
@@ -290,8 +304,8 @@ func parseEnvVariables(fpath string, delimiter ...string) map[string]string {
 		dlim = delimiter[0]
 	}
 
-	paramList := strings.Split(string(data), "\n")
-	for _, dat := range paramList {
+	paramList := strings.SplitSeq(string(data), "\n")
+	for dat := range paramList {
 		datum := strings.Split(dat, dlim)
 		// key=val
 		if len(datum) == 2 {

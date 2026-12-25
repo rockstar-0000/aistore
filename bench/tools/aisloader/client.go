@@ -1,6 +1,7 @@
 // Package aisloader
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 
 package aisloader
@@ -27,6 +28,7 @@ import (
 	"github.com/NVIDIA/aistore/tools/readers"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	s3manager "github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -36,7 +38,7 @@ import (
 const longListTime = 10 * time.Second // list-objects progress
 
 var (
-	// see related command-line: `transportArgs.Timeout` and UseHTTPS
+	// see related command-line: `transportArgs.ClientTimeout` and UseHTTPS
 	cargs = cmn.TransportArgs{
 		UseHTTPProxyEnv: true,
 	}
@@ -276,12 +278,14 @@ func putMultipart(proxyURL string, bck cmn.Bck, objName string, size int64, numC
 		Token:  loggedUserToken,
 		UA:     ua,
 	}
+	mptArgs := api.MptArgs{BaseParams: baseParams, Bck: bck, ObjName: objName}
 
 	// Create multipart upload
-	uploadID, err := api.CreateMultipartUpload(baseParams, bck, objName)
+	uploadID, err := api.CreateMultipartUpload(&mptArgs)
 	if err != nil {
 		return fmt.Errorf("failed to create multipart upload for %s: %w", objName, err)
 	}
+	abortArgs := &api.AbortMptArgs{MptArgs: mptArgs, UploadID: uploadID}
 
 	// Upload parts in parallel
 	var (
@@ -304,15 +308,18 @@ func putMultipart(proxyURL string, bck cmn.Bck, objName string, size int64, numC
 
 	// Wait for all parts to complete
 	if err := group.Wait(); err != nil {
-		if abortErr := api.AbortMultipartUpload(baseParams, bck, objName, uploadID); abortErr != nil {
+		if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 			return fmt.Errorf("failed to upload parts and failed to abort upload %s: upload error: %w, abort error: %v", objName, err, abortErr)
 		}
 		return fmt.Errorf("failed to upload parts of %s: %w", objName, err)
 	}
 
 	// Complete multipart upload
-	if err := api.CompleteMultipartUpload(baseParams, bck, objName, uploadID, partNumbers); err != nil {
-		if abortErr := api.AbortMultipartUpload(baseParams, bck, objName, uploadID); abortErr != nil {
+	completeArgs := &api.CompleteMptArgs{
+		MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers,
+	}
+	if err := api.CompleteMultipartUpload(completeArgs); err != nil {
+		if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 			return fmt.Errorf("failed to complete multipart upload and failed to abort %s: complete error: %w, abort error: %v", objName, err, abortErr)
 		}
 		return fmt.Errorf("failed to complete multipart upload for %s: %w", objName, err)
@@ -391,7 +398,7 @@ func newGetRequest(proxyURL string, wo *workOrder, p *params) (*http.Request, er
 
 	var hdr http.Header
 	if p.readLen > 0 {
-		rng := cmn.MakeRangeHdr(p.readOff, p.readLen)
+		rng := cmn.MakeRangeHdr(wo.readOff, p.readLen)
 		hdr = http.Header{cos.HdrRange: []string{rng}}
 	}
 
@@ -446,6 +453,9 @@ func getDiscard(proxyURL string, wo *workOrder, p *params) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if p.readOffRandom {
+		wo.objSize = rangeObjSize(resp.Header)
+	}
 
 	var hdrCksumValue, hdrCksumType string
 	if p.verifyHash {
@@ -491,6 +501,9 @@ func getTraceDiscard(proxyURL string, wo *workOrder, p *params) (int64, error) {
 	defer resp.Body.Close()
 
 	tctx.tr.tsHTTPEnd = time.Now()
+	if p.readOffRandom {
+		wo.objSize = rangeObjSize(resp.Header)
+	}
 	if p.verifyHash {
 		hdrCksumValue = resp.Header.Get(apc.HdrObjCksumVal)
 		hdrCksumType = resp.Header.Get(apc.HdrObjCksumType)
@@ -554,6 +567,50 @@ func getBatchDiscard(proxyURL string, bck cmn.Bck, req *apc.MossReq) (int64, err
 	return size, err
 }
 
+func getMpdStreamDiscard(proxyURL string, wo *workOrder, p *params) (int64, error) {
+	bp := api.BaseParams{
+		URL:    proxyURL,
+		Client: runParams.bp.Client,
+		Token:  runParams.bp.Token,
+		UA:     runParams.bp.UA,
+	}
+
+	// Configure MPD stream args
+	args := &api.MpdStreamArgs{
+		ChunkSize:  p.mpdStreamChunkSize,
+		NumWorkers: p.mpdStreamWorkers,
+		// ObjectSize: 0 - let API auto-detect via HEAD
+	}
+
+	rc, oah, err := api.MultipartDownloadStream(bp, p.bck, wo.objName, args)
+	if err != nil {
+		return 0, fmt.Errorf("MPD stream %s: %w", p.bck.Cname(wo.objName), err)
+	}
+	defer rc.Close()
+
+	var (
+		mpdCksum = oah.Attrs().Cksum
+		verify   = p.verifyHash && !cos.NoneC(mpdCksum)
+	)
+	if !verify {
+		n, err := io.Copy(io.Discard, rc)
+		if err != nil {
+			return 0, fmt.Errorf("MPD stream (drain) %s: %v", p.bck.Cname(wo.objName), err)
+		}
+		return n, nil
+	}
+
+	n, cksum, err := cos.ChecksumReader(rc, mpdCksum.Ty())
+	if err != nil {
+		return 0, fmt.Errorf("MPD stream (drain+checksum) %s: %v", p.bck.Cname(wo.objName), err)
+	}
+
+	if mpdCksum.Val() != cksum.Val() {
+		return 0, cmn.NewErrInvalidCksum(mpdCksum.Value(), cksum.Val())
+	}
+	return n, nil
+}
+
 func listObjCallback(ctx *api.LsoCounter) {
 	if ctx.Count() < 0 {
 		return
@@ -564,14 +621,15 @@ func listObjCallback(ctx *api.LsoCounter) {
 	}
 }
 
-// listObjectNames returns a slice of object names of all objects that match the prefix in a bucket.
-func listObjectNames(p *params) (names []string, fcnt int /*num archived files*/, _ error) {
+// listObjectData returns a slice of object names of all objects that match the prefix in a bucket;
+// with '-readoff=random', also returns their respective sizes
+func listObjectData(p *params) (names []string, sizes map[string]int64, fcnt int /*num archived files*/, _ error) {
 	var (
 		bp       = p.bp
 		bck      = p.bck
 		cached   = p.cached
 		listDirs = p.listDirs
-		msg      = &apc.LsoMsg{Prefix: p.subDir}
+		msg      = &apc.LsoMsg{Prefix: p.subDir, Props: apc.GetPropsName}
 	)
 	if cached {
 		msg.Flags |= apc.LsCached // remote bucket: in-cluster objects only
@@ -579,23 +637,36 @@ func listObjectNames(p *params) (names []string, fcnt int /*num archived files*/
 	if !listDirs {
 		msg.Flags |= apc.LsNoDirs // aisloader's default (to override, use --list-dirs)
 	}
+	if p.useNBI {
+		msg.Flags |= apc.LsNBI // native bucket inventory snapshot (remote buckets only)
+	}
+	if p.readOffRandom {
+		msg.Props = apc.GetPropsNameSize // sizes for random read offsets
+	}
 	args := api.ListArgs{Callback: listObjCallback, CallAfter: longListTime}
-	if p.archParams.pct > 0 {
+	// Enable archive-aware listing when either:
+	//   - producing shards in this run (-arch.pct > 0), or
+	//   - explicitly requested for read paths (-arch.list).
+	if p.archParams.pct > 0 || p.archParams.list {
 		msg.Flags |= apc.LsArchDir
 	}
 
 	lst, err := api.ListObjects(bp, bck, msg, args)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 
 	names = make([]string, 0, len(lst.Entries))
+	if p.readOffRandom {
+		sizes = make(map[string]int64, len(lst.Entries))
+	}
 	for _, en := range lst.Entries {
 		if en.Flags&apc.EntryInArch != 0 {
 			debug.Assert(msg.Flags&apc.LsArchDir != 0)
 			objName, archPath := archive.SplitAtExtension(en.Name)
 			if archPath != "" {
-				names = append(names, encodeArchName(objName, archPath)) // with `archSep` delimiter
+				debug.Assert(!p.readOffRandom)
+				names = append(names, encodeArchName(objName, archPath)) // with `archSepB` delimiter
 				fcnt++
 				continue
 			}
@@ -608,9 +679,23 @@ func listObjectNames(p *params) (names []string, fcnt int /*num archived files*/
 
 		// plain object or shard itself
 		names = append(names, en.Name)
+		if p.readOffRandom {
+			sizes[en.Name] = en.Size
+		}
 	}
 
-	return names, fcnt, nil
+	return names, sizes, fcnt, nil
+}
+
+// warnOverwrite warns when an output object (always overwritten) already exists.
+func warnOverwrite(bp api.BaseParams, bck cmn.Bck, objName, uri, what string) {
+	_, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsName, api.HeadArgs{Silent: true})
+	if err != nil && !cmn.IsErrHTTPNotFound(err) {
+		fmt.Fprintf(os.Stderr, "Warning: cannot verify existing object %s: %v; continuing\n", uri, err)
+	}
+	if err == nil {
+		fmt.Fprintf(os.Stderr, "Warning: %s will overwrite existing object: %s\n", what, uri)
+	}
 }
 
 func initS3Svc() error {
@@ -620,9 +705,14 @@ func initS3Svc() error {
 			s3Profile = profile
 		}
 	}
+	httpClient := awshttp.NewBuildableClient().WithTransportOptions(func(transport *http.Transport) {
+		transport.MaxIdleConnsPerHost = cargs.IdleConnsPerHost
+		transport.MaxIdleConns = cmn.DefaultMaxIdleConns
+	})
 	cfg, err := config.LoadDefaultConfig(
 		context.Background(),
 		config.WithSharedConfigProfile(s3Profile),
+		config.WithHTTPClient(httpClient),
 	)
 	if err != nil {
 		return err
@@ -706,15 +796,28 @@ func readDiscard(r *http.Response, cksumType string) (int64, string, error) {
 		return 0, "", fmt.Errorf("bad status %d: %v", r.StatusCode, err)
 	}
 
-	n, cksum, err := cos.CopyAndChecksum(io.Discard, r.Body, nil, cksumType)
+	if cksumType == "" || cksumType == cos.ChecksumNone {
+		n, err := io.Copy(io.Discard, r.Body)
+		return n, "", err
+	}
+
+	n, cksum, err := cos.ChecksumReader(r.Body, cksumType)
 	if err != nil {
 		return 0, "", fmt.Errorf("failed to read HTTP response, err: %v", err)
 	}
-	var cksumValue string
-	if cksum != nil {
-		cksumValue = cksum.Value()
+	return n, cksum.Val(), nil
+}
+
+// rangeObjSize returns the full object size from a range GET response:
+// "bytes <start>-<end>/<size>" (206) or "bytes */<size>" (416); 0 when not present
+// Ref: https://tools.ietf.org/html/rfc7233#section-4.2
+func rangeObjSize(hdr http.Header) (size int64) {
+	v := hdr.Get(cos.HdrContentRange)
+	if _, _, size, err := cmn.ParseRangeHdr(v); err == nil {
+		return size
 	}
-	return n, cksumValue, nil
+	fmt.Sscanf(v, cos.HdrContentRangeValPrefix+"*/%d", &size) // 416
+	return size
 }
 
 func timeDelta(time1, time2 time.Time) time.Duration {

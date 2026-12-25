@@ -1,6 +1,7 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
-* Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
 
@@ -65,12 +66,11 @@ func (*putFactory) New(_ xreg.Args, bck *meta.Bck) xreg.Renewable {
 	return p
 }
 
+// construct apc.ActECPut xaction (EC manager runs it via _renewXact => xact.GoRunW)
 func (p *putFactory) Start() error {
 	xec := ECM.NewPutXact(p.Bck.Bucket())
 	xec.DemandBase.Init(cos.GenUUID(), p.Kind(), p.Bck, 0 /*use default*/)
 	p.xctn = xec
-
-	xact.GoRunW(xec)
 	return nil
 }
 
@@ -78,7 +78,7 @@ func (*putFactory) Kind() string     { return apc.ActECPut }
 func (p *putFactory) Get() core.Xact { return p.xctn }
 
 func (p *putFactory) WhenPrevIsRunning(xprev xreg.Renewable) (xreg.WPR, error) {
-	debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) // xreg.usePrev() must've returned true
+	debug.Func(func() { debug.Assertf(false, "%s vs %s", p.Str(p.Kind()), xprev) }) // xreg.usePrev() must've returned true
 	return xreg.WprUse, nil
 }
 
@@ -104,14 +104,15 @@ func newPutXact(bck *cmn.Bck, mgr *Manager) *XactPut {
 
 func (r *XactPut) newPutJogger(mi *fs.Mountpath) *putJogger {
 	j := &putJogger{
-		parent: r,
-		mi:     mi,
-		putCh:  make(chan *request, max(putxBurstSize, r.config.EC.Burst)),
-		xactCh: make(chan *request, max(encodeBurstSize, r.config.EC.Burst)),
+		parent:   r,
+		mi:       mi,
+		putCh:    make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
+		xactCh:   make(chan *request, max(cmn.XactBurstDflt, r.config.EC.Burst)),
+		commitCh: make(chan struct{}, 1),
 	}
 	j.adv.Init(
 		load.FlMem|load.FlCla|load.FlDsk,
-		&load.Extra{Mi: mi, Cfg: &r.config.Disk, RW: true /* heavy IO */},
+		&load.Extra{Mi: mi, Cfg: r.config.Disk, RW: true /* heavy IO */},
 	)
 	j.stopCh.Init()
 	return j

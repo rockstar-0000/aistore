@@ -38,7 +38,7 @@ run_cmd() {
 # 3. when adding/deleting backends, update the 3 (three) functions that follow below:
 
 set_env_backends() {
-  known_backends=( aws gcp azure oci ht )
+  known_backends=( aws gcp azure oci )
   if [[ ! -z $TAGS ]]; then
     ## environment var TAGS may contain any/all build tags, including backends
     for b in "${known_backends[@]}"; do
@@ -64,7 +64,6 @@ set_env_backends() {
         azure) ;;
         gcp)   ;;
         oci)   ;;
-        ht)    ;;
         *)     echo "fatal: unknown backend '$b' in 'AIS_BACKEND_PROVIDERS=${AIS_BACKEND_PROVIDERS}'"; exit 1;;
       esac
     done
@@ -127,7 +126,6 @@ make_backend_conf() {
       azure) backend_conf+=('"azure": {}') ;;
       gcp)   backend_conf+=('"gcp":   {}') ;;
       oci)   backend_conf+=('"oci":   {}') ;;
-      ht)    backend_conf+=('"ht":    {}') ;;
     esac
   done
   echo {$(IFS=$','; echo "${backend_conf[*]}")}
@@ -248,7 +246,7 @@ set_env_tracing_or_skip() {
   echo "Exporter auth-token-file (default:'')"
   read -r exporter_auth_token_file
   if [[ -z "${AIS_TRACING_AUTH_TOKEN_FILE}" ]]; then
-    AIS_TRACING_AUTH_TOKEN_FILE={exporter_auth_token_file}
+    AIS_TRACING_AUTH_TOKEN_FILE=${exporter_auth_token_file}
   fi
 }
 
@@ -277,4 +275,21 @@ make_tracing_conf() {
   fi
 
   echo "${tracing_conf}"
+}
+
+#
+# IPv6 helpers
+#
+
+make_url() {
+  local host="$1" port="$2"
+  local scheme="http"
+  $AIS_USE_HTTPS && scheme="https"
+  if [[ "$host" == \[* ]]; then
+    echo "${scheme}://${host}:${port}"
+  elif [[ "$host" == *:* ]]; then
+    echo "${scheme}://[${host}]:${port}"
+  else
+    echo "${scheme}://${host}:${port}"
+  fi
 }

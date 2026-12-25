@@ -1,7 +1,8 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 // This file contains implementation of the top-level `show` command.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -15,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmd/cli/teb"
 	"github.com/NVIDIA/aistore/cmn"
@@ -27,28 +27,59 @@ import (
 	"github.com/urfave/cli"
 )
 
+type (
+	nodeSnaps struct {
+		DaemonID  string
+		XactSnaps []*core.Snap
+	}
+)
+
+// part of "Usage:" (via 'ais show job --help')
+func formatJobNames() string {
+	const (
+		maxPerLine = 6
+	)
+	var (
+		sb    strings.Builder
+		names = xact.ListDisplayNames(false)
+	)
+	for i, name := range names {
+		if i > 0 && i%maxPerLine == 0 {
+			sb.WriteString("\n\t")
+		}
+		sb.WriteString(name)
+		if i != len(names)-1 {
+			sb.WriteByte('\t')
+		}
+	}
+	sb.WriteByte('\n')
+	return sb.String()
+}
+
 var showJobUsage = "Show running and/or finished jobs:\n" +
 	indent1 + "\t" + formatJobNames() +
 	indent1 + "(use any of these names with 'ais show job' command, or try shortcuts: \"evict\", \"prefetch\", \"copy\", \"delete\", \"ec\")\n" +
 	indent1 + "e.g.:\n" +
-	indent1 + "\t- show job prefetch-listrange\t- show all running prefetch jobs;\n" +
-	indent1 + "\t- show job prefetch\t- same as above;\n" +
-	indent1 + "\t- show job prefetch --top 5\t- show 5 most recent prefetch jobs;\n" +
-	indent1 + "\t- show job tco-cysbohAGL\t- show a given (multi-object copy/transform) job identified by its unique ID;\n" +
-	indent1 + "\t- show job copy-listrange\t- show all running multi-object copies;\n" +
-	indent1 + "\t- show job copy-objects\t- same as above (using display name);\n" +
-	indent1 + "\t- show job copy\t- show all copying jobs including both bucket-to-bucket and multi-object;\n" +
-	indent1 + "\t- show job copy-objects --all\t- show both running and already finished (or stopped) multi-object copies;\n" +
-	indent1 + "\t- show job copy-objects --all --top 10\t- show 10 most recent multi-object copy jobs;\n" +
+	indent1 + "\t- show job prefetch\t- show all running prefetch jobs;\n" +
+	indent1 + "\t- show job copy\t- show all copying jobs (bucket-to-bucket and multi-object);\n" +
+	indent1 + "\t- show job copy-objects\t- show all running multi-object copies (canonical name for 'copy-listrange');\n" +
+	indent1 + "\t- show job ec\t- show all erasure-coding jobs;\n" +
+	indent1 + "\t- show job evict\t- show all running bucket and/or data evicting jobs;\n" +
+	indent1 + "\t- show job list (or: 'show job ls')\t- show all running list-objects jobs;\n" +
 	indent1 + "\t- show job rechunk\t- show all running rechunk jobs;\n" +
-	indent1 + "\t- show job ec\t- show all erasure-coding;\n" +
-	indent1 + "\t- show job list\t- show all running list-objects jobs;\n" +
-	indent1 + "\t- show job ls\t- same as above;\n" +
-	indent1 + "\t- show job ls --refresh 10\t- same as above with periodic _refreshing_ every 10 seconds;\n" +
-	indent1 + "\t- show job ls --refresh 10 --count 4\t- same as above but only for the first four 10-seconds intervals;\n" +
-	indent1 + "\t- show job prefetch --refresh 1m\t- show all running prefetch jobs at 1 minute intervals (until Ctrl-C);\n" +
-	indent1 + "\t- show job evict\t- all running bucket and/or data evicting jobs;\n" +
-	indent1 + "\t- show job --all\t- show absolutely all jobs, running and finished."
+	indent1 + "\t- show job shard-index\t- show all running shard-indexing jobs;\n" +
+	indent1 + "\t- show job tco-cysbohAGL\t- show a specific job by its unique ID;\n" +
+	indent1 + "  filtering and limiting:\n" +
+	indent1 + "\t- show job --all\t- include finished and aborted jobs (default: running only);\n" +
+	indent1 + "\t- show job prefetch --top 5\t- show 5 most recent prefetch jobs;\n" +
+	indent1 + "\t- show job copy-objects --all --top 10\t- 10 most recent multi-object copies, running or finished;\n" +
+	indent1 + "  continuous monitoring:\n" +
+	indent1 + "\t- show job ls --refresh 10\t- refresh every 10 seconds (until Ctrl-C);\n" +
+	indent1 + "\t- show job ls --refresh 10 --count 4\t- same as above, limited to 4 iterations;\n" +
+	indent1 + "\t- show job prefetch --refresh 1m\t- 1-minute refresh interval (until Ctrl-C).\n" +
+	indent1 + "alternative views:\n" +
+	indent1 + "\t- 'ais show rebalance'\t- focused rebalance view with per-target send/receive table;\n" +
+	indent1 + "\t- 'ais performance intra-data'\t- live peer-to-peer RX/TX counters and sizes."
 
 var showJobFlags = append(
 	longRunFlags,
@@ -61,9 +92,8 @@ var showJobFlags = append(
 	unitsFlag,
 	dateTimeFlag,
 	topFlag,
-	// download and dsort only
+	// download only
 	progressFlag,
-	dsortLogFlag,
 )
 
 var showCmdJob = cli.Command{
@@ -79,25 +109,10 @@ var showCmdJob = cli.Command{
 // - be omitted, in part or in total, and may
 // - come in arbitrary order
 func showJobsHandler(c *cli.Context) error {
-	// validation of --filter flag
+	// validate --filter
 	if filterStr := parseStrFlag(c, columnFilterFlag); filterStr != "" {
-		parts := strings.SplitN(filterStr, "=", 2)
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid filter format '%s' - expected 'COLUMN=PATTERN'", filterStr)
-		}
-		columnName := strings.ToUpper(strings.TrimSpace(parts[0]))
-		switch columnName {
-		case jobColNode, jobColID, jobColKind, jobColBucket, jobColState:
-			// valid column
-		default:
-			return fmt.Errorf("invalid column '%s' - valid columns: %s, %s, %s, %s, %s", columnName, jobColNode, jobColID, jobColKind, jobColBucket, jobColState)
-		}
-		pattern := strings.TrimSpace(parts[1])
-		if pattern == "" {
-			return errors.New("filter pattern cannot be empty")
-		}
-		if _, err := regexp.Compile(pattern); err != nil {
-			return fmt.Errorf("invalid filter regex pattern '%s': %v", pattern, err)
+		if _, _, err := parseJobFilter(filterStr); err != nil {
+			return err
 		}
 	}
 
@@ -180,8 +195,6 @@ func showJobsDo(c *cli.Context, name, xid, daemonID string, bck cmn.Bck) (int, e
 		switch name {
 		case cmdDownload:
 			return _showJobs(c, cmdDownload, xid, daemonID, bck, false /*caption, here and elsewhere*/)
-		case cmdDsort:
-			return _showJobs(c, cmdDsort, xid, daemonID, bck, false)
 		case commandETL:
 			_, otherID, _ := xid2Name(xid)
 			return _showJobs(c, commandETL, otherID /*etl name*/, daemonID, bck, false)
@@ -211,7 +224,7 @@ func showJobsDo(c *cli.Context, name, xid, daemonID string, bck cmn.Bck) (int, e
 
 func _jname(xname, xid string) string { return xname + "[" + xid + "]" }
 
-func jobCptn(c *cli.Context, name, xid, ctlmsg string, onlyActive, byTarget bool) {
+func jobCptn(c *cli.Context, name, xid string, ctlmsgs []string, onlyActive, byTarget bool) {
 	var (
 		s, tip string
 	)
@@ -222,8 +235,15 @@ func jobCptn(c *cli.Context, name, xid, ctlmsg string, onlyActive, byTarget bool
 	}
 	if xid != "" {
 		jname := _jname(name, xid)
-		if ctlmsg != "" {
-			actionCptn(c, jname, "(run options:", fcyan(ctlmsg)+")", tip)
+		if len(ctlmsgs) > 0 {
+			var msg string
+			if len(ctlmsgs) == 1 {
+				msg = ctlmsgs[0]
+			} else {
+				// multi-line: preserve all aggregated ctl messages without guessing delimiters
+				msg = "\n  " + strings.Join(ctlmsgs, "\n  ") + "\n"
+			}
+			actionCptn(c, jname, "(ctl:", fcyan(msg)+")", tip)
 		} else {
 			actionCptn(c, jname, tip)
 		}
@@ -246,8 +266,6 @@ func _showJobs(c *cli.Context, name, xid, daemonID string, bck cmn.Bck, caption 
 		return showDownloads(c, xid, caption)
 	case commandETL:
 		return showETLs(c, xid, caption)
-	case cmdDsort:
-		return showDsorts(c, xid, caption)
 	default:
 		var (
 			// finished or not, always try to show when xid provided
@@ -283,26 +301,6 @@ func showDownloads(c *cli.Context, id string, caption bool) (int, error) {
 	}
 	// display status of a download job identified by its JOB_ID
 	return 1, downloadJobStatus(c, id)
-}
-
-func showDsorts(c *cli.Context, id string, caption bool) (int, error) {
-	var (
-		usejs      = flagIsSet(c, jsonFlag)
-		onlyActive = !flagIsSet(c, allJobsFlag)
-	)
-	if id == "" {
-		list, err := api.ListDsort(apiBP, parseStrFlag(c, regexJobsFlag), onlyActive)
-		l := len(list)
-		if err != nil || l == 0 {
-			return l, V(err)
-		}
-		if caption {
-			jobCptn(c, cmdDsort, id, "" /*ctlmsg*/, onlyActive, false)
-		}
-		return l, dsortJobsList(c, list, usejs)
-	}
-
-	return 1, dsortJobStatus(c, id)
 }
 
 //
@@ -421,13 +419,6 @@ func xactListTopN(xs xact.MultiSnap, xactKind string, xactIDs []string, topN int
 }
 
 func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.MultiSnap) (int, error) {
-	type (
-		nodeSnaps struct {
-			DaemonID  string
-			XactSnaps []*core.Snap
-		}
-	)
-
 	// first, extract snaps for: xargs.ID, Kind
 	filteredXs := make(xact.MultiSnap, 8)
 
@@ -446,8 +437,11 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 
 	// second, filteredXs => dts templates
 	var (
-		dts    = make([]nodeSnaps, 0, len(filteredXs))
-		ctlmsg string
+		dts = make([]nodeSnaps, 0, len(filteredXs))
+
+		// collected per-target ctl messages (unique, deterministic)
+		ctlmsgs []string
+		seenCtl = make(map[string]struct{}, len(filteredXs))
 
 		totals core.Stats
 
@@ -457,6 +451,7 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 		jwfmax = [3]int{}
 
 		fromToBck, haveBck bool
+		isRemotePagination bool
 	)
 	for tid, snaps := range filteredXs {
 		if len(snaps) == 0 {
@@ -465,11 +460,16 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 		if xargs.DaemonID != "" && xargs.DaemonID != tid {
 			continue
 		}
-		if !snaps[0].SrcBck.IsEmpty() {
-			debug.Assert(!snaps[0].DstBck.IsEmpty())
+		snap := snaps[0]
+		if !snap.SrcBck.IsEmpty() {
+			debug.AssertFunc(func() bool { return !snap.DstBck.IsEmpty() })
 			fromToBck = true
-		} else if !snaps[0].Bck.IsEmpty() {
+		} else if bck := snap.Bck; !bck.IsEmpty() {
 			haveBck = true
+			if snap.Kind == apc.ActList {
+				// when random DT paginates via backend.ListObjects and sends pages to (N - 1)
+				isRemotePagination = isRemotePagination || strings.Contains(snap.CtlMsg, apc.LsoCtlMsgRemote)
+			}
 		}
 
 		// [parallelism]
@@ -481,23 +481,15 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 		jwfmin[1] = min(jwfmin[1], w)
 		jwfmin[2] = min(jwfmin[2], f)
 
-		// a.k.a "run options"
-		// try to show more but not too much
-		nmsg := snaps[0].CtlMsg
-		switch {
-		case nmsg == "":
-			// do nothing
-		case ctlmsg == "":
-			ctlmsg = nmsg
-		case strings.HasSuffix(ctlmsg, "..."):
-			// do nothing
-		case strings.Contains(ctlmsg, nmsg):
-			// do nothing
-		default:
-			ctlmsg += "; " + nmsg
+		// ctl: try to show more but not too much (but keep it structured)
+		if nmsg := snaps[0].CtlMsg; nmsg != "" {
+			if _, ok := seenCtl[nmsg]; !ok {
+				seenCtl[nmsg] = struct{}{}
+				ctlmsgs = append(ctlmsgs, nmsg)
+			}
 		}
 
-		dts = append(dts, nodeSnaps{DaemonID: tid, XactSnaps: snaps}) // <--- this gets ultimately displayed via static template
+		dts = append(dts, nodeSnaps{DaemonID: tid, XactSnaps: snaps}) // displayed via static template
 
 		// totals
 		for _, xsnap := range snaps {
@@ -514,19 +506,17 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 		return dts[i].DaemonID < dts[j].DaemonID // ascending by node id/name
 	})
 
+	// make ctl deterministic regardless of map iteration order
+	if len(ctlmsgs) > 1 {
+		sort.Strings(ctlmsgs)
+	}
+
 	_, xname := xact.GetKindName(xargs.Kind)
 	if caption {
-		s := _parallelism(jwfmin, jwfmax)
-		if s != "" {
-			ctlmsg = strings.TrimSuffix(ctlmsg, " ")
-			switch ctlmsg {
-			case "":
-				ctlmsg = s
-			default:
-				ctlmsg += ", " + s
-			}
+		if s := _parallelism(jwfmin, jwfmax); s != "" {
+			ctlmsgs = append(ctlmsgs, s)
 		}
-		jobCptn(c, xname, xargs.ID, ctlmsg, xargs.OnlyRunning, xargs.DaemonID != "")
+		jobCptn(c, xname, xargs.ID, ctlmsgs, xargs.OnlyRunning, xargs.DaemonID != "")
 	}
 
 	// multiple target nodes: append totals as a single special `nodeSnap`
@@ -572,10 +562,8 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 	// columnar filtering for --filter flag on `ais show job`
 	filterStr := parseStrFlag(c, columnFilterFlag)
 	if filterStr != "" {
-		parts := strings.SplitN(filterStr, "=", 2)
-		columnName := strings.ToUpper(strings.TrimSpace(parts[0]))
-		pattern := strings.TrimSpace(parts[1])
-		regex, _ := regexp.Compile(pattern) // Pre-validated in showJobsHandler
+		columnName, regex, err := parseJobFilter(filterStr)
+		debug.AssertNoErr(err) // validated in showJobsHandler
 
 		filtered := make([]nodeSnaps, 0, len(dts))
 		for _, nodeSnap := range dts {
@@ -598,7 +586,7 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 
 	l := len(dts)
 	var (
-		err error
+		tmpl, noHdrTmpl string
 
 		usejs       = flagIsSet(c, jsonFlag)
 		hideHeader  = flagIsSet(c, noHeaderFlag)
@@ -612,36 +600,46 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 	opts := teb.Opts{AltMap: teb.FuncMapUnits(units, datedTime), UseJSON: usejs}
 	switch xargs.Kind {
 	case apc.ActECGet:
-		if hideHeader {
-			err = teb.Print(dts, teb.XactECGetNoHdrTmpl, opts)
-		} else {
-			err = teb.Print(dts, teb.XactECGetTmpl, opts)
-		}
+		tmpl, noHdrTmpl = teb.XactECGetTmpl, teb.XactECGetNoHdrTmpl
 	case apc.ActECPut:
-		if hideHeader {
-			err = teb.Print(dts, teb.XactECPutNoHdrTmpl, opts)
-		} else {
-			err = teb.Print(dts, teb.XactECPutTmpl, opts)
+		tmpl, noHdrTmpl = teb.XactECPutTmpl, teb.XactECPutNoHdrTmpl
+	case apc.ActRebalance:
+		showAll := flagIsSet(c, allJobsFlag)
+		if !usejs && rebMultiSnapCleanup(filteredXs, xargs.DaemonID, showAll) {
+			tw := newTabWriter(c)
+			ropts := rebShowOpts{
+				daemonID:   xargs.DaemonID,
+				units:      units,
+				datedTime:  datedTime,
+				hideHeader: hideHeader,
+				showAll:    showAll,
+			}
+			_, _, printed, _ := showRebSnaps(c, tw, filteredXs, ropts)
+			if printed {
+				return l, nil
+			}
+		}
+		tmpl, noHdrTmpl = teb.XactRebalanceTmpl, teb.XactRebalanceNoHdrTmpl
+	case apc.ActList:
+		switch {
+		case isRemotePagination:
+			tmpl, noHdrTmpl = teb.XactListRemoteTmpl, teb.XactListRemoteNoHdrTmpl
+		case haveBck:
+			tmpl, noHdrTmpl = teb.XactBucketTmpl, teb.XactNoHdrBucketTmpl
+		default:
+			tmpl, noHdrTmpl = teb.XactNoBucketTmpl, teb.XactNoHdrNoBucketTmpl
 		}
 	default:
 		switch {
-		case fromToBck && hideHeader:
-			err = teb.Print(dts, teb.XactNoHdrFromToTmpl, opts)
 		case fromToBck:
-			err = teb.Print(dts, teb.XactFromToTmpl, opts)
-		case haveBck && hideHeader:
-			err = teb.Print(dts, teb.XactNoHdrBucketTmpl, opts)
+			tmpl, noHdrTmpl = teb.XactFromToTmpl, teb.XactNoHdrFromToTmpl
 		case haveBck:
-			err = teb.Print(dts, teb.XactBucketTmpl, opts)
+			tmpl, noHdrTmpl = teb.XactBucketTmpl, teb.XactNoHdrBucketTmpl
 		default:
-			if hideHeader {
-				err = teb.Print(dts, teb.XactNoHdrNoBucketTmpl, opts)
-			} else {
-				err = teb.Print(dts, teb.XactNoBucketTmpl, opts)
-			}
+			tmpl, noHdrTmpl = teb.XactNoBucketTmpl, teb.XactNoHdrNoBucketTmpl
 		}
 	}
-	if err != nil {
+	if err := _xlistPrint(dts, hideHeader, opts, tmpl, noHdrTmpl); err != nil {
 		return l, err
 	}
 	if !flagIsSet(c, verboseJobFlag) {
@@ -658,7 +656,7 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 			_, name = xact.GetKindName(di.XactSnaps[0].Kind)
 			err     error
 		)
-		debug.Assert(name != "", di.XactSnaps[0].Kind)
+		debug.Func(func() { debug.Assert(name != "", di.XactSnaps[0].Kind) })
 		actionCptn(c, meta.Tname(di.DaemonID)+":", fmt.Sprintf("%s[%s] stats", name, di.XactSnaps[0].ID))
 
 		if hideHeader {
@@ -671,6 +669,13 @@ func xlistByKindID(c *cli.Context, xargs *xact.ArgsMsg, caption bool, xs xact.Mu
 		}
 	}
 	return l, nil
+}
+
+func _xlistPrint(dts []nodeSnaps, hideHeader bool, opts teb.Opts, tmpl, noHdrTmpl string) error {
+	if hideHeader {
+		return teb.Print(dts, noHdrTmpl, opts)
+	}
+	return teb.Print(dts, tmpl, opts)
 }
 
 // ctlmsg += _parallelism()
@@ -701,4 +706,29 @@ func _parallelism(jwfmin, jwfmax [3]int) (s string) {
 		}
 	}
 	return s
+}
+
+// parse --filter COLUMN=PATTERN
+// - split at the first '='; keep the pattern verbatim (regex escapes are not name/value escapes)
+func parseJobFilter(filterStr string) (columnName string, regex *regexp.Regexp, _ error) {
+	name, pattern, ok := strings.Cut(filterStr, "=")
+	if !ok {
+		return "", nil, fmt.Errorf("invalid filter format %q - expected 'COLUMN=PATTERN'", filterStr)
+	}
+	columnName = strings.ToUpper(strings.TrimSpace(name))
+	switch columnName {
+	case jobColNode, jobColID, jobColKind, jobColBucket, jobColState:
+	default:
+		return "", nil, fmt.Errorf("invalid column %q - valid columns: %s, %s, %s, %s, %s",
+			columnName, jobColNode, jobColID, jobColKind, jobColBucket, jobColState)
+	}
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return "", nil, errors.New("filter pattern cannot be empty")
+	}
+	regex, err := regexp.Compile(pattern)
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid filter regex pattern %q: %v", pattern, err)
+	}
+	return columnName, regex, nil
 }

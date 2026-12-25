@@ -1,6 +1,7 @@
 // Package env contains environment variables
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package env
 
@@ -15,6 +16,7 @@ package env
 const (
 	OCIConfigFilePath              = "OCI_CLI_CONFIG_FILE" // defaults to ~/.oci/config
 	OCIProfile                     = "OCI_CLI_PROFILE"     // defaults to DEFAULT
+	OCIInstancePrincipalAuth       = "OCI_INSTANCE_PRINCIPAL_AUTH"
 	OCITenancyOCID                 = "OCI_TENANCY_OCID"
 	OCICompartmentOCID             = "OCI_COMPARTMENT_OCID"
 	OCIUserOCID                    = "OCI_USER_OCID"

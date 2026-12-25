@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -49,12 +50,15 @@ func createBucket(c *cli.Context, bck cmn.Bck, props *cmn.BpropsToSet, dontHeadR
 func destroyBuckets(c *cli.Context, buckets []cmn.Bck) (cmn.Bck, error) {
 	for i := range buckets {
 		bck := buckets[i]
-		empty, errEmp := isBucketEmpty(bck, true /*cached*/)
-		if errEmp == nil && !empty {
-			if !flagIsSet(c, yesFlag) {
-				if !confirm(c, fmt.Sprintf("Proceed to destroy %s?", bck.String())) {
-					continue
-				}
+
+		// confirm (cloud buckets: expects ErrUnsupp error from proxy)
+		if !flagIsSet(c, yesFlag) && !bck.IsCloud() {
+			empty, err := isBucketEmpty(bck, true /*cached*/)
+			if err != nil && !cmn.IsStatusNotFound(err) {
+				return bck, err
+			}
+			if err == nil && !empty && !confirm(c, fmt.Sprintf("Proceed to destroy %s?", bck.String())) {
+				continue
 			}
 		}
 
@@ -199,7 +203,7 @@ func _lsTip(c *cli.Context, qbck cmn.QueryBcks) {
 		fmt.Fprintln(c.App.Writer, what1)
 		return
 	}
-	if flagIsSet(c, bckSummaryFlag) {
+	if flagIsSet(c, bckSummaryFlag) || flagIsSet(c, allObjsOrBcksFlag) {
 		fmt.Fprintf(c.App.Writer, what2+"\n", qbck)
 	} else {
 		fmt.Fprintf(c.App.Writer, what2+" "+h1+"\n", qbck, qflprn(allObjsOrBcksFlag))
@@ -240,6 +244,9 @@ func reformatBackendProps(c *cli.Context, nvs cos.StrKVs) error {
 	}
 
 	nvs[cmn.PropBackendBckName] = originBck.Name
+	nvs[cmn.PropBackendBckNsUUID] = originBck.Ns.UUID
+	nvs[cmn.PropBackendBckNsName] = originBck.Ns.Name
+
 	if v, ok = nvs[cmn.PropBackendBckProvider]; ok && v != "" {
 		var err error
 		nvs[cmn.PropBackendBckProvider], err = cmn.NormalizeProvider(v)
@@ -329,11 +336,16 @@ func headBckTable(c *cli.Context, props, defProps *cmn.Bprops, section string) (
 	if section != "" {
 		tmpPropList := propList[:0]
 		for _, v := range propList {
-			if strings.HasPrefix(v.Name, section) {
+			if v.Name == section || strings.HasPrefix(v.Name, section+".") {
 				tmpPropList = append(tmpPropList, v)
 			}
 		}
 		propList = tmpPropList
+		if len(propList) == 0 {
+			hint := fmt.Sprintf("no non-default values in section %q; try '--json' to see all supported properties", section)
+			actionNote(c, hint)
+			return nil
+		}
 	}
 
 	if colored {

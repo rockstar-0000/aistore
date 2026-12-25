@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -22,7 +23,6 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/xact"
 
@@ -45,14 +45,18 @@ type txnCln struct {
 	}
 }
 
-// TODO: IC(c.uuid) vs _committed_ xid (currently asserted)
-// TODO: cleanup upon failures
-
 ////////////
 // txnCln //
 ////////////
 
-func (c *txnCln) init(msg *apc.ActMsg, bck *meta.Bck, config *cmn.Config, waitmsync bool) *txnCln {
+func (c *txnCln) init(msg *apc.ActMsg, bck *meta.Bck, uuid string, waitmsync bool) {
+	config := cmn.GCO.Get()
+	c.uuid = uuid
+	if uuid == "" {
+		c.uuid = cos.GenUUID()
+	}
+	c.smap = c.p.owner.smap.get()
+
 	query := make(url.Values, 3)
 	if bck == nil {
 		c.path = apc.URLPathTxn.S
@@ -60,6 +64,7 @@ func (c *txnCln) init(msg *apc.ActMsg, bck *meta.Bck, config *cmn.Config, waitms
 		c.path = apc.URLPathTxn.Join(bck.Name)
 		query = bck.AddToQuery(query)
 	}
+
 	c.timeout.netw = 2 * config.Timeout.MaxKeepalive.D()
 	c.timeout.host = config.Timeout.MaxHostBusy.D()
 	if !waitmsync { // when commit does not block behind metasync
@@ -70,7 +75,6 @@ func (c *txnCln) init(msg *apc.ActMsg, bck *meta.Bck, config *cmn.Config, waitms
 	c.msg = c.p.newAmsg(msg, nil, c.uuid)
 	body := cos.MustMarshal(c.msg)
 	c.req = cmn.HreqArgs{Method: http.MethodPost, Query: query, Body: body}
-	return c
 }
 
 func (c *txnCln) begin(what fmt.Stringer) (err error) {
@@ -84,6 +88,33 @@ func (c *txnCln) begin(what fmt.Stringer) (err error) {
 	}
 	freeBcastRes(results)
 	return err
+}
+
+// beginValidateXid: begin phase with xid validation
+// For xactions using genBEID (like archive, TCO), all targets must return the same xid.
+// If xids differ, abort with ErrBusy.
+func (c *txnCln) beginValidateXid(what fmt.Stringer) (xid string, err error) {
+	results := c.bcast(apc.Begin2PC, c.timeout.netw)
+	for _, res := range results {
+		if res.err != nil {
+			err = res.toErr()
+			c.bcastAbort(what, err)
+			freeBcastRes(results)
+			return "", err
+		}
+		resID := res.header.Get(apc.HdrXactionID)
+		if xid == "" {
+			xid = resID
+		} else if xid != resID {
+			// Different targets generated different xids
+			err = cmn.NewErrBusy("xaction", what.String(), "xid mismatch: "+xid+" vs "+resID+" (from "+res.si.StringEx()+")")
+			c.bcastAbort(what, err)
+			freeBcastRes(results)
+			return "", err
+		}
+	}
+	freeBcastRes(results)
+	return xid, nil
 }
 
 // returns cluster-wide (global) xaction UUID or - for assorted multi-object (list|range) xactions
@@ -150,7 +181,15 @@ func (c *txnCln) bcast(phase string, timeout time.Duration) (results sliceResult
 }
 
 func (c *txnCln) bcastAbort(what fmt.Stringer, err error) {
-	nlog.Errorf("Abort %q %s: %v %s", c.msg.Action, what, err, c.msg)
+	var (
+		e *cmn.ErrBucketAlreadyExists
+		s = fmt.Sprintf("Abort %q %s: %v %s", c.msg.Action, what, err, c.msg)
+	)
+	if cmn.IsErrBucketAlreadyExists(err) || errors.As(err, &e) {
+		nlog.Warningln(s)
+	} else {
+		nlog.Errorln(s)
+	}
 	results := c.bcast(apc.Abort2PC, 0)
 	freeBcastRes(results)
 }
@@ -158,14 +197,15 @@ func (c *txnCln) bcastAbort(what fmt.Stringer, err error) {
 func (c *txnCln) createDstBck(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, waitmsync bool) (existsTo bool, _ error) {
 	p := c.p
 	ctx := &bmdModifier{
-		pre:   bmodCpProps,
-		final: p.bmodSync,
-		msg:   msg,
-		txnID: c.uuid,
-		bcks:  []*meta.Bck{bckFrom, bckTo},
-		wait:  waitmsync,
+		pre:      p.bmodCpProps,
+		final:    p.bmodSync,
+		msg:      msg,
+		txnID:    c.uuid,
+		bcks:     []*meta.Bck{bckFrom, bckTo},
+		wait:     waitmsync,
+		lockSmap: true, // bmodCpProps may inherit defaults after reloading the source
 	}
-	bmd, err := p.owner.bmd.modify(ctx)
+	bmd, err := p.modifyBMD(ctx)
 	if err != nil {
 		c.bcastAbort(bckFrom, err)
 		return false, err
@@ -218,7 +258,8 @@ func (p *proxy) createBucket(msg *apc.ActMsg, bck *meta.Bck, remoteHdr http.Head
 		if bck.IsRemoteAIS() {
 			// remais alias => uuid
 			bck.Ns.UUID = remoteHdr.Get(apc.HdrRemAisUUID)
-			debug.Assert(cos.IsValidUUID(bck.Ns.UUID))
+			debug.AssertFunc(func() bool { return cos.IsValidUUID(bck.Ns.UUID) })
+			debug.Assert(bck.Ns.UUID != "remais", "cannot have remote AIS alias in BMD") // TODO: remove
 		}
 	case backend != nil: // remote backend exists
 		if bprops == nil {
@@ -229,10 +270,8 @@ func (p *proxy) createBucket(msg *apc.ActMsg, bck *meta.Bck, remoteHdr http.Head
 		cloudProps, present := bmd.Get(backend)
 		debug.Assert(present)
 		bprops.Versioning.Enabled = cloudProps.Versioning.Enabled // always takes precedence
-	case bck.IsHT():
-		return cmn.NewErrNotImpl("create", "bucket for HTTP provider")
 	case bck.IsCloud():
-		debug.Assert(len(skipLookup) > 0 && skipLookup[0])
+		debug.AssertFunc(func() bool { return len(skipLookup) > 0 && skipLookup[0] })
 		fallthrough
 	default:
 		// three distinct cases here:
@@ -261,26 +300,34 @@ func (p *proxy) _createBucketWithProps(msg *apc.ActMsg, bck *meta.Bck, bprops *c
 		return cmn.NewErrBckAlreadyExists(bck.Bucket())
 	}
 
+	if bprops.EC.Enabled && cmn.Rom.EcStreams() > 0 {
+		if err := p.ec.on(p, p.ec.timeout()); err != nil {
+			return err
+		}
+	}
+
 	// 2. begin
 	var (
 		waitmsync = true // commit blocks behind metasync
-		c         = p.newTxnC(msg, bck, waitmsync)
+		c         = &txnCln{p: p}
 	)
+	c.init(msg, bck, "" /*uuid*/, waitmsync)
 	if err := c.begin(bck); err != nil {
 		return err
 	}
 
 	// 3. update BMD locally & metasync updated BMD
 	ctx := &bmdModifier{
-		pre:      bmodCreate,
+		pre:      p.bmodCreate,
 		final:    p.bmodSync,
 		wait:     waitmsync,
 		msg:      &c.msg.ActMsg,
 		txnID:    c.uuid,
 		bcks:     []*meta.Bck{bck},
 		setProps: bprops,
+		lockSmap: lockSmapForBprops(nil, bprops),
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		c.bcastAbort(bck, err)
 		return err
 	}
@@ -293,8 +340,12 @@ func (p *proxy) _createBucketWithProps(msg *apc.ActMsg, bck *meta.Bck, bprops *c
 	return err
 }
 
-func bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
+// on create, check placement and on-demand RL against current members, including inherited props
+func (p *proxy) bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
 	bck := ctx.bcks[0]
+	if _, err := p.checkBpropsVer(nil, ctx.setProps, p.owner.smap.get(), ctx.msg.Action); err != nil {
+		return err
+	}
 	added := clone.add(bck, ctx.setProps)
 	if !added {
 		err = cmn.NewErrBckAlreadyExists(bck.Bucket())
@@ -302,6 +353,7 @@ func bmodCreate(ctx *bmdModifier, clone *bucketMD) (err error) {
 	return
 }
 
+// remove the bucket on destroy or when rolling back a failed create
 func bmodRm(ctx *bmdModifier, clone *bucketMD) error {
 	bck := ctx.bcks[0]
 	if _, present := clone.Get(bck); !present {
@@ -327,8 +379,9 @@ func (p *proxy) makeNCopies(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 	// 2. begin
 	var (
 		waitmsync = true
-		c         = p.newTxnC(msg, bck, waitmsync)
+		c         = &txnCln{p: p}
 	)
+	c.init(msg, bck, "" /*uuid*/, waitmsync)
 	if err := c.begin(bck); err != nil {
 		return "", err
 	}
@@ -350,7 +403,7 @@ func (p *proxy) makeNCopies(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 		propsToUpdate: updateProps,
 		bcks:          []*meta.Bck{bck},
 	}
-	bmd, errM := p.owner.bmd.modify(ctx)
+	bmd, errM := p.modifyBMD(ctx)
 	if errM != nil {
 		c.bcastAbort(bck, errM)
 		return "", errM
@@ -374,6 +427,7 @@ func (p *proxy) makeNCopies(msg *apc.ActMsg, bck *meta.Bck) (string, error) {
 	return xid, nil
 }
 
+// save the previous mirror settings in case make-n-copies fails to commit
 func bmodMirror(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck             = ctx.bcks[0]
@@ -426,16 +480,46 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 			bargs.hdr = remoteBckProps
 		}
 		nprops = bargs.inheritMerge()
+		nprops.OnDiskFormat = bprops.OnDiskFormat
 	default:
 		return "", fmt.Errorf(fmtErrInvaldAction, msg.Action, []string{apc.ActSetBprops, apc.ActResetBprops})
+	}
+
+	// serialize with weight updates and membership operations
+	if _uniformPlacement(bprops) != _uniformPlacement(nprops) {
+		if err := p.beginMembership(msg.Action); err != nil {
+			return "", err
+		}
+		defer p.endMembership()
+	}
+	smap := p.owner.smap.get()
+	replace, err := p.checkBckPlacement(bck, nprops, smap, msg.Action)
+	if err != nil {
+		return "", err
+	}
+	var (
+		gfnCtx    *smapModifier
+		published bool
+	)
+	if replace {
+		gfnCtx = &smapModifier{smap: smap}
+		if err := p.notifyEarlyGFN(gfnCtx, smap, "", nil); err != nil {
+			return "", err
+		}
+		defer func() {
+			if !published {
+				p.stopEarlyGFN(gfnCtx, "")
+			}
+		}()
 	}
 	// msg{propsToUpdate} => nmsg{nprops} and prep context(nmsg)
 	nmsg := *msg
 	nmsg.Value = nprops
 	var (
 		waitmsync = true
-		c         = p.newTxnC(&nmsg, bck, waitmsync)
+		c         = &txnCln{p: p}
 	)
+	c.init(&nmsg, bck, "" /*uuid*/, waitmsync)
 	if err := c.begin(bck); err != nil {
 		return "", err
 	}
@@ -449,18 +533,31 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 		txnID:    c.uuid,
 		setProps: nprops,
 		bcks:     []*meta.Bck{bck},
+		lockSmap: lockSmapForBprops(bprops, nprops),
 	}
-	bmd, err := p.owner.bmd.modify(ctx)
+	bmd, err := p.modifyBMD(ctx)
 	if err != nil {
 		c.bcastAbort(bck, err)
 		return "", err
 	}
 	c.msg.BMDVersion = bmd.version()
+	published = true
 
-	// 4. if remirror|re-EC|TBD-storage-svc
-	// NOTE: setting up IC listening prior to committing (and confirming xid) here and elsewhere
-	if ctx.needReMirror || ctx.needReEC {
-		action := cos.Ternary(ctx.needReEC, apc.ActECEncode, apc.ActMakeNCopies)
+	// 4. if remirror|re-EC|rechunk|TBD-storage-svc
+	// A single bucket-props update can start at most one layout xaction.
+	debug.Assert(!ctx.needReMirror || !ctx.needReEC)     // not both re-mirror and re-EC
+	debug.Assert(!ctx.needReMirror || !ctx.needReChunks) // not both re-mirror and rechunk
+	debug.Assert(!ctx.needReEC || !ctx.needReChunks)     // not both re-EC and rechunk
+
+	// setting up IC listening prior to committing (and confirming xid) here and elsewhere
+	if ctx.needReMirror || ctx.needReEC || ctx.needReChunks {
+		action := apc.ActMakeNCopies
+		if ctx.needReEC {
+			action = apc.ActECEncode
+		}
+		if ctx.needReChunks {
+			action = apc.ActRechunk
+		}
 		nl := xact.NewXactNL(c.uuid, action, &c.smap.Smap, nil, bck.Bucket())
 		nl.SetOwner(equalIC)
 		p.ic.registerEqual(regIC{nl: nl, smap: c.smap, query: c.req.Query})
@@ -471,10 +568,18 @@ func (p *proxy) setBprops(msg *apc.ActMsg, bck *meta.Bck, nprops *cmn.Bprops) (s
 	if rerr != nil {
 		c.bcastAbort(bck, rerr) // cleanup
 	}
+	if ctx.rmdCtx != nil {
+		// RMD is already in flight - not aborting rebalance
+		xid = ctx.rmdCtx.rebID
+		if rerr != nil {
+			rerr = fmt.Errorf("%w (placement rebalance %s)", rerr, xid)
+		}
+	}
 	return xid, rerr
 }
 
-// compare w/ bmodUpdateProps
+// on set/reset bucket props, determine which layout xaction to start
+// recheck placement and on-demand RL before saving the BMD as nodes may have joined since begin
 func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 	var (
 		targetCnt       int
@@ -482,13 +587,48 @@ func (p *proxy) bmodSetProps(ctx *bmdModifier, clone *bucketMD) (err error) {
 		bprops, present = clone.Get(bck)
 	)
 	debug.Assert(present)
-	if ctx.msg.Action == apc.ActSetBprops {
-		bck.Props = bprops
+
+	// membership serialization and early GFN were decided before begin
+	if _uniformPlacement(bck.Props) != _uniformPlacement(bprops) {
+		err := fmt.Errorf("%s: placement changed during %s, retry", bck, ctx.msg.Action)
+		return cmn.NewErrHTTP(nil, err, http.StatusConflict)
 	}
+	bck.Props = bprops
 	ctx.needReMirror = _reMirror(bprops, ctx.setProps)
-	targetCnt, ctx.needReEC = _reEC(bprops, ctx.setProps, bck, p.owner.smap.get())
-	debug.Assert(!ctx.needReEC || ctx.setProps.Validate(targetCnt) == nil)
+	smap := p.owner.smap.get()
+	targetCnt, ctx.needReEC = _reEC(bprops, ctx.setProps, bck, smap)
+	ctx.needReChunks = ctx.setProps.Chunks.NeedsRechunk(&bprops.Chunks)
+	replace, err := p.checkBckPlacement(bck, ctx.setProps, smap, ctx.msg.Action)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case ctx.needReMirror && (ctx.needReEC || ctx.needReChunks || replace),
+		ctx.needReEC && (ctx.needReChunks || replace), ctx.needReChunks && replace:
+		return fmt.Errorf("%s: a single properties update cannot start multiple layout xactions", bck.Cname(""))
+	}
+	// TODO: reset may inherit cluster EC defaults that require more targets than we have
+	// - validate the resulting props in setBprops prior to begin
+	debug.AssertFunc(func() bool { return !ctx.needReEC || ctx.setProps.Validate(targetCnt) == nil })
 	clone.set(bck, ctx.setProps)
+
+	if replace {
+		// Reserve and persist the rebalance generation before committing BMD.
+		// The final callback installs the listener and distributes both together.
+		rmdCtx := &rmdModifier{
+			pre: func(_ *rmdModifier, rmd *rebMD) {
+				rmd.inc()
+				rmd.PlacementBMDVersion = clone.version()
+			},
+			p: p, limited: true, bck: bck.Bucket(),
+			smapCtx: &smapModifier{smap: smap, msg: ctx.msg},
+		}
+		if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
+			return fmt.Errorf("failed to persist rebalance metadata (bucket properties unchanged): %w", err)
+		}
+		ctx.rmdCtx = rmdCtx
+	}
 	return nil
 }
 
@@ -506,8 +646,9 @@ func (p *proxy) renameBucket(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (xid str
 	// 2. begin
 	var (
 		waitmsync = true
-		c         = p.newTxnC(msg, bckFrom, waitmsync)
+		c         = &txnCln{p: p}
 	)
+	c.init(msg, bckFrom, "" /*uuid*/, waitmsync)
 	_ = bckTo.AddUnameToQuery(c.req.Query, apc.QparamBckTo)
 	if err := c.begin(bckFrom); err != nil {
 		return "", err
@@ -523,7 +664,7 @@ func (p *proxy) renameBucket(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (xid str
 		wait:         waitmsync,
 		singleTarget: c.smap.CountActiveTs() == 1,
 	}
-	bmd, err = p.owner.bmd.modify(bmdCtx)
+	bmd, err = p.modifyBMD(bmdCtx)
 	if err != nil {
 		c.bcastAbort(bckFrom, err)
 		return "", err
@@ -550,6 +691,7 @@ func (p *proxy) renameBucket(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (xid str
 	return xid, nil
 }
 
+// on rename, keep the source marked until the renaming xaction calls back (see bmodPostMv)
 func bmodMv(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bckFrom, bckTo  = ctx.bcks[0], ctx.bcks[1]
@@ -574,13 +716,14 @@ func (p *proxy) tcb(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, dryRun bool) (str
 		return "", cmn.NewErrAisBckNotFound(bckFrom.Bucket())
 	}
 	_, existsTo := bmd.Get(bckTo)
-	debug.Assert(existsTo || bckTo.IsAIS())
+	debug.AssertFunc(func() bool { return existsTo || bckTo.IsAIS() })
 
 	// 2. begin
 	var (
 		waitmsync = !dryRun && !existsTo
-		c         = p.newTxnC(msg, bckFrom, waitmsync)
+		c         = &txnCln{p: p}
 	)
+	c.init(msg, bckFrom, "" /*uuid*/, waitmsync)
 	_ = bckTo.AddUnameToQuery(c.req.Query, apc.QparamBckTo)
 	err := c.begin(bckFrom)
 	if err != nil {
@@ -618,26 +761,19 @@ func (p *proxy) tcb(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, dryRun bool) (str
 }
 
 // transform or copy a list or a range of objects
-func (p *proxy) tcobjs(bckFrom, bckTo *meta.Bck, config *cmn.Config, msg *apc.ActMsg, tcomsg *cmn.TCOMsg) (string, error) {
+func (p *proxy) tcobjs(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg, tcomsg *cmn.TCOMsg) (string, error) {
 	// 1. prep
 	var (
 		_, existsTo = p.owner.bmd.get().Get(bckTo) // cleanup on fail: destroy if created
 		waitmsync   = !tcomsg.TCBMsg.DryRun && !existsTo
 	)
-	c := &txnCln{
-		p:    p,
-		uuid: tcomsg.TxnUUID, // (ref050724)
-		smap: p.owner.smap.get(),
-	}
-	if c.uuid == "" {
-		c.uuid = cos.GenUUID()
-	}
-	c.init(msg, bckFrom, config, waitmsync)
+	c := &txnCln{p: p}
+	c.init(msg, bckFrom, tcomsg.TxnUUID /*ref050724*/, waitmsync)
 
 	_ = bckTo.AddUnameToQuery(c.req.Query, apc.QparamBckTo)
 
-	// 2. begin
-	err := c.begin(bckFrom)
+	// 2. begin with xid validation (TCO uses genBEID - need to ensure all targets agree)
+	_, err := c.beginValidateXid(bckFrom)
 	if err != nil {
 		return "", err
 	}
@@ -717,8 +853,9 @@ func (p *proxy) ecEncode(bck *meta.Bck, msg *apc.ActMsg) (string, error) {
 	// 2. begin
 	var (
 		waitmsync = true
-		c         = p.newTxnC(msg, bck, waitmsync)
+		c         = &txnCln{p: p}
 	)
+	c.init(msg, bck, "" /*uuid*/, waitmsync)
 	if err := c.begin(bck); err != nil {
 		return "", err
 	}
@@ -733,7 +870,7 @@ func (p *proxy) ecEncode(bck *meta.Bck, msg *apc.ActMsg) (string, error) {
 		txnID:         c.uuid,
 		propsToUpdate: &cmn.BpropsToSet{EC: confToSet},
 	}
-	bmd, errM := p.owner.bmd.modify(ctx)
+	bmd, errM := p.modifyBMD(ctx)
 	if errM != nil {
 		c.bcastAbort(bck, errM)
 		return "", errM
@@ -779,7 +916,7 @@ func (p *proxy) validateECConf(bck *meta.Bck, confToSet *cmn.ECConfToSet, currCo
 	return newConf.ValidateAsProps(numTs)
 }
 
-// compare w/ bmodSetProps
+// update EC settings for ec-encode or restore mirror settings after a failed make-n-copies
 func bmodUpdateProps(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bck             = ctx.bcks[0]
@@ -795,17 +932,21 @@ func bmodUpdateProps(ctx *bmdModifier, clone *bucketMD) error {
 	return nil
 }
 
-// NOTE: returning a single global UUID or, in a concurrent batch-executing operation,
-// a comma-separated list
+// NOTE: returning a single global UUID (validated in begin phase)
 func (p *proxy) createArchMultiObj(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (xid string, err error) {
-	var all []string // all xaction UUIDs
+	var (
+		all []string // all xaction UUIDs
+		c   = &txnCln{p: p}
+	)
+	c.init(msg, bckFrom, "" /*uuid*/, false /*waitmsync*/)
+	_ = bckTo.AddUnameToQuery(c.req.Query, apc.QparamBckTo)
 
 	// begin
-	c := p.newTxnC(msg, bckFrom, false /*waitmsync*/)
-	_ = bckTo.AddUnameToQuery(c.req.Query, apc.QparamBckTo)
-	if err = c.begin(bckFrom); err != nil {
+	// incl. xid validation (archive uses genBEID - need to ensure all targets agree)
+	if xid, err = c.beginValidateXid(bckFrom); err != nil {
 		return
 	}
+
 	// commit
 	xid, all, err = c.commit(bckFrom, c.cmtTout(false /*waitmsync*/))
 	if err != nil || xid != "" {
@@ -814,16 +955,38 @@ func (p *proxy) createArchMultiObj(bckFrom, bckTo *meta.Bck, msg *apc.ActMsg) (x
 	return strings.Join(all, xact.SepaID), nil
 }
 
-func (p *proxy) beginRmTarget(si *meta.Snode, msg *apc.ActMsg) error {
-	debug.Assert(si.IsTarget(), si.StringEx())
-	c := p.newTxnC(msg, nil, false /*waitmsync*/)
-	return c.begin(si)
-}
+// distributed preflight before a node lifecycle action triggers global rebalance
+// (for stop-maintenance, returning targets must also be checked)
+func (p *proxy) checkRebCoexistence(msg *apc.ActMsg, returning meta.Nodes) error {
+	c := &txnCln{p: p}
+	c.init(msg, nil, "" /*uuid*/, false /*waitmsync*/)
+	if len(returning) > 0 {
+		selected := make(meta.Nodes, 0, c.smap.CountActiveTs()+len(returning))
+		for _, si := range c.smap.Tmap {
+			if !si.InMaintOrDecomm() {
+				selected = append(selected, si)
+			}
+		}
+		for _, node := range returning {
+			si := c.smap.GetTarget(node.ID())
+			if si != nil && si.InMaintOrDecomm() {
+				selected = append(selected, si)
+			}
+		}
+		if len(selected) > 0 {
+			c.selected = selected
+		}
+	}
 
-const (
-	prefixEvictKpmdXid = "kpmd-"
-	prefixEvictRmmdXid = "rmmd-"
-)
+	results := c.bcast(apc.Begin2PC, c.timeout.netw)
+	defer freeBcastRes(results)
+	for _, res := range results {
+		if res.err != nil {
+			return res.toErr()
+		}
+	}
+	return nil
+}
 
 // destroy bucket: { begin -- commit }
 func (p *proxy) destroyBucket(msg *apc.ActMsg, bck *meta.Bck) error {
@@ -837,13 +1000,15 @@ func (p *proxy) destroyBucket(msg *apc.ActMsg, bck *meta.Bck) error {
 	// 1. begin
 	var (
 		waitmsync = true
-		config    = cmn.GCO.Get()
-		c         = p.newTxnDestroyBck(actMsg, bck, config, waitmsync)
+		uuid      = xact.PrefixEvictRemoveID + cos.GenUUID()
+		c         = &txnCln{p: p}
 	)
+	c.init(actMsg, bck, uuid, waitmsync)
 
 	// NOTE: testing only: to avoid premature aborts when loopback devices get 100% utilized
 	// (under heavy writing)
-	if config.TestingEnv() {
+	if cmn.Rom.TestingEnv() {
+		config := cmn.GCO.Get()
 		c.timeout.netw = config.Timeout.MaxHostBusy.D() + config.Timeout.MaxHostBusy.D()/2
 		c.timeout.host = c.timeout.netw
 	}
@@ -860,7 +1025,7 @@ func (p *proxy) destroyBucket(msg *apc.ActMsg, bck *meta.Bck) error {
 		wait:  waitmsync,
 		bcks:  []*meta.Bck{bck},
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		c.bcastAbort(bck, err)
 		return err
 	}
@@ -873,17 +1038,17 @@ func (p *proxy) destroyBucket(msg *apc.ActMsg, bck *meta.Bck) error {
 	return err
 }
 
-// delete in-cluster bucket data, keep bucket metadata
-func (p *proxy) evictRemoteKeepMD(msg *apc.ActMsg, bck *meta.Bck) error {
+// delete in-cluster bucket data, keep bucket metadata AND bucket inventory (if present)
+func (p *proxy) evictRemoteKeepMD(am actMsgRaw, bck *meta.Bck) error {
 	query := bck.AddToQuery(url.Values{
 		apc.QparamKeepRemote: []string{"true"},
-		apc.QparamUUID:       []string{prefixEvictKpmdXid + cos.GenUUID()}, // vs destroyBucket above
+		apc.QparamUUID:       []string{xact.PrefixEvictKeepID + cos.GenUUID()}, // vs destroyBucket above
 	})
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{
 		Method: http.MethodDelete,
 		Path:   apc.URLPathBuckets.Join(bck.Name),
-		Body:   cos.MustMarshal(msg),
+		Body:   am.body,
 		Query:  query,
 	}
 	args.to = core.Targets
@@ -901,12 +1066,16 @@ func (p *proxy) evictRemoteKeepMD(msg *apc.ActMsg, bck *meta.Bck) error {
 // promote synchronously if the number of files (to promote) is less or equal
 const promoteNumSync = 16
 
-// +gen:payload apc.ActPromote={"action": "promote", "name": "/user/dir", "value": {"target": "234ed78", "trim_prefix": "/user/", "recurs": true, "keep": true}}
+// +gen:payload apc.ActPromote={"action":"promote","name":"/var/lib/ais/promote/dataset",\
+// "value":{"src":"/var/lib/ais/promote/dataset","tid":"234ed78","obj":"dataset/","rcr":true}}
 func (p *proxy) promote(bck *meta.Bck, msg *apc.ActMsg, tsi *meta.Snode) (string /*xid*/, error) {
-	var waitmsync bool
-	c := p.newTxnC(msg, bck, waitmsync)
+	var (
+		waitmsync bool
+		singleT   bool
+		c         = &txnCln{p: p}
+	)
+	c.init(msg, bck, "" /*uuid*/, waitmsync)
 
-	var singleT bool
 	if c.smap.CountActiveTs() == 1 {
 		singleT = true
 	} else if tsi != nil {
@@ -969,7 +1138,7 @@ func prmBegin(c *txnCln, bck *meta.Bck, singleT bool) (num int64, allAgree bool,
 		} else if val := res.header.Get(apc.HdrPromoteNamesHash); val == "" || val != cksumVal {
 			allAgree = false
 		} else if allAgree {
-			debug.Assert(totalN == res.header.Get(apc.HdrPromoteNamesNum))
+			debug.AssertFunc(func() bool { return totalN == res.header.Get(apc.HdrPromoteNamesNum) })
 		}
 	}
 	if err == nil {
@@ -983,21 +1152,9 @@ func prmBegin(c *txnCln, bck *meta.Bck, singleT bool) (num int64, allAgree bool,
 // misc
 ///
 
-func (p *proxy) newTxnDestroyBck(msg *apc.ActMsg, bck *meta.Bck, config *cmn.Config, waitmsync bool) *txnCln {
-	// (prefixEvictRmmdXid vs evictRemoteKeepMD)
-	c := &txnCln{p: p, uuid: prefixEvictRmmdXid + cos.GenUUID(), smap: p.owner.smap.get()}
-	c.init(msg, bck, config, waitmsync)
-	return c
-}
-
-func (p *proxy) newTxnC(msg *apc.ActMsg, bck *meta.Bck, waitmsync bool) *txnCln {
-	c := &txnCln{p: p, uuid: cos.GenUUID(), smap: p.owner.smap.get()}
-	c.init(msg, bck, cmn.GCO.Get(), waitmsync)
-	return c
-}
-
-// two helpers to create ais:// destination on the fly, copy source bucket  props
-func bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
+// copy/transform to a new bucket inherits AIS source props already in the BMD
+// other sources use current defaults, which may require a newer version
+func (p *proxy) bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	var (
 		bckFrom, bckTo  = ctx.bcks[0], ctx.bcks[1]
 		bprops, present = clone.Get(bckFrom) // TODO: Bucket could be removed during begin.
@@ -1010,7 +1167,7 @@ func bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 		return nil
 	}
 
-	debug.Assert(bckTo.IsAIS())
+	debug.AssertFunc(func() bool { return bckTo.IsAIS() })
 	bckFrom.Props = bprops.Clone()
 	// replicate bucket props - but only if the source is ais as well
 	if bckFrom.IsAIS() || bckFrom.IsRemoteAIS() {
@@ -1018,16 +1175,27 @@ func bmodCpProps(ctx *bmdModifier, clone *bucketMD) error {
 	} else {
 		bargs := bckPropsArgs{bck: bckTo}
 		bckTo.Props = bargs.inheritMerge()
+		if _, err := p.checkBpropsVer(nil, bckTo.Props, p.owner.smap.get(), ctx.msg.Action); err != nil {
+			return err
+		}
 	}
 	added := clone.add(bckTo, bckTo.Props)
 	debug.Assert(added)
 	return nil
 }
 
+// after a bucket change, metasync the BMD and any RMD prepared for a placement change
 func (p *proxy) bmodSync(ctx *bmdModifier, clone *bucketMD) {
 	debug.Assert(clone._sgl != nil)
 	msg := p.newAmsg(ctx.msg, clone, ctx.txnID)
-	wg := p.metasyncer.sync(revsPair{clone, msg})
+	pairs := []revsPair{{clone, msg}}
+	if ctx.rmdCtx != nil {
+		ctx.rmdCtx.listen(nil)
+		rmsg := p.newAmsg(&apc.ActMsg{Action: apc.ActRebalance,
+			Value: &xact.ArgsMsg{Bck: *ctx.bcks[0].Bucket()}}, clone, ctx.rmdCtx.rebID)
+		pairs = append(pairs, revsPair{ctx.rmdCtx.cur, rmsg})
+	}
+	wg := p.metasyncer.sync(pairs...)
 	if ctx.wait {
 		wg.Wait()
 	}
@@ -1041,7 +1209,7 @@ func (p *proxy) undoCreateBucket(msg *apc.ActMsg, bck *meta.Bck) {
 		msg:   msg,
 		bcks:  []*meta.Bck{bck},
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		debug.AssertNoErr(err)
 	}
 }
@@ -1055,7 +1223,7 @@ func (p *proxy) undoUpdateCopies(msg *apc.ActMsg, bck *meta.Bck, propsToUpdate *
 		propsToUpdate: propsToUpdate,
 		bcks:          []*meta.Bck{bck},
 	}
-	if _, err := p.owner.bmd.modify(ctx); err != nil {
+	if _, err := p.modifyBMD(ctx); err != nil {
 		debug.AssertNoErr(err)
 	}
 }
@@ -1077,20 +1245,23 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 			return nil, err
 		}
 	}
-	if bprops.EC.Enabled && nprops.EC.Enabled {
-		sameSlices := bprops.EC.DataSlices == nprops.EC.DataSlices && bprops.EC.ParitySlices == nprops.EC.ParitySlices
-		sameLimit := bprops.EC.ObjSizeLimit == nprops.EC.ObjSizeLimit
-		if !sameSlices || (!sameLimit && !propsToUpdate.Force) {
-			err := fmt.Errorf("%s: once enabled, EC configuration can be only disabled but cannot change", p.si)
-			return nil, err
+
+	oldEC, newEC := &bprops.EC, &nprops.EC
+	if oldEC.Enabled && newEC.Enabled {
+		if oldEC.DataSlices != newEC.DataSlices || oldEC.ParitySlices != newEC.ParitySlices {
+			return nil, fmt.Errorf("%s: once enabled, EC data/parity slices cannot change (old D=%d, P=%d; new D=%d, P=%d)",
+				bck.Cname(""), oldEC.DataSlices, oldEC.ParitySlices, newEC.DataSlices, newEC.ParitySlices)
 		}
-	} else if nprops.EC.Enabled {
-		if nprops.EC.DataSlices == 0 {
-			nprops.EC.DataSlices = 1
+		if oldEC.ObjSizeLimit != newEC.ObjSizeLimit {
+			what := fmt.Sprintf("%s: EC object-size limit (%d => %d) while EC is enabled", bck.Cname(""), oldEC.ObjSizeLimit, newEC.ObjSizeLimit)
+			if !propsToUpdate.Force {
+				return nil, errors.New("cannot change " + what + " (tip: consider using '--force')")
+			}
+			nlog.Warningln("changing", what, "- forced")
 		}
-		if nprops.EC.ParitySlices == 0 {
-			nprops.EC.ParitySlices = 1
-		}
+	} else if newEC.Enabled {
+		newEC.DataSlices = cos.NonZero(newEC.DataSlices, 1)
+		newEC.ParitySlices = cos.NonZero(newEC.ParitySlices, 1)
 	}
 
 	if !bprops.Mirror.Enabled && nprops.Mirror.Enabled {
@@ -1109,16 +1280,26 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 		nprops.BackendBck.Provider = np
 	}
 
-	// cannot have re-mirroring and erasure coding on the same bucket at the same time
 	var (
 		smap            = p.owner.smap.get()
-		remirror        = _reMirror(bprops, nprops)
 		targetCnt, reec = _reEC(bprops, nprops, bck, smap)
 	)
-	if len(creating) == 0 && remirror && reec {
-		return nil, cmn.NewErrBusy("bucket", bck.Cname(""))
+	err := nprops.Validate(targetCnt)
+	if cmn.IsErrNotEnoughTargets(err) && propsToUpdate.Force {
+		nlog.Warningln("Ignoring insufficient-target error:", err)
+	} else if err != nil {
+		return nil, err
 	}
 
+	if len(creating) == 0 {
+		remirror := _reMirror(bprops, nprops)
+		rechunk := nprops.Chunks.NeedsRechunk(&bprops.Chunks)
+		replace := _rePlacement(bprops, nprops, smap)
+		switch {
+		case remirror && (reec || rechunk || replace), reec && (rechunk || replace), rechunk && replace:
+			return nil, fmt.Errorf("%s: a single properties update cannot start multiple layout xactions", bck.Cname(""))
+		}
+	}
 	if nprops.RateLimit.Frontend.Enabled {
 		b := *bck
 		b.Props = nprops
@@ -1127,16 +1308,25 @@ func (p *proxy) makeNewBckProps(bck *meta.Bck, propsToUpdate *cmn.BpropsToSet, c
 		}
 	}
 
-	err := nprops.Validate(targetCnt)
-	if err == nil {
-		return nprops, nil // ok
+	// creating: updates are checked by checkBckPlacement
+	if len(creating) > 0 {
+		if _, err := p.checkBpropsVer(nil, nprops, smap, apc.ActCreateBck); err != nil {
+			return nil, err
+		}
 	}
-	// soft error w/ force
-	if cmn.IsErrWarning(err) && propsToUpdate.Force {
-		nlog.Warningln("Ignoring soft error:", err)
-		err = nil
+	return nprops, nil
+}
+
+// check member versions and any required rebalance before begin and again in bmodSetProps
+func (p *proxy) checkBckPlacement(bck *meta.Bck, nprops *cmn.Bprops, smap *smapX, action string) (replace bool, err error) {
+	replace, err = p.checkBpropsVer(bck.Props, nprops, smap, action)
+	if err != nil || !replace {
+		return false, err
 	}
-	return nprops, err
+	if err := p.canRebalance(smap, false /*cleanup*/); err != nil {
+		return false, err
+	}
+	return true, checkECPlacement(bck, nprops, smap)
 }
 
 func _versioning(v bool) string {
@@ -1200,13 +1390,14 @@ func (r *_tcbfin) cb(nl nl.Listener) {
 	)
 	switch {
 	case err == nil:
-		debug.Assert(!aborted, nl.String())
+		debug.Func(func() { debug.Assert(!aborted, nl.String()) })
 		return
 	case !aborted:
 		nlog.Infoln("Warning:", err)
 		return
 	default:
 		nlog.Warningln("abort:", err)
+		// TODO: match a tcode in NotifMsg
 		if r.existed || nlog.Stopping() || strings.Contains(err.Error(), apc.ActShutdownCluster) {
 			return
 		}
@@ -1216,64 +1407,43 @@ func (r *_tcbfin) cb(nl nl.Listener) {
 	_ = r.p.destroyBucket(&apc.ActMsg{Action: apc.ActDestroyBck}, r.bck)
 }
 
-//////////
-// ETL Init Transaction
-//////////
+//
+// create bucket inventory
+//
 
-// etlInitTxn is an atomic transaction that initializes ETL pods on the nodes and connect them with of all participant targets
-// etlMD and stages won't be updated in this call (caller's responsibility)
-func (p *proxy) etlInitTxn(initMsg etl.InitMsg, xid, secret string) (string, etl.PodMap, error) {
-	// 1. initialize transaction client
-	c := &txnCln{p: p, uuid: xid, smap: p.owner.smap.get()}
-	c.init(&apc.ActMsg{Action: apc.ActETLInline, Value: initMsg, Name: secret}, nil, cmn.GCO.Get(), false)
+func (p *proxy) createNBI(msg *apc.ActMsg, cimsg *apc.CreateNBIMsg, bck *meta.Bck) (string, error) {
+	var (
+		uuid = xact.PrefixInvID + cos.GenUUID()
+		c    = &txnCln{p: p}
+	)
+	c.init(msg, bck, uuid, false /*waitmsync*/)
 
-	// 2. IC
-	smap := p.owner.smap.get()
-	nl := xact.NewXactNL(c.uuid, apc.ActETLInline, &smap.Smap, nil)
-	ef := &_etlFinalizer{p, initMsg} // TODO: add pod watcher to etlFinilazer
-	nl.F = ef.cb
+	// begin
+	if err := c.begin(bck); err != nil {
+		return "", err
+	}
 
+	// IC
+	nl := xact.NewXactNL(c.uuid, msg.Action, &c.smap.Smap, nil, bck.Bucket())
 	nl.SetOwner(equalIC)
-	p.ic.registerEqual(regIC{nl: nl, smap: smap, query: c.req.Query})
+	p.ic.registerEqual(regIC{nl: nl, smap: c.smap, query: c.req.Query})
 
-	// 3. begin - broadcast initMsg, xid, secret to targets and collect their pod info
-	podMap, err := etlTxnBegin(c, initMsg)
+	// commit
+	xid, _, err := c.commit(bck, c.cmtTout(false))
+	var errP error
+	if cimsg.Force {
+		errP = p.pgcInvalidate(msg.Action, bck, cos.Left(cimsg.Name, c.uuid))
+	}
 	if err != nil {
-		c.bcastAbort(initMsg, err)
-		return "", nil, err
+		c.bcastAbort(bck, err)
+		return "", err
 	}
-
-	// 4. commit
-	rxid, _, errV := c.commit(initMsg, c.cmtTout(false))
-	debug.Assertf(rxid == xid, "committed %q vs proposed %q", rxid, xid)
-	if errV != nil {
-		c.bcastAbort(initMsg, errV)
-		return "", nil, errV
+	debug.Assert(xid == c.uuid, xid, " vs ", c.uuid)
+	if errP != nil {
+		err := fmt.Errorf("%s: %s[%s] started, but failed to invalidate cached listings of %s: %v", p, msg.Action, xid, bck.Cname(""), errP)
+		return "", cmn.NewErrHTTP(nil, err, http.StatusInternalServerError)
 	}
-
-	return rxid, podMap, err
-}
-
-// begin phase customized to collect pod info from nodes
-func etlTxnBegin(c *txnCln, initMsg etl.InitMsg) (podMap etl.PodMap, err error) {
-	initTimeout, _ := initMsg.Timeouts()
-	results := c.bcast(apc.Begin2PC, initTimeout.D()+c.timeout.netw) // Broadcast initMsg with init timeout + network timeout (wait for initialization error propagation from target)
-	podMap = make(etl.PodMap, len(results))
-	for _, res := range results {
-		podInfo := etl.PodInfo{}
-		if res.err != nil {
-			err = res.toErr()
-			break
-		}
-		debug.Assert(c.uuid == res.header.Get(apc.HdrXactionID), "expected xid", c.uuid, "got", res.header.Get(apc.HdrXactionID))
-		cos.MustMarshalFromString(res.header.Get(apc.HdrETLPodInfo), &podInfo)
-		podMap[res.si.ID()] = podInfo
-	}
-	freeBcastRes(results)
-	if err != nil {
-		return nil, err
-	}
-	return podMap, nil
+	return xid, nil
 }
 
 //

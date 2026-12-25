@@ -1,6 +1,7 @@
 // Package main contains the independent authentication server for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package main
 
@@ -11,12 +12,16 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/authn"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmd/authn/config"
+	"github.com/NVIDIA/aistore/cmd/authn/signing"
 	"github.com/NVIDIA/aistore/cmd/authn/tok"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -24,20 +29,34 @@ import (
 	"github.com/NVIDIA/aistore/cmn/kvdb"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 
+	"github.com/golang-jwt/jwt/v5"
 	jsoniter "github.com/json-iterator/go"
+	"github.com/lestrrat-go/jwx/v2/jwk"
 	"golang.org/x/crypto/bcrypt"
 )
 
-type mgr struct {
-	clientH   *http.Client
-	clientTLS *http.Client
-	db        kvdb.Driver
-	cm        *config.ConfManager
-	tkParser  *tok.TokenParser
-}
+type (
+	mgr struct {
+		clientH   *http.Client
+		clientTLS *http.Client
+		db        kvdb.Driver
+		cm        *config.ConfManager
+		sb        atomic.Pointer[signerBundle]
+
+		authzMu sync.Mutex
+	}
+
+	signerBundle struct {
+		signer tok.Signer
+		parser tok.Parser
+	}
+)
 
 var (
-	errInvalidCredentials = errors.New("invalid credentials")
+	errInvalidCredentials  = errors.New("invalid credentials")
+	errInvalidRequestedExp = errors.New("invalid requested expiry date")
+	errJWKSUnavailable     = errors.New("JWKS not available for current signing method")
+	errInvalidRotation     = errors.New("rotation not supported for current signing method")
 
 	predefinedRoles = []struct {
 		prefix string
@@ -51,47 +70,107 @@ var (
 )
 
 // If user DB exists, loads the data from the file and decrypts passwords
-func newMgr(cm *config.ConfManager, driver kvdb.Driver) (m *mgr, code int, err error) {
+func newMgr(cm *config.ConfManager, signer tok.Signer, driver kvdb.Driver) (m *mgr, code int, err error) {
+	// TODO: add AuthN client CA config and wire its certificate mount in ais-k8s.
+	sargs := cmn.TLSArgs{
+		SkipVerify: cos.IsParseBool(os.Getenv(env.AisAuthSkipVerifyCrt)),
+	}
 	m = &mgr{
 		db: driver,
 		cm: cm,
 	}
-	m.clientH, m.clientTLS = cmn.NewDefaultClients(cm.GetDefaultTimeout())
+	m.updateSignerBundle(signer)
+	m.clientH, m.clientTLS = cmn.NewClientPair(cm.GetDefaultTimeout(), sargs)
 	code, err = initializeDB(driver)
 	if err != nil {
 		return
 	}
-	sigConf, err := cm.GetSigConf()
-	if err != nil {
+	if err = m.ensureRoleUsersIndex(); err != nil {
+		code = http.StatusInternalServerError
 		return
 	}
-	// Create a limited token parser with no issuer lookup
-	m.tkParser = tok.NewTokenParser(&cmn.AuthConf{Signature: sigConf}, nil)
 	return
 }
 
+func (m *mgr) getSigner() tok.Signer { return m.sb.Load().signer }
+func (m *mgr) getParser() tok.Parser { return m.sb.Load().parser }
+
 func (*mgr) String() string { return config.ServiceName }
+
+func (m *mgr) updateSignerBundle(signer tok.Signer) {
+	parser := tok.NewTokenParser(signer, nil)
+	m.sb.Store(&signerBundle{signer: signer, parser: parser})
+}
+
+// Signature and claims only — does not consult the revoked-tokens list.
+func (m *mgr) validateTokenSignature(ctx context.Context, token string) (*tok.AISClaims, error) {
+	return m.getParser().ValidateToken(ctx, token)
+}
+
+func (m *mgr) getPubKey() (string, error) {
+	provider, ok := m.getSigner().(signing.AsymmetricKeySigner)
+	if !ok {
+		return "", errors.New("current signing method does not have a public key")
+	}
+	return provider.GetPubKey(), nil
+}
+
+func (m *mgr) getJWKS() (jwk.Set, error) {
+	provider, ok := m.getSigner().(signing.JWKSProvider)
+	if !ok {
+		return nil, errJWKSUnavailable
+	}
+	return provider.GetJWKS()
+}
+
+func (m *mgr) getJWKSMaxAge() int {
+	return m.cm.GetJWKSMaxAge()
+}
+
+func (m *mgr) rotateKey() error {
+	signer, ok := m.getSigner().(signing.AsymmetricKeySigner)
+	if !ok {
+		return errInvalidRotation
+	}
+	return signer.RotateKey()
+}
 
 //
 // users ============================================================
 //
 
 // Registers a new user. It is info from a user, so the password
-// is not encrypted and a few fields are not filled(e.g, Access).
+// is not encrypted and a few fields are not filled (e.g, Access).
 func (m *mgr) addUser(info *authn.User) (int, error) {
 	if info.ID == "" || info.Password == "" {
 		return http.StatusBadRequest, errInvalidCredentials
 	}
-	// Validate user ID
 	if !cos.IsAlphaNice(info.ID) {
 		return http.StatusBadRequest, fmt.Errorf("user ID %q is invalid: %s", info.ID, cos.OnlyNice)
 	}
+	encPass := encryptPassword(info.Password)
+
+	m.authzMu.Lock()
+	defer m.authzMu.Unlock()
+
 	_, _, err := m.db.GetString(usersCollection, info.ID)
 	if err == nil {
 		return http.StatusConflict, cos.NewErrAlreadyExists(m, "user "+info.ID)
 	}
-	info.Password = encryptPassword(info.Password)
-	return m.db.Set(usersCollection, info.ID, info)
+	roles, code, err := m.fetchUserRoles(info.Roles)
+	if err != nil {
+		return code, err
+	}
+	info.Roles = roles
+	info.Password = encPass
+	if err = m.syncUserRoleIndex(info.ID, info.Roles); err != nil {
+		nlog.Errorf("failed to sync role index for user %q: %v", info.ID, err)
+		return http.StatusInternalServerError, err
+	}
+	if code, err = m.db.Set(usersCollection, info.ID, info); err != nil {
+		return code, err
+	}
+	return http.StatusOK, nil
 }
 
 // Deletes an existing user
@@ -99,28 +178,68 @@ func (m *mgr) delUser(userID string) (int, error) {
 	if userID == adminUserID {
 		return http.StatusForbidden, fmt.Errorf("cannot remove built-in %q account", adminUserID)
 	}
-	return m.db.Delete(usersCollection, userID)
+
+	m.authzMu.Lock()
+	defer m.authzMu.Unlock()
+
+	uInfo, code, err := m.lookupUser(userID)
+	if err != nil {
+		return code, err
+	}
+	if code, err = m.db.Delete(usersCollection, userID); err != nil {
+		return code, err
+	}
+	if err = m.clearUserFromRoleIndex(userID, uInfo.Roles); err != nil {
+		nlog.Errorf("failed to clear role index for user %q: %v", userID, err)
+		return http.StatusInternalServerError, err
+	}
+	return http.StatusOK, nil
 }
 
-// Updates an existing user. The function invalidates user tokens after
-// successful update.
+// Updates an existing user.
 func (m *mgr) updateUser(userID string, updateReq *authn.User) (int, error) {
+	if userID == adminUserID && len(updateReq.Roles) != 0 {
+		return http.StatusForbidden, errors.New("cannot change administrator's role")
+	}
+
+	var (
+		encPass     string
+		rolesUpdate = len(updateReq.Roles) != 0
+	)
+	if updateReq.Password != "" {
+		encPass = encryptPassword(updateReq.Password)
+	}
+
+	m.authzMu.Lock()
+	defer m.authzMu.Unlock()
+
 	uInfo := &authn.User{}
 	code, err := m.db.Get(usersCollection, userID, uInfo)
 	if err != nil {
 		return code, err
 	}
-	if userID == adminUserID && len(updateReq.Roles) != 0 {
-		return http.StatusForbidden, errors.New("cannot change administrator's role")
+	if encPass != "" {
+		uInfo.Password = encPass
 	}
-
-	if updateReq.Password != "" {
-		uInfo.Password = encryptPassword(updateReq.Password)
+	var oldRoles []*authn.Role
+	if rolesUpdate {
+		newRoles, code, err := m.fetchUserRoles(updateReq.Roles)
+		if err != nil {
+			return code, err
+		}
+		oldRoles = uInfo.Roles
+		uInfo.Roles = newRoles
 	}
-	if len(updateReq.Roles) != 0 {
-		uInfo.Roles = updateReq.Roles
+	if code, err := m.db.Set(usersCollection, userID, uInfo); err != nil {
+		return code, err
 	}
-	return m.db.Set(usersCollection, userID, uInfo)
+	if rolesUpdate {
+		if err = m.updateUserRoleIndex(userID, oldRoles, uInfo.Roles); err != nil {
+			nlog.Errorf("failed to update role index for user %q: %v", userID, err)
+			return http.StatusInternalServerError, err
+		}
+	}
+	return http.StatusOK, nil
 }
 
 func (m *mgr) lookupUser(userID string) (*authn.User, int, error) {
@@ -156,13 +275,17 @@ func (m *mgr) addRole(info *authn.Role) (int, error) {
 	if info.Name == "" {
 		return http.StatusBadRequest, errors.New("role name is undefined")
 	}
-	// Validate role name
 	if !cos.IsAlphaNice(info.Name) {
 		return http.StatusBadRequest, fmt.Errorf("role name %q is invalid: %s", info.Name, cos.OnlyNice)
 	}
 	if info.IsAdmin {
 		return http.StatusForbidden, fmt.Errorf("only built-in roles can have %q permissions", adminUserID)
 	}
+	sanitizeRoleACLs(info)
+
+	m.authzMu.Lock()
+	defer m.authzMu.Unlock()
+
 	_, _, err := m.db.GetString(rolesCollection, info.Name)
 	if err == nil {
 		return http.StatusConflict, cos.NewErrAlreadyExists(m, "role "+info.Name)
@@ -175,7 +298,14 @@ func (m *mgr) delRole(role string) (int, error) {
 	if role == authn.AdminRole {
 		return http.StatusForbidden, fmt.Errorf("cannot remove built-in %q role", authn.AdminRole)
 	}
-	return m.db.Delete(rolesCollection, role)
+
+	m.authzMu.Lock()
+	defer m.authzMu.Unlock()
+
+	if code, err := m.db.Delete(rolesCollection, role); err != nil {
+		return code, err
+	}
+	return m.removeRoleFromAllUsers(role)
 }
 
 // Updates an existing role
@@ -183,6 +313,10 @@ func (m *mgr) updateRole(role string, updateReq *authn.Role) (int, error) {
 	if role == authn.AdminRole {
 		return http.StatusForbidden, fmt.Errorf("cannot modify built-in %q role", authn.AdminRole)
 	}
+
+	m.authzMu.Lock()
+	defer m.authzMu.Unlock()
+
 	rInfo := &authn.Role{}
 	code, err := m.db.Get(rolesCollection, role, rInfo)
 	if err != nil {
@@ -192,10 +326,13 @@ func (m *mgr) updateRole(role string, updateReq *authn.Role) (int, error) {
 	if updateReq.Description != "" {
 		rInfo.Description = updateReq.Description
 	}
-	rInfo.ClusterACLs = mergeClusterACLs(rInfo.ClusterACLs, updateReq.ClusterACLs, "")
-	rInfo.BucketACLs = mergeBckACLs(rInfo.BucketACLs, updateReq.BucketACLs, "")
+	rInfo.ClusterACLs = authn.MergeClusterACLs(rInfo.ClusterACLs, updateReq.ClusterACLs, "", false /*union*/)
+	rInfo.BucketACLs = authn.MergeBckACLs(rInfo.BucketACLs, updateReq.BucketACLs, "", false /*union*/)
 
-	return m.db.Set(rolesCollection, role, rInfo)
+	if code, err := m.db.Set(rolesCollection, role, rInfo); err != nil {
+		return code, err
+	}
+	return m.propagateRoleToUsers(role, rInfo)
 }
 
 func (m *mgr) lookupRole(roleID string) (*authn.Role, int, error) {
@@ -224,8 +361,13 @@ func (m *mgr) roleList() ([]*authn.Role, int, error) {
 	return roles, http.StatusOK, nil
 }
 
-// Creates predefined roles for just added clusters. Errors are logged and
-// are not returned to a caller as it is not crucial.
+// Drop nil entries from role ACLs
+func sanitizeRoleACLs(role *authn.Role) {
+	role.ClusterACLs = slices.DeleteFunc(role.ClusterACLs, func(acl *authn.CluACL) bool { return acl == nil })
+	role.BucketACLs = slices.DeleteFunc(role.BucketACLs, func(acl *authn.BckACL) bool { return acl == nil })
+}
+
+// Creates predefined roles for newly-added clusters
 func (m *mgr) createRolesForCluster(clu *authn.CluACL) (int, error) {
 	for _, pr := range predefinedRoles {
 		suffix := cos.Left(clu.Alias, clu.ID)
@@ -303,7 +445,7 @@ func (m *mgr) getCluster(cluID string) (*authn.CluACL, int, error) {
 }
 
 // Registers a new cluster
-func (m *mgr) addCluster(ctx context.Context, clu *authn.CluACL) (int, error) {
+func (m *mgr) registerCluster(ctx context.Context, clu *authn.CluACL) (int, error) {
 	if clu.ID == "" {
 		return http.StatusBadRequest, errors.New("cluster UUID is undefined")
 	}
@@ -316,21 +458,31 @@ func (m *mgr) addCluster(ctx context.Context, clu *authn.CluACL) (int, error) {
 		return http.StatusConflict, fmt.Errorf("cluster %s[%s] already registered", clu.ID, cid)
 	}
 
-	// secret handshake
-	if err := m.validateCluster(clu); err != nil {
-		return http.StatusInternalServerError, err
+	// Before registering a cluster:
+	// 1. Ensure it will accept JWTs issued by this authN
+	if code, err := m.validateCluster(ctx, clu); err != nil {
+		return code, err
 	}
+	// 2. Ensure it knows all revoked tokens
+	if code, err := m.syncRevokedTokens(ctx, clu); err != nil {
+		return code, err
+	}
+	return m.addClusterWithRoles(clu)
+}
 
+func (m *mgr) addClusterWithRoles(clu *authn.CluACL) (int, error) {
 	if code, err := m.db.Set(clustersCollection, clu.ID, clu); err != nil {
 		return code, err
 	}
-	m.createRolesForCluster(clu)
-
-	go m.syncTokenList(ctx, clu)
-	return http.StatusOK, nil
+	code, err := m.createRolesForCluster(clu)
+	// Role creation is best-effort, log error if failure but keep created cluster
+	if err != nil {
+		nlog.Errorf("failed to create roles for cluster %s: %v", clu.ID, err)
+	}
+	return code, nil
 }
 
-func (m *mgr) updateCluster(cluID string, info *authn.CluACL) (int, error) {
+func (m *mgr) updateCluster(ctx context.Context, cluID string, info *authn.CluACL) (int, error) {
 	if info.ID == "" {
 		return http.StatusBadRequest, errors.New("cluster ID is undefined")
 	}
@@ -354,8 +506,8 @@ func (m *mgr) updateCluster(cluID string, info *authn.CluACL) (int, error) {
 	}
 
 	// secret handshake
-	if err := m.validateCluster(clu); err != nil {
-		return http.StatusInternalServerError, err
+	if code, err := m.validateCluster(ctx, clu); err != nil {
+		return code, err
 	}
 
 	return m.db.Set(clustersCollection, cluID, clu)
@@ -381,7 +533,6 @@ func (m *mgr) delCluster(cluID string) (int, error) {
 func (m *mgr) issueToken(uid, pwd string, msg *authn.LoginMsg) (token string, code int, err error) {
 	var (
 		uInfo   = &authn.User{}
-		cid     string
 		cluACLs []*authn.CluACL
 		bckACLs []*authn.BckACL
 	)
@@ -399,57 +550,133 @@ func (m *mgr) issueToken(uid, pwd string, msg *authn.LoginMsg) (token string, co
 
 	// update ACLs with roles' ones
 	for _, role := range uInfo.Roles {
-		cluACLs = mergeClusterACLs(cluACLs, role.ClusterACLs, cid)
-		bckACLs = mergeBckACLs(bckACLs, role.BucketACLs, cid)
+		cluACLs = authn.MergeClusterACLs(cluACLs, role.ClusterACLs, "", true /*union*/)
+		bckACLs = authn.MergeBckACLs(bckACLs, role.BucketACLs, "", true /*union*/)
 	}
 
-	// generate token
-	token, err = m._token(msg, uInfo, cluACLs, bckACLs)
+	claims, err := m.buildClaims(msg, uInfo, cluACLs, bckACLs)
+	if err != nil {
+		if errors.Is(err, errInvalidRequestedExp) {
+			return "", http.StatusBadRequest, err
+		}
+		return "", http.StatusInternalServerError, err
+	}
+	token, err = m.getSigner().SignToken(claims)
 	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
 	return token, http.StatusOK, nil
 }
 
-func (m *mgr) _token(msg *authn.LoginMsg, uInfo *authn.User, cluACLs []*authn.CluACL, bckACLs []*authn.BckACL) (string, error) {
-	expDelta := m.cm.GetExpiry()
-	if msg.ExpiresIn != nil {
-		expDelta = *msg.ExpiresIn
+// Generates a short-lived admin token for AuthN's own requests to a cluster.
+// Audience is the target cluster, which at registration time is not yet in the DB.
+func (m *mgr) selfToken(cluID string) (string, error) {
+	now := time.Now().UTC()
+	regClaims := &jwt.RegisteredClaims{
+		Issuer:    m.cm.GetExternalURL().String(),
+		Subject:   config.ServiceName,
+		Audience:  []string{cluID},
+		ExpiresAt: jwt.NewNumericDate(now.Add(selfTokenTTL)),
+		IssuedAt:  jwt.NewNumericDate(now),
 	}
-	if expDelta == 0 {
-		expDelta = foreverTokenTime
-	}
-
-	// put all useful info into token: who owns the token, when it was issued,
-	// when it expires and credentials to log in AWS, GCP etc.
-	// If a user is a super user, it is enough to pass only isAdmin marker
-	expires := time.Now().UTC().Add(expDelta)
-	uid := uInfo.ID
-	// TODO: parse from ACLs and/or LoginMsg
-	aud := ""
-	if uInfo.IsAdmin() {
-		return m.createTokenWithClaims(tok.AdminClaims(expires, uid, aud))
-	}
-	m.fixClusterIDs(cluACLs)
-	return m.createTokenWithClaims(tok.StandardClaims(expires, uid, aud, bckACLs, cluACLs))
+	return m.getSigner().SignToken(tok.AdminClaims(regClaims))
 }
 
-func (m *mgr) createTokenWithClaims(c *tok.AISClaims) (string, error) {
-	if m.cm.HasHMACSecret() {
-		return tok.CreateHMACTokenStr(c, m.cm.GetSecret())
+func (m *mgr) buildClaims(msg *authn.LoginMsg, uInfo *authn.User, cluACLs []*authn.CluACL, bckACLs []*authn.BckACL) (*tok.AISClaims, error) {
+	now := time.Now().UTC()
+	exp, expErr := m.getExp(now, msg)
+	if expErr != nil {
+		return nil, expErr
 	}
-	if pKey := m.cm.GetPrivateKey(); pKey != nil {
-		return tok.CreateRSATokenStr(c, pKey)
+	// Standard claims: iss, sub, exp, iat
+	regClaims := &jwt.RegisteredClaims{
+		Issuer:    m.cm.GetExternalURL().String(),
+		Subject:   uInfo.ID,
+		ExpiresAt: exp,
+		IssuedAt:  jwt.NewNumericDate(now),
 	}
-	return "", errors.New("no valid signing key configured")
+	// Create with appropriate AIS ACLs
+	if uInfo.IsAdmin() {
+		// Admin tokens contain aud claims for ALL registered clusters
+		// Note: requires re-issued token if new cluster is added with required aud claims
+		cluIDs, err := m.getAllClusterIDs()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get cluster IDs for aud claim: %v", err)
+		}
+		regClaims.Audience = cluIDs
+		return tok.AdminClaims(regClaims), nil
+	}
+	if cluACLs != nil {
+		if err := m.fixClusterIDs(cluACLs); err != nil {
+			return nil, fmt.Errorf("failed to build cluster ACLs: %v", err)
+		}
+	}
+	regClaims.Audience = getAud(bckACLs, cluACLs)
+	return tok.StandardClaims(regClaims, bckACLs, cluACLs), nil
+}
+
+// Get the expiry for a newly signed JWT based on the login data
+func (m *mgr) getExp(now time.Time, msg *authn.LoginMsg) (*jwt.NumericDate, error) {
+	// If not specified in request, return default
+	if msg.ExpiresIn == nil {
+		return jwt.NewNumericDate(now.Add(m.cm.GetExpiry())), nil
+	}
+	// User-requested expiration
+	delta := *msg.ExpiresIn
+	maxAge := m.cm.GetMaxTokenAge()
+
+	if delta == 0 {
+		delta = maxAge.D()
+	} else if delta < authn.MinAuthExpiration.D() {
+		return nil, fmt.Errorf("%w: must be 0 or >= %s", errInvalidRequestedExp, authn.MinAuthExpiration)
+	}
+
+	if delta > maxAge.D() {
+		return nil, fmt.Errorf("%w: cannot exceed configured max token age: %s", errInvalidRequestedExp, maxAge.String())
+	}
+	return jwt.NewNumericDate(now.Add(delta)), nil
+}
+
+// Get the audience to include in new JWT -- AIS can optionally verify this
+func getAud(bckACLs []*authn.BckACL, cluACLs []*authn.CluACL) []string {
+	seen := make(map[string]struct{}, len(cluACLs)+len(bckACLs))
+	for _, acl := range cluACLs {
+		if acl.ID != "" {
+			seen[acl.ID] = struct{}{}
+		}
+	}
+	for _, acl := range bckACLs {
+		if uuid := acl.Bck.Ns.UUID; uuid != "" {
+			seen[uuid] = struct{}{}
+		}
+	}
+	aud := make([]string, 0, len(seen))
+	for id := range seen {
+		aud = append(aud, id)
+	}
+	slices.Sort(aud)
+	return aud
+}
+
+func (m *mgr) updateConf(cu *authn.ConfigToUpdate) error {
+	oldSecret := m.cm.GetSecret()
+	if err := m.cm.UpdateConf(cu); err != nil {
+		return err
+	}
+	newSecret := m.cm.GetSecret()
+	if oldSecret != newSecret {
+		signer := signing.NewHMACSigner(newSecret)
+		m.updateSignerBundle(signer)
+	}
+	return nil
 }
 
 // Before putting a list of cluster permissions to a token, cluster aliases
 // must be replaced with their IDs.
-func (m *mgr) fixClusterIDs(lst []*authn.CluACL) {
+func (m *mgr) fixClusterIDs(lst []*authn.CluACL) error {
 	clus, _, err := m.clus()
 	if err != nil {
-		return
+		return err
 	}
 	for _, cInfo := range lst {
 		if _, ok := clus[cInfo.ID]; ok {
@@ -461,19 +688,57 @@ func (m *mgr) fixClusterIDs(lst []*authn.CluACL) {
 			}
 		}
 	}
+	return nil
 }
 
-// Delete existing token, a.k.a log out
-// If the token was removed successfully then it sends the proxy a new valid token list
+func (m *mgr) getAllClusterIDs() ([]string, error) {
+	clus, _, err := m.clus()
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(clus))
+	for id := range clus {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
+// Validates signature and that the token is not in the revoked list.
+func (m *mgr) validateToken(ctx context.Context, token string) (*tok.AISClaims, error) {
+	revoked, err := m.isTokenRevoked(token)
+	if err != nil {
+		return nil, err
+	}
+	if revoked {
+		return nil, fmt.Errorf("%w: %w", tok.ErrInvalidToken, tok.ErrTokenRevoked)
+	}
+	return m.validateTokenSignature(ctx, token)
+}
+
+// Reports whether the token was revoked.
+// Fails closed: a DB error other than "not found" denies authorization.
+func (m *mgr) isTokenRevoked(token string) (bool, error) {
+	_, _, err := m.db.GetString(revokedCollection, token)
+	if err == nil {
+		return true, nil
+	}
+	if cos.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// Add the given token to the revoked list within AuthN
+// In the background, attempt to delete the token from all clusters
 func (m *mgr) revokeToken(token string) (int, error) {
 	code, err := m.db.Set(revokedCollection, token, "!")
 	if err != nil {
 		return code, err
 	}
 
-	// send the token in all case to allow an admin to revoke
-	// an existing token even after cluster restart
-	go m.broadcastRevoked(token)
+	// best-effort request to all registered clusters to remove the token
+	go m.broadcastRevoked(context.Background(), token)
 	return http.StatusOK, nil
 }
 
@@ -488,12 +753,11 @@ func (m *mgr) generateRevokedTokenList(ctx context.Context) ([]string, int, erro
 
 	revokeList := make([]string, 0, len(tokens))
 	for _, token := range tokens {
-		_, err = m.tkParser.ValidateToken(ctx, token)
+		_, err = m.validateTokenSignature(ctx, token)
 		if err != nil {
-			nlog.Infof("removing invalid token %q due to validation error %v", token, err)
-			_, err = m.db.Delete(revokedCollection, token)
-			if err != nil {
-				nlog.Errorf("failed to delete token %q due to error %v", token, err)
+			nlog.Infof("removing invalid revoked token due to validation error %v", err)
+			if code, err := m.db.Delete(revokedCollection, token); err != nil && code != http.StatusNotFound {
+				nlog.Errorf("failed to delete invalid revoked token: %v", err)
 			}
 			continue
 		}

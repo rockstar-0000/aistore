@@ -12,10 +12,10 @@ The command has the following subcommands:
 ```console
 $ ais cluster <TAB-TAB>
 
-show                   rebalance              decommission           reload-backend-creds
-dashboard              set-primary            add-remove-nodes
-remote-attach          download-logs          reset-stats
-remote-detach          shutdown               drop-lcache
+show                   rebalance              decommission           drop-lcache
+dashboard              set-primary            add-remove-nodes       reload-backend-creds
+remote-attach          download-logs          placement
+remote-detach          shutdown               reset-stats
 ```
 
 > **Important:** with the single exception of [`add-remove-nodes`](#adding-removing-nodes), all the other the commands listed above operate on the level of the **entire** cluster. Node level operations (e.g., shutting down a given selected node, etc.) can be found under `add-remove-nodes`.
@@ -43,6 +43,7 @@ COMMANDS:
    shutdown              Shut down entire cluster
    decommission          Decommission entire cluster
    add-remove-nodes      Manage cluster membership (add/remove nodes, temporarily or permanently)
+   placement             Show and set target placement weights
    reset-stats           Reset cluster or node stats (all cumulative metrics or only errors)
    drop-lcache           Drop (discard) in-memory object metadata cache
    reload-backend-creds  Reload (updated) backend credentials
@@ -63,7 +64,7 @@ Note that there is a single CLI command to [grow](#join-a-node) a cluster, and m
 
 Scaling down can be done gracefully or forcefully, and also temporarily or permanently.
 
-For background, usage examples, and details, please see [this document](/docs/leave_cluster.md).
+For background, usage examples, and details, please see [Node lifecycle: maintenance, shutdown, decommission](/docs/lifecycle_node.md).
 
 # Adding/removing nodes
 
@@ -93,6 +94,7 @@ COMMANDS:
 - [Cluster Dashboard](#cluster-dashboard)
 - [Cluster and Node status](#cluster-and-node-status)
 - [Show cluster map](#show-cluster-map)
+- [Node software versions](#node-software-versions)
 - [Show cluster stats](#show-cluster-stats)
 - [Show disk stats](#show-disk-stats)
 - [Managing cluster membership](#managing-cluster-membership)
@@ -103,6 +105,7 @@ COMMANDS:
   - [Detach remote cluster](#detach-remote-cluster)
   - [Show remote clusters](#show-remote-clusters)
 - [Remove a node](#remove-a-node)
+- [Placement weights](#placement-weights)
 - [Reset (ie., zero out) stats counters and other metrics](#reset-ie-zero-out-stats-counters-and-other-metrics)
 - [Reload backend credentials](#reload-backend-credentials)
 - [Download log archive](#download-log-archive)
@@ -423,6 +426,24 @@ Primary Proxy: pufGp8080
 Proxies: 5       Targets: 5      Smap Version: 14
 ```
 
+## Node software versions
+
+Run `ais cluster soft-version` to see each member's reported software version, including nodes in maintenance.
+Before publication, the primary shows its own observations. An `unknown` entry means the primary still needs a version report.
+After publication, the command reads the versions in the cluster map. Use `--json` for the node list and the computed software version of the cluster (`level`, omitted until publication).
+
+The primary waits for the cluster startup timeout before the first automatic attempt.
+If a member is missing a version or runs an older release, the primary doubles the retry interval up to one hour.
+Each time, the primary logs the number of nodes it is waiting for.
+
+> During an upgrade from v5.2, run this command via an upgraded gateway: v5.2 gateways reject the request.
+
+An administrator can run `ais cluster soft-version --force` to publish immediately.
+Every member must report version 5.3 or later. The command accepts no version overrides.
+**Once published, nodes older than 5.3 cannot join the cluster.**
+
+See also: [Cluster software version](/docs/lifecycle_node.md#cluster-software-version).
+
 ## Show cluster stats
 
 `ais show cluster stats` is a alias for `ais show performance`.
@@ -432,26 +453,35 @@ The latter is the primary implementation, and the preferred way to investigate c
 ```console
 $ ais show cluster stats <TAB-TAB>
 
-counters     throughput   latency      capacity     disk
+counters     throughput   latency      capacity     intra-data   disk
 ```
 
 ```console
 $ ais show cluster stats --help
-
 NAME:
-   ais show cluster stats - (alias for "ais show performance") Show performance counters, throughput, latency, disks, used/available capacities (press <TAB-TAB> to select specific view)
+   ais show cluster stats - (alias for "show performance") Show performance counters, throughput, latency, disks, used/available capacities (press <TAB-TAB> to select specific view)
 
 USAGE:
-   ais show cluster stats command [TARGET_ID]  [command options]
+   ais show cluster stats [TARGET_ID]  [command options]
 
 COMMANDS:
    counters    Show (GET, PUT, DELETE, RENAME, EVICT, APPEND) object counts, as well as:
                - numbers of list-objects requests;
                - (GET, PUT, etc.) cumulative and average sizes;
                - associated error counters, if any, and more.
-   throughput  Show GET and PUT throughput, associated (cumulative, average) sizes and counters
-   latency     Show GET, PUT, and APPEND latencies and average sizes
+   throughput  Show GET and PUT throughput, associated (cumulative, average) sizes and counters.
+               Examples:
+               - 'ais performance throughput --refresh 10'            - update every 10s;
+               - 'ais performance throughput --refresh 10 --count 5'  - 5 iterations, 10s apart.
+   latency     Show GET, PUT, and APPEND latencies and average sizes.
+               Examples:
+               - 'ais performance latency --refresh 10'            - update every 10s;
+               - 'ais performance latency --refresh 10 --count 5'  - 5 iterations, 10s apart.
    capacity    Show target mountpaths, disks, and used/available capacity
+   intra-data  Show intra-cluster streaming traffic: RX/TX object counts, sizes, throughput, and average size.
+               Examples:
+               - 'ais performance intra-data --refresh 10'            - update every 10s;
+               - 'ais performance intra-data --refresh 10 --count 5'  - 5 iterations, 10s apart.
    disk        Show disk utilization and read/write statistics
 
 OPTIONS:
@@ -466,8 +496,8 @@ OPTIONS:
                          --regex "put|err" - show PUT (count), PUT (total size), and all supported error counters;
                          --regex "Put|ERR" - same as above;
                          --regex "[a-z]" - show all supported metrics, including those that have zero values across all nodes;
-                         --regex "(AWS-GET$|VERSION-CHANGE$)" - show the number object version changes (updates) and cold GETs from AWS
-                         --regex "(gcp-get$|version-change$)" - same as above for Google Cloud ('gs://')
+                         --regex "aws-get|version-change" - show AWS backend reads and out-of-band object version changes;
+                         --regex "gcp-get|version-change" - same as above for Google Cloud ('gs://')
    --units value        Show statistics and/or parse command-line specified sizes using one of the following units of measurement:
                         iec - IEC format, e.g.: KiB, MiB, GiB (default)
                         si  - SI (metric) format, e.g.: KB, MB, GB
@@ -487,57 +517,32 @@ See also:
 ```console
 $ ais show storage disk --help
 NAME:
-   ais show storage disk - show disk utilization and read/write statistics
-
-USAGE:
-   ais show storage disk [TARGET_ID] [command options]
-
-OPTIONS:
-   --refresh value   interval for continuous monitoring;
-                     valid time units: ns, us (or µs), ms, s (default), m, h
-   --count value     used together with '--refresh' to limit the number of generated reports (default: 0)
-   --no-headers, -H  display tables without headers
-   --units value     show statistics and/or parse command-line specified sizes using one of the following _units of measurement_:
-                     iec - IEC format, e.g.: KiB, MiB, GiB (default)
-                     si  - SI (metric) format, e.g.: KB, MB, GB
-                     raw - do not convert to (or from) human-readable format
-   --regex value     regular expression to select table columns (case-insensitive), e.g.: --regex "put|err"
-   --summary         tally up target disks to show per-target read/write summary stats and average utilizations
-   --help, -h        show help
-```
-
-When `TARGET_ID` is not given, disk stats for all targets will be shown and aggregated.
-
-### Options
-
-```console
-$ ais show storage disk --help
-
-NAME:
    ais show storage disk - Show disk utilization and read/write statistics
 
 USAGE:
    ais show storage disk [TARGET_ID] [command options]
 
 OPTIONS:
-   --count value     Used together with '--refresh' to limit the number of generated reports, e.g.:
-                      '--refresh 10 --count 5' - run 5 times with 10s interval (default: 0)
-   --no-headers, -H  Display tables without headers
-   --refresh value   Time interval for continuous monitoring; can be also used to update progress bar (at a given interval);
-                     valid time units: ns, us (or µs), ms, s (default), m, h
-   --regex value     Regular expression to select table columns (case-insensitive), e.g.:
-                      --regex "put|err" - show PUT (count), PUT (total size), and all supported error counters;
-                      --regex "Put|ERR" - same as above;
-                      --regex "[a-z]" - show all supported metrics, including those that have zero values across all nodes;
-                      --regex "(AWS-GET$|VERSION-CHANGE$)" - show the number object version changes (updates) and cold GETs from AWS
-                      --regex "(gcp-get$|version-change$)" - same as above for Google Cloud ('gs://')
-   --summary         Tally up target disks to show per-target read/write summary stats and average utilizations
-   --units value     Show statistics and/or parse command-line specified sizes using one of the following units of measurement:
-                     iec - IEC format, e.g.: KiB, MiB, GiB (default)
-                     si  - SI (metric) format, e.g.: KB, MB, GB
-                     raw - do not convert to (or from) human-readable format
-   --help, -h        Show help
+   count         Used together with '--refresh' to limit the number of generated reports, e.g.:
+                  '--refresh 10 --count 5' - run 5 times with 10s interval
+   no-headers,H  Display tables without headers
+   refresh       Time interval for continuous monitoring; can be also used to update progress bar (at a given interval);
+                 valid time units: ns, us (or µs), ms, s (default), m, h
+   regex         Regular expression to select table columns (case-insensitive), e.g.:
+                  --regex "put|err" - show PUT (count), PUT (total size), and all supported error counters;
+                  --regex "Put|ERR" - same as above;
+                  --regex "[a-z]" - show all supported metrics, including those that have zero values across all nodes;
+                  --regex "aws-get|version-change" - show AWS backend reads and out-of-band object version changes;
+                  --regex "gcp-get|version-change" - same as above for Google Cloud ('gs://')
+   summary       Tally up target disks to show per-target read/write summary stats and average utilizations
+   units         Show statistics and/or parse command-line specified sizes using one of the following units of measurement:
+                 iec - IEC format, e.g.: KiB, MiB, GiB (default)
+                 si  - SI (metric) format, e.g.: KB, MB, GB
+                 raw - do not convert to (or from) human-readable format
+   help, h       Show help
 ```
+
+When `TARGET_ID` is not given, disk stats for all targets will be shown and aggregated.
 
 ### Examples
 
@@ -692,7 +697,7 @@ Node "omWp8083" has been successfully removed from the cluster.
 $ ais cluster add-remove-nodes shutdown t[23kfa10f]
 ```
 
-Similar to the `maintenance` option, `shutdown` triggers global rebalancing then shuts down the corresponding `aisnode` process (target `t[23kfa10f]` in the example above).
+Similar to the `maintenance` option, `shutdown` triggers [global rebalance](/docs/rebalance.md)ng then shuts down the corresponding `aisnode` process (target `t[23kfa10f]` in the example above).
 
 #### Temporarily put node in maintenance
 
@@ -812,6 +817,90 @@ $ ais show remote-cluster
 UUID        URL                       Alias     Primary         Smap  Targets  Online
 <alias222>  <other.remote.ais:51080>            n/a             n/a   n/a      no
 ```
+
+## Placement weights
+
+By default, objects are distributed uniformly across targets. Target placement weights (v5.2) represent
+relative capacities (1, 3, 6) or sizes in GB (100, 300, 600).
+
+With weights set, each target owns a `weight/sum(weights)` share of objects - except in buckets with
+`placement.weighting=uniform`. Changing weights non-proportionally triggers global rebalance. To see
+measured per-target object counts, run `ais storage summary BUCKET --per-target`. See
+[Placement weights](/docs/placement.md).
+
+```console
+$ ais cluster placement --help
+NAME:
+   ais cluster placement - Show and set target placement weights
+
+USAGE:
+   ais cluster placement command [arguments...]  [command options]
+
+COMMANDS:
+   show           Show target placement weights and normalized shares
+   set-weights    Set target placement weights (starts global rebalance unless placement does not change):
+                  - weights are positive integers, e.g. relative capacities (1, 3, 6) or sizes in GB (100, 300, 600);
+                  - rest=WEIGHT assigns that weight to all unlisted targets; explicit assignments take precedence;
+                  - unweighted cluster: specify a weight for every target or use rest=WEIGHT;
+                  - weighted cluster: unlisted targets keep their current weights unless rest=WEIGHT is given;
+                  - max/min ratio: warning at 10x, rejected at 100x;
+                  - requires all nodes to run the same software version;
+                  - e.g.: 'ais cluster placement set-weights t[abc]=123 rest=456'
+   clear-weights  Clear all target placement weights (starts global rebalance unless placement does not change)
+```
+
+Notes:
+
+* setting weights requires two or more targets; a single-target cluster rejects them but can clear existing weights;
+* with fewer than two active targets (others in maintenance), weights are accepted with a warning and no rebalance;
+* setting weights on an unweighted cluster requires a weight for every target, either explicitly or via `rest=WEIGHT`;
+* `rest=WEIGHT` covers all unlisted targets, including those in maintenance; explicit assignments win regardless of argument order;
+* proportional weights (e.g., 1,2,3 => 10,20,30) update the cluster map without rebalancing;
+* a target joining a weighted cluster gets the (rounded) mean weight of active targets;
+* clearing weights is rejected while any bucket has `placement.weighting=uniform` (reset it first);
+* `ais show cluster` shows a WEIGHT column when the cluster is weighted;
+* `ais cluster placement show`, `ais show placement`, and `ais show cluster placement` show the same weights and active-target shares.
+
+### Examples
+
+For a large cluster, assign a default and override selected targets:
+
+```console
+$ ais cluster placement set-weights t[abc]=123 rest=456
+$ ais cluster placement set-weights rest=456
+```
+
+```console
+$ ais cluster placement show
+Placement: uniform (target weights are not set)
+
+$ ais cluster placement set-weights t[KbfnWcPR]=1 t[pRvLgrbi]=2 t[XZqbnctT]=3 t[vYFzhmPN]=4
+Started rebalance "g12" (to monitor, run 'ais show rebalance').
+
+$ ais cluster placement show
+TARGET       WEIGHT  SHARE
+t[KbfnWcPR]  1       10.0%
+t[XZqbnctT]  3       30.0%
+t[pRvLgrbi]  2       20.0%
+t[vYFzhmPN]  4       40.0%
+
+$ ais cluster placement set-weights t[KbfnWcPR]=10 t[pRvLgrbi]=20 t[XZqbnctT]=30 t[vYFzhmPN]=40
+Placement weights updated (no rebalance required)
+
+$ ais bucket props set ais://abc placement.weighting=uniform
+Bucket props successfully updated.
+
+$ ais cluster placement clear-weights
+Error: cannot clear placement weights: bucket ais://abc has placement.weighting="uniform" - reset it first
+
+$ ais bucket props set ais://abc placement.weighting=""
+Bucket props successfully updated.
+
+$ ais cluster placement clear-weights
+Started rebalance "g13" (to monitor, run 'ais show rebalance').
+```
+
+See also: [Placement weights](/docs/placement.md).
 
 ## Reset (ie., zero out) stats counters and other metrics
 

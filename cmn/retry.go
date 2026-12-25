@@ -1,11 +1,13 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
 import (
+	"errors"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -45,7 +47,6 @@ func (args *RetryArgs) Do() (ecode int, err error) {
 		hardErrCnt, softErrCnt, iter int
 		lastErr                      error
 		callerStr                    string
-		sleep                        = args.Sleep
 	)
 	if args.Sleep == 0 {
 		if args.IsClient {
@@ -54,6 +55,7 @@ func (args *RetryArgs) Do() (ecode int, err error) {
 			args.Sleep = Rom.CplaneOperation() / 4
 		}
 	}
+	sleep := args.Sleep
 	if args.Caller != "" {
 		callerStr = args.Caller + ": "
 	}
@@ -77,7 +79,8 @@ func (args *RetryArgs) Do() (ecode int, err error) {
 		if args.Verbosity == RetryLogVerbose {
 			nlog.Errorf("%s failed to %s, iter %d, err: %v(%d)", callerStr, args.Action, iter, err, ecode)
 		}
-		if cos.IsErrRetriableConn(err) {
+		// Retry on connection errors or errors wrapped as retriable by the caller
+		if cos.IsErrRetriableConn(err) || errors.Is(err, cos.ErrRetriableSoft) {
 			softErrCnt++
 		} else {
 			hardErrCnt++

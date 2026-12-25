@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 
 //go:generate go run ../tools/gendocs/
@@ -20,6 +21,7 @@ import (
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ext/dload"
 	"github.com/NVIDIA/aistore/nl"
+	"github.com/NVIDIA/aistore/xact"
 
 	jsoniter "github.com/json-iterator/go"
 )
@@ -50,8 +52,11 @@ func (p *proxy) httpdladm(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
+		return
+	}
 	msg := &dload.AdminBody{}
-	if err := cmn.ReadJSON(w, r, &msg); err != nil {
+	if err := p.readCtrlJSON(w, r, &msg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	if err := msg.Validate(r.Method == http.MethodDelete); err != nil {
@@ -71,9 +76,6 @@ func (p *proxy) httpdladm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if msg.ID != "" && p.ic.redirectToIC(w, r) {
-		return
-	}
 	resp, statusCode, err := p.dladm(r.Method, r.URL.Path, msg)
 	if err != nil {
 		p.writeErr(w, r, err, statusCode)
@@ -90,11 +92,10 @@ func (p *proxy) httpdlpost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobID := dload.PrefixJobID + cos.GenUUID() // prefix to visually differentiate vs. xaction IDs
+	jobID := xact.PrefixDnlID + cos.GenUUID() // prefix to visually differentiate vs. xaction IDs
 
-	body, err := cos.ReadAllN(r.Body, r.ContentLength)
+	body, err := p.readCtrlBody(w, r, cmn.MaxLargeCtrlBodySize)
 	if err != nil {
-		p.writeErrStatusf(w, r, http.StatusInternalServerError, "failed to receive download request: %v", err)
 		return
 	}
 	dlb, dlBase, ok := p.validateDownload(w, r, body)
@@ -136,6 +137,9 @@ func (p *proxy) httpdlpost(w http.ResponseWriter, r *http.Request) {
 	w.Write(b)
 }
 
+// execute at any proxy:
+// - IC member may have the job's listener - use it to report active status
+// - otherwise, query (or abort, remove) via targets
 func (p *proxy) dladm(method, path string, msg *dload.AdminBody) ([]byte, int, error) {
 	config := cmn.GCO.Get()
 	if msg.ID != "" && method == http.MethodGet && msg.OnlyActive {

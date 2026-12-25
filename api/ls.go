@@ -1,10 +1,12 @@
 // Package api provides native Go-based API/SDK over HTTP(S).
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -33,8 +35,9 @@ type (
 
 	// additional and optional list-objects args (compare with: GetArgs, PutArgs)
 	ListArgs struct {
+		Context   context.Context // optional; defaults to context.Background()
 		Callback  LsoCB
-		Header    http.Header // to optimize listing very large buckets, e.g.: Header.Set(apc.HdrInventory, "true")
+		Header    http.Header // optional request headers, e.g.: http.Header{apc.HdrInvName: []string{createMsg.Name}}
 		CallAfter time.Duration
 		Limit     int64
 	}
@@ -135,6 +138,7 @@ func lsoReq(bp BaseParams, bck cmn.Bck, args *ListArgs, q url.Values) *ReqParams
 	bp.Method = http.MethodGet
 	reqParams := AllocRp()
 	{
+		reqParams.ctx = args.Context
 		reqParams.BaseParams = bp
 		reqParams.Path = apc.URLPathBuckets.Join(bck.Name)
 		reqParams.Header = hdr
@@ -173,7 +177,7 @@ func lso(reqParams *ReqParams, lsmsg *apc.LsoMsg, args ListArgs) (lst *cmn.LsoRe
 		if pageNum == 1 {
 			lst = page
 			lsmsg.UUID = page.UUID
-			debug.Assert(cos.IsValidUUID(lst.UUID), lst.UUID)
+			debug.AssertFunc(func() bool { return cos.IsValidUUID(lst.UUID) }, lst.UUID)
 		} else {
 			lst.Entries = append(lst.Entries, page.Entries...)
 			lst.ContinuationToken = page.ContinuationToken

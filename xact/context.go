@@ -1,6 +1,7 @@
 // Package xact provides core functionality for the AIStore eXtended Actions (xactions).
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xact
 
@@ -11,7 +12,11 @@ import (
 var contextVlabs = &struct{}{}
 
 func NewCtxVlabs(vlabs map[string]string) context.Context {
-	return context.WithValue(context.Background(), contextVlabs, vlabs)
+	return WithCtxVlabs(context.Background(), vlabs)
+}
+
+func WithCtxVlabs(parent context.Context, vlabs map[string]string) context.Context {
+	return context.WithValue(parent, contextVlabs, vlabs)
 }
 
 func GetCtxVlabs(ctx context.Context) map[string]string {

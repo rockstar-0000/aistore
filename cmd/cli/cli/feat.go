@@ -1,6 +1,7 @@
 // Package cli provides easy-to-use commands to manage, monitor, and utilize AIS clusters.
 /*
- * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cli
 
@@ -25,7 +26,7 @@ const (
 )
 
 var clusterFeatDesc = [...]string{
-	"enforce intra-cluster access",
+	"reserved", // bit 0 reserved since v5.1
 	"skip loading existing object's metadata, Version and Checksum (VC) in particular (advanced usage only)",
 	"do not auto-detect file share (NFS, SMB) when _promoting_ shared files to AIS",
 	"handle s3 requests via `aistore-hostname/` (default: `aistore-hostname/s3`)",
@@ -45,17 +46,24 @@ var clusterFeatDesc = [...]string{
 	"when checking whether objects are identical trust only cryptographically secure checksums",
 	"when versioning info is requested, use ListObjectVersions API (beware: extremely slow, versioned S3 buckets only)",
 	"include (bucket, xaction) Prometheus variable labels with every GET and PUT transaction",
-	"system-reserved (do not set: the flag may be redefined or removed at any time)",
+	"force container-based CPU and memory metrics when automated environment detection fails (restart required)",
 	"resume interrupted multipart uploads from persisted partial manifests",
 	"do not delete unrecognized/invalid FQNs during space cleanup ('ais space-cleanup')",
 	"when bucket is n-way mirrored read object replica from the least-utilized mountpath",
+	"count GET(object) 404 as errors (default: don't)",
+	"publish selected Go runtime metrics via Prometheus",
+	"allow downloader egress to private RFC1918/ULA addresses; loopback and link-local remain blocked",
+	"allow S3 clients that rebuild redirected requests instead of following the Location URI (forbidden when AuthN or intra-cluster signing is configured)",
+	"disable kernel TLS transmit offload and sendfile for HTTPS (reserved for internal use; may be redefined or removed at any time)",
+	"legacy TensorFlow: reinterpret '?' inside a decoded S3 object path as the start of query parameters",
+	"GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)",
+	"count GET(object) client disconnects (client gone mid-response) as errors (default: don't)",
 
 	// apc.ResetToken ("none") ===========
 }
 
 // best-effort tags to group features in help output
 var featTags = map[string]string{
-	"Enforce-IntraCluster-Access":          "security",
 	"Skip-Loading-VersionChecksum-MD":      "perf,integrity-",
 	"Do-not-Auto-Detect-FileShare":         "promote,ops",
 	"S3-API-via-Root":                      "s3,compat,ops",
@@ -75,10 +83,18 @@ var featTags = map[string]string{
 	"Trust-Crypto-Safe-Checksums":          "integrity+,overhead",
 	"S3-ListObjectVersions":                "s3,overhead",
 	"Enable-Detailed-Prom-Metrics":         "telemetry,overhead",
-	"System-Reserved":                      "ops",
+	"Force-Container-CPU-Mem":              "deploy",
 	"Resume-Interrupted-MPU":               "mpu,ops",
 	"Keep-Unknown-FQN":                     "integrity?,ops",
 	"Load-Balance-GET":                     "perf",
+	"Count-Object-NotFound-Stats":          "telemetry,ops",
+	"Enable-Go-Runtime-Metrics":            "telemetry,ops,overhead",
+	"Dload-Allow-Private-Egress":           "security-",
+	"S3-Redirect-Rebuild":                  "s3,compat,security-",
+	"Disable-KTLS":                         "net,compat,overhead",
+	"S3-TensorFlow-Query":                  "s3,compat,integrity-",
+	"Disable-GET-Deadline":                 "ops,security-",
+	"Count-Client-Disconnect-Stats":        "telemetry,ops",
 }
 
 // common (cluster, bucket) feature-flags (set, show) helper
@@ -89,7 +105,11 @@ func printFeatVerbose(c *cli.Context, flags feat.Flags, scopeBucket bool) error 
 }
 
 func _flattenFeat(flags feat.Flags, scopeBucket bool) (flat nvpairList) {
-	for i, f := range feat.Cluster {
+	for i := range feat.Cluster {
+		f := feat.Cluster[i]
+		if i == 0 { // bit 0 reserved since v5.1
+			continue
+		}
 		if scopeBucket && !feat.IsBucketScope(f) {
 			continue
 		}

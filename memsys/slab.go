@@ -1,7 +1,8 @@
 // Package memsys provides memory management and slab/SGL allocation with io.Reader and io.Writer interfaces
 // on top of scatter-gather lists of reusable buffers.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package memsys
 
@@ -41,7 +42,7 @@ func (s *Slab) Alloc() (buf []byte) {
 
 func (s *Slab) Free(buf []byte) {
 	s.muput.Lock()
-	debug.Assert(int64(cap(buf)) == s.Size())
+	debug.AssertFunc(func() bool { return int64(cap(buf)) == s.Size() })
 	debug.DeadBeefLarge(buf[:cap(buf)])
 	s.put = append(s.put, buf[:cap(buf)]) // always freeing the original size
 	s.muput.Unlock()

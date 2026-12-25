@@ -1,15 +1,14 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
 	"fmt"
 	"io"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -34,8 +33,6 @@ import (
 // The flow: `BeginMsg`, `ContMsg`, and `doMsg`.
 // Single xaction to execute multiple list-range-prefix API calls for a given pair of (source, destination) buckets.
 
-const PrefixTcoID = "tco-"
-
 type (
 	tcoFactory struct {
 		args *xreg.TCOArgs
@@ -54,15 +51,20 @@ type (
 		streamingX
 		chanFull cos.ChanFull
 		nworkers atomic.Int64 // total across all pending (currently, always zero)
+		ctl      tcoCtlStats
 		owt      cmn.OWT
 	}
 	tcowi struct {
-		r    *XactTCO
-		msg  *cmn.TCOMsg
-		pend struct {
-			n atomic.Int64
-		}
-		lrp int
+		r   *XactTCO
+		msg *cmn.TCOMsg
+		lrp atomic.Int32
+		cnt int // queued and running messages (pages) of this work item
+	}
+	tcoCtlStats struct {
+		begin  atomic.Int64
+		done   atomic.Int64
+		rxPut  atomic.Int64
+		pruned atomic.Int64
 	}
 )
 
@@ -76,7 +78,7 @@ type (
 // interface guard
 var (
 	_ core.Xact      = (*XactTCO)(nil)
-	_ lrxact         = (*XactTCO)(nil)
+	_ xact.Peer      = (*XactTCO)(nil)
 	_ xreg.Renewable = (*tcoFactory)(nil)
 	_ lrwi           = (*tcowi)(nil)
 	_ lrwi           = (*syncwi)(nil)
@@ -92,6 +94,8 @@ func (p *tcoFactory) New(args xreg.Args, bckFrom *meta.Bck) xreg.Renewable {
 	return np
 }
 
+// construct, initialize xact.Demand (and reg w/ HK), open streams
+// (the renewal caller does xact.GoRunW)
 func (p *tcoFactory) Start() error {
 	//
 	// target-local generation of a global UUID
@@ -100,12 +104,12 @@ func (p *tcoFactory) Start() error {
 	if err != nil {
 		return err
 	}
-	p.Args.UUID = PrefixTcoID + uuid
+	p.Args.UUID = xact.PrefixTcoID + uuid
 
 	// new x-tco
 	var (
 		config = cmn.GCO.Get()
-		burst  = max(minTcoWorkChSize, config.TCO.Burst)
+		burst  = max(cmn.XactBurstDflt, config.TCO.Burst)
 		r      = &XactTCO{
 			streamingX: streamingX{p: &p.streamingF, config: config},
 			args:       p.args,
@@ -134,7 +138,7 @@ func (p *tcoFactory) Start() error {
 		return err
 	}
 	nat := smap.CountActiveTs()
-	r.rate.init(p.args.BckFrom, p.args.BckTo, nat)
+	r.rate.init(p.args.BckFrom, p.args.BckTo, nat, r.ChanAbort())
 
 	// TODO: add ETL capability to provide Size(transformed-result)
 	var sizePDU int32
@@ -144,23 +148,22 @@ func (p *tcoFactory) Start() error {
 
 	// TODO: sentinels require DM; no-DM still requires sentinels
 	if useDM := !r.args.DisableDM; useDM && nat > 1 {
-		dmxtra := bundle.Extra{
-			RecvAck:     nil, // no ACKs
-			Config:      r.config,
-			Compression: r.config.TCO.Compression,
-			Multiplier:  r.config.TCO.SbundleMult,
-			SizePDU:     sizePDU,
+		extra := bundle.Extra{
+			RecvAck:  nil, // no ACKs
+			Config:   r.config,
+			Smap:     smap,
+			XactConf: config.TCO.XactConf,
+			SizePDU:  sizePDU,
 		}
-		if err := p.newDM(p.Args.UUID /*trname*/, r.recv, smap, dmxtra, r.owt); err != nil {
+		if err := p.newDM(p.Args.UUID /*trname*/, r.recv, extra, r.owt); err != nil {
 			return err
 		}
 	}
 
 	r.copier.r = r
 
-	// limited use (compare w/ tcb sntl.init)
-	r.sntl.r = r
-	r.sntl.nat = nat
+	// sentinels, to coordinate finishing, aborting, and progress
+	r.sntl.init(r, &r.Base, r.p.dm, r.config, smap, nat)
 
 	// (rgetstats)
 	if bck := r.args.BckFrom; bck.IsRemote() {
@@ -170,8 +173,6 @@ func (p *tcoFactory) Start() error {
 		stats.VlabBucket: r.args.BckFrom.Cname(""),
 		stats.VlabXkind:  r.Kind(),
 	}
-
-	xact.GoRunW(r)
 	return nil
 }
 
@@ -198,18 +199,45 @@ func (r *XactTCO) Snap() (snap *core.Snap) {
 	return snap
 }
 
-func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) {
+func (r *XactTCO) BeginMsg(msg *cmn.TCOMsg) error {
 	wi := &tcowi{r: r, msg: msg}
 	r.pend.mtx.Lock()
+	defer r.pend.mtx.Unlock()
 
+	if !r.IsRunning() {
+		return cmn.NewErrAborted(r.Base.Name(), "stopping", nil)
+	}
 	r.pend.m[msg.TxnUUID] = wi
-	r.wiCnt.Inc()
+	r.ctl.begin.Inc()
+	return nil
+}
 
+// abort one txn - one work item;
+// finish the entire x-tco only when no other txn (WI) has begun or committed
+func (r *XactTCO) TxnAbort(txnUUID string, err error) {
+	r.pend.mtx.Lock()
+	_, ok := r.pend.m[txnUUID]
+	delete(r.pend.m, txnUUID)
+	fin := ok && r.ctl.begin.Dec() == 0 && r.SetStopping()
 	r.pend.mtx.Unlock()
+
+	if fin {
+		r.streamingX.TxnAbort(err)
+	}
 }
 
 func (r *XactTCO) ContMsg(msg *cmn.TCOMsg) {
 	r.IncPending()
+
+	r.pend.mtx.Lock()
+	wi, ok := r.pend.m[msg.TxnUUID]
+	if !ok {
+		// next page of the same work item after the previous one is done (ref050724)
+		wi = &tcowi{r: r, msg: msg}
+		r.pend.m[msg.TxnUUID] = wi
+	}
+	wi.cnt++
+	r.pend.mtx.Unlock()
 
 	l, c := len(r.workCh), cap(r.workCh)
 	r.chanFull.Check(l, c)
@@ -217,8 +245,20 @@ func (r *XactTCO) ContMsg(msg *cmn.TCOMsg) {
 	r.workCh <- msg
 }
 
+// remove the work item when its last queued message is done
+func (r *XactTCO) wiDone(txnUUID string) {
+	r.pend.mtx.Lock()
+	if wi, ok := r.pend.m[txnUUID]; ok {
+		wi.cnt--
+		if wi.cnt <= 0 {
+			delete(r.pend.m, txnUUID)
+		}
+	}
+	r.pend.mtx.Unlock()
+}
+
 func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
-	debug.Assert(cos.IsValidUUID(msg.TxnUUID), msg.TxnUUID) // (ref050724: in re: ais/plstcx)
+	debug.AssertFunc(func() bool { return cos.IsValidUUID(msg.TxnUUID) }, msg.TxnUUID) // (ref050724: in re: ais/plstcx)
 
 	r.pend.mtx.Lock()
 	wi, ok := r.pend.m[msg.TxnUUID]
@@ -227,21 +267,22 @@ func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
 		if r.ErrCnt() > 0 {
 			return true // stop
 		}
-		nlog.Errorf("%s: expecting errors in %s, missing txn %q", core.T.String(), r.String(), msg.TxnUUID) // (unlikely)
+		nlog.Errorf("%s: expecting errors in %s, missing work item %q", core.T.String(), r.String(), msg.TxnUUID) // (unlikely)
 		return false
 	}
 
 	// this target must be active (ref: ignoreMaintenance)
 	smap := core.T.Sowner().Get()
 	if err := core.InMaintOrDecomm(smap, core.T.Snode(), r); err != nil {
+		r.SetClusterAbort() // the Smap change reaches every target
 		r.Abort(err)
 		return true // stop
 	}
-	if err := r.sntl.checkSmap(smap, nil); err != nil {
+	if err := r.sntl.checkSmap(smap); err != nil {
+		r.SetClusterAbort()
 		r.Abort(err)
 		return true // stop
 	}
-	wi.pend.n.Store(int64(r.sntl.nat - 1)) // must dec down to zero
 
 	var (
 		lrit    = &lrit{}
@@ -260,7 +301,7 @@ func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
 			msg.TCBMsg.Prefix, " vs ", lrit.prefix)
 		lrit.prefix = cos.Left(lrit.prefix, msg.TCBMsg.Prefix)
 	}
-	wi.lrp = lrit.lrp
+	wi.lrp.Store(int32(lrit.lrp))
 
 	nworkers := int64(len(lrit.nwp.workers))
 	r.nworkers.Add(nworkers)
@@ -298,18 +339,20 @@ func (r *XactTCO) doMsg(msg *cmn.TCOMsg) (stop bool) {
 
 func (r *XactTCO) Run(wg *sync.WaitGroup) {
 	nlog.Infoln(r.Name())
+	if r.sntl.nat > 1 {
+		go bcastOnAbort(&r.Base, r.sntl.smap)
+	}
 	wg.Done()
 outer:
 	for {
 		select {
 		case msg := <-r.workCh:
 			stop := r.doMsg(msg)
+			r.wiDone(msg.TxnUUID)
+			r.ctl.done.Inc()
 			r.DecPending()
 			if stop {
 				break outer
-			}
-			if r.p.dm != nil {
-				r.sntl.bcast(msg.TxnUUID, r.p.dm, nil) // (compare w/ r.ID below)
 			}
 		case <-r.IdleTimer():
 			break outer
@@ -317,12 +360,12 @@ outer:
 			break outer
 		}
 	}
+	r.pend.mtx.Lock()
+	r.DemandBase.Stop() // (serialize with BeginMsg)
+	r.pend.mtx.Unlock()
+
 	if r.p.dm != nil {
-		if err := r.AbortErr(); err != nil {
-			if !isErrRecvAbort(err) {
-				r.sntl.bcast(r.ID(), r.p.dm, err)
-			}
-		}
+		r.sntl.closeDM(r.p.dm)
 	}
 
 	// finish the ETL session, if any
@@ -330,7 +373,9 @@ outer:
 		r.transform.Finish(nil)
 	}
 
-	r.fin(true /*unreg Rx*/) // TODO: compare w/ tcb quiescing
+	r.sntl.cleanup()
+	r.Finish()
+
 	if r.ErrCnt() > 0 {
 		// (see "expecting errors" and cleanup)
 		r.pend.mtx.Lock()
@@ -350,12 +395,18 @@ outer:
 // NOTE: strict(est) error handling: abort on any of the errors below
 func (r *XactTCO) recv(hdr *transport.ObjHdr, objReader io.Reader, err error) error {
 	if err != nil && !cos.IsOkEOF(err) {
+		r.AddErr(err, 5, cos.ModXs) // logged by transport (compare w/ tcb)
 		goto ex
 	}
 
-	r.IncPending()
-	err = r._recv(hdr, objReader)
-	r.DecPending()
+	// only data counts as activity: control (e.g., a finishing peer's 'done') must not extend idle
+	if hdr.Opcode == 0 {
+		r.IncPending()
+		err = r._recv(hdr, objReader)
+		r.DecPending()
+	} else {
+		err = r._recv(hdr, objReader)
+	}
 	transport.DrainAndFreeReader(objReader)
 ex:
 	if err != nil && cmn.Rom.V(4, cos.ModXs) {
@@ -365,32 +416,13 @@ ex:
 }
 
 // (note: ObjHdr and its fields must be consumed synchronously)
+// TODO: refactor - currently duplicates tcb.go
 func (r *XactTCO) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
 	if hdr.Opcode != 0 {
-		switch hdr.Opcode {
-		case transport.OpcDone:
-			uuid := cos.UnsafeS(hdr.Opaque) // txnUUID
-			r.pend.mtx.Lock()
-			wi, ok := r.pend.m[uuid]
-			if !ok {
-				r.pend.mtx.Unlock()
-				_, err := r.JoinErr()
-				return err
-			}
-			n := wi.pend.n.Dec()
-			if n == 0 {
-				r.wiCnt.Dec()
-			}
-			r.pend.mtx.Unlock()
-		case transport.OpcAbort:
-			uuid := cos.UnsafeS(hdr.Opaque)
-			debug.Assert(uuid == r.ID(), uuid, " vs ", r.ID())
-
-			r.sntl.rxAbort(hdr)
-		default:
-			return abortOpcode(r, hdr.Opcode)
+		if hdr.Opcode == transport.OpcDone {
+			return abortInbandDone(r, hdr.SID)
 		}
-		return nil
+		return abortOpcode(r, hdr.Opcode)
 	}
 
 	debug.Assert(hdr.Opcode == 0)
@@ -402,7 +434,8 @@ func (r *XactTCO) _recv(hdr *transport.ObjHdr, objReader io.Reader) error {
 
 func (r *XactTCO) _put(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LOM) (err error) {
 	if err = lom.InitCmnBck(&hdr.Bck); err != nil {
-		return
+		r.AddErr(err, 0)
+		return err
 	}
 	lom.CopyAttrs(&hdr.ObjAttrs, true /*skip cksum*/)
 	params := core.AllocPutParams()
@@ -427,25 +460,15 @@ func (r *XactTCO) _put(hdr *transport.ObjHdr, objReader io.Reader, lom *core.LOM
 	} else if cmn.Rom.V(5, cos.ModXs) {
 		nlog.Infof("%s: tco-Rx %s, size=%d", r.Base.Name(), lom.Cname(), hdr.ObjAttrs.Size)
 	}
-	return
+	if err == nil {
+		r.ctl.rxPut.Inc()
+	}
+	return err
 }
 
 func (r *XactTCO) CtlMsg() string {
-	var sb strings.Builder
-	n := r.wiCnt.Load()
-	if n == 0 {
-		sb.Grow(64)
-	} else {
-		sb.Grow(64 + 100*int(n))
-	}
-	tag := cos.Ternary(r.Kind() == apc.ActETLObjects, "etl: ", "cp :")
-	sb.WriteString(tag)
-	sb.WriteString(r.args.BckFrom.Cname(""))
-	sb.WriteString("=>")
-	sb.WriteString(r.args.BckTo.Cname(""))
-
-	if n == 0 {
-		return sb.String()
+	if r.args == nil || r.args.Msg == nil || r.args.BckFrom == nil || r.args.BckTo == nil {
+		return ""
 	}
 
 	r.pend.mtx.Lock()
@@ -455,6 +478,41 @@ func (r *XactTCO) CtlMsg() string {
 	}
 	r.pend.mtx.Unlock()
 
+	var sb cos.SB
+	sb.Init(ctlMsgBufSize + 80*len(wis))
+	tag := cos.Ternary(r.Kind() == apc.ActETLObjects, "etl ", "cp ")
+	sb.WriteString(tag)
+	sb.WriteString(r.args.BckFrom.Cname(""))
+	sb.WriteString("=>")
+	sb.WriteString(r.args.BckTo.Cname(""))
+
+	done, begin := r.ctl.done.Load(), r.ctl.begin.Load()
+	sb.WriteString("; ")
+	sb.WriteString(core.T.String())
+	sb.WriteString(": job:[ xid:")
+	sb.WriteString(r.ID())
+	sb.WriteString(" txns:")
+	sb.WriteInt64(done)
+	sb.WriteUint8('/')
+	sb.WriteInt64(begin)
+	sb.WriteString(" pending:")
+	sb.WriteInt64(r.Pending())
+	sb.WriteString(" sent:")
+	sb.WriteInt64(r.OutObjs())
+	sb.WriteString(" received:")
+	sb.WriteInt64(r.ctl.rxPut.Load())
+	sb.WriteString(" err:")
+	sb.WriteInt(r.ErrCnt())
+	sb.WriteString(" chan-full:")
+	sb.WriteInt64(r.chanFull.Load())
+	sb.WriteString(" pruned:")
+	sb.WriteInt64(r.ctl.pruned.Load())
+	sb.WriteUint8(']')
+
+	if len(wis) == 0 {
+		return sb.String()
+	}
+
 	sb.WriteString(" [")
 	for i, wi := range wis {
 		if i > 0 {
@@ -462,10 +520,20 @@ func (r *XactTCO) CtlMsg() string {
 		}
 		wi.append(&sb)
 	}
-	sb.WriteByte(']')
+	sb.WriteUint8(']')
 
 	return sb.String()
 }
+
+// as xact.Peer
+func (r *XactTCO) RecvCtrl(wid, sid, opcode string, body []byte) error {
+	if opcode != xact.OpcodeDone || wid != xact.NoneWID || len(body) != 0 || r.p.dm == nil {
+		return fmt.Errorf("%s: unexpected T2T control [%q, %q, body=%d, dm=%t]", r.Name(), wid, opcode, len(body), r.p.dm != nil)
+	}
+	return r.sntl.recvDone(sid)
+}
+
+func (r *XactTCO) StatusFlags() xact.StatusFlags { return r.sntl.statusFlags() }
 
 ///////////
 // tcowi //
@@ -492,19 +560,14 @@ func (wi *tcowi) do(lom *core.LOM, lrit *lrit, buf []byte) {
 	}
 }
 
-func (wi *tcowi) append(sb *strings.Builder) {
+func (wi *tcowi) append(sb *cos.SB) {
 	msg := wi.msg
 
-	msg.ListRange.Str(sb, wi.lrp == lrpPrefix)
+	msg.ListRange.Str(sb, wi.lrp.Load() == lrpPrefix)
 	if msg.Transform.Name != "" {
 		sb.WriteString(", etl:")
 		sb.WriteString(msg.Transform.Name)
 	}
-	if pend := wi.pend.n.Load(); pend > 0 {
-		sb.WriteString(", pending:")
-		sb.WriteString(strconv.FormatInt(pend, 10))
-	}
-
 	sb.WriteString(", flags:")
 	first := true
 	if msg.LatestVer {
@@ -513,21 +576,21 @@ func (wi *tcowi) append(sb *strings.Builder) {
 	}
 	if msg.Sync {
 		if !first {
-			sb.WriteByte(',')
+			sb.WriteUint8(',')
 		}
 		sb.WriteString("sync")
 		first = false
 	}
 	if msg.TCBMsg.NonRecurs {
 		if !first {
-			sb.WriteByte(',')
+			sb.WriteUint8(',')
 		}
 		sb.WriteString("non-recurs")
 		first = false
 	}
 	if msg.ContinueOnError {
 		if !first {
-			sb.WriteByte(',')
+			sb.WriteUint8(',')
 		}
 		sb.WriteString("continue-on-error")
 	}
@@ -548,6 +611,7 @@ func (r *XactTCO) prune(pruneit *lrit, smap *meta.Smap, pt *cos.ParsedTemplate, 
 		rp.init(r.config)
 		rp.run()
 		rp.wait()
+		r.ctl.pruned.Add(rp.pruned.Load())
 		return
 	}
 
@@ -555,12 +619,15 @@ func (r *XactTCO) prune(pruneit *lrit, smap *meta.Smap, pt *cos.ParsedTemplate, 
 	var syncit lrit
 	debug.Assert(pruneit.lrp == lrpRange)
 
-	err := syncit.init(pruneit.parent, pruneit.msg, rp.bckTo, lsflags, nwpDflt, r.config.TCO.Burst)
+	err := syncit.init(pruneit.parent, pruneit.msg, rp.bckTo, lsflags, xact.NwpDflt, r.config.TCO.Burst)
 	debug.AssertNoErr(err)
 	syncit.pt = pt
 	syncwi := &syncwi{&rp} // reusing only prune.do (and not init/run/wait)
+	rp.initHdb()
 	syncit.run(syncwi, smap, false /*prealloc buf*/)
 	syncit.wait()
+	rp.endHdb()
+	r.ctl.pruned.Add(rp.pruned.Load())
 }
 
 func (syncwi *syncwi) do(lom *core.LOM, _ *lrit, _ []byte) {

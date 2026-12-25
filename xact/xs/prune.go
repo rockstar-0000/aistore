@@ -1,15 +1,18 @@
 // Package xs is a collection of eXtended actions (xactions), including multi-object
 // operations, list-objects, (cluster) rebalance and (target) resilver, ETL, and more.
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
+	"errors"
 	"fmt"
-	"net/http"
 
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
+	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/cmn/nlog"
@@ -33,24 +36,47 @@ type prune struct {
 	smap    *meta.Smap
 	joggers *mpather.Jgroup
 	filter  *prob.Filter
+	hdb     *core.HdbBatcher
 	prefix  string
 	lsflags uint64
+	pruned  atomic.Int64
+	busy    atomic.Int64
 	same    bool
 }
 
 func (rp *prune) init(config *cmn.Config) {
-	debug.Assert(rp.bckFrom.IsAIS() || rp.bckFrom.HasVersioningMD(), rp.bckFrom.String())
+	debug.Func(func() { debug.Assert(rp.bckFrom.IsAIS() || rp.bckFrom.HasVersioningMD(), rp.bckFrom.String()) })
 	rmopts := &mpather.JgroupOpts{
-		CTs:      []string{fs.ObjCT},
-		VisitObj: rp.do,
-		Prefix:   rp.prefix,
-		RW:       false,
-		// DoLoad:  noLoad
+		Parent:  rp.r,
+		CTs:     []string{fs.ObjCT},
+		VisitCT: rp.visitCT,
+		Prefix:  rp.prefix,
+		RW:      false,
 	}
 	rmopts.Bck.Copy(rp.bckTo.Bucket())
 	rp.joggers = mpather.NewJgroup(rmopts, config, nil)
 	rp.filter = prob.NewDefaultFilter()
-	rp.same = rp.bckTo.Equal(rp.bckFrom, true, true)
+	rp.same = rp.bckTo.Equal(rp.bckFrom, true /*same BID*/, true)
+	rp.initHdb()
+}
+
+// check the sources on other targets in batches (see peerReply)
+func (rp *prune) initHdb() {
+	rp.hdb = core.NewHdbBatcher(&core.HdbArgs{
+		Cb: rp.peerReply, Abort: rp.r, Smap: rp.smap, LogHdr: rp.r.Name(), Mod: cos.ModXs, Strict: true,
+	})
+}
+
+// after the producers stop
+func (rp *prune) endHdb() {
+	var sb cos.SB
+	sb.Init(128)
+	st := rp.hdb.End()
+	st.Str(&sb, '=')
+	nlog.Infoln(rp.r.Name(), "prune peer checks:", sb.String())
+	if n := st.Dropped + st.SmapChanged + rp.busy.Load(); n > 0 && !rp.r.IsAborted() {
+		rp.r.AddErr(fmt.Errorf("%s: %d destination objects not checked (%s)", rp.r.Name(), n, apc.HdbTag), 0)
+	}
 }
 
 func (rp *prune) run() {
@@ -58,6 +84,7 @@ func (rp *prune) run() {
 }
 
 func (rp *prune) wait() {
+	defer rp.endHdb()
 	if err := rp.r.AbortErr(); err != nil {
 		rp.joggers.Stop()
 		return
@@ -79,6 +106,29 @@ outer:
 		}
 	}
 	rp.joggers.Stop()
+}
+
+func (rp *prune) visitCT(ct *core.CT, buf []byte) error {
+	dst := core.AllocLOM("")
+	defer core.FreeLOM(dst)
+	if err := dst.InitCT(ct); err != nil {
+		if cmn.IsErrLmetaCorrupted(err) {
+			rp.r.AddErr(fmt.Errorf("%s: %w", ct.FQN(), err), 4, cos.ModXs)
+			return nil
+		}
+		if cmn.IsErrObjNought(err) {
+			return nil
+		}
+		if _, ok := errors.AsType[*cmn.ErrFntlUnresolved](err); ok {
+			nlog.Warningln(rp.r.Name(), err)
+			return nil
+		}
+		return err
+	}
+	if rp.prefix != "" && !cmn.ObjHasPrefix(dst.ObjName, rp.prefix) {
+		return nil
+	}
+	return rp.do(dst, buf)
 }
 
 func (rp *prune) do(dst *core.LOM, _ []byte) error {
@@ -112,41 +162,76 @@ func (rp *prune) do(dst *core.LOM, _ []byte) error {
 		ecode int
 	)
 	if src.Bck().IsAIS() {
-		tsi, errV := rp.smap.HrwHash2T(src.Digest())
+		tsi, errV := rp.smap.HrwObjHash2T(src.Bck(), src.Digest())
 		if errV != nil {
 			return fmt.Errorf("prune %s: fatal err: %w", rp.r.Name(), errV)
 		}
-		if tsi.ID() == core.T.SID() {
-			err = src.Load(false, false)
-		} else {
-			if present := core.T.HeadObjT2T(src, tsi); !present {
-				ecode = http.StatusNotFound
+		if tsi.ID() != core.T.SID() {
+			if err := dst.Load(false, false); err == nil {
+				rp.hdb.AddAs(dst, src.Bucket(), tsi)
+			} else if !cmn.IsErrObjNought(err) {
+				rp.r.AddErr(err, 4, cos.ModXs)
 			}
+			return nil
 		}
+		err = src.Load(false, false)
 	} else {
-		_, ecode, err = core.T.HeadCold(src, nil /*origReq*/)
+		_, ecode, err = core.T.HeadCold(rp.r.BackendCtx(), src, nil /*origReq*/)
 	}
 
 	if (err == nil && ecode == 0) || !cos.IsNotExist(err, ecode) /*not complaining*/ {
 		return nil
 	}
 
-	// source does not exist: try to remove the destination (NOTE best effort)
-	if !dst.TryLock(true) {
-		return nil
+	rp.remove(dst, nil)
+	return nil
+}
+
+// head-batch callback
+func (rp *prune) peerReply(ent *core.HdbEnt) {
+	switch ent.Status {
+	case apc.HdbMissing:
+	case apc.HdbSame, apc.HdbDiverged: // the source exists
+		return
+	case apc.HdbBusy: // the peer could not lock it (the next sync checks it again)
+		rp.busy.Inc()
+		if cmn.Rom.V(4, cos.ModXs) {
+			nlog.Infoln(rp.r.Name(), "peer busy, keep:", ent.LIF.Cname(), "peer:", ent.Tsi.StringEx())
+		}
+		return
+	default: // existence unknown: keep the destination
+		rp.r.AddErr(errors.New(ent.Cause), 4, cos.ModXs)
+		return
 	}
-	err = dst.Load(false, true)
+	dst, err := ent.LIF.LOM()
+	if err != nil {
+		return
+	}
+	rp.remove(dst, ent)
+	core.FreeLOM(dst)
+}
+
+// source does not exist: try to remove the destination (NOTE best effort)
+func (rp *prune) remove(dst *core.LOM, ent *core.HdbEnt) {
+	if !dst.TryLock(true) {
+		return
+	}
+	err := dst.Load(false, true)
+	if err == nil && ent != nil && !ent.Unchanged(dst) {
+		dst.Unlock(true)
+		return
+	}
 	if err == nil {
 		err = dst.RemoveObj()
 	}
 	dst.Unlock(true)
 
 	if err == nil {
+		rp.pruned.Inc()
 		if cmn.Rom.V(5, cos.ModXs) {
 			nlog.Infoln(rp.r.Name(), dst.Cname())
 		}
 	} else if !cmn.IsErrObjNought(err) && !cmn.IsErrBucketNought(err) {
 		rp.r.AddErr(err, 4, cos.ModXs)
 	}
-	return nil
 }

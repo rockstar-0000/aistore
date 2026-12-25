@@ -1,10 +1,12 @@
 // Package ec provides erasure coding (EC) based data protection for AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ec
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -115,7 +117,7 @@ func (r *XactBckEncode) init(uuid string) error {
 	r.wg = &sync.WaitGroup{}
 	r.smap = core.T.Sowner().Get()
 
-	r.InitBase(uuid, apc.ActECEncode, r.bck)
+	r.InitBase(context.Background(), uuid, apc.ActECEncode, r.bck)
 
 	if err := r.bck.Init(core.T.Bowner()); err != nil {
 		return err
@@ -142,7 +144,7 @@ func (r *XactBckEncode) init(uuid string) error {
 			}
 			j.adv.Init(
 				load.FlMem|load.FlCla|load.FlDsk,
-				&load.Extra{Mi: mi, Cfg: &r.config.Disk, RW: true /* heavy IO */},
+				&load.Extra{Mi: mi, Cfg: r.config.Disk, RW: true /* heavy IO */},
 			)
 			r.rcvyJG[mi.Path] = j
 		}
@@ -155,9 +157,9 @@ func (r *XactBckEncode) Run(gowg *sync.WaitGroup) {
 	gowg.Done()
 
 	opts := &mpather.JgroupOpts{
+		Parent:   r,
 		CTs:      []string{fs.ObjCT},
 		VisitObj: r.encode,
-		DoLoad:   mpather.Load,
 		RW:       true,
 	}
 	opts.Bck.Copy(r.bck.Bucket())
@@ -232,6 +234,15 @@ func (r *XactBckEncode) afterEncode(lom *core.LOM, err error) {
 // file whose HRW points to this file and the file does not have corresponding
 // metadata file in 'meta' directory
 func (r *XactBckEncode) encode(lom *core.LOM, _ []byte) error {
+	if err := lom.Load(false /*cache*/, false /*locked*/); err != nil {
+		if cos.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if lom.IsCopy() {
+		return nil
+	}
 	_, local, err := lom.HrwTarget(r.smap)
 	if err != nil {
 		return err
@@ -240,13 +251,12 @@ func (r *XactBckEncode) encode(lom *core.LOM, _ []byte) error {
 	if !local {
 		return nil
 	}
-	mdFQN, _, err := core.HrwFQN(lom.Bck().Bucket(), fs.ECMetaCT, lom.ObjName)
+	ct, err := core.NewCTFromBO(lom.Bck(), lom.ObjName, fs.ECMetaCT)
 	if err != nil {
 		nlog.Warningln("failed to generate md FQN for", lom.Cname(), "err:", err)
 		return err
 	}
-
-	md, err := LoadMetadata(mdFQN)
+	md, err := CT{ct}.LoadMetafile()
 	// If metafile exists, the object has been already encoded. But for
 	// replicated objects we have to fall through. Otherwise, bencode
 	// won't recover any missing replicas
@@ -254,8 +264,8 @@ func (r *XactBckEncode) encode(lom *core.LOM, _ []byte) error {
 		return nil
 	}
 	if err != nil && !cos.IsNotExist(err) {
-		nlog.Warningln("failed to fstat", mdFQN, "err:", err)
-		if errDel := os.Remove(mdFQN); errDel != nil {
+		nlog.Warningln("failed to fstat", ct.FQN(), "err:", err)
+		if errDel := os.Remove(ct.FQN()); errDel != nil {
 			nlog.Warningln("nested err: failed to delete broken metafile:", errDel)
 			return nil
 		}
@@ -293,7 +303,7 @@ func (r *XactBckEncode) chanFullTotal() (n int64) {
 
 // given CT, ask the "main" target to restore the corresponding object and slices, if need be
 func (r *XactBckEncode) checkRecover(ct *core.CT, _ []byte) error {
-	tsi, err := r.smap.HrwName2T([]byte(*ct.UnamePtr()))
+	tsi, err := r.smap.HrwObjHash2T(ct.Bck(), ct.Digest())
 	if err != nil {
 		nlog.Errorln(ct.Cname(), "err:", err)
 		return err
@@ -368,11 +378,8 @@ func (j *rcvyJogger) run() {
 		core.FreeLOM(lom)
 
 		n++
-		if err == nil && j.adv.ShouldCheck(n) {
-			j.adv.Refresh()
-			if j.adv.Sleep > 0 {
-				time.Sleep(j.adv.Sleep)
-			}
+		if err == nil {
+			j.adv.Throttle(n)
 		}
 	}
 }

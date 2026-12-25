@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,55 +43,71 @@ import (
 	"github.com/NVIDIA/aistore/transport/bundle"
 	"github.com/NVIDIA/aistore/xact/xreg"
 	"github.com/NVIDIA/aistore/xact/xs"
+
+	onexxh "github.com/OneOfOne/xxhash"
 )
 
 //
 // PUT, GET, APPEND (to file | to archive), and COPY object
 //
 
+// GET client-side transmit errors (mutually exclusive)
+type txerrType uint8
+
+const (
+	txerrNone txerrType = iota
+	txerrSlowClient
+	txerrClientGone
+)
+
 type (
 	putOI struct {
-		oreq       *http.Request
-		r          io.ReadCloser // content reader
-		xctn       core.Xact     // xaction that puts
-		t          *target       // this
-		lom        *core.LOM     // obj
-		cksumToUse *cos.Cksum    // if available (not `none`), can be validated and will be stored
-		config     *cmn.Config   // (during this request)
-		resphdr    http.Header   // as implied
-		workFQN    string        // temp fqn to be renamed
-		atime      int64         // access time.Now()
-		ltime      int64         // mono.NanoTime, to measure latency
-		rltime     int64         // mono.NanoTime, to measure remote bucket latency
-		size       int64         // aka Content-Length
-		owt        cmn.OWT       // object write transaction enum { OwtPut, ..., OwtGet* }
-		restful    bool          // being invoked via RESTful API
-		t2t        bool          // by another target
-		skipEC     bool          // do not erasure-encode when finalizing
-		skipVC     bool          // skip loading existing Version and skip comparing Checksums (skip VC)
-		coldGET    bool          // (one implication: proceed to write)
-		locked     bool          // true if the LOM is already locked by the caller
-		remoteErr  bool          // to exclude `putRemote` errors when counting soft IO errors
+		oreq        *http.Request
+		r           io.ReadCloser // content reader
+		xctn        core.Xact     // xaction that puts
+		t           *target       // this
+		lom         *core.LOM     // obj
+		cksumToUse  *cos.Cksum    // if available (not `none`), can be validated and will be stored
+		config      *cmn.Config   // (during this request)
+		resphdr     http.Header   // as implied
+		workFQN     string        // temp fqn to be renamed
+		atime       int64         // access time.Now()
+		ltime       int64         // mono.NanoTime, to measure latency
+		rltime      int64         // mono.NanoTime, to measure remote bucket latency
+		size        int64         // aka Content-Length
+		owt         cmn.OWT       // object write transaction enum { OwtPut, ..., OwtGet* }
+		restful     bool          // being invoked via RESTful API
+		t2t         bool          // by another target
+		skipEC      bool          // do not erasure-encode when finalizing
+		keepWork    bool          // keep workFQN on error (the caller removes it or rolls back)
+		skipVC      bool          // skip loading existing Version and skip comparing Checksums (skip VC)
+		skipBackend bool          // don't write to backend (e.g., cold-GET caching, rechunk)
+		locked      bool          // true if the LOM is already locked by the caller
+		remoteErr   bool          // to exclude `putRemote` errors when counting soft IO errors
 	}
 
 	getOI struct {
 		req        *http.Request
 		w          http.ResponseWriter
+		wctrl      wdeadliner // non-nil: write deadline enabled (see initWdl)
+		wtout      time.Duration
 		ctx        context.Context // context used when getting object from remote backend (access creds)
+		ktls       ktlsState       // connection-scoped TX state, if any
 		t          *target         // this
 		lom        *core.LOM       // obj
 		dpq        *dpq
 		ranges     byteRanges // range read (see https://www.rfc-editor.org/rfc/rfc7233#section-2.1)
 		atime      int64      // access time.Now()
 		ltime      int64      // mono.NanoTime, to measure latency
-		chunked    bool       // chunked transfer (en)coding: https://tools.ietf.org/html/rfc7230#page-36
 		unlocked   bool       // internal
 		verchanged bool       // version changed
 		retry      bool       // once
 		cold       bool       // true if executed backend.Get
+		hasS3Conds bool       // request has S3 read preconditions
 		latestVer  bool       // QparamLatestVer || 'versioning.*_warm_get'
 		isIOErr    bool       // to count GET error as a "IO error"; see `Trunner._softErrs()`
 		rget       bool       // when reading remote source via backend.GetObjReader, scenarios including: cold-GET, copy, transform, blob
+		txerr      txerrType  // client-side transmit error (one byte {client-gone, etc.} enum)
 	}
 	_uplock struct {
 		timeout time.Duration
@@ -102,6 +120,7 @@ type (
 		partialCksum *cos.CksumHash
 		nodeID       string
 		workFQN      string
+		tie          string
 	}
 	apndOI struct {
 		r       io.ReadCloser // content reader
@@ -145,21 +164,37 @@ type (
 //
 
 // poi.restful entry point
-func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (_ int, err error) {
+func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (ecode int, err error) {
 	poi.oreq = r
 	poi.r = r.Body
 	poi.resphdr = resphdr
 	poi.workFQN = poi.lom.GenFQN(fs.WorkCT, fs.WorkfilePut)
 	poi.owt = cmn.OwtPut // default
 
-	oah := poi.lom.ObjAttrs()
-	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
-		return 0, err
-	}
-
 	if dpq.sys.owt != "" {
 		poi.owt.FromS(dpq.sys.owt)
 	}
+
+	oah := poi.lom.ObjAttrs()
+	_, custom := r.Header[apc.HdrObjCustomMD]
+	switch {
+	case poi.owt == cmn.OwtCopy:
+		// replace, with or without source custom MD (compare w/ lom.CopyTo and lom.CopyAttrs; finalize restores orig_fntl)
+		poi.lom.SetCustomMD(nil)
+	case custom:
+		// merge user-specified custom MD with the existing one, if any
+		poi.lom.OwnCustomMD(true /*rlock*/)
+	}
+	if poi.cksumToUse, err = oah.FromHeader(r.Header); err != nil {
+		return 0, err
+	}
+	if custom {
+		// store non-default only; user-specified default resets the existing type
+		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok {
+			oah.SetContentType(v)
+		}
+	}
+
 	if dpq.sys.uuid != "" {
 		// resolve cluster-wide xact "behind" this PUT (promote via a single target won't show up)
 		xctn, err := xreg.GetXact(dpq.sys.uuid)
@@ -179,16 +214,54 @@ func (poi *putOI) do(resphdr http.Header, r *http.Request, dpq *dpq) (_ int, err
 	return poi.putObject()
 }
 
+// poi.chunk() writes a single input reader (`poi.r`) in chunks
+//
+// Execution paths:
+// - native/S3 single-object PUT: poi.do() => putObject() => chunk(bucket.ChunkSize)
+//   when the known size exceeds the bucket's MaxMonolithicSize;
+// - target.PutObject(): params.ChunkSize > 0 calls chunk() directly -
+//   otherwise, putObject() applies the same hard-limit check;
+// - local regular copy: coi._regular() => _chunk() for a monolithic source above
+//   the destination's MaxMonolithicSize; excludes same-object replica copies;
+// - copy through a reader: coi._reader() => putObject() => the same size check;
+// and finally:
+// - copy to another target: HTTP PUT or DM receiver => destination PUT machinery => the same size check.
+//
+// Ownership: chunk() owns and closes poi.r, and owns the internal upload ID. On failure,
+// it preserves the original error and aborts unless complete() has retired the upload.
+// Further:
+// - force=true attempts local cleanup even if backend abort fails;
+// - skipBackend=true also skips backend abort;
+// - cleanup upon any failure - is best effort.
+//
+// Explicit native/S3 MPU clients own their upload IDs and call ups.abort(force=false):
+// backend abort failure retains local upload state for retry, except for backend 404.
+
 func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 	var (
 		lom      = poi.lom
 		uploadID string
 	)
-	debug.Assertf(!poi.coldGET || poi.locked, "expecting locked LOM for cold-GET")
+	defer func() {
+		if poi.r != nil {
+			cmn.CloseRemote(poi.r, lom, 4, cos.ModAIS) // poi owns it (see "transfer ownership")
+		}
+	}()
 
-	debug.Assertf(poi.size > 0, "poi.size is required in chunk, object name: %s", poi.lom.Cname())
-	if uploadID, err = poi.t.ups.start(poi.oreq, lom, poi.coldGET); err != nil {
-		poi.t.ups.abort(poi.oreq, lom, uploadID)
+	switch {
+	case poi.size <= 0:
+		return http.StatusInternalServerError, fmt.Errorf("%s: cannot chunk without object size (%d)", lom.Cname(), poi.size)
+	case chunkSize == 0:
+		chunkSize = cmn.ChunkSizeDflt
+	case chunkSize < 0:
+		return http.StatusInternalServerError, fmt.Errorf("%s: invalid chunk size %d", lom.Cname(), chunkSize)
+	}
+
+	lom.OwnCustomMD(!poi.locked) // ups.start and ups.complete modify custom MD
+	if uploadID, err = poi.t.ups.start(poi.oreq, lom, poi.skipBackend); err != nil {
+		if uploadID != "" {
+			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
+		}
 		return http.StatusInternalServerError, err
 	}
 
@@ -211,21 +284,21 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		chunkReader := io.NopCloser(limitedReader)
 
 		args := partArgs{
-			reader:   chunkReader,
-			size:     thisChunkSize,
-			lom:      lom,
-			uploadID: uploadID,
-			partNum:  partNum,
-			coldGET:  poi.coldGET,
+			ctx:         mptRequestContext(poi.oreq),
+			reader:      chunkReader,
+			size:        thisChunkSize,
+			lom:         lom,
+			uploadID:    uploadID,
+			partNum:     partNum,
+			skipBackend: poi.skipBackend,
 		}
 		etag, ec, er := poi.t.ups.putPart(&args)
 		if er != nil {
-			poi.t.ups.abort(poi.oreq, lom, uploadID)
+			poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
 			return ec, er
 		}
 
-		// Calculate actual bytes read
-		total += thisChunkSize
+		total += thisChunkSize // exact: putPart fails on a short read
 
 		// Track completed part
 		completedParts = append(completedParts, apc.MptCompletedPart{
@@ -236,40 +309,59 @@ func (poi *putOI) chunk(chunkSize int64) (ecode int, err error) {
 		partNum++
 	}
 
-	_, ecode, err = poi.t.ups.complete(&completeArgs{
-		r:        poi.oreq,
-		lom:      lom,
-		uploadID: uploadID,
-		body:     nil,
-		parts:    completedParts,
-		isS3:     false,
-		coldGET:  poi.coldGET,
-		locked:   poi.locked,
-	})
+	cmn.CloseRemote(poi.r, lom, 4, cos.ModAIS) // ditto
+	poi.r = nil
+	cargs := completeArgs{
+		r:           poi.oreq,
+		lom:         lom,
+		uploadID:    uploadID,
+		body:        nil,
+		parts:       completedParts,
+		isS3:        false,
+		skipBackend: poi.skipBackend,
+		locked:      poi.locked,
+	}
+	_, ecode, err = poi.t.ups.complete(&cargs)
+	if err != nil && !cargs.uploadClosed {
+		poi.t.ups.abort(poi.oreq, lom, uploadID, true /*force*/, poi.skipBackend, poi.locked)
+	}
 	return ecode, err
 }
 
+// true when the backend must evaluate client write conditions (and the PUT cannot be a no-op);
+// backends that don't support conditional writes: no-op
+//
+// rejected conditions (412) leave the in-cluster copy as is, possibly stale; for read-modify-write
+// with If-Match, see versioning.validate_warm_get, apc.QparamLatestVer, and (batch) LatestVer
+func (poi *putOI) condWrite() bool {
+	if poi.oreq == nil || !cos.IsCondWrite(poi.oreq.Header) {
+		return false
+	}
+	bck := poi.lom.Bck()
+	return bck.IsRemote() && poi.t.Backend(bck).CondWrite(bck)
+}
+
 func (poi *putOI) putObject() (ecode int, err error) {
-	maxMonoSize := int64(poi.lom.Bprops().Chunks.MaxMonolithicSize)
-	// protect the bucket: if the object size exceeds the max monolithic size, MUST chunk
+	chunkSize := poi.lom.Bprops().Chunks.ChunkSizeFor(poi.size)
+	// TODO: validate cksumToUse while chunking before completing the internal upload
 	// NOTE: if `poi.size` is not set, don't trigger chunking
-	if maxMonoSize > 0 && poi.size > maxMonoSize {
+	if chunkSize > 0 {
 		if cmn.Rom.V(5, cos.ModAIS) {
-			nlog.Infoln("PUT", poi.lom.Cname(), "size", poi.size, "exceeds object size limit, PUT as chunks")
+			nlog.Infoln("PUT", poi.lom.Cname(), "size", poi.size, "requires chunking per bucket policy")
 		}
-		return poi.chunk(int64(poi.lom.Bprops().Chunks.ChunkSize))
+		return poi.chunk(chunkSize)
 	}
 	poi.ltime = mono.NanoTime()
 
 	// if checksums match PUT is a no-op
-	if !poi.skipVC && !poi.coldGET {
-		if poi.lom.EqCksum(poi.cksumToUse) {
-			if cmn.Rom.V(4, cos.ModAIS) {
-				nlog.Infoln(poi.lom.String(), "has identical", poi.cksumToUse.String(), "- PUT is a no-op")
-			}
-			cos.DrainReader(poi.r)
-			return 0, nil
+	// (unless the backend must evaluate write conditions)
+	if !poi.skipVC && !poi.skipBackend && poi.lom.EqCksum(poi.cksumToUse) && !poi.condWrite() {
+		if cmn.Rom.V(4, cos.ModAIS) {
+			nlog.Infoln(poi.lom.String(), "has identical", poi.cksumToUse.String(), "- PUT is a no-op")
 		}
+		cos.DrainReader(poi.r)
+		cmn.CloseRemote(poi.r, poi.lom, 4, cos.ModAIS)
+		return 0, nil
 	}
 
 	buf, slab, lmfh, erw := poi.write()
@@ -290,16 +382,17 @@ func (poi *putOI) putObject() (ecode int, err error) {
 			poi.xctn.InObjsAdd(1, poi.lom.Lsize())
 		}
 		// from ETL direct put
-		if poi.owt == cmn.OwtTransform && poi.t2t {
+		if poi.owt == cmn.OwtTransform && poi.restful {
 			poi.xctn.InObjsAdd(1, poi.lom.Lsize())
 		}
 	} else if !poi.t2t && poi.owt == cmn.OwtPut && poi.restful {
 		// user PUT
-		debug.Assert(cos.IsValidAtime(poi.atime), poi.atime)
+		debug.AssertFunc(func() bool { return cos.IsValidAtime(poi.atime) }, poi.atime)
 		poi.stats()
 		// response header
 		if poi.resphdr != nil {
-			cmn.ToHeader(poi.lom.ObjAttrs(), poi.resphdr, 0 /*skip setting content-length*/)
+			rsphdr := rsphdr{hdr: poi.resphdr, lom: poi.lom, size: -1 /*skip setting content-length*/}
+			rsphdr.set()
 		}
 	}
 
@@ -351,7 +444,7 @@ func (poi *putOI) stats() {
 		cos.NamedVal64{Name: stats.PutLatencyTotal, Value: delta, VarLabs: vlabs},
 	)
 	if poi.rltime > 0 {
-		debug.Assert(bck.IsRemote())
+		debug.AssertFunc(func() bool { return bck.IsRemote() })
 		bp := poi.t.Backend(bck)
 		poi.t.statsT.IncWith(bp.MetricName(stats.PutCount), vlabs)
 		poi.t.statsT.AddWith(
@@ -365,10 +458,10 @@ func (poi *putOI) stats() {
 // verbose only
 func (poi *putOI) loghdr() string {
 	var (
-		sb strings.Builder
+		sb cos.SB
 		l  = 128
 	)
-	sb.Grow(l)
+	sb.Init(l)
 	sb.WriteString(poi.owt.String())
 	sb.WriteString(", ")
 	sb.WriteString(poi.lom.Cname())
@@ -379,8 +472,8 @@ func (poi *putOI) loghdr() string {
 	if poi.skipVC {
 		sb.WriteString(", skip-vc")
 	}
-	if poi.coldGET {
-		sb.WriteString(", cold-get")
+	if poi.skipBackend {
+		sb.WriteString(", skip-backend")
 	}
 	if poi.t2t {
 		sb.WriteString(", t2t")
@@ -390,7 +483,8 @@ func (poi *putOI) loghdr() string {
 
 func (poi *putOI) finalize() (ecode int, err error) {
 	if ecode, err = poi.fini(); err != nil {
-		if err1 := cos.Stat(poi.workFQN); err1 == nil || !cos.IsNotExist(err1) {
+		rmWork := !poi.keepWork // (see FinalizeObj)
+		if err1 := cos.Stat(poi.workFQN); rmWork && (err1 == nil || !cos.IsNotExist(err1)) {
 			// cleanup: rm work-fqn
 			if err1 == nil {
 				err1 = err
@@ -424,7 +518,7 @@ func (poi *putOI) finalize() (ecode int, err error) {
 // - see docs/rate-limit
 func (poi *putOI) _retry503() (ecode int, err error) {
 	time.Sleep(time.Second)
-	ecode, err = poi.putRemote()
+	ecode, err = poi.putRemote(cmn.WithNoRetry(context.Background()))
 	if err != nil {
 		return ecode, err
 	}
@@ -439,14 +533,14 @@ func (poi *putOI) fini() (ecode int, err error) {
 		bck = lom.Bck()
 	)
 	// put remote
-	if bck.IsRemote() && poi.owt < cmn.OwtRebalance {
-		ecode, err = poi.putRemote()
+	if bck.IsRemote() && poi.owt < cmn.OwtRebalance && !poi.skipBackend {
+		ecode, err = poi.putRemote(context.Background())
 		if err != nil {
 			if cmn.Rom.V(5, cos.ModAIS) {
 				loghdr := poi.loghdr()
 				nlog.Errorln("PUT [", loghdr, err, ecode, "]")
 			}
-			if !bck.Props.RateLimit.Backend.Enabled {
+			if !bck.Props.RateLimit.Backend.On() {
 				if ecode == http.StatusServiceUnavailable || ecode == http.StatusTooManyRequests {
 					ecode, err = poi._retry503()
 				}
@@ -462,7 +556,7 @@ func (poi *putOI) fini() (ecode int, err error) {
 	switch poi.owt {
 	case cmn.OwtGetTryLock, cmn.OwtGetLock, cmn.OwtGet, cmn.OwtChunks:
 		// do nothing: lom is already wlocked
-		debug.Assertf(lom.IsLocked() == apc.LockWrite, "lom %s is not write-locked", lom.Cname())
+		debug.Func(func() { debug.Assertf(lom.IsLocked() == apc.LockWrite, "lom %s is not write-locked", lom.Cname()) })
 	case cmn.OwtGetPrefetchLock:
 		if !lom.TryLock(true) {
 			nlog.Warningln(poi.loghdr(), "is busy")
@@ -470,7 +564,7 @@ func (poi *putOI) fini() (ecode int, err error) {
 		}
 		defer lom.Unlock(true)
 	default:
-		debug.Assert(cos.IsValidAtime(poi.atime), poi.atime) // expecting valid atime
+		debug.AssertFunc(func() bool { return cos.IsValidAtime(poi.atime) }, poi.atime) // expecting valid atime
 		lom.Lock(true)
 		defer lom.Unlock(true)
 		lom.SetAtimeUnix(poi.atime)
@@ -507,7 +601,7 @@ func (poi *putOI) fini() (ecode int, err error) {
 }
 
 // via backend.PutObj()
-func (poi *putOI) putRemote() (int, error) {
+func (poi *putOI) putRemote(ctx context.Context) (int, error) {
 	var (
 		lom       = poi.lom
 		startTime = mono.NanoTime()
@@ -516,6 +610,7 @@ func (poi *putOI) putRemote() (int, error) {
 	if err != nil {
 		return 0, cmn.NewErrFailedTo(poi.t, "open", poi.workFQN, err)
 	}
+	lom.OwnCustomMD(!poi.locked) // (below) and backend.PutObj() modify custom MD
 	if poi.owt == cmn.OwtPut && !lom.Bck().IsRemoteAIS() {
 		lom.ObjAttrs().DelStdCustom() // backend.PutObj() will set updated values
 	}
@@ -523,7 +618,7 @@ func (poi *putOI) putRemote() (int, error) {
 		ecode int
 		bp    = poi.t.Backend(lom.Bck())
 	)
-	ecode, err = bp.PutObj(context.Background(), lmfh, lom, poi.oreq)
+	ecode, err = bp.PutObj(ctx, lmfh, lom, poi.oreq)
 	if err == nil {
 		if !lom.Bck().IsRemoteAIS() {
 			lom.SetCustomKey(cmn.SourceObjMD, bp.Provider())
@@ -624,14 +719,13 @@ func (poi *putOI) _cleanup(buf []byte, slab *memsys.Slab, lmfh cos.LomWriter, er
 	if buf != nil {
 		slab.Free(buf)
 	}
-	if err == nil {
-		cos.Close(poi.r)
-		return // ok
+	if err != nil {
+		cos.DrainReader(poi.r)
 	}
-
-	// not ok
-	cos.DrainReader(poi.r)
-	poi.r.Close()
+	cmn.CloseRemote(poi.r, poi.lom, 4, cos.ModAIS)
+	if err == nil {
+		return
+	}
 	if lmfh != nil {
 		if nerr := lmfh.Close(); nerr != nil {
 			nlog.Errorf(fmtNested, poi.t, err, "close", poi.workFQN, nerr)
@@ -671,16 +765,96 @@ func (goi *getOI) getObject() (ecode int, err error) {
 	return ecode, err
 }
 
+// GET error stats; check transmit errors first: an object that loaded with goi.isIOErr set
+// (e.g., the rebalance double-check) and then failed during response transmission
+// is still a client-side transmit error
+func (goi *getOI) statsErr(err error, ecode int) {
+	t, lom := goi.t, goi.lom
+	switch goi.txerr {
+	case txerrSlowClient:
+		vlabs := map[string]string{stats.VlabBucket: lom.Bck().Cname("")}
+		t.statsT.IncWith(stats.ErrGetSlowClientCount, vlabs)
+		t.statsT.IncWith(stats.ErrGetCount, vlabs)
+		cnt := t.statsT.Get(stats.ErrGetSlowClientCount)
+		cos.SparseWarn(cmn.Rom.V(4, cos.ModAIS), cnt, "(transmit)", lom.Cname(), "err:", goi.slowClient())
+		return
+	case txerrClientGone:
+		if lom.IsFeatureSet(feat.CountClientDisconnectStats) {
+			t.statsT.IncBck(stats.ErrGetCount, lom.Bucket())
+		}
+		return
+	}
+
+	// I/O error by local context (see `goi.isIOErr = true`) or wrapped syscall/errno
+	if goi.isIOErr || cos.IsIOError(err) {
+		vlabs := map[string]string{stats.VlabBucket: lom.Bck().Cname("")}
+		t.statsT.IncWith(stats.ErrGetCount, vlabs)
+		t.statsT.IncWith(stats.IOErrGetCount, vlabs)
+		cnt := t.statsT.Get(stats.IOErrGetCount)
+		cos.SparseWarn(cmn.Rom.V(4, cos.ModAIS), cnt, t, "GET local I/O error:", lom.Cname(), "err:", err)
+		return
+	}
+	if cos.IsNotExist(err, ecode) && !lom.IsFeatureSet(feat.CountObjectNotFoundStats) {
+		return
+	}
+	t.statsT.IncBck(stats.ErrGetCount, lom.Bucket())
+}
+
+// respond with GET error unless benign or severe (already handled)
+func (goi *getOI) writeErr(err error, ecode int) {
+	if err == cmn.ErrGetTxBenign || isErrGetTxSevere(err) {
+		return
+	}
+	// an unsupported request (e.g., version mismatch) leaves cached metadata valid
+	if !cmn.IsErrUnsupp(err) {
+		goi.lom.UncacheDel()
+	}
+
+	// remote backend stopped sending (see ais/backend/rdl.go); includes mid-body cold GET
+	if cmn.IsErrRemoteGetTimeout(err) {
+		ecode = http.StatusGatewayTimeout
+	}
+	if goi.dpq.isS3 {
+		ei := s3.ErrInfo{Err: err, Status: ecode}
+		if ecode == http.StatusNotFound {
+			ei.Code = s3.NoSuchKey
+		}
+		s3.WriteErr(goi.w, goi.req, ei)
+	} else {
+		goi.t.writeErrSilentIf(goi.w, goi.req, err, ecode, !goi.isIOErr /*silent*/)
+	}
+}
+
+// match the current version, or the backend version for a remote bucket
+func versionMatches(bck *meta.Bck, oah cos.OAH, versionID string) bool {
+	if ver := oah.VersionPtr(); ver != nil && *ver == versionID {
+		return true
+	}
+	if bck.IsAIS() {
+		return false
+	}
+	ver, _ := oah.GetCustomKey(cmn.VersionObjMD)
+	return ver != "" && ver == versionID
+}
+
+func errVersionNA(versionID string) error {
+	return cmn.NewErrUnsuppErr(fmt.Errorf("requested object version %q is not available", versionID))
+}
+
 // is under rlock
 func (goi *getOI) get() (ecode int, err error) {
 	var (
+		versionID   = goi.dpq.get(apc.QparamVersionID)
 		uplock      *_uplock
 		cs          fs.CapStatus
+		validators  *s3.Validators
 		doubleCheck bool
 		retried     bool
 		cold        bool
 	)
 do: // retry uplock or ec-recovery, the latter only once
+	goi.verchanged = false
+	validators = nil
 
 	err = goi.lom.Load(true /*cache it*/, true /*locked*/)
 	if err != nil {
@@ -688,6 +862,9 @@ do: // retry uplock or ec-recovery, the latter only once
 		if !cold {
 			goi.isIOErr = true
 			return http.StatusInternalServerError, err
+		}
+		if versionID != "" && !goi.latestVer && goi.lom.Bck().IsRemote() {
+			return http.StatusNotImplemented, errVersionNA(versionID)
 		}
 		if goi.lom.IsFeatureSet(feat.DisableColdGET) && goi.lom.Bck().IsRemote() {
 			return http.StatusNotFound, fmt.Errorf("%w (cold GET disabled)", err)
@@ -729,7 +906,12 @@ do: // retry uplock or ec-recovery, the latter only once
 		}
 		goto fin // ok, done
 	case cold:
-		// have remote backend - use it
+		// discard stale metadata and restore any shortened name before the backend GET.
+		// cold PUT's RenameFinalize shortens it again for local storage if needed.
+		goi.lom.Reset()
+	case versionID != "":
+		cold = !versionMatches(goi.lom.Bck(), goi.lom, versionID)
+		goi.verchanged = cold
 	case goi.latestVer:
 		// apc.QparamLatestVer or 'versioning.validate_warm_get'
 		res := goi.lom.CheckRemoteMD(true /* rlocked */, false /*synchronize*/, goi.req)
@@ -756,7 +938,12 @@ do: // retry uplock or ec-recovery, the latter only once
 
 	// cold-GET: upgrade rlock => wlock and call t.Backend.GetObjReader
 	if cold {
+		if versionID != "" && (!goi.latestVer || goi.lom.IsFeatureSet(feat.DisableColdGET) ||
+			s3SignedVersionRead(goi.lom, goi.req)) {
+			return http.StatusNotImplemented, errVersionNA(versionID)
+		}
 		bp := goi.t.Backend(goi.lom.Bck())
+		config := cmn.GCO.Get()
 		if cs.IsNil() {
 			cs = fs.Cap()
 		}
@@ -767,7 +954,7 @@ do: // retry uplock or ec-recovery, the latter only once
 		// try upgrading rlock => wlock
 		if !goi.lom.UpgradeLock() {
 			if uplock == nil {
-				uplock = goi.uplock(cmn.GCO.Get())
+				uplock = newUplock(config, goi.ltime)
 				nlog.Warningln(uplockWarn, goi.lom.String())
 			}
 			if err := uplock.do(goi.lom); err != nil {
@@ -777,41 +964,18 @@ do: // retry uplock or ec-recovery, the latter only once
 			goto do // repeat
 		}
 
-		goi.lom.SetAtimeUnix(goi.atime)
-		// zero-out prev. version custom metadata, if any
-		goi.lom.SetCustomMD(nil)
-
-		// get remote reader (compare w/ t.GetCold)
-		goi.rget = true
-		res := bp.GetObjReader(goi.ctx, goi.lom, 0, 0)
-		if res.Err != nil {
-			goi.lom.Unlock(true)
-			goi.unlocked = true
-			if !cos.IsNotExist(res.Err, res.ErrCode) {
-				nlog.Infoln(ftcg, "(read)", goi.lom.Cname(), res.Err, res.ErrCode)
-			}
-			return res.ErrCode, res.Err
-		}
-		goi.cold = true
-
-		if goi.isStreamingColdGet() {
-			err = goi.coldStream(&res)
-			goi.unlocked = true
-			return 0, err
-		}
-
-		// regular path
-		ecode, err = goi.coldPut(&res)
-		if err != nil {
-			goi.unlocked = true
+		if validators, ecode, err = goi.coldGet(bp, config); err != nil || goi.unlocked {
 			return ecode, err
 		}
 	}
 
 	// read locally and stream back
 fin:
+	if versionID != "" && !versionMatches(goi.lom.Bck(), goi.lom, versionID) {
+		return http.StatusNotImplemented, errVersionNA(versionID)
+	}
 	var fqn string
-	fqn, ecode, err = goi.txfini()
+	fqn, ecode, err = goi.txfini(validators)
 	if err == nil {
 		err = goi.expostfacto(fqn)
 	} else if goi.retry {
@@ -871,7 +1035,128 @@ func (goi *getOI) isStreamingColdGet() bool {
 	return true
 }
 
-func (goi *getOI) coldPut(res *core.GetReaderResult) (int, error) {
+// enter with the write lock; return with a read lock for local transmission, or unlocked on error or after responding
+// - user GET only (native and S3); jobs (prefetch, copy, ETL) choose their own: blob download or sequential
+func (goi *getOI) coldGet(bp core.Backend, config *cmn.Config) (*s3.Validators, int, error) {
+	var (
+		lom       = goi.lom
+		versionID = goi.dpq.get(apc.QparamVersionID)
+	)
+	lom.SetAtimeUnix(goi.atime)
+	// zero-out prev. version and its custom metadata, if any
+	lom.SetCustomMD(nil)
+	lom.SetVersion("")
+
+	// get remote reader (compare w/ t.GetCold)
+	goi.rget = true
+	res, stopFirst := goi.coldReader(bp)
+	if stopFirst != nil {
+		defer stopFirst()
+	}
+
+	for {
+		if res.Err != nil {
+			lom.Unlock(true)
+			goi.unlocked = true
+			if !cos.IsNotExist(res.Err, res.ErrCode) {
+				core.RR.Throttle(lom.Bprops(), config, res.ErrCode, res.Err)
+				nlog.Infoln(ftcg, "(read)", lom.Cname(), res.Err, res.ErrCode)
+			}
+			return nil, res.ErrCode, res.Err
+		}
+		goi.cold = true
+		if versionID != "" && !versionMatches(lom.Bck(), lom, versionID) {
+			goi.closeColdReader(res.R, stopFirst)
+			goi.t.rgetstats(bp, lom.Bck().Cname(""), "" /*xkind*/, 0, mono.SinceNano(goi.ltime))
+			return nil, http.StatusNotImplemented, errVersionNA(versionID)
+		}
+		var validators *s3.Validators
+		if goi.hasS3Conds {
+			var handled bool
+			validators, handled = goi.coldReadConds(bp, res.R, stopFirst)
+			if handled {
+				return nil, 0, nil
+			}
+		}
+
+		if stopFirst != nil {
+			used, code, err := goi.coldRangePut(bp, &res, stopFirst)
+			if used {
+				switch {
+				case err == nil:
+					return validators, 0, nil
+				case cos.IsErrPreconditionFailed(err):
+					nlog.Warningln(lom.Cname(), "changed during parallel cold GET, refetching:", err)
+				case core.RR.Throttle(lom.Bprops(), config, code, err):
+					nlog.Warningln(lom.Cname(), "throttled during parallel cold GET, refetching sequentially:", err)
+				default:
+					lom.Unlock(true)
+					goi.unlocked = true
+					return nil, code, err
+				}
+				// no response has been sent; evaluate the sequential GET against its own metadata
+				res, stopFirst = goi.coldRefetch(bp), nil
+				continue
+			}
+		}
+
+		if (!goi.hasS3Conds || validators != nil) && goi.isStreamingColdGet() {
+			err := goi.coldStream(&res, validators)
+			goi.unlocked = true
+			return nil, 0, err
+		}
+
+		// txfini evaluates any conditions that need validators derived after caching
+		code, err := goi.coldPut(&res, config)
+		if err != nil {
+			goi.unlocked = true
+		}
+		return validators, code, err
+	}
+}
+
+// check preconditions against backend metadata before reading the body
+// return:
+// - validators
+// - whether handled (reader closed, write lock released, response sent)
+func (goi *getOI) coldReadConds(bp core.Backend, reader io.ReadCloser, cancel context.CancelFunc) (v *s3.Validators, handled bool) {
+	var (
+		lom           = goi.lom
+		validators    = s3.GetValidators(lom.ObjAttrs())
+		status, ready = s3.EvalColdReadConds(goi.req.Header, validators)
+	)
+	switch {
+	case !ready:
+		return nil, false
+	case status == 0:
+		return &validators, false
+	}
+
+	goi.closeColdReader(reader, cancel)
+	writeS3ReadCond(goi.w, goi.req, lom, validators, status)
+	// backend GET without payload
+	goi.t.rgetstats(bp, lom.Bck().Cname(""), "" /*xkind*/, 0, mono.SinceNano(goi.ltime))
+	return nil, true
+}
+
+// stop a cold read before consuming the body and release the write lock
+func (goi *getOI) closeColdReader(reader io.ReadCloser, cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
+	}
+	cmn.CloseRemote(reader, goi.lom, 4, cos.ModAIS)
+	goi.lom.Unlock(true)
+	goi.unlocked = true
+}
+
+// drop the previous attempt's metadata (as in the initial cold GET) and read sequentially
+func (goi *getOI) coldRefetch(bp core.Backend) core.GetReaderResult {
+	goi.lom.Reset()
+	goi.lom.SetAtimeUnix(goi.atime)
+	return bp.GetObjReader(cmn.WithNoRetry(goi.ctx), goi.lom, 0, 0)
+}
+
+func (goi *getOI) coldPut(res *core.GetReaderResult, config *cmn.Config) (int, error) {
 	var (
 		t, lom = goi.t, goi.lom
 		poi    = allocPOI()
@@ -879,14 +1164,14 @@ func (goi *getOI) coldPut(res *core.GetReaderResult) (int, error) {
 	{
 		poi.t = t
 		poi.lom = lom
-		poi.config = cmn.GCO.Get()
+		poi.config = config
 		poi.r = res.R
 		poi.size = res.Size
 		poi.workFQN = lom.GenFQN(fs.WorkCT, fs.WorkfileColdget)
 		poi.atime = goi.atime
 		poi.owt = cmn.OwtGet
 		poi.cksumToUse = res.ExpCksum // expected checksum (to validate if the bucket's `validate_cold_get == true`)
-		poi.coldGET = true
+		poi.skipBackend = true
 		poi.locked = true
 	}
 	code, err := poi.putObject()
@@ -994,7 +1279,7 @@ func (goi *getOI) restoreFromAny(skipLomRestore bool) (doubleCheck bool, ecode i
 		smap = goi.t.owner.smap.get()
 	)
 	// NOTE: including targets 'in maintenance mode'
-	tsi, err = smap.HrwHash2Tall(goi.lom.Digest())
+	tsi, err = smap.HrwObjHash2Tall(goi.lom.Bck(), goi.lom.Digest())
 	if err != nil {
 		return false, 0, err
 	}
@@ -1030,7 +1315,7 @@ func (goi *getOI) restoreFromAny(skipLomRestore bool) (doubleCheck bool, ecode i
 		doubleCheck = true
 	}
 	if running && tsi.ID() != goi.t.SID() {
-		if goi.t.headt2t(goi.lom, tsi, smap) {
+		if _, errH := goi.t.headt2t(goi.lom, tsi, smap, nil /*reqProps*/); errH == nil { // TODO: handle/nlog
 			gfnNode = tsi
 			goto gfn
 		}
@@ -1084,10 +1369,13 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 	}
 	resp, err := goi.t.GetFromNeighbor(params) //nolint:bodyclose // closed by poi.put()
 	if err != nil {
-		nlog.Errorf("%s: gfn failure, %s %q, err: %v", goi.t, tsi, lom, err)
+		nlog.Warningln(err)
 		return false
 	}
 
+	if _, ok := resp.Header[apc.HdrObjCustomMD]; ok {
+		lom.OwnCustomMD(false) // RemoveMain keeps the cache entry
+	}
 	oah := lom.ObjAttrs()
 	cksumToUse, err := oah.FromHeader(resp.Header)
 	if err != nil { // unlikely
@@ -1122,13 +1410,26 @@ func (goi *getOI) getFromNeighbor(lom *core.LOM, tsi *meta.Snode) bool {
 	return false
 }
 
-func (goi *getOI) txfini() (fqn string, ecode int, err error) {
+func (goi *getOI) txfini(validators *s3.Validators) (fqn string, ecode int, err error) {
 	var (
 		lmfh cos.LomReader
 		hrng *htrange
 		dpq  = goi.dpq
 		lom  = goi.lom
 	)
+	// S3 preconditions: before range, and before opening
+	if goi.hasS3Conds {
+		if validators == nil {
+			v := s3.GetValidators(lom)
+			if s3ReadConds(goi.w, goi.req, lom, v) {
+				return lom.FQN, 0, nil
+			}
+			validators = &v
+		} else {
+			validators.FillMissing(lom)
+		}
+	}
+
 	// open
 	if cmn.Rom.Features().IsSet(feat.LoadBalanceGET) && !goi.cold && !dpq.isGFN && !lom.IsChunked() {
 		// [feat] best-effort GET load balancing across mirrored copies
@@ -1159,7 +1460,7 @@ func (goi *getOI) txfini() (fqn string, ecode int, err error) {
 	// transmit (range, arch, regular)
 	switch {
 	case goi.ranges.Range != "":
-		debug.Assert(!dpq.isArch())
+		debug.AssertFunc(func() bool { return !dpq.isArch() })
 		rsize := lom.Lsize()
 		if goi.ranges.Size > 0 {
 			rsize = goi.ranges.Size
@@ -1167,11 +1468,11 @@ func (goi *getOI) txfini() (fqn string, ecode int, err error) {
 		if hrng, ecode, err = goi.rngToHeader(whdr, rsize); err != nil {
 			break
 		}
-		err = goi._txrng(fqn, lmfh, whdr, hrng)
+		err = goi._txrng(fqn, lmfh, whdr, hrng, validators)
 	case dpq.isArch():
 		err = goi._txarch(fqn, lmfh, whdr)
 	default:
-		err = goi._txreg(fqn, lmfh, whdr)
+		err = goi._txreg(fqn, lmfh, whdr, validators)
 	}
 
 	cos.Close(lmfh)
@@ -1182,7 +1483,62 @@ const (
 	checksumRangeSizeThreshold = 4 * cos.MiB // see goi._txrng
 )
 
-func (goi *getOI) _ckrange(hrng *htrange) bool {
+func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng *htrange, v *s3.Validators) (err error) {
+	var (
+		r     io.Reader
+		sgl   *memsys.SGL
+		cksum = goi.lom.Checksum()
+		size  = hrng.Length
+	)
+	if goi._shouldCksumRange(hrng) {
+		r, sgl, cksum, err = goi._doCksumRange(lmfh, hrng, size)
+		if err != nil {
+			return err
+		}
+		if sgl != nil {
+			defer sgl.Free()
+		}
+	}
+
+	// sendfile path
+	if sgl == nil && lmfh != nil && goi.canSendfile(lmfh, size) {
+		rocs, ok := lmfh.(io.Seeker)
+		debug.Assert(ok)
+		if _, err := rocs.Seek(hrng.Start, io.SeekStart); err != nil {
+			if cos.IsIOError(err) {
+				goi.isIOErr = true
+			}
+			return err
+		}
+		goi.setwhdr(whdr, cksum, size, v)
+		goi.w.WriteHeader(http.StatusPartialContent)
+
+		// note: must be LimitedReader (not SectionReader)
+		return goi.sendfile(&io.LimitedReader{R: lmfh, N: size}, fqn, size, true /*committed*/)
+	}
+
+	// regular path
+	if r == nil {
+		// monolithic or chunked (the latter via seekTo)
+		r, err = goi.lom.NewSectionReader(lmfh, hrng.Start, size)
+		if err != nil {
+			if err != io.EOF && cos.IsIOError(err) {
+				goi.isIOErr = true
+			}
+			return err
+		}
+	}
+	goi.setwhdr(whdr, cksum, size, v)
+	goi.w.WriteHeader(http.StatusPartialContent)
+
+	buf, slab := goi.t.gmm.AllocSize(_txsize(size))
+	err = goi.transmit(r, buf, fqn, size, true /*committed*/)
+	slab.Free(buf)
+
+	return err
+}
+
+func (goi *getOI) _shouldCksumRange(hrng *htrange) bool {
 	// S3 GetObject does not support or define "range checksum"
 	if goi.dpq.isS3 || goi.lom.CksumType() == cos.ChecksumNone {
 		return false
@@ -1190,55 +1546,60 @@ func (goi *getOI) _ckrange(hrng *htrange) bool {
 	return goi.lom.CksumConf().EnableReadRange && (hrng.Start > 0 || hrng.Length < goi.lom.Lsize())
 }
 
-func (goi *getOI) _txrng(fqn string, lmfh cos.LomReader, whdr http.Header, hrng *htrange) error {
+func (goi *getOI) _doCksumRange(lmfh cos.LomReader, hrng *htrange, size int64) (io.Reader, *memsys.SGL, *cos.Cksum, error) {
 	var (
-		r      io.Reader
-		sgl    *memsys.SGL
-		cksum  = goi.lom.Checksum()
-		size   = hrng.Length
-		ra, ok = lmfh.(io.ReaderAt)
+		r     io.Reader
+		sgl   *memsys.SGL
+		cksum *cos.Cksum
+		start = hrng.Start
 	)
-	debug.Assertf(ok, "expecting ReaderAt, got (%T)", lmfh) // m.b. fh or UfestReader
+	if !goi.lom.IsChunked() {
+		ra, ok := lmfh.(io.ReaderAt)
+		debug.Assertf(ok, "expecting ReaderAt, got (%T)", lmfh)
 
-	r = io.NewSectionReader(ra, hrng.Start, size)
-
-	if goi._ckrange(hrng) {
-		if !goi.lom.IsChunked() && size <= checksumRangeSizeThreshold {
-			// non-chunked object & relatively small range -- pagecache
-			_, cksumH, err := cos.CopyAndChecksum(io.Discard, r, nil, goi.lom.CksumType())
+		r = io.NewSectionReader(ra, start, size)
+		if size <= checksumRangeSizeThreshold {
+			_, cksumH, err := cos.ChecksumReader(r, goi.lom.CksumType())
 			if err != nil {
-				goi.isIOErr = true
-				return err
+				if err != io.EOF {
+					goi.isIOErr = true
+				}
+				return nil, nil, nil, err
 			}
 			cksum = &cksumH.Cksum
-			r = io.NewSectionReader(ra, hrng.Start, size)
-		} else {
-			// large (+ sgl)
-			sgl = goi.t.gmm.NewSGL(size)
-			_, cksumH, err := cos.CopyAndChecksum(sgl /*as ReaderFrom*/, r, nil, goi.lom.CksumType())
-			if err != nil {
-				sgl.Free()
-				goi.isIOErr = true
-				return err
-			}
-			cksum = &cksumH.Cksum
-			r = sgl
+
+			// reset
+			r = io.NewSectionReader(ra, start, size)
+			return r, nil, cksum, nil
 		}
+
+		sgl = goi.t.gmm.NewSGL(size)
+		_, cksumH, err := cos.CopyAndChecksum(sgl, r, nil, goi.lom.CksumType())
+		if err != nil {
+			sgl.Free()
+			goi.isIOErr = true
+			return nil, nil, nil, err
+		}
+		cksum = &cksumH.Cksum
+		return sgl, sgl, cksum, nil
 	}
 
-	goi.setwhdr(whdr, cksum, size)
+	r, err := goi.lom.NewSectionReader(lmfh, start, size)
+	if err != nil {
+		goi.isIOErr = true
+		return nil, nil, nil, err
+	}
 
-	// RFC 9110: "server SHOULD send 206 (Partial Content) for satisfied range requests"
-	goi.w.WriteHeader(http.StatusPartialContent)
-
-	// transmit
-	buf, slab := goi.t.gmm.AllocSize(_txsize(size))
-	err := goi.transmit(r, buf, fqn, size)
-	slab.Free(buf)
-	if sgl != nil {
+	sgl = goi.t.gmm.NewSGL(size)
+	_, cksumH, err := cos.CopyAndChecksum(sgl, r, nil, goi.lom.CksumType())
+	if err != nil {
 		sgl.Free()
+		goi.isIOErr = true
+		return nil, nil, nil, err
 	}
-	return err
+
+	cksum = &cksumH.Cksum
+	return sgl, sgl, cksum, nil
 }
 
 // buffer sizing for range and arch reads (compare w/ txreg)
@@ -1252,26 +1613,37 @@ func _txsize(size int64) int64 {
 	return min(size, memsys.DefaultBuf2Size)
 }
 
-func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64) {
-	whdr.Set(cos.HdrContentType, cos.ContentBinary)
-	if goi.dpq.isS3 {
-		whdr.Set(cos.HdrContentLength, strconv.FormatInt(size, 10))
-		s3.SetS3Headers(whdr, goi.lom)
-	} else {
-		cmn.ToHeader(goi.lom.ObjAttrs(), whdr, size, cksum)
-	}
+// GET response header: warm, cold (both regular and streaming), and range reads
+// (cksum: range checksum, or nil for the object's own)
+func (goi *getOI) setwhdr(whdr http.Header, cksum *cos.Cksum, size int64, v *s3.Validators) {
+	rsphdr := rsphdr{hdr: whdr, lom: goi.lom, cksum: cksum, size: size, s3: goi.dpq.isS3, ctype: true, v: v}
+	rsphdr.set()
+
+	// when applicable, retire the kTLS-armed connection _after_ this response
+	ktlsRetire(goi.ktls, whdr, size)
 }
 
 // in particular, setup reader and writer and set headers
-func (goi *getOI) _txreg(fqn string, lmfh cos.LomReader, whdr http.Header) (err error) {
+func (goi *getOI) _txreg(fqn string, lmfh cos.LomReader, whdr http.Header, v *s3.Validators) (err error) {
 	// set response header
 	size := goi.lom.Lsize()
-	goi.setwhdr(whdr, goi.lom.Checksum(), size)
+	sendfile := goi.canSendfile(lmfh, size)
+	goi.setwhdr(whdr, goi.lom.Checksum(), size, v)
+
+	// stalled client vs. (rlock, open file, goroutine)
+	// TODO: range, arch, cold-stream
+	goi.initWdl()
 
 	// Tx
-	buf, slab := goi.t.gmm.AllocSize(min(size, memsys.MaxPageSlabSize))
-	err = goi.transmit(lmfh, buf, fqn, size)
-	slab.Free(buf)
+	if sendfile {
+		// NOTE: net.sendFile unwraps io.LimitedReader before the syscall,
+		// so the wrap is free; ktlsConn.ReadFrom requires it (see ais/ktls)
+		err = goi.sendfile(&io.LimitedReader{R: lmfh, N: size}, fqn, size, false /*committed*/)
+	} else {
+		buf, slab := goi.t.gmm.AllocSize(min(size, memsys.MaxPageSlabSize))
+		err = goi.transmit(lmfh, buf, fqn, size, false /*committed*/)
+		slab.Free(buf)
+	}
 	return err
 }
 
@@ -1283,6 +1655,7 @@ func (goi *getOI) _txarch(fqn string, lmfh cos.LomReader, whdr http.Header) erro
 	)
 	// read single
 	if dpq.arch.path != "" {
+		// Note: This will use the shard index fast path if available.
 		csl, err := lom.NewArchpathReader(lmfh, dpq.arch.path, dpq.arch.mime)
 		if err != nil {
 			return err
@@ -1291,13 +1664,16 @@ func (goi *getOI) _txarch(fqn string, lmfh cos.LomReader, whdr http.Header) erro
 		var (
 			size = csl.Size()
 		)
-		debug.Assert(size >= 0, "negative archive entry size for", lom.Cname(), "/", dpq.arch.path)
+		debug.Func(func() { debug.Assert(size >= 0, "negative archive entry size for", lom.Cname(), "/", dpq.arch.path) })
 		// (compare w/ goi.setwhdr)
 		whdr.Set(cos.HdrContentType, cos.ContentBinary)
 		whdr.Set(cos.HdrContentLength, strconv.FormatInt(size, 10))
 
+		// see also: goi.setwhdr()
+		ktlsRetire(goi.ktls, whdr, size)
+
 		buf, slab := goi.t.gmm.AllocSize(_txsize(size))
-		err = goi.transmit(csl, buf, fqn, size)
+		err = goi.transmit(csl, buf, fqn, size, false /*committed*/)
 		slab.Free(buf)
 		csl.Close()
 		return err
@@ -1316,31 +1692,43 @@ func (goi *getOI) _txarch(fqn string, lmfh cos.LomReader, whdr http.Header) erro
 		return fmt.Errorf("failed to open %s: %w", lom.Cname(), err)
 	}
 
+	// (compare w/ goi.setwhdr) - size is not known until ReadUntil completes
+	// TODO: might be too conservative for .tar; might be not enough for .tgz et al. compressed
+	ktlsRetire(goi.ktls, whdr, lom.Lsize())
+
 	rcb := _newRcb(goi.w)
 	whdr.Set(cos.HdrContentType, cos.ContentTar)
 	err = ar.ReadUntil(rcb, dpq.arch.regx, dpq.arch.mmode)
+
 	if err != nil {
-		goi.isIOErr = true
-		err = cmn.NewErrFailedTo(goi.t, "extract files that match "+dpq._archstr()+" from", lom.Cname(), err)
+		if goi.isClientGone(err) {
+			goi.txerr = txerrClientGone
+			return cmn.ErrGetTxBenign
+		}
+		if rcb.committed || cos.IsErrRetriableConn(err) {
+			return cmn.ErrGetTxBenign
+		}
+		return cmn.NewErrFailedTo(goi.t, "extract files that match "+dpq._archstr()+" from", lom.Cname(), err)
 	}
-	if err == nil && rcb.num == 0 {
-		// none found
+	if rcb.num == 0 {
 		return cos.NewErrNotFound(goi.t, dpq._archstr()+" in "+lom.Cname())
 	}
-	rcb.fini()
-	return err
+	if errC := rcb.fini(); errC != nil {
+		if goi.isClientGone(errC) {
+			goi.txerr = txerrClientGone
+		}
+		return cmn.ErrGetTxBenign // (ReadUntil succeeded and num > 0) => committed
+	}
+
+	return nil
 }
 
-func (goi *getOI) transmit(r io.Reader, buf []byte, fqn string, size int64) error {
-	var (
-		errTx error
-	)
-	written, err := cos.CopyBuffer(goi.w, r, buf)
+func (goi *getOI) transmit(r io.Reader, buf []byte, fqn string, size int64, committed bool) error {
+	written, err := goi._copyWdl(r, buf, size)
 	if err != nil || written != size {
-		errTx = goi._txerr(err, fqn /*lbget*/, written, size)
-	}
-	if errTx != nil {
-		return errTx
+		if errTx := goi._txerr(err, fqn /*lbget*/, written, size, committed); errTx != nil {
+			return errTx
+		}
 	}
 
 	//
@@ -1350,29 +1738,154 @@ func (goi *getOI) transmit(r io.Reader, buf []byte, fqn string, size int64) erro
 	return nil
 }
 
-func (goi *getOI) _txerr(err error, fqn string, written, size int64) error {
+// same rule as _sendfileWdl: up to one renewal size, the initial deadline alone enforces
+// the minimum transfer rate - no wrapper, no renewal
+func (goi *getOI) _copyWdl(r io.Reader, buf []byte, size int64) (int64, error) {
+	renewSize := cmn.XferRenewSize(goi.wtout)
+	if goi.wctrl == nil || (size >= 0 && size <= renewSize) {
+		return cos.CopyBuffer(goi.w, r, buf)
+	}
+	w := &wdlWriter{w: goi.w, rc: goi.wctrl, tout: goi.wtout, renewSize: renewSize}
+	return cos.CopyBuffer(w, r, buf)
+}
+
+//
+// fast (sendfile) path
+//
+
+// `lr` must be io.LimitedReader over file -  ktlsConn.ReadFrom requires it
+// and _sendfileWdl splits it (see below)
+func (goi *getOI) sendfile(lr *io.LimitedReader, fqn string, size int64, committed bool) error {
+	var (
+		written int64
+		err     error
+	)
+	if goi.wctrl != nil {
+		written, err = goi._sendfileWdl(lr)
+	} else {
+		written, err = cos.CopySendfile(goi.w, lr)
+	}
+	if err != nil || written != size {
+		if errTx := goi._txerr(err, fqn, written, size, committed); errTx != nil {
+			return errTx
+		}
+	}
+	goi.stats(written)
+	return nil
+}
+
+// initial write deadline: one window (timeout.send_file_time; terminology: see cmn.XferRenewSize)
+// - net/http clears the write deadline after each request (keep-alive safe)
+// - deadline exceeded => txerrSlowClient: counted and logged in target.getObject, returned as cmn.ErrGetTxBenign (see _txerr)
+func (goi *getOI) initWdl() {
+	if cmn.Rom.Features().IsSet(feat.DisableGetDeadline) {
+		return
+	}
+	tout := cmn.Rom.SendFile()
+	if tout <= 0 {
+		return
+	}
+
+	// *http.response implements it directly - no allocation;
+	// otherwise, ResponseController to unwrap (compare w/ x-moss)
+	wd, ok := goi.w.(wdeadliner)
+	if !ok {
+		wd = http.NewResponseController(goi.w)
+	}
+	if err := wd.SetWriteDeadline(time.Now().Add(tout)); err != nil {
+		// proceed w/o deadline: http.ErrNotSupported (wrapped writer w/o Unwrap(), test recorder)
+		// or connection already closed - the latter fails at the first write anyway
+		return
+	}
+	goi.wctrl, goi.wtout = wd, tout
+}
+
+// sendfile one renewal size at a time, renewing the deadline in between
+// (a single ReadFrom would otherwise be bound by one absolute deadline);
+// relies on initWdl's initial deadline for small responses and the first renewal size
+func (goi *getOI) _sendfileWdl(lr *io.LimitedReader) (written int64, err error) {
+	renewSize := cmn.XferRenewSize(goi.wtout)
+	if lr.N <= renewSize {
+		return cos.CopySendfile(goi.w, lr) // initial deadline covers the entire response
+	}
+	for lr.N > 0 {
+		remaining := lr.N
+		lr.N = min(remaining, renewSize)
+		var n int64
+		n, err = cos.CopySendfile(goi.w, lr)
+		written += n
+		lr.N = remaining - n
+		if err != nil || n == 0 {
+			break
+		}
+		if lr.N > 0 {
+			if err = goi.wctrl.SetWriteDeadline(time.Now().Add(goi.wtout)); err != nil {
+				return written, err
+			}
+		}
+	}
+	return written, err
+}
+
+// source must be monolithic file-backed (see assert);
+// on HTTPS, also decides kTLS offload for the connection - once (see ktlsConn.tryArm)
+func (goi *getOI) canSendfile(lmfh cos.LomReader, size int64) bool {
+	if goi.lom.IsChunked() {
+		return false
+	}
+	debug.Func(func() {
+		_, ok := lmfh.(*os.File)
+		debug.Assertf(ok, "expecting file-backed, got %T", lmfh)
+	})
+
+	_, ok := goi.w.(io.ReaderFrom)
+	if !ok {
+		return false
+	}
+	if !cmn.Rom.UseHTTPS() {
+		return true
+	}
+	return goi.ktls != nil && goi.ktls.tryArm(size)
+}
+
+func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed bool) error {
 	const act = "(transmit)"
 	lom := goi.lom
 	cname := lom.Cname()
 
+	committed = committed || written > 0
+
 	// enforce transmit size
-	if err == nil && written != size {
+	if err == nil {
+		if written == size {
+			return nil
+		}
 		// [corruption?]
 		goi.isIOErr = true
 		lom.UncacheDel()
 		errTx := &errGetTxSevere{
 			msg: fmt.Sprintf("%s %s: invalid size %d != %d", act, cname, written, size),
 		}
-		nlog.WarningDepth(1, err)
+		nlog.ErrorDepth(1, errTx)
 		return errTx
 	}
 
 	// [failure to transmit] return cmn.ErrGetTxBenign
 	switch {
+	case goi.wctrl != nil && errors.Is(err, os.ErrDeadlineExceeded):
+		// installed write deadline expired
+		// - see net.Conn.SetDeadline
+		// - must be matched first - and prior to the connection errors below
+		goi.txerr = txerrSlowClient
+		return cmn.ErrGetTxBenign // client not keeping up is not a server-side error
+	case goi.isClientGone(err):
+		goi.txerr = txerrClientGone
+		fallthrough
 	case cos.IsErrRetriableConn(err):
 		if cmn.Rom.V(5, cos.ModAIS) {
 			nlog.WarningDepth(1, act, cname, "err:", err)
 		}
+		return cmn.ErrGetTxBenign // interrupted response transmission
 	case cmn.IsErrObjNought(err):
 		lom.UncacheDel()
 		if cmn.Rom.V(4, cos.ModAIS) {
@@ -1384,7 +1897,28 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64) error {
 		nlog.ErrorDepth(1, act, cname, "err:", err)
 	}
 
-	return cmn.ErrGetTxBenign
+	if committed {
+		return cmn.ErrGetTxBenign
+	}
+	return err
+}
+
+// return true when the client canceled, closed, or reset the connection (or HTTP/2 stream)
+// - check canceled request context only when err is not a local I/O error
+func (goi *getOI) isClientGone(err error) bool {
+	debug.Assert(err != nil)
+	if cos.IsClientGone(err) {
+		return true
+	}
+	if cos.IsIOError(err) {
+		return false
+	}
+	return goi.req != nil && goi.req.Context().Err() != nil
+}
+
+// client reading below minimum transfer rate (see target.getObject)
+func (goi *getOI) slowClient() error {
+	return cmn.NewErrSlowReadingClient(os.ErrDeadlineExceeded, goi.wtout, cmn.XferRenewSize(goi.wtout))
 }
 
 func (goi *getOI) stats(written int64) {
@@ -1435,7 +1969,7 @@ func (goi *getOI) rngToHeader(resphdr http.Header, size int64) (hrng *htrange, e
 	var ranges []htrange
 	ranges, err = parseMultiRange(goi.ranges.Range, size)
 	if err != nil {
-		if cmn.IsErrRangeNotSatisfiable(err) {
+		if cos.IsErrRangeNotSatisfiable(err) {
 			// https://datatracker.ietf.org/doc/html/rfc7233#section-4.2
 			resphdr.Set(cos.HdrContentRange, fmt.Sprintf("%s*/%d", cos.HdrContentRangeValPrefix, size))
 		}
@@ -1530,10 +2064,15 @@ func (a *apndOI) apnd(buf []byte) (packedHdl string, err error) {
 		workFQN = a.hdl.workFQN
 	)
 	if workFQN == "" {
-		workFQN = a.lom.GenFQN(fs.WorkCT, fs.WorkfileAppend)
+		a.hdl.tie = cos.GenTie()
+		workFQN = a.lom.GenFQN(fs.WorkCT, fs.WorkfileAppend, a.hdl.tie)
 		a.lom.Lock(false)
 		if a.lom.Load(false /*cache it*/, false /*locked*/) == nil {
-			_, a.hdl.partialCksum, err = cos.CopyFile(a.lom.FQN, workFQN, buf, a.lom.CksumType())
+			var reader cos.LomReader
+			if reader, err = a.lom.Open(); err == nil {
+				_, a.hdl.partialCksum, err = cos.CopyReader(reader, workFQN, buf, a.lom.CksumType())
+				cos.Close(reader)
+			}
 			a.lom.Unlock(false)
 			if err != nil {
 				return "", err
@@ -1559,7 +2098,7 @@ func (a *apndOI) apnd(buf []byte) (packedHdl string, err error) {
 		return "", err
 	}
 
-	packedHdl = a.pack(workFQN)
+	packedHdl = a.pack()
 
 	// stats (TODO: add `stats.FlushCount` for symmetry)
 	lat := time.Now().UnixNano() - a.started
@@ -1578,7 +2117,6 @@ func (a *apndOI) flush() (int, error) {
 	if a.hdl.workFQN == "" {
 		return 0, fmt.Errorf("failed to finalize append-file operation: empty source in the %+v handle", a.hdl)
 	}
-
 	// finalize checksum
 	debug.Assert(a.hdl.partialCksum != nil)
 	a.hdl.partialCksum.Finalize()
@@ -1597,6 +2135,7 @@ func (a *apndOI) flush() (int, error) {
 			OverwriteDst: true,
 			DeleteSrc:    true, // NOTE: always overwrite and remove
 		},
+		SrcMustExist: true,
 	}
 	return a.t.Promote(&params)
 }
@@ -1609,34 +2148,57 @@ func (a *apndOI) parse(packedHdl string) error {
 	if err != nil {
 		return err
 	}
-	a.hdl.partialCksum = cos.NewCksumHash(items[2])
+	if items[0] != a.t.SID() {
+		return fmt.Errorf("invalid APPEND handle: %q is not %s", items[0], a.t.SID())
+	}
+	if !cos.ValidTie(items[1]) {
+		return fmt.Errorf("invalid APPEND handle: bad work tie-breaker %q", items[1])
+	}
+	if err := cos.ValidateCksumType(items[2]); err != nil {
+		return fmt.Errorf("invalid APPEND handle: %w", err)
+	}
 	buf, err := base64.StdEncoding.DecodeString(items[3])
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid APPEND handle: %w", err)
 	}
-	if err := a.hdl.partialCksum.H.(encoding.BinaryUnmarshaler).UnmarshalBinary(buf); err != nil {
-		return err
+	partialCksum := cos.NewCksumHash(items[2])
+	unmarshaler, ok := partialCksum.H.(encoding.BinaryUnmarshaler)
+	if !ok {
+		return fmt.Errorf("invalid APPEND handle: cannot resume %q", items[2])
+	}
+	if err := unmarshaler.UnmarshalBinary(buf); err != nil {
+		return fmt.Errorf("invalid APPEND handle: %w", err)
 	}
 
+	a.hdl.partialCksum = partialCksum
 	a.hdl.nodeID = items[0]
-	a.hdl.workFQN = items[1]
+	a.hdl.tie = items[1]
+	a.hdl.workFQN = a.lom.GenFQN(fs.WorkCT, fs.WorkfileAppend, a.hdl.tie)
 	return nil
 }
 
-func (a *apndOI) pack(workFQN string) string {
+func (a *apndOI) pack() string {
 	buf, err := a.hdl.partialCksum.H.(encoding.BinaryMarshaler).MarshalBinary()
 	debug.AssertNoErr(err)
 	cksumTy := a.hdl.partialCksum.Type()
 	cksumBinary := base64.StdEncoding.EncodeToString(buf)
-	return a.t.SID() + appendHandleSepa + workFQN + appendHandleSepa + cksumTy + appendHandleSepa + cksumBinary
+	return a.t.SID() + appendHandleSepa + a.hdl.tie + appendHandleSepa + cksumTy +
+		appendHandleSepa + cksumBinary
 }
 
 //
 // COPY (object | reader)
 //
 
+// error context for copy/transform (TCB, TCO) destination name validation
+const badTcRequest = "bad copy/transform request"
+
 // main method
 func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
+	// destination is concatenated onto a mountpath (reject traversal)
+	if err := cos.ValidateOname(coi.ObjnameTo); err != nil {
+		return xs.CoiRes{Err: fmt.Errorf("%s: %w", badTcRequest, err)}
+	}
 	if coi.ETLArgs == nil {
 		coi.ETLArgs = &core.ETLArgs{}
 	}
@@ -1651,9 +2213,17 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 	}
 
 	// 1: dst location
+	bckTo := coi.BckTo
+	if bckTo.Props == nil {
+		b := *coi.BckTo
+		_ = b.InitFast(t.owner.bmd) // (not in BMD => no override => default placement)
+		if b.Props != nil {
+			bckTo = &b
+		}
+	}
 	smap := t.owner.smap.Get()
-	uname := coi.BckTo.MakeUname(coi.ObjnameTo)
-	tsi, err := smap.HrwName2T(uname)
+	uname := bckTo.MakeUname(coi.ObjnameTo)
+	tsi, err := smap.HrwObjHash2T(bckTo, onexxh.Checksum64S(uname, cos.MLCG32))
 	if err != nil {
 		return xs.CoiRes{Err: err}
 	}
@@ -1684,7 +2254,11 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 			resp := coi.GetROC(lom, coi.LatestVer, coi.Sync, coi.ETLArgs)
 			// skip t2t send if encounter error during GetROC, (etl direct put will return ErrSkip in this case)
 			if resp.Err != nil {
-				return xs.CoiRes{Err: resp.Err, Ecode: resp.Ecode}
+				res = xs.CoiRes{Err: resp.Err, Ecode: resp.Ecode}
+				if resp.Err == cmn.ErrSkip {
+					res.Lsize = resp.OAH.Lsize() // size reported by the ETL
+				}
+				return res
 			}
 			coi.OAH = resp.OAH
 			r = resp.R
@@ -1700,8 +2274,6 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 	if err := dst.InitBck(coi.BckTo); err != nil {
 		return xs.CoiRes{Err: err}
 	}
-	dstMaxMonoSize := dst.Bprops().Chunks.MaxMonolithicSize
-
 	switch {
 	// no-op
 	case coi.isNOP(lom, dst, dm):
@@ -1723,16 +2295,11 @@ func (coi *coi) do(t *target, dm *bundle.DM, lom *core.LOM) (res xs.CoiRes) {
 		if cmn.Rom.V(5, cos.ModAIS) {
 			nlog.Infoln("copying", lom.String(), "=>", dst.String(), "is a no-op (resilvering with a single mountpath?)")
 		}
-	case lom.Bprops().Chunks.MaxMonolithicSize != dstMaxMonoSize && lom.Lsize() > int64(dstMaxMonoSize):
-		// source and destination buckets have different chunks config => rechunk if the source exceeds the destination's limit
-		res = coi._chunk(t, lom, dst, int64(dst.Bprops().Chunks.ChunkSize))
 	default:
 		// fast path: destination is _this_ target
 		// (note coi.send(=> another target) above)
 		lcopy := lom.Uname() == dst.Uname() // n-way copy
-		lom.Lock(lcopy)
 		res = coi._regular(t, lom, dst, lcopy)
-		lom.Unlock(lcopy)
 	}
 
 	return res
@@ -1749,10 +2316,16 @@ func (coi *coi) isNOP(lom, dst *core.LOM, dm *bundle.DM) bool {
 	if owt != cmn.OwtCopy {
 		return false
 	}
-	if err := lom.Load(true, false); err != nil {
+	lom.Lock(false)
+	err := lom.Load(true, true /*locked*/)
+	lom.Unlock(false)
+	if err != nil {
 		return false
 	}
-	if err := dst.Load(true, false); err != nil {
+	dst.Lock(false)
+	err = dst.Load(true, true /*locked*/)
+	dst.Unlock(false)
+	if err != nil {
 		return false
 	}
 	if lom.CheckEq(dst) != nil {
@@ -1777,7 +2350,7 @@ func (coi *coi) _dryRun(lom *core.LOM, objnameTo string, args *core.ETLArgs) (re
 	}
 	// discard the reader and be done
 	size, err := io.Copy(io.Discard, resp.R)
-	resp.R.Close()
+	cmn.CloseRemote(resp.R, lom, 4, cos.ModAIS)
 	return xs.CoiRes{Lsize: size, Err: err}
 }
 
@@ -1795,9 +2368,8 @@ func (coi *coi) _writer(t *target, lom, dst *core.LOM, args *core.ETLArgs) (res 
 
 	// finalize
 	dst.SetSize(size)
-	ecode, err = t.FinalizeObj(dst, workFQN, coi.Xact, coi.OWT)
+	ecode, err = t.FinalizeObj(dst, workFQN, coi.Xact, coi.OWT, true /*rm work*/)
 	if err != nil {
-		cos.RemoveFile(workFQN)
 		return xs.CoiRes{Err: err, Ecode: ecode}
 	}
 	res.Lsize = size
@@ -1827,7 +2399,8 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 		poi.t = t
 		poi.lom = dst
 		poi.config = coi.Config
-		poi.r = resp.R
+		poi.r = resp.R // transfer ownership
+		poi.size = resp.OAH.Lsize()
 		poi.xctn = coi.Xact // on behalf of
 		poi.workFQN = dst.GenFQN(fs.WorkCT, "copy-dp")
 		poi.atime = resp.OAH.AtimeUnix()
@@ -1841,7 +2414,9 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 	if poi.owt == cmn.OwtCopy {
 		// preserve src metadata when copying (vs. transforming)
 		dst.CopyVersion(lom)
-		dst.SetCustomMD(lom.GetCustomMD())
+		custom := maps.Clone(lom.GetCustomMD()) // (source is rlocked via GetROC)
+		delete(custom, cmn.OrigFntl)
+		dst.SetCustomMD(custom)
 	}
 
 	ecode, err := poi.putObject()
@@ -1854,12 +2429,24 @@ func (coi *coi) _reader(t *target, dm *bundle.DM, lom, dst *core.LOM, args *core
 }
 
 func (coi *coi) _regular(t *target, lom, dst *core.LOM, lcopy bool) (res xs.CoiRes) {
+	lom.Lock(lcopy)
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
+		lom.Unlock(lcopy)
 		if !cos.IsNotExist(err) {
 			err = cmn.NewErrFailedTo(t, "coi-load", lom.Cname(), err)
 		}
 		return xs.CoiRes{Err: err}
 	}
+
+	// prevent same-uname deadlock and avoid rechunking an already-chunked source
+	if !lcopy && !lom.IsChunked() {
+		if chunkSize := dst.Bprops().Chunks.ChunkSizeFor(lom.Lsize()); chunkSize > 0 {
+			lom.Unlock(lcopy) // _chunk acquires its own read lock via GetROC
+			return coi._chunk(t, lom, dst, chunkSize)
+		}
+	}
+
+	defer lom.Unlock(lcopy)
 
 	// w-lock the destination unless already locked (above)
 	if !lcopy {
@@ -1875,15 +2462,11 @@ func (coi *coi) _regular(t *target, lom, dst *core.LOM, lcopy bool) (res xs.CoiR
 	}
 
 	// TODO: add a metric to count and size local copying
-	dst2, err := lom.Copy2FQN(dst.FQN, coi.Buf)
-	if res.Err = err; res.Err == nil {
+	if res.Err = lom.CopyTo(dst, coi.Buf); res.Err == nil {
 		res.Lsize = lom.Lsize()
 		if coi.Finalize {
-			t.putMirror(dst2)
+			t.putMirror(dst)
 		}
-	}
-	if dst2 != nil {
-		core.FreeLOM(dst2)
 	}
 	return res
 }
@@ -1893,12 +2476,17 @@ func (coi *coi) _chunk(t *target, lom, dst *core.LOM, dstChunkSize int64) (res x
 	if resp.Err != nil {
 		return xs.CoiRes{Ecode: resp.Ecode, Err: resp.Err}
 	}
+	// preserve source version and custom metadata - same as lom.CopyTo in _regular
+	// (CopyAttrs replaces custom MD key by key - dst must not alias the source's map;
+	// size and atime get overwritten upon completion)
+	dst.CopyAttrs(lom, true /*skip checksum: computed upon completion*/)
+
 	poi := allocPOI()
 	defer freePOI(poi)
 	{
 		poi.t = t
 		poi.lom = dst
-		poi.r = resp.R
+		poi.r = resp.R // transfer ownership
 		poi.size = lom.Lsize()
 		poi.xctn = coi.Xact // on behalf of
 		poi.owt = coi.OWT
@@ -1932,6 +2520,7 @@ func (coi *coi) send(t *target, dm *bundle.DM, lom *core.LOM, reader cos.ReadOpe
 			sargs.owt = dm.OWT() // (precedence; cmn.OwtCopy, cmn.OwtTransform - what else?)
 		}
 	}
+
 	res = coi._send(t, lom, sargs)
 	freeSnda(sargs)
 	return res
@@ -1970,7 +2559,7 @@ func (coi *coi) _send(t *target, lom *core.LOM, sargs *sendArgs) (res xs.CoiRes)
 // use data mover to transmit objects to other targets
 // (compare with coi.put())
 func (*coi) _dm(lom *core.LOM, sargs *sendArgs) error {
-	debug.Assert(sargs.dm.OWT() == sargs.owt)
+	debug.AssertFunc(func() bool { return sargs.dm.OWT() == sargs.owt })
 	o := transport.AllocSend()
 	hdr, oa := &o.Hdr, sargs.objAttrs
 	{
@@ -1992,8 +2581,9 @@ func (coi *coi) put(t *target, sargs *sendArgs) error {
 		query = sargs.bckTo.NewQuery()
 		size  = sargs.objAttrs.Lsize(true)
 	)
-	cmn.ToHeader(sargs.objAttrs, hdr, size)
-	hdr.Set(apc.HdrT2TPutterID, t.SID())
+	cmn.ToHeader(sargs.objAttrs, hdr, sargs.objAttrs.Checksum()) // (Content-Length: see req.ContentLength below)
+	hdr.Set(cos.HdrContentType, cos.ContentBinary)
+
 	query.Set(apc.QparamOWT, sargs.owt.ToS())
 	if coi.Xact != nil {
 		query.Set(apc.QparamUUID, coi.Xact.ID())
@@ -2008,14 +2598,27 @@ func (coi *coi) put(t *target, sargs *sendArgs) error {
 	}
 	req, _, cancel, errN := reqArgs.ReqWith(coi.Config.Timeout.SendFile.D())
 	if errN != nil {
-		cos.Close(sargs.reader)
+		cmn.CloseRemote(sargs.reader, sargs.objNameTo, 4, cos.ModAIS)
 		return fmt.Errorf("unexpected failure to create request, err: %w", errN)
 	}
+	// HreqArgs cannot infer BodyR length; propagate it explicitly for correct
+	// HTTP framing and size-dependent handling by the destination PUT.
+	req.ContentLength = size
+
+	// intra-cluster call on the public handler: consistent policy involves:
+	// - setting respective system headers
+	// - possibly, signing the request
+	debug.Assert(sargs.tsi != nil)
+	t.setIntraHdrs(req)
 
 	resp, err := g.client.data.Do(req)
 	if err != nil {
 		err = cmn.NewErrFailedTo(t, "coi.put "+sargs.bckTo.Cname(sargs.objNameTo), sargs.tsi, err)
 	} else {
+		err = cmn.CheckResp(resp, req.Method, req.URL.Path)
+		if herr := cmn.AsErrHTTP(err); herr != nil {
+			herr.Message += " (" + t.String() + ": coi.put " + sargs.bckTo.Cname(sargs.objNameTo) + " " + sargs.tsi.String() + ")"
+		}
 		cos.DrainReader(resp.Body)
 		resp.Body.Close()
 	}
@@ -2151,6 +2754,9 @@ func (a *putA2I) fast(rwfh *os.File, tarFormat tar.Format, offset int64) (size i
 }
 
 func (*putA2I) reterr(err error) (int, error) {
+	if err == nil {
+		return 0, nil
+	}
 	ecode := cos.Ternary(cmn.IsErrCapExceeded(err), http.StatusInsufficientStorage, http.StatusInternalServerError)
 	return ecode, err
 }
@@ -2218,11 +2824,11 @@ func (t *target) putMirror(lom *core.LOM) {
 
 const uplockWarn = "conflict getting remote"
 
-func (goi *getOI) uplock(c *cmn.Config) (u *_uplock) {
+func newUplock(c *cmn.Config, ltime int64) (u *_uplock) {
 	u = &_uplock{sleep: cmn.ColdGetConflictMin}
 
 	// jitter
-	j := (goi.ltime & 0x7) - 3
+	j := (ltime & 0x7) - 3
 	jitter := time.Millisecond * time.Duration(j<<1)
 	u.sleep += jitter
 
@@ -2254,9 +2860,10 @@ func (u *_uplock) do(lom *core.LOM) error {
 // - Call(..., *tar.Header) to avoid typecast
 
 type rcbCtx struct {
-	w   io.Writer
-	tw  *tar.Writer
-	num int
+	w         io.Writer
+	tw        *tar.Writer
+	num       int
+	committed bool
 }
 
 var _ archive.ArchRCB = (*rcbCtx)(nil)
@@ -2275,16 +2882,18 @@ func (c *rcbCtx) Call(_ string, reader cos.ReadCloseSizer, hdr any) (_ bool /*st
 	tarHdr, ok := hdr.(*tar.Header)
 	debug.Assert(ok)
 	if err = c.tw.WriteHeader(tarHdr); err == nil {
+		c.committed = true
 		_, err = io.Copy(c.tw, reader)
 	}
 	return false, err
 }
 
-func (c *rcbCtx) fini() {
-	if c.tw != nil {
-		debug.Assert(c.num > 0)
-		c.tw.Close()
+func (c *rcbCtx) fini() error {
+	if c.tw == nil || !c.committed /*nothing written - cannot write padding*/ {
+		return nil
 	}
+	debug.Assert(c.num > 0)
+	return c.tw.Close()
 }
 
 //
@@ -2326,4 +2935,32 @@ func allocSnda() *sendArgs {
 func freeSnda(a *sendArgs) {
 	*a = snd0
 	sndPool.Put(a)
+}
+
+///////////////
+// wdlWriter //
+///////////////
+
+type wdeadliner interface {
+	SetWriteDeadline(time.Time) error // *http.response, *http.ResponseController
+}
+
+// buffered transmit:
+// - renew the deadline once per renewal size (cmn.XferRenewSize bytes) written (compare w/ backend rdl.Read)
+// - intentionally Write-only - masks the underlying writer's io.ReaderFrom, http.Flusher, etc.
+type wdlWriter struct {
+	w         io.Writer
+	rc        wdeadliner
+	tout      time.Duration
+	renewSize int64
+	n         int64 // bytes past the last renewal boundary (overshoot carries over; see Write)
+}
+
+func (d *wdlWriter) Write(p []byte) (n int, err error) {
+	n, err = d.w.Write(p)
+	if d.n += int64(n); err == nil && d.n >= d.renewSize {
+		d.n %= d.renewSize // keep the bytes past the boundary: renewal k at cumulative k*renewSize
+		err = d.rc.SetWriteDeadline(time.Now().Add(d.tout))
+	}
+	return n, err
 }

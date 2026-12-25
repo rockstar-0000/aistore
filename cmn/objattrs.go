@@ -1,15 +1,18 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn/cos"
@@ -26,15 +29,11 @@ const (
 	// downloader' source is "web"
 	WebObjMD = "web"
 
-	// system-supported custom attrs
-	// NOTE: for provider specific HTTP headers, see cmn/cos/const_http.go
-
+	// system-supported custom attrs - supportedRemAttrs
 	VersionObjMD = "version" // "generation" for GCP, "version" for AWS but only if the bucket is versioned, etc.
 	CRC32CObjMD  = cos.ChecksumCRC32C
 	MD5ObjMD     = cos.ChecksumMD5
 	ETag         = cos.HdrETag
-
-	OrigURLObjMD = "orig_url"
 
 	// LsoLastModified: RFC3339 (list-objects)
 	// see also, and separately, cos.HdrLastModified: RFC1123GMT / (HTTP header semantics)
@@ -44,66 +43,157 @@ const (
 	OrigFntl = "orig_fntl"
 )
 
-const (
-	maxSizeCustomKVs = 2 * cos.KiB
-)
+// reserved custom metadata key (currently, only OrigFntl):
+// - set internally and local to a given target: never sent over the wire (ToHeader, FromHeader)
+// - cannot be set via API (AddCustomMD, ValidateUserCustomMD) and survives replacement (KeepReservedCustom)
+func isReservedCust(k string) bool { return k == OrigFntl }
 
-// object properties
-// embeds system `ObjAttrs` that in turn includes custom user-defined
-// (compare with `apc.LsoMsg`)
-type ObjectProps struct {
-	Bck Bck `json:"bucket"`
-	ObjAttrs
-	Name     string `json:"name"`
-	Location string `json:"location"` // see also `GetPropsLocation`
-	Mirror   struct {
-		Paths  []string `json:"paths,omitempty"`
-		Copies int      `json:"copies,omitempty"`
-	} `json:"mirror"`
+func _errCustFormatKey(k string) error {
+	return fmt.Errorf("%s: %q is a reserved key", tagCustom, k)
+}
+
+// carry over reserved keys from the existing custom metadata
+func CopyReservedCust(from, to cos.StrKVs) {
+	if v, ok := from[OrigFntl]; ok {
+		to[OrigFntl] = v
+	}
+}
+
+// universally supported by all Cloud backends
+var supportedRemAttrs = [...]string{VersionObjMD, CRC32CObjMD, MD5ObjMD, ETag, cos.HdrLastModified, cos.HdrContentType}
+
+type (
+	// NOTE: pointer fields are _advanced_ - included only when explicitly requested
+	ObjectPropsV2 struct {
+		EC           *EC     `json:"ec,omitempty"`
+		Mirror       *Mirror `json:"mirror,omitempty"`
+		Chunks       *Chunks `json:"chunks,omitempty"`
+		Location     *string `json:"location,omitempty"`
+		Bck          Bck     `json:"bucket"`
+		Name         string  `json:"name"`
+		LastModified string  `json:"last_modified"`
+		ETag         string  `json:"etag"`
+		ObjAttrs
+		Present bool `json:"present"`
+	}
+
+	// see also apc.HdrObjAtime et al. @ api/apc/const.go (and note that naming must be consistent)
+	ObjAttrs struct {
+		Cksum    *cos.Cksum `json:"checksum,omitempty"`  // object checksum (cloned)
+		CustomMD cos.StrKVs `json:"custom-md,omitempty"` // custom metadata: ETag, MD5, CRC, user-defined ...
+		Ver      *string    `json:"version,omitempty"`   // object version
+		Atime    int64      `json:"atime,omitempty"`     // access time (nanoseconds since UNIX epoch)
+		Size     int64      `json:"size,omitempty"`      // object size (bytes)
+	}
 	EC struct {
 		Generation   int64 `json:"generation"`
 		DataSlices   int   `json:"data"`
 		ParitySlices int   `json:"parity"`
 		IsECCopy     bool  `json:"replicated"`
-	} `json:"ec"`
-	Present bool `json:"present"`
-}
-
-// see also apc.HdrObjAtime et al. @ api/apc/const.go (and note that naming must be consistent)
-type ObjAttrs struct {
-	Cksum    *cos.Cksum `json:"checksum,omitempty"`  // object checksum (cloned)
-	CustomMD cos.StrKVs `json:"custom-md,omitempty"` // custom metadata: ETag, MD5, CRC, user-defined ...
-	Ver      *string    `json:"version,omitempty"`   // object version
-	Atime    int64      `json:"atime,omitempty"`     // access time (nanoseconds since UNIX epoch)
-	Size     int64      `json:"size,omitempty"`      // object size (bytes)
-}
+	}
+	Mirror struct {
+		Paths  []string `json:"paths,omitempty"`
+		Copies int      `json:"copies,omitempty"`
+	}
+	Chunks struct {
+		ChunkCount   int   `json:"count"`          // number of chunks
+		MaxChunkSize int64 `json:"max_chunk_size"` // size of the largest chunk (bytes)
+	}
+)
 
 // interface guard
 var _ cos.OAH = (*ObjAttrs)(nil)
 
-// static map: [internal (json) obj prop => canonical http header]
 var (
-	props2hdr cos.StrKVs
+	hdrECGeneration  = apc.PropToHeader("ec.generation")
+	hdrECData        = apc.PropToHeader("ec.data")
+	hdrECParity      = apc.PropToHeader("ec.parity")
+	hdrECReplicated  = apc.PropToHeader("ec.replicated")
+	hdrMirrorCopies  = apc.PropToHeader("mirror.copies")
+	hdrMirrorPaths   = apc.PropToHeader("mirror.paths")
+	hdrChunksCount   = apc.PropToHeader("chunks.count")
+	hdrChunksMaxSize = apc.PropToHeader("chunks.max_chunk_size")
+	HdrObjPresent    = apc.PropToHeader("present")
+	HdrObjLocation   = apc.PropToHeader(apc.GetPropsLocation)
 )
 
-func InitObjProps2Hdr() {
-	props2hdr = make(cos.StrKVs, 18)
+//
+// ToHeader methods - serialize struct fields to HTTP headers without reflection
+// NOTE: when adding new fields to these structs, update the corresponding ToHeader method
+//
 
-	op := &ObjectProps{}
-	err := IterFields(op, func(tag string, _ IterField) (error, bool) {
-		name := apc.PropToHeader(tag)
-		props2hdr[tag] = name // internal (json) obj prop => canonical http header
-		return nil, false
-	}, IterOpts{OnlyRead: false})
-
-	debug.Assert(err == nil && len(props2hdr) <= 18, "err: ", err, " len: ", len(props2hdr))
+func (ec *EC) ToHeader(hdr http.Header) {
+	hdr.Set(hdrECGeneration, strconv.FormatInt(ec.Generation, 10))
+	hdr.Set(hdrECData, strconv.Itoa(ec.DataSlices))
+	hdr.Set(hdrECParity, strconv.Itoa(ec.ParitySlices))
+	hdr.Set(hdrECReplicated, strconv.FormatBool(ec.IsECCopy))
 }
 
-// (compare with apc.PropToHeader)
-func PropToHeader(prop string) string {
-	headerName, ok := props2hdr[prop]
-	debug.Assert(ok, "unknown obj prop: ", prop) // NOTE: assuming, InitObjProps2Hdr captures all statically
-	return headerName
+func (m *Mirror) ToHeader(hdr http.Header) {
+	hdr.Set(hdrMirrorCopies, strconv.Itoa(m.Copies))
+	if len(m.Paths) > 0 {
+		hdr.Set(hdrMirrorPaths, strings.Join(m.Paths, ","))
+	}
+}
+
+func (c *Chunks) ToHeader(hdr http.Header) {
+	hdr.Set(hdrChunksCount, strconv.Itoa(c.ChunkCount))
+	hdr.Set(hdrChunksMaxSize, strconv.FormatInt(c.MaxChunkSize, 10))
+}
+
+//
+// FromHeader methods - deserialize struct fields from HTTP headers without reflection
+//
+
+func (ec *EC) FromHeader(hdr http.Header) error {
+	var err error
+	if v := hdr.Get(hdrECGeneration); v != "" {
+		if ec.Generation, err = strconv.ParseInt(v, 10, 64); err != nil {
+			return fmt.Errorf("invalid ec.generation %q: %w", v, err)
+		}
+	}
+	if v := hdr.Get(hdrECData); v != "" {
+		if ec.DataSlices, err = strconv.Atoi(v); err != nil {
+			return fmt.Errorf("invalid ec.data %q: %w", v, err)
+		}
+	}
+	if v := hdr.Get(hdrECParity); v != "" {
+		if ec.ParitySlices, err = strconv.Atoi(v); err != nil {
+			return fmt.Errorf("invalid ec.parity %q: %w", v, err)
+		}
+	}
+	if v := hdr.Get(hdrECReplicated); v != "" {
+		ec.IsECCopy = cos.IsParseBool(v)
+	}
+	return nil
+}
+
+func (m *Mirror) FromHeader(hdr http.Header) error {
+	var err error
+	if v := hdr.Get(hdrMirrorCopies); v != "" {
+		if m.Copies, err = strconv.Atoi(v); err != nil {
+			return fmt.Errorf("invalid mirror.copies %q: %w", v, err)
+		}
+	}
+	if v := hdr.Get(hdrMirrorPaths); v != "" {
+		m.Paths = strings.Split(v, ",")
+	}
+	return nil
+}
+
+func (c *Chunks) FromHeader(hdr http.Header) error {
+	var err error
+	if v := hdr.Get(hdrChunksCount); v != "" {
+		if c.ChunkCount, err = strconv.Atoi(v); err != nil {
+			return fmt.Errorf("invalid chunks.count %q: %w", v, err)
+		}
+	}
+	if v := hdr.Get(hdrChunksMaxSize); v != "" {
+		if c.MaxChunkSize, err = strconv.ParseInt(v, 10, 64); err != nil {
+			return fmt.Errorf("invalid chunks.max_chunk_size %q: %w", v, err)
+		}
+	}
+	return nil
 }
 
 func (oa *ObjAttrs) String() string {
@@ -117,6 +207,16 @@ func (oa *ObjAttrs) SetCksum(ty, val string) { oa.Cksum = cos.NewCksum(ty, val) 
 
 func (oa *ObjAttrs) EqCksum(cksum *cos.Cksum) bool {
 	return !cos.NoneC(oa.Cksum) && oa.Cksum.Equal(cksum)
+}
+
+// usage:
+// - in-cluster object
+// - no changes since the previous check, atime excluding
+// see also:
+// - ObjAttrs.CheckEq that compares (in-cluster <=> remote)
+func (oa *ObjAttrs) EqLocal(other *ObjAttrs) bool {
+	return oa.Size == other.Size && oa.Version() == other.Version() && oa.Cksum.Equal(other.Cksum) &&
+		maps.Equal(oa.CustomMD, other.CustomMD)
 }
 
 func (oa *ObjAttrs) Version(_ ...bool) string {
@@ -133,7 +233,7 @@ func (oa *ObjAttrs) SetVersion(ver string) {
 	if ver == "" {
 		oa.Ver = nil
 	} else {
-		oa.Ver = &ver
+		oa.Ver = new(ver)
 	}
 }
 
@@ -148,6 +248,32 @@ func (oa *ObjAttrs) SetCustomMD(md cos.StrKVs) { oa.CustomMD = md }
 func (oa *ObjAttrs) GetCustomKey(key string) (val string, exists bool) {
 	val, exists = oa.CustomMD[key]
 	return
+}
+
+// add (or replace) custom keys; validate the merged result first and, on error, change nothing
+func (oa *ObjAttrs) AddCustomMD(custom cos.StrKVs) error {
+	var size int
+	for k, v := range oa.CustomMD {
+		if _, ok := custom[k]; !ok && !isReservedCust(k) {
+			size += len(k) + len(v)
+		}
+	}
+	for k, v := range custom {
+		if isReservedCust(k) {
+			return _errCustFormatKey(k)
+		}
+		size += len(k) + len(v)
+		if err := CheckCustKV(k, v, size); err != nil {
+			return err
+		}
+	}
+	if size > maxSizeCustomKVs { // (empty `custom`, oversized existing)
+		return newErrCustomSize(size)
+	}
+	for k, v := range custom {
+		oa.SetCustomKey(k, v)
+	}
+	return nil
 }
 
 func (oa *ObjAttrs) SetCustomKey(k, v string) {
@@ -175,7 +301,74 @@ func (oa *ObjAttrs) DelCustomKey(k string) {
 	delete(oa.CustomMD, k)
 }
 
-// clone OAH => ObjAttrs (see also lom.CopyAttrs)
+// SetContentType stores only non-default values.
+func (oa *ObjAttrs) SetContentType(v string) {
+	if IsDefaultContentType(v) {
+		oa.DelCustomKey(cos.HdrContentType)
+		return
+	}
+	oa.SetCustomKey(cos.HdrContentType, v)
+}
+
+// GET and HEAD responses: stored Content-Type, if any; otherwise cos.ContentBinary
+func (oa *ObjAttrs) ContentTypeToHeader(hdr http.Header) {
+	if v, ok := oa.GetCustomKey(cos.HdrContentType); ok && !IsDefaultContentType(v) {
+		hdr.Set(cos.HdrContentType, v)
+		return
+	}
+	hdr.Set(cos.HdrContentType, cos.ContentBinary)
+}
+
+// update in-cluster object's remote-owned metadata from (cold) HEAD results
+func (oa *ObjAttrs) SyncRemote(rem *ObjAttrs) bool { return oa._syncRemote(rem, true) }
+
+// check if in-cluster object's remote-owned metadata need to be updated (same as above, dry-run)
+func (oa *ObjAttrs) NeedSyncRemote(rem *ObjAttrs) bool { return oa._syncRemote(rem, false) }
+
+func (oa *ObjAttrs) _syncRemote(rem *ObjAttrs, apply bool) (changed bool) {
+	for _, k := range supportedRemAttrs {
+		v, cur := rem.CustomMD[k], oa.CustomMD[k] // (nil map ok)
+		if k == cos.HdrContentType {
+			if IsDefaultContentType(v) {
+				v = ""
+			}
+			if IsDefaultContentType(cur) {
+				cur = ""
+			}
+		} else if v == "" {
+			// TODO:
+			// an unlikely edge case: supported remote attr (e.g., VersionObjMD) transitions from set
+			// to empty while CheckEq (below) still reports identity via a matching ETag/checksum
+			continue
+		}
+		if cur == v {
+			continue
+		}
+		if !apply {
+			return true // changed
+		}
+
+		// apply
+		if !changed {
+			oa.CustomMD = maps.Clone(oa.CustomMD) // CoW
+		}
+		if v == "" {
+			oa.DelCustomKey(k) // (Content-Type only)
+		} else {
+			oa.SetCustomKey(k, v)
+		}
+		switch k {
+		case VersionObjMD:
+			oa.SetVersion(v)
+		case cos.HdrLastModified:
+			oa.DelCustomKey(LsoLastModified)
+		}
+		changed = true
+	}
+	return changed
+}
+
+// copy object attributes, excluding target-local metadata (see also lom.CopyAttrs)
 func (oa *ObjAttrs) CopyFrom(oah cos.OAH, skipCksum bool) {
 	oa.Atime = oah.AtimeUnix()
 	oa.Size = oah.Lsize()
@@ -184,7 +377,9 @@ func (oa *ObjAttrs) CopyFrom(oah cos.OAH, skipCksum bool) {
 		oa.Cksum = oah.Checksum().Clone()
 	}
 	for k, v := range oah.GetCustomMD() {
-		oa.SetCustomKey(k, v)
+		if !isReservedCust(k) {
+			oa.SetCustomKey(k, v)
+		}
 	}
 }
 
@@ -192,22 +387,13 @@ func (oa *ObjAttrs) CopyFrom(oah cos.OAH, skipCksum bool) {
 // to and from HTTP header converters (as in: HEAD /object)
 //
 
-// may set headers:
-// - standard cos.HdrContentLength ("Content-Length") & cos.HdrETag ("ETag")
-// - atime, version, etc. - all the rest "ais-" prefixed
-func ToHeader(oah cos.OAH, hdr http.Header, size int64, cksums ...*cos.Cksum) {
-	if hdr == nil {
-		return
-	}
-	var cksum *cos.Cksum
-	if len(cksums) > 0 {
-		// - range checksum, or
-		// - archived file checksum, or
-		// - object checksum (when read range is _not_ checksummed)
-		cksum = cksums[0]
-	} else {
-		cksum = oah.Checksum()
-	}
+// serialize "ais-" prefixed object attributes (checksum, atime, version, custom MD) - and only those
+// - never sets standard headers (Content-Length, ETag, Content-Type, Last-Modified) - callers do
+// - skips zero values (to serialize selectively, pass a copy with the unwanted fields zeroed out)
+// - cksum: object checksum, range or archived-file checksum; nil: none
+// (compare w/ ObjAttrs.FromHeader, which also parses Content-Length => Size)
+func ToHeader(oah cos.OAH, hdr http.Header, cksum *cos.Cksum) {
+	debug.Assert(hdr != nil)
 	if !cos.NoneC(cksum) {
 		hdr.Set(apc.HdrObjCksumType, cksum.Ty())
 		hdr.Set(apc.HdrObjCksumVal, cksum.Val())
@@ -215,29 +401,49 @@ func ToHeader(oah cos.OAH, hdr http.Header, size int64, cksums ...*cos.Cksum) {
 	if at := oah.AtimeUnix(); at != 0 {
 		hdr.Set(apc.HdrObjAtime, unixNano2S(at))
 	}
-	if size > 0 {
-		// "response to a HEAD method should not have a body", and so
-		// using "Content-Length" to deliver object size (attribute)
-		// may look controversial (and it is), but s3 does it, etc.
-		// https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html
-		hdr.Set(cos.HdrContentLength, strconv.FormatInt(size, 10))
+	if v := oah.VersionPtr(); v != nil && *v != "" {
+		hdr.Set(apc.HdrObjVersion, *v)
 	}
-	if v := oah.Version(true); v != "" {
-		hdr.Set(apc.HdrObjVersion, v)
-	}
-	custom := oah.GetCustomMD()
-	for k, v := range custom {
-		hdr.Add(apc.HdrObjCustomMD, k+"="+v)
-		if k == ETag {
-			// TODO: redundant vs CustomMD - maybe extend cos.OAH to include get/set(ETag)
-			hdr.Set(cos.HdrETag, v)
+	// custom metadata: one "key=value" header line per pair, no escaping
+	// (compare w/ list-objects: CustomMD2S)
+	// TODO: known (unlikely) limitations:
+	// - key cannot contain '=' - FromHeader splits at the first '='
+	// - values cannot contain CR/LF - net/http replaces CR/LF in header values
+	// - clients that join repeated header lines (e.g., python requests: ", ")
+	//   must not split on ',' - values can contain commas
+	for k, v := range oah.GetCustomMD() {
+		if isReservedCust(k) {
+			continue
 		}
+		hdr.Add(apc.HdrObjCustomMD, k+"="+v)
+	}
+}
+
+// stored (custom) Last-Modified, if any
+// (compare w/ core.LOM.LastModifiedStr that may execute syscall)
+func (oa *ObjAttrs) LastModifiedStr() (string, time.Time) {
+	v, _ := oa.GetCustomKey(cos.HdrLastModified)
+	return v, time.Time{}
+}
+
+// stored (custom) ETag, if any - unquoted
+// (compare w/ core.LOM.ETag that may derive it from MD5 or mtime)
+func (oa *ObjAttrs) ETag(time.Time, bool) string {
+	v, _ := oa.GetCustomKey(ETag)
+	return v
+}
+
+// native API responses: stored (custom) ETag, if any - quoted
+// (custom MD stores it unquoted; see SetCustomKey)
+func ETagToHeader(oah cos.OAH, hdr http.Header) {
+	if v, ok := oah.GetCustomKey(ETag); ok && v != "" {
+		hdr.Set(cos.HdrETag, QuoteETag(v))
 	}
 }
 
 // return checksum separately for subsequent validation
 // parse and set custom metadata, if available
-func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, err error) {
+func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, _ error) {
 	if ty := hdr.Get(apc.HdrObjCksumType); ty != "" {
 		val := hdr.Get(apc.HdrObjCksumVal)
 		cksum = cos.NewCksum(ty, val)
@@ -245,49 +451,110 @@ func (oa *ObjAttrs) FromHeader(hdr http.Header) (cksum *cos.Cksum, err error) {
 
 	if at := hdr.Get(apc.HdrObjAtime); at != "" {
 		atime, err := s2UnixNano(at)
-		debug.AssertNoErr(err)
+		if err != nil {
+			debug.AssertNoErr(err)
+			return nil, err
+		}
 		oa.Atime = atime
 	}
 	if sz := hdr.Get(cos.HdrContentLength); sz != "" {
 		size, err := strconv.ParseInt(sz, 10, 64)
-		debug.AssertNoErr(err)
+		debug.AssertNoErr(err) // Content-Length is already parsed and validated
 		oa.Size = size
 	}
 	if v := hdr.Get(apc.HdrObjVersion); v != "" {
-		oa.Ver = &v
+		oa.Ver = new(v)
 	}
 
-	// custom metadata: total size limited
-	if custom, ok := hdr[apc.HdrObjCustomMD]; ok {
-		var (
-			size int
-			keys = make([]string, 0, 10)
-		)
-		for _, kvs := range custom {
-			kv := strings.SplitN(kvs, "=", 2)
-			if len(kv) != 2 {
-				oa._undoCustom(keys)
-				return nil, fmt.Errorf("custom metadata: invalid format %q (expecting key=value)", kvs)
-			}
-			size += len(kv[0]) + len(kv[1])
-			if size > maxSizeCustomKVs {
-				oa._undoCustom(keys)
-				return nil, fmt.Errorf("custom metadata: total size exceeds %d bytes", maxSizeCustomKVs)
-			}
-			oa.SetCustomKey(kv[0], kv[1])
-			keys = append(keys, kv[0])
-		}
+	if err := oa.CustomMDFromHeader(hdr); err != nil {
+		return nil, err
 	}
 	return cksum, nil
 }
 
-// by implication, prior to FromHeader call obj attrs are not supposed to contain any custom keys,
-// or at least not those that could've been overwritten
-func (oa *ObjAttrs) _undoCustom(keys []string) {
-	for i := len(keys) - 1; i >= 0; i-- {
-		oa.DelCustomKey(keys[i])
+// parse and validate custom metadata: total size limited, reserved symbols prohibited, reserved keys dropped
+// (see CheckCustKV and the wire format in ToHeader)
+func (oa *ObjAttrs) CustomMDFromHeader(hdr http.Header) error {
+	if custom, ok := hdr[apc.HdrObjCustomMD]; ok {
+		kvs := make(cos.StrKVs, len(custom)) // (duplicate keys: last wins)
+		for _, kv := range custom {
+			k, v, found := strings.Cut(kv, "=")
+			if !found {
+				return fmt.Errorf("%s: invalid format %q (expecting key=value)", tagCustom, kv)
+			}
+			if isReservedCust(k) {
+				continue // drop (older nodes may still send it)
+			}
+			kvs[k] = v
+		}
+		if err := oa.AddCustomMD(kvs); err != nil {
+			return err
+		}
 	}
+
+	return nil
 }
+
+// get a single custom key from request header (see wire format above)
+func CustomKeyFromHeader(hdr http.Header, key string) (val string, exists bool) {
+	for _, kv := range hdr[apc.HdrObjCustomMD] {
+		if k, v, found := strings.Cut(kv, "="); found && k == key {
+			val, exists = v, true // (duplicate keys: last wins)
+		}
+	}
+	return val, exists
+}
+
+// FromHeaders deserializes ObjectPropsV2 from HTTP response headers.
+// Used by HeadObjectV2 API to parse selective property responses.
+func (op *ObjectPropsV2) FromHeaders(hdr http.Header, props string) error {
+	// parse base ObjAttrs
+	cksum, err := op.ObjAttrs.FromHeader(hdr)
+	if err != nil {
+		return err
+	}
+	op.Cksum = cksum
+
+	// Parse present header (indicates if object is cached locally)
+	if v := hdr.Get(HdrObjPresent); v != "" {
+		op.Present = cos.IsParseBool(v)
+	}
+
+	op.LastModified = hdr.Get(cos.HdrLastModified)
+	op.ETag = hdr.Get(cos.HdrETag)
+
+	// Parse optional fields based on requested properties
+	for prop := range strings.SplitSeq(props, apc.LsPropsSepa) {
+		prop = strings.TrimSpace(prop)
+		if prop == "" {
+			continue
+		}
+		switch prop {
+		case apc.GetPropsLocation:
+			v := hdr.Get(HdrObjLocation)
+			op.Location = &v
+		case apc.GetPropsCopies:
+			op.Mirror = &Mirror{}
+			if err := op.Mirror.FromHeader(hdr); err != nil {
+				return err
+			}
+		case apc.GetPropsEC:
+			op.EC = &EC{}
+			if err := op.EC.FromHeader(hdr); err != nil {
+				return err
+			}
+		case apc.GetPropsChunked:
+			op.Chunks = &Chunks{}
+			if err := op.Chunks.FromHeader(hdr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// custom metadata keys that CheckEq reads (a subset of supportedRemAttrs)
+var CheckEqKeys = [...]string{VersionObjMD, ETag, CRC32CObjMD, MD5ObjMD}
 
 // local <=> remote equality in the context of cold-GET and download. This function
 // decides whether we need to go ahead and re-read the object from its remote location.
@@ -303,7 +570,9 @@ func (oa *ObjAttrs) _undoCustom(keys []string) {
 // Note version comparison may fail even when the objects are identical, content-wise:
 // same size, ETag, and checksums may still "co-exist" with different versions.
 //
-// TODO: count == 1 with matching checksum being xxhash - must be configurable :NOTE
+// TODO: count == 1 with matching checksum being xxhash - must be configurable
+//
+// See also: ObjAttrs.EqLocal, ObjAttrs.EqCksum
 func (oa *ObjAttrs) CheckEq(rem cos.OAH) error {
 	var (
 		ver       string
@@ -333,7 +602,7 @@ func (oa *ObjAttrs) CheckEq(rem cos.OAH) error {
 	// 3. checksum
 	if a := rem.Checksum(); !cos.NoneC(a) {
 		b := oa.Cksum
-		if !cos.NoneC(b) {
+		if !cos.NoneC(b) && b.Ty() == a.Ty() {
 			ty := a.Ty()
 			if !a.Equal(b) {
 				return fmt.Errorf("%s checksum %s != %s remote", ty, b, a)
@@ -426,3 +695,71 @@ func _eqIgnoreQuotes(a, b string) bool {
 
 func unixNano2S(unixnano int64) string   { return strconv.FormatInt(unixnano, 10) }
 func s2UnixNano(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+
+//
+// core.LOM packing format: separators
+//
+
+const (
+	StringSepa  = "\x00"
+	StringSepaB = '\x00'
+
+	CustomSepa  = "\x01"
+	CustomSepaB = '\x01'
+
+	RecordSepa = "\xe3/\xbd"
+
+	LenStrSepa = 1
+	LenRecSepa = len(RecordSepa)
+)
+
+// common helpers to validate custom metadata ----------------------------------------------------
+const tagCustom = "custom metadata"
+
+const (
+	maxSizeCustomKVs = 2 * cos.KiB
+)
+
+func _errCustFormat(k, v string) error {
+	return fmt.Errorf("%s '%q=%q': key or value contains reserved symbol", tagCustom, k, v)
+}
+
+func CheckCustKV(k, v string, size int) error {
+	if k == "" {
+		return fmt.Errorf("%s: empty key (value=%q)", tagCustom, v)
+	}
+	if strings.IndexByte(k, CustomSepaB) >= 0 || strings.Contains(k, RecordSepa) {
+		return _errCustFormat(k, v)
+	}
+	if strings.IndexByte(v, CustomSepaB) >= 0 || strings.Contains(v, RecordSepa) {
+		return _errCustFormat(k, v)
+	}
+	if size > maxSizeCustomKVs {
+		return newErrCustomSize(size)
+	}
+	return nil
+}
+
+func newErrCustomSize(size int) error {
+	return fmt.Errorf("%s: total size %d exceeds max %d bytes", tagCustom, size, maxSizeCustomKVs)
+}
+
+func CheckCustReserved(custom cos.StrKVs) error {
+	for k := range custom {
+		if isReservedCust(k) {
+			return _errCustFormatKey(k)
+		}
+	}
+	return nil
+}
+
+func CheckCustMD(custom cos.StrKVs) error {
+	var size int
+	for k, v := range custom {
+		size += len(k) + len(v)
+		if err := CheckCustKV(k, v, size); err != nil {
+			return err
+		}
+	}
+	return nil
+}

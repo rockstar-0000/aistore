@@ -1,6 +1,7 @@
 // Package core provides core metadata and in-cluster API
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package core
 
@@ -28,7 +29,7 @@ import (
 // LOM
 const (
 	// backward compat v3.31 and prior
-	MetaverLOM_V1 = 1 //nolint:revive // readability
+	MetaverLOM_V1 = 1
 
 	// current
 	MetaverLOM = 2
@@ -71,14 +72,14 @@ const (
 // * checksum-type - determines the metadata checksum type
 // * checksum-value - respectively, computed checksum
 // * metadata - object metadata payload
+//
+// for LOM packing separators (constants) see cmn/objattrs.go
+//
 
 const mdCksumTyXXHash = 1 // metadata checksum type: xxhash
 
-// on-disk xattr
+// on-disk xattr: 4K limit
 const (
-	xattrLOM = "user.ais.lom"
-
-	// NOTE: 4K limit
 	xattrLomSize = memsys.MaxSmallSlabSize
 )
 
@@ -114,20 +115,6 @@ const (
 	haveCustom
 	haveLid
 	haveFlags
-)
-
-// packing format: separators
-const (
-	stringSepa  = "\x00"
-	stringSepaB = '\x00'
-
-	customSepa  = "\x01"
-	customSepaB = '\x01'
-
-	recordSepa = "\xe3/\xbd"
-
-	lenStrSepa = 1
-	lenRecSepa = len(recordSepa)
 )
 
 const prefLen = 10 // 10B prefix [ version = 1 | checksum-type | 64-bit xxhash ]
@@ -214,7 +201,7 @@ func (lom *LOM) unpack(buf []byte, mdSize int64, populate bool) (md *lmeta, _ er
 	size := int64(len(buf))
 	if size == 0 {
 		nlog.Errorf("%s[%s]: ENOENT", lom, lom.FQN)
-		return nil, os.NewSyscallError(getxattr, syscall.ENOENT)
+		return nil, cmn.NewErrLmetaNotFound(lom.Cname(), errors.New("empty metadata"))
 	}
 	if size < prefLen {
 		return nil, cmn.NewErrLmetaCorrupted(fmt.Errorf("%s: too short (%d)", badLmeta, size))
@@ -243,8 +230,12 @@ func (lom *LOM) unpack(buf []byte, mdSize int64, populate bool) (md *lmeta, _ er
 }
 
 func (lom *LOM) PersistMain(isChunked bool) error {
-	debug.Assertf(lom.bid() == lom.Bprops().BID || lom.bid() == 0, "defunct %s: %x vs %x", lom, lom.bid(), lom.Bprops().BID)
-	debug.Assertf(lom.IsLocked() == apc.LockWrite, "%s must be wlocked (have %d)", lom.String(), lom.IsLocked())
+	debug.Func(func() {
+		debug.Assertf(lom.bid() == lom.Bprops().BID || lom.bid() == 0, "defunct %s: %x vs %x", lom, lom.bid(), lom.Bprops().BID)
+	})
+	debug.Func(func() {
+		debug.Assertf(lom.IsLocked() == apc.LockWrite, "%s must be wlocked (have %d)", lom.String(), lom.IsLocked())
+	})
 
 	// cleanup when transitioning from 'chunked' to 'monolithic'
 	if !isChunked && lom.IsChunked(true /*special: skipVC or not exist*/) {
@@ -254,11 +245,13 @@ func (lom *LOM) PersistMain(isChunked bool) error {
 		if err := u.removeCompleted(true /*except first*/); err != nil {
 			nlog.Errorln("failed to remove", u._utag(lom.Cname()), "err:", err) // proceeding anyway
 		}
-		debug.Assert(u.flags&flCompleted != 0, u._utag(lom.Cname()), " not marked 'completed'")
+		debug.Func(func() { debug.Assert(u.flags&flCompleted != 0, u._utag(lom.Cname()), " not marked 'completed'") })
 	}
 
+	lom.setFntlMD()
+
 	atime := lom.AtimeUnix()
-	debug.Assert(cos.IsValidAtime(atime))
+	debug.AssertFunc(func() bool { return cos.IsValidAtime(atime) })
 	if atime < 0 /*prefetch*/ || !lom.WritePolicy().IsImmediate() /*write-never, write-delayed*/ {
 		lom.md.makeDirty()
 		lom.Recache()
@@ -285,7 +278,7 @@ func (lom *LOM) PersistMain(isChunked bool) error {
 func (lom *LOM) Persist() error {
 	atime := lom.AtimeUnix()
 	bprops := lom.Bprops()
-	debug.Assert(cos.IsValidAtime(atime), atime)
+	debug.AssertFunc(func() bool { return cos.IsValidAtime(atime) }, atime)
 
 	if atime < 0 || !lom.WritePolicy().IsImmediate() {
 		lom.md.makeDirty()
@@ -319,14 +312,16 @@ func (lom *LOM) Persist() error {
 }
 
 func (lom *LOM) persistMdOnCopies() (copyFQN string, err error) {
-	debug.Assertf(lom.bid() == lom.Bprops().BID || lom.bid() == 0, "defunct %s: %x vs %x", lom, lom.bid(), lom.Bprops().BID)
+	debug.Func(func() {
+		debug.Assertf(lom.bid() == lom.Bprops().BID || lom.bid() == 0, "defunct %s: %x vs %x", lom, lom.bid(), lom.Bprops().BID)
+	})
 	buf := lom.pack()
 	// replicate across copies
 	for copyFQN = range lom.md.copies {
 		if copyFQN == lom.FQN {
 			continue
 		}
-		if err = fs.SetXattr(copyFQN, xattrLOM, buf); err != nil {
+		if err = fs.SetXattr(copyFQN, fs.XattrLOM, buf); err != nil {
 			break
 		}
 	}
@@ -368,11 +363,16 @@ func (md *lmeta) clearDirty()   { md.atimefs &= ^lomDirtyMask }
 func (md *lmeta) isDirty() bool { return md.atimefs&lomDirtyMask == lomDirtyMask }
 
 func (md *lmeta) pushrt() []uint64 {
-	return []uint64{uint64(md.Atime), md.atimefs, uint64(md.lid)}
+	var hrw uint64
+	if md.isHRW() {
+		hrw = 1
+	}
+	return []uint64{uint64(md.Atime), md.atimefs, uint64(md.lid), hrw}
 }
 
 func (md *lmeta) poprt(saved []uint64) {
 	md.Atime, md.atimefs, md.lid = int64(saved[0]), saved[1], lomBID(saved[2])
+	md.setHRW(saved[3] != 0)
 }
 
 func (md *lmeta) unpack(buf []byte) error {
@@ -399,16 +399,37 @@ func (md *lmeta) unpack(buf []byte) error {
 	for off := 0; !last; {
 		var (
 			record []byte
-			i      = bytes.Index(payload[off:], recdupSepa[:])
+			i      int
 		)
+		if len(payload)-off < cos.SizeofI16 {
+			return errors.New(badLmeta + ": invalid record")
+		}
+		// size, lid, and flags are fixed-size binary values that may contain the separator bytes
+		switch binary.BigEndian.Uint16(payload[off:]) {
+		case packedSize, packedLid, packedFlags:
+			i = cos.SizeofI16 + cos.SizeofI64
+			if len(payload)-off < i {
+				return errors.New(badLmeta + ": short binary record")
+			}
+			if off+i == len(payload) {
+				last = true
+			} else if !bytes.HasPrefix(payload[off+i:], recdupSepa[:]) {
+				return errors.New(badLmeta + ": missing record separator")
+			}
+		default:
+			i = bytes.Index(payload[off:], recdupSepa[:])
+		}
 		if i < 0 {
 			record = payload[off:]
 			last = true
 		} else {
 			record = payload[off : off+i]
 		}
+		if len(record) < cos.SizeofI16 {
+			return errors.New(badLmeta + ": invalid record")
+		}
 		key := binary.BigEndian.Uint16(record)
-		off += i + lenRecSepa
+		off += i + cmn.LenRecSepa
 		switch key {
 		case packedCksumV:
 			if seen&haveCksumV != 0 {
@@ -432,6 +453,7 @@ func (md *lmeta) unpack(buf []byte) error {
 			if seen&haveSize != 0 {
 				return errors.New(badLmeta + " #4")
 			}
+			debug.Assert(len(record) == cos.SizeofI16+cos.SizeofI64, badLmeta+" #4.1")
 			md.Size = int64(binary.BigEndian.Uint64(record[cos.SizeofI16:]))
 			seen |= haveSize
 		case packedCopies:
@@ -439,10 +461,9 @@ func (md *lmeta) unpack(buf []byte) error {
 				return errors.New(badLmeta + " #5")
 			}
 			val := string(record[cos.SizeofI16:])
-			copyFQNs := strings.Split(val, stringSepa)
 			seen |= haveCopies
-			md.copies = make(fs.MPI, len(copyFQNs))
-			for _, copyFQN := range copyFQNs {
+			md.copies = make(fs.MPI, strings.Count(val, cmn.StringSepa)+1)
+			for copyFQN := range strings.SplitSeq(val, cmn.StringSepa) {
 				if copyFQN == "" {
 					return errors.New(badLmeta + " #5.1")
 				}
@@ -462,28 +483,42 @@ func (md *lmeta) unpack(buf []byte) error {
 				md.copies[copyFQN] = mpathInfo
 			}
 		case packedCustom:
+			if seen&haveCustom != 0 {
+				return errors.New(badLmeta + ": duplicate custom metadata")
+			}
 			val := string(record[cos.SizeofI16:])
-			entries := strings.Split(val, customSepa)
+			entries := strings.Split(val, cmn.CustomSepa)
+			if len(entries)%2 != 0 {
+				return errors.New(badLmeta + ": invalid custom metadata")
+			}
 			custom := make(cos.StrKVs, len(entries)/2)
 			for i := 0; i < len(entries); i += 2 {
 				key := entries[i]
+				if key == "" {
+					return errors.New(badLmeta + ": empty custom metadata key")
+				}
 				custom[key] = entries[i+1]
 				if key == cmn.OrigFntl {
 					md.lid = md.lid.setlmfl(lmflFntl)
 				}
 			}
 			md.SetCustomMD(custom)
+			seen |= haveCustom
 		case packedLid:
 			if seen&haveLid != 0 {
 				return errors.New(badLmeta + " #6")
 			}
+			debug.Assert(len(record) == cos.SizeofI16+cos.SizeofI64, badLmeta+" #6.1")
 			md.lid = lomBID(binary.BigEndian.Uint64(record[cos.SizeofI16:]))
 			seen |= haveLid
 		case packedFlags:
 			if seen&haveFlags != 0 {
 				return errors.New(badLmeta + " #7")
 			}
-			md.flags = binary.BigEndian.Uint64(record[cos.SizeofI16:])
+			debug.Assert(len(record) == cos.SizeofI16+cos.SizeofI64, badLmeta+" #7.1")
+			flags := binary.BigEndian.Uint64(record[cos.SizeofI16:])
+			debug.Assert(flags&lmflRuntime == 0, "unexpected persisted runtime bit(s)")
+			md.flags = (md.flags & lmflHRW) | (flags &^ lmflRuntime) // (unpacked custom MD is not shared)
 			seen |= haveFlags
 		default:
 			return errors.New(badLmeta + " #101")
@@ -493,7 +528,24 @@ func (md *lmeta) unpack(buf []byte) error {
 	if seen&haveSize != haveSize {
 		return errors.New(badLmeta + " #103")
 	}
-	return md._setCksum(cksumType, cksumValue, seen&haveCksumT != 0, seen&haveCksumV != 0)
+	if err := md._setCksum(cksumType, cksumValue, seen&haveCksumT != 0, seen&haveCksumV != 0); err != nil {
+		return err
+	}
+
+	// clear in-memory state that's absent from the lmeta on-disk; preserve runtime-only HRW bit
+	if seen&haveVer == 0 {
+		md.Ver = nil
+	}
+	if seen&haveCustom == 0 {
+		md.CustomMD = nil
+	}
+	if seen&haveCopies == 0 {
+		md.copies = nil
+	}
+	if seen&haveFlags == 0 {
+		md.flags &= lmflHRW
+	}
+	return nil
 }
 
 func (md *lmeta) _setCksum(cksumT, cksumV string, haveT, haveV bool) error {
@@ -535,7 +587,8 @@ func (md *lmeta) pack(mdSize int64) (buf []byte) {
 	buf = _prbp(buf, b8[:], packedLid)
 
 	// flags (v2)
-	binary.BigEndian.PutUint64(b8[:], md.flags)
+	flags := md.flags &^ lmflRuntime
+	binary.BigEndian.PutUint64(b8[:], flags)
 	buf = _prb(buf, b8[:], packedFlags)
 
 	// copies
@@ -547,9 +600,18 @@ func (md *lmeta) pack(mdSize int64) (buf []byte) {
 
 	// custom md
 	if custom := md.GetCustomMD(); len(custom) > 0 {
+		var (
+			err error
+			off = len(buf)
+		)
 		buf = g.smm.AppendBytes(buf, recdupSepa[:])
 		buf = _prso(buf, packedCustom)
-		buf = _pcustom(buf, custom)
+
+		if buf, err = _pcustom(buf, custom); err != nil {
+			nlog.Warningln(err, "- discarding custom metadata")
+			buf = buf[:off]
+			md.SetCustomMD(nil)
+		}
 	}
 
 	// checksum, prepend, and return
@@ -604,28 +666,33 @@ func _pcopies(buf []byte, copies fs.MPI) []byte {
 		i++
 		buf = g.smm.AppendString(buf, copyFQN)
 		if i < num {
-			buf = g.smm.AppendB(buf, stringSepaB)
+			buf = g.smm.AppendB(buf, cmn.StringSepaB)
 		}
 	}
 	return buf
 }
 
-func _pcustom(buf []byte, md cos.StrKVs) []byte {
+func _pcustom(buf []byte, md cos.StrKVs) ([]byte, error) {
 	var (
-		i   int
-		num = len(md)
+		i    int
+		size int
+		num  = len(md)
 	)
 	for k, v := range md {
-		debug.Assert(k != "")
+		size += len(k) + len(v)
+		if err := cmn.CheckCustKV(k, v, size); err != nil {
+			return buf, err
+		}
+
 		i++
 		buf = g.smm.AppendString(buf, k)
-		buf = g.smm.AppendB(buf, customSepaB)
+		buf = g.smm.AppendB(buf, cmn.CustomSepaB)
 		buf = g.smm.AppendString(buf, v)
 		if i < num {
-			buf = g.smm.AppendB(buf, customSepaB)
+			buf = g.smm.AppendB(buf, cmn.CustomSepaB)
 		}
 	}
-	return buf
+	return buf, nil
 }
 
 // copy atime _iff_ valid and more recent

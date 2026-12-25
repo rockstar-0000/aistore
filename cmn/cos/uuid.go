@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -15,17 +16,20 @@ import (
 	"github.com/NVIDIA/aistore/cmn/mono"
 
 	onexxh "github.com/OneOfOne/xxhash"
-	"github.com/teris-io/shortid"
 )
 
 const (
-	// Alphabet for generating UUIDs similar to the shortid.DEFAULT_ABC
+	// tie-breaker alphabet (GenTie, GenYAID)
 	// NOTE: len(uuidABC) > 0x3f - see GenTie()
 	uuidABC = "-5nZJDft6LuzsjGNpPwY7rQa39vehq4i1cV2FROo8yHSlC0BUEdWbIxMmTgKXAk_"
 )
 
 const (
-	LenShortID    = 9 // UUID length, as per https://github.com/teris-io/shortid#id-length
+	LenShortID = 9  // min valid UUID length; retain compatibility with older nodes
+	LenBEID    = 10 // BEID
+
+	lenUUID = 11 // GenUUID: letter + 9 alphanumerics + letter, ~65 bits
+
 	lenDaemonID   = 8 // min length, via cryptographic rand
 	lenK8sProxyID = 13
 
@@ -33,9 +37,15 @@ const (
 	tooLongID = 32
 )
 
-// bucket name, remais alias
+// bucket name, remais alias, inventory name
 const (
-	tooLongName = 64
+	MaxNameLength = 64
+)
+
+// (bit spread)
+const (
+	GoldenRatio = 0x9e3779b97f4a7c15
+	Mix64Mul    = 0xbf58476d1ce4e5b9
 )
 
 const (
@@ -44,15 +54,10 @@ const (
 	OnlyPlus       = mayOnlyContain + ", and dots (.)"
 )
 
-var (
-	sid  *shortid.Shortid
-	rtie atomic.Uint64
-)
+var rtie atomic.Uint64
 
+// seed tie-breakers (GenTie, GenYAID)
 func InitShortID(seed uint64) {
-	worker := uint8(seed & 0x1f) // must be < 32
-	sid = shortid.MustNew(worker, uuidABC, seed)
-
 	rtie.Store(uint64(mono.NanoTime()) ^ seed)
 }
 
@@ -60,46 +65,36 @@ func InitShortID(seed uint64) {
 // UUID
 //
 
-// compare with xreg.GenBEID
-// (see also: bench/micro/uuid/genid_test.go)
-
+// generate a cryptographically random ID with letters at both ends
+// vs pre-5.2:
+// - no clock or ordering dependency; safe to call concurrently
+// - never parses as a rebalance ID
+// - removes the shortid dependency
+// compare with xreg.GenBEID (see also: bench/micro/uuid/genid_test.go)
 func GenUUID() string {
 	var (
-		h, t string
-		uuid = sid.MustGenerate()
+		b    [lenUUID]byte
+		ends [2]byte
 	)
-	c := uuid[0]
-	if (c == 'g' && looksLikeReb(uuid)) || !isAlpha(c) { // cosmetic prefix
-		tie := rtie.Add(1)
-		h = string(rune('A' + tie%26))
-	}
-	c = uuid[len(uuid)-1]
-	if c == '-' || c == '_' { // ditto
-		tie := rtie.Add(1)
-		t = string(rune('a' + tie%26))
-	}
-	return h + uuid + t
+	randBytes(crnd, LetterRunes, ends[:])
+	randBytes(crnd, AlnumRunes, b[1:lenUUID-1])
+	b[0], b[lenUUID-1] = ends[0], ends[1]
+	return string(b[:])
 }
 
-func looksLikeReb(id string) bool {
-	for i := 1; i < len(id); i++ {
-		if !isNum(id[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// "best-effort ID" - to independently and locally generate globally unique ID
-// called by xreg.GenBEID
+// "best-effort ID" encoder: turn 64-bit value into a short printable ID
+// (called by xreg.GenBEID)
 func GenBEID(val uint64, l int) string {
+	if l <= 0 || l > tooLongID {
+		l = LenBEID
+	}
 	b := make([]byte, l)
 	for i := range l {
-		if idx := int(val & letterIdxMask); idx < LenRunes {
-			b[i] = LetterRunes[idx]
-		} else {
-			b[i] = LetterRunes[idx-LenRunes]
+		idx := int(val & letterIdxMask)
+		if idx >= LenRunes {
+			idx -= LenRunes
 		}
+		b[i] = LetterRunes[idx]
 		val >>= letterIdxBits
 	}
 	return UnsafeS(b)
@@ -114,6 +109,16 @@ func IsValidUUID(uuid string) bool {
 //
 
 func GenDaemonID() string { return CryptoRandS(lenDaemonID) }
+
+// deterministic counterpart of GenDaemonID: same length, same alphabet
+func HashDaemonID(digest uint64) string {
+	b := make([]byte, lenDaemonID)
+	for i := range b {
+		b[i] = LetterRunes[digest%uint64(LenRunes)]
+		digest /= uint64(LenRunes)
+	}
+	return UnsafeS(b)
+}
 
 func ValidateDaemonID(id string) error {
 	if len(id) < lenDaemonID {
@@ -160,9 +165,6 @@ func ValidateManifestID(id string) error {
 	if l > lmax {
 		return fmt.Errorf("%s %q is too long (expecting <= %d chars)", utag, id, lmax)
 	}
-	if strings.Contains(id, inv1) || strings.Contains(id, inv2) {
-		return fmt.Errorf("%s %q contains invalid substring %q or %q", utag, id, inv1, inv2)
-	}
 	for i := range l {
 		c := id[i]
 		if c < 32 || c > 126 || c == '/' || c == '\\' || c == ' ' {
@@ -208,8 +210,8 @@ func IsAlphaNice(s string) bool {
 // period (.) is allowed except for '..' (OnlyPlus const)
 func CheckAlphaPlus(s, tag string) error {
 	l := len(s)
-	if l > tooLongName {
-		return fmt.Errorf("%s is too long: %d > %d(max length)", tag, l, tooLongName)
+	if l > MaxNameLength {
+		return fmt.Errorf("%s is too long: %d > %d(max length)", tag, l, MaxNameLength)
 	}
 	for i := range l {
 		c := s[i]
@@ -228,19 +230,22 @@ func CheckAlphaPlus(s, tag string) error {
 
 // value is exactly n hex chars
 func isHexN(s string, n int) bool {
-	if len(s) != n {
-		return false
-	}
-	for i := range n {
+	return len(s) == n && IsHex(s, false)
+}
+
+// all bytes must be hex digits; lowerOnly restricts letters to a-f
+func IsHex(s string, lowerOnly bool) bool {
+	for i := range len(s) {
 		c := s[i]
 		if isNum(c) {
 			continue
 		}
-		lc := c | 0x20 // lowercase
-		if lc >= 'a' && lc <= 'f' {
-			continue
+		if !lowerOnly {
+			c |= 0x20
 		}
-		return false
+		if c < 'a' || c > 'f' {
+			return false
+		}
 	}
 	return true
 }
@@ -249,16 +254,30 @@ func isHexN(s string, n int) bool {
 // see also:
 // - bench/micro/uuid/genid_test.go
 // - cmn/xoshiro256
+const lenTie = 3
+
 func GenTie() string {
 	tie := rtie.Add(1)
-	tie *= 0x9e3779b97f4a7c15 // golden ratio multiplier (bit spread)
+	tie *= GoldenRatio
 
-	b := [3]byte{
+	b := [lenTie]byte{
 		uuidABC[tie&0x3f],
 		uuidABC[(tie>>6)&0x3f],
 		uuidABC[(tie>>12)&0x3f],
 	}
 	return UnsafeS(b[:])
+}
+
+func ValidTie(tie string) bool {
+	if len(tie) != lenTie {
+		return false
+	}
+	for i := range lenTie {
+		if strings.IndexByte(uuidABC, tie[i]) < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // GenYAID - yet another unique ID:

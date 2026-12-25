@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -34,6 +35,11 @@ const PathSeparator = string(filepath.Separator)
 // - writers
 
 // readers: interfaces
+//
+// [NOTE convention]
+// Optional Size() is the total number of bytes the reader represents - fixed at construction time.
+// Implementations may expose the unread remainder via Len()
+// (compare memsys.SGL.Size vs memsys.SGL.Len, and archive.cslLimited).
 type (
 	ReadOpenCloser interface {
 		io.ReadCloser
@@ -76,7 +82,7 @@ type (
 	ReaderWithArgs struct {
 		R       io.Reader
 		ReadCb  func(int, error)
-		DeferCb func()
+		OnClose func()
 		Rsize   int64
 	}
 	nopOpener struct{ io.ReadCloser }
@@ -88,8 +94,9 @@ type (
 		*os.File
 		fqn string
 	}
+
 	// SectionHandle is a section of reader with optional padding that implements
-	// ReadOpenCloser interface.
+	// ReadOpenCloser interface (compare with lom.NewSectionHandle).
 	SectionHandle struct {
 		r         io.ReaderAt
 		s         *io.SectionReader
@@ -98,12 +105,13 @@ type (
 		padding   int64 // padding size
 		padOffset int64 // offset inside padding when reading a file
 	}
-	// FileSectionHandle opens a file and reads a section of it with optional
-	// padding. It implements the ReadOpenCloser interface.
+	// FileSectionHandle opens a file and reads a section of it with optional padding.
+	// It implements the ReadOpenCloser interface (compare with lom.NewSectionHandle).
 	FileSectionHandle struct {
 		fh  *FileHandle
 		sec *SectionHandle
 	}
+
 	// ByteReader is a byte buffer(made from []byte) that implements
 	// ReadOpenCloser interface
 	ByteReader struct {
@@ -118,9 +126,14 @@ type (
 		io.Writer
 		io.WriterAt
 	}
+
 	WriteSizer interface {
 		io.Writer
 		Size() int64
+	}
+	writerSizer struct {
+		w    io.Writer
+		size int64
 	}
 
 	nopWriteCloser struct {
@@ -178,9 +191,9 @@ var (
 
 	_ ReadSizer = (*sizedReader)(nil)
 
-	_ ReadOpenCloser = (*SectionHandle)(nil)
-	_ ReadOpenCloser = (*FileSectionHandle)(nil)
-	_ ReadOpenCloser = (*nopOpener)(nil)
+	_ ReadOpenCloseSizer = (*SectionHandle)(nil)
+	_ ReadOpenCloser     = (*FileSectionHandle)(nil)
+	_ ReadOpenCloser     = (*nopOpener)(nil)
 
 	_ io.WriteCloser = (*nopWriteCloser)(nil)
 	_ io.Writer      = (*SectionWriter)(nil)
@@ -279,8 +292,8 @@ func (r *ReaderWithArgs) Close() (err error) {
 	if rc, ok := r.R.(io.ReadCloser); ok {
 		err = rc.Close()
 	}
-	if r.DeferCb != nil {
-		r.DeferCb()
+	if r.OnClose != nil {
+		r.OnClose()
 	}
 	return err
 }
@@ -344,6 +357,8 @@ func (f *SectionHandle) Read(buf []byte) (n int, err error) {
 
 func (*SectionHandle) Close() error { return nil }
 
+func (f *SectionHandle) Size() int64 { return f.size }
+
 ///////////////////////
 // FileSectionHandle //
 ///////////////////////
@@ -365,6 +380,20 @@ func (f *FileSectionHandle) Open() (ReadOpenCloser, error) {
 
 func (f *FileSectionHandle) Read(buf []byte) (int, error) { return f.sec.Read(buf) }
 func (f *FileSectionHandle) Close() error                 { return f.fh.Close() }
+
+////////////////
+// WriteSizer //
+////////////////
+
+func NewWriteSizer(w io.Writer) WriteSizer { return &writerSizer{w: w} }
+
+func (ws *writerSizer) Write(b []byte) (n int, err error) {
+	n, err = ws.w.Write(b)
+	ws.size += int64(n)
+	return
+}
+
+func (ws *writerSizer) Size() int64 { return ws.size }
 
 /////////////////
 // WriterMulti //

@@ -1,6 +1,7 @@
 // Package teb contains templates and (templated) tables to format CLI output.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package teb
 
@@ -14,17 +15,17 @@ import (
 var Writer io.Writer
 
 var (
-	fred, fcyan, fgreen, fblue func(format string, a ...any) string
+	fred, fcyan, fgreen, fblue func(a ...any) string
 )
 
 func Init(w io.Writer, noColor bool) {
 	Writer = w
 	if noColor {
-		fred, fcyan, fgreen, fblue = fmt.Sprintf, fmt.Sprintf, fmt.Sprintf, fmt.Sprintf
+		fred, fcyan, fgreen, fblue = fmt.Sprint, fmt.Sprint, fmt.Sprint, fmt.Sprint
 	} else {
-		fred = color.New(color.FgHiRed).Sprintf
-		fcyan = color.New(color.FgHiCyan).Sprintf
-		fgreen = color.New(color.FgHiGreen).Sprintf
-		fblue = color.New(color.FgHiBlue).Sprintf
+		fred = color.New(color.FgHiRed).Sprint
+		fcyan = color.New(color.FgHiCyan).Sprint
+		fgreen = color.New(color.FgHiGreen).Sprint
+		fblue = color.New(color.FgHiBlue).Sprint
 	}
 }

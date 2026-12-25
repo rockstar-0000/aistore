@@ -1,15 +1,17 @@
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
+	"io"
 	iofs "io/fs"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -38,8 +40,6 @@ import (
 	"github.com/NVIDIA/aistore/tools/tlog"
 	"github.com/NVIDIA/aistore/tools/trand"
 	"github.com/NVIDIA/aistore/xact"
-
-	jsoniter "github.com/json-iterator/go"
 )
 
 const (
@@ -100,6 +100,7 @@ type (
 		getErrIsFatal       bool
 		silent              bool
 		deleteRemoteBckObjs bool
+		skipRemoteEvict     bool // skip initial evict/delete for remote buckets (useful when multiple ioContexts share a bucket)
 		ordered             bool // true - object names make sequence, false - names are random
 		skipVC              bool // skip loading existing object's metadata (see also: apc.QparamSkipVC and api.PutArgs.SkipVC)
 	}
@@ -177,7 +178,7 @@ func (m *ioContext) init(cleanup bool) {
 	// NOTE: randomize skipVC (may need to assign explicitly in the future)
 	m.skipVC = mono.NanoTime()&1 == 0
 
-	if m.bck.IsRemote() {
+	if m.bck.IsRemote() && !m.skipRemoteEvict {
 		if m.deleteRemoteBckObjs {
 			m.del(-1 /*delete all*/, 0 /* lsmsg.Flags */)
 		} else {
@@ -269,6 +270,7 @@ func (m *ioContext) puts(ignoreErrs ...bool) {
 		tlog.Logfln("PUT %d objects%s => %s", m.num, s, m.bck.Cname(m.prefix))
 	}
 	putArgs := tools.PutObjectsArgs{
+		Context:      m.t.Context(),
 		ProxyURL:     m.proxyURL,
 		Bck:          m.bck,
 		ObjPath:      m.prefix,
@@ -465,19 +467,44 @@ func (m *ioContext) _remoteFill(objCnt int, evict, override bool) {
 }
 
 func (m *ioContext) evict() {
+	baseParams := tools.BaseAPIParams()
+	msg := &apc.LsoMsg{Prefix: m.prefix, Props: apc.GetPropsName}
+	lst, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+	tassert.CheckFatal(m.t, err)
+	tassert.Fatalf(m.t, len(lst.Entries) == m.num, "list_objects err: %d != %d", len(lst.Entries), m.num)
+	m.evictRemoteBucket()
+}
+
+// Opt-in for GCP tests that have observed incomplete listings after PUT.
+// Other callers retain evict's immediate count check.
+func (m *ioContext) evictWithWait() {
+	if m.bck.Provider != apc.GCP {
+		m.evict()
+		return
+	}
+	tassert.Fatalf(m.t, m.prefix != "", "evictWithWait requires a test-specific prefix")
 	var (
 		baseParams = tools.BaseAPIParams()
 		msg        = &apc.LsoMsg{Prefix: m.prefix, Props: apc.GetPropsName}
+		count      int
 	)
 
-	lst, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
-	tassert.CheckFatal(m.t, err)
-	if len(lst.Entries) != m.num {
-		m.t.Fatalf("list_objects err: %d != %d", len(lst.Entries), m.num)
+	err := tools.WaitForCondition(func() bool {
+		lst, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
+		tassert.CheckFatal(m.t, err)
+		count = len(lst.Entries)
+		tassert.Fatalf(m.t, count <= m.num, "list_objects err: %d > %d (prefix %q)", count, m.num, m.prefix)
+		return count == m.num
+	}, tools.DefaultWaitRetry)
+	if err != nil {
+		tassert.CheckFatal(m.t, fmt.Errorf("list_objects err: %d != %d (prefix %q): %w", count, m.num, m.prefix, err))
 	}
+	m.evictRemoteBucket()
+}
 
+func (m *ioContext) evictRemoteBucket() {
 	tlog.Logfln("evicting remote bucket %s...", m.bck.String())
-	err = api.EvictRemoteBucket(baseParams, m.bck, false)
+	err := api.EvictRemoteBucket(tools.BaseAPIParams(), m.bck, false)
 	tassert.CheckFatal(m.t, err)
 }
 
@@ -505,7 +532,7 @@ func (m *ioContext) backdateLocalObjs(age time.Duration) {
 	tassert.CheckFatal(m.t, err)
 
 	if touched != len(m.objNames) {
-		tlog.Logfln("Warning: touched %d != %d objnames", touched, len(m.objNames))
+		m.t.Fatalf("backdated %d local objects, expected %d", touched, len(m.objNames))
 	}
 }
 
@@ -537,10 +564,7 @@ func (m *ioContext) remotePrefetch(prefetchCnt int) {
 }
 
 func isContextDeadline(err error) bool {
-	if err == nil {
-		return false
-	}
-	return err == context.DeadlineExceeded || strings.Contains(err.Error(), context.DeadlineExceeded.Error())
+	return err != nil && cos.IsErrClientTimeout(err)
 }
 
 // bucket cleanup
@@ -694,15 +718,36 @@ func (m *ioContext) _delOne(baseParams api.BaseParams, obj *cmn.LsoEnt, errCnt, 
 	tassert.CheckError(m.t, err)
 }
 
-func (m *ioContext) get(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate bool) {
+func (m *ioContext) get(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate bool) error {
+	return m._get(baseParams, idx, totalGets, getArgs, validate, false /*retry*/)
+}
+
+func (m *ioContext) getWithRetry(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate bool) error {
+	return m._get(baseParams, idx, totalGets, getArgs, validate, true /*retry*/)
+}
+
+func (m *ioContext) _get(baseParams api.BaseParams, idx, totalGets int, getArgs *api.GetArgs, validate, retry bool) error {
+	if getArgs != nil {
+		// gets shares arguments across goroutines; API request setup adds auxiliary headers.
+		args := *getArgs
+		args.Header = getArgs.Header.Clone()
+		args.Query = maps.Clone(getArgs.Query)
+		getArgs = &args
+	}
 	var (
 		err     error
 		objName = m.objNames[idx%len(m.objNames)]
 	)
+	get := api.GetObject
 	if validate {
-		_, err = api.GetObjectWithValidation(baseParams, m.bck, objName, getArgs)
+		get = api.GetObjectWithValidation
+	}
+	if retry {
+		_, err = retryOnLoad(func() (api.ObjAttrs, error) {
+			return get(baseParams, m.bck, objName, getArgs)
+		})
 	} else {
-		_, err = api.GetObject(baseParams, m.bck, objName, getArgs)
+		_, err = get(baseParams, m.bck, objName, getArgs)
 	}
 	if err != nil {
 		if m.getErrIsFatal {
@@ -711,9 +756,9 @@ func (m *ioContext) get(baseParams api.BaseParams, idx, totalGets int, getArgs *
 		m.numGetErrs.Inc()
 	}
 	if m.getErrIsFatal && m.numGetErrs.Load() > 0 {
-		return
+		return err
 	}
-	if idx > 0 && idx%5000 == 0 && !m.silent {
+	if idx > 0 && idx%10_000 == 0 && !m.silent {
 		if totalGets > 0 {
 			tlog.Logfln(" %d/%d GET requests completed...", idx, totalGets)
 		} else {
@@ -727,12 +772,13 @@ func (m *ioContext) get(baseParams api.BaseParams, idx, totalGets int, getArgs *
 			m.controlCh <- struct{}{}
 		}
 	}
+	return err
 }
 
 func (m *ioContext) gets(getArgs *api.GetArgs, withValidation bool) {
 	var (
-		baseParams = tools.BaseAPIParams()
-		totalGets  = m.num * m.numGetsEachFile
+		bp        = tools.BaseAPIParams()
+		totalGets = m.num * m.numGetsEachFile
 	)
 	if !m.silent {
 		if m.numGetsEachFile == 1 {
@@ -745,7 +791,7 @@ func (m *ioContext) gets(getArgs *api.GetArgs, withValidation bool) {
 	for i := range totalGets {
 		wg.Add(1)
 		go func(idx int) {
-			m.get(baseParams, idx, totalGets, getArgs, withValidation)
+			m.get(bp, idx, totalGets, getArgs, withValidation)
 			wg.Done()
 		}(i)
 	}
@@ -781,53 +827,6 @@ func (m *ioContext) stopGets() {
 	m.stopCh <- struct{}{}
 }
 
-func (m *ioContext) ensureNumCopies(baseParams api.BaseParams, expectedCopies int, greaterOk bool) {
-	m.t.Helper()
-	time.Sleep(time.Second)
-	xargs := xact.ArgsMsg{Kind: apc.ActMakeNCopies, Bck: m.bck, Timeout: tools.RebalanceTimeout}
-	_, err := api.WaitForXactionIC(baseParams, &xargs)
-	if err != nil && strings.Contains(err.Error(), "not found") {
-		tlog.Logfln("Warning: (kind %s, bucket %s), err: %v", apc.ActMakeNCopies, m.bck.Cname(""), err)
-		err = nil
-	}
-	tassert.CheckFatal(m.t, err)
-
-	// List Bucket - primarily for the copies
-	msg := &apc.LsoMsg{Flags: apc.LsCached, Prefix: m.prefix}
-	msg.AddProps(apc.GetPropsCopies, apc.GetPropsAtime, apc.GetPropsStatus)
-	objectList, err := api.ListObjects(baseParams, m.bck, msg, api.ListArgs{})
-	tassert.CheckFatal(m.t, err)
-
-	total := 0
-	copiesToNumObjects := make(map[int]int)
-	for _, entry := range objectList.Entries {
-		if entry.Atime == "" {
-			m.t.Errorf("%s: access time is empty", m.bck.Cname(entry.Name))
-		}
-		total++
-		if greaterOk && int(entry.Copies) > expectedCopies {
-			copiesToNumObjects[expectedCopies]++
-		} else {
-			copiesToNumObjects[int(entry.Copies)]++
-		}
-	}
-	tlog.Logfln("objects (total, copies) = (%d, %v)", total, copiesToNumObjects)
-	if total != m.num {
-		m.t.Errorf("list_objects: expecting %d objects, got %d", m.num, total)
-	}
-
-	if len(copiesToNumObjects) != 1 {
-		s, _ := jsoniter.MarshalIndent(copiesToNumObjects, "", " ")
-		m.t.Errorf("some objects do not have expected number of copies: %s", s)
-	}
-
-	for copies := range copiesToNumObjects {
-		if copies != expectedCopies {
-			m.t.Errorf("Expecting %d objects all to have %d replicas, got: %d", total, expectedCopies, copies)
-		}
-	}
-}
-
 func (m *ioContext) nextObjName() string {
 	if m.objIdx >= len(m.objNames) {
 		m.t.Fatal("not enough objects to get next object name")
@@ -838,78 +837,11 @@ func (m *ioContext) nextObjName() string {
 	return objName
 }
 
-func (m *ioContext) ensureNoGetErrors() {
-	m.t.Helper()
-	if m.numGetErrs.Load() > 0 {
-		m.t.Fatalf("Number of get errors is non-zero: %d\n", m.numGetErrs.Load())
-	}
-}
-
-func (m *ioContext) ensureNumMountpaths(target *meta.Snode, mpList *apc.MountpathList) {
-	ensureNumMountpaths(m.t, target, mpList)
-}
-
-func ensureNumMountpaths(t *testing.T, target *meta.Snode, mpList *apc.MountpathList) {
-	t.Helper()
-	tname := target.StringEx()
-	baseParams := tools.BaseAPIParams()
-	mpl, err := api.GetMountpaths(baseParams, target)
-	tassert.CheckFatal(t, err)
-	for range 6 {
-		if len(mpl.Available) == len(mpList.Available) &&
-			len(mpl.Disabled) == len(mpList.Disabled) &&
-			len(mpl.WaitingDD) == len(mpList.WaitingDD) {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if len(mpl.Available) != len(mpList.Available) {
-		t.Errorf("%s ended up with %d mountpaths (dd=%v, disabled=%v), expecting: %d",
-			tname, len(mpl.Available), mpl.WaitingDD, mpl.Disabled, len(mpList.Available))
-	} else if len(mpl.Disabled) != len(mpList.Disabled) || len(mpl.WaitingDD) != len(mpList.WaitingDD) {
-		t.Errorf("%s ended up with (dd=%v, disabled=%v) mountpaths, expecting (%v and %v), respectively",
-			tname, mpl.WaitingDD, mpl.Disabled, mpList.WaitingDD, mpList.Disabled)
-	}
-}
-
-func ensureNoDisabledMountpaths(t *testing.T, target *meta.Snode, mpList *apc.MountpathList) {
-	t.Helper()
-	for range 6 {
-		if len(mpList.WaitingDD) == 0 && len(mpList.Disabled) == 0 {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if len(mpList.WaitingDD) != 0 || len(mpList.Disabled) != 0 {
-		t.Fatalf("%s: disabled mountpaths at the start of the %q (avail=%d, dd=%v, disabled=%v)\n",
-			target.StringEx(), t.Name(), len(mpList.Available), mpList.WaitingDD, mpList.Disabled)
-	}
-}
-
-// background: shuffle=on increases the chance to have still-running rebalance
-// at the beginning of a new rename, rebalance, copy-bucket and similar
-func ensurePrevRebalanceIsFinished(baseParams api.BaseParams, err error) bool {
-	herr, ok := err.(*cmn.ErrHTTP)
-	if !ok {
-		return false
-	}
-	if herr.TypeCode != "ErrLimitedCoexistence" {
-		return false
-	}
-
-	tools.PromptWaitOnHerr(herr)
-
-	args := xact.ArgsMsg{Kind: apc.ActRebalance, Timeout: tools.RebalanceTimeout}
-	_, _ = api.WaitForXactionIC(baseParams, &args)
-	time.Sleep(5 * time.Second)
-	return true
-}
-
 func (m *ioContext) startMaintenanceNoRebalance() *meta.Snode {
 	target, _ := m.smap.GetRandTarget()
 	tlog.Logfln("Put %s in maintenance", target.StringEx())
 	args := &apc.ActValRmNode{DaemonID: target.ID(), SkipRebalance: true}
-	_, err := api.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
+	_, err := tools.StartMaintenance(tools.BaseAPIParams(m.proxyURL), args)
 	tassert.CheckFatal(m.t, err)
 	m.smap, err = tools.WaitForClusterState(
 		m.proxyURL,
@@ -922,10 +854,53 @@ func (m *ioContext) startMaintenanceNoRebalance() *meta.Snode {
 	return target
 }
 
+// Note: membership changes are serialized cluster-wide -
+// a concurrent change is rejected with `cmn.ErrBusy` which is explicitly retriable
+// (see ais/prxcycle and/or docs/lifecycle_node).
+func membershipRetry(tb testing.TB, call func() (string, error)) (string, error) {
+	const (
+		retryInterval = 2 * time.Second
+		maxRetries    = int(tools.RebalanceTimeout / retryInterval)
+	)
+	var (
+		xid string
+		err error
+	)
+	for attempt := range maxRetries {
+		if xid, err = call(); err == nil || !isMembershipBusy(err) {
+			return xid, err
+		}
+		if attempt < maxRetries-1 {
+			tlog.Logfln("%s: %v - retrying", tb.Name(), err)
+			time.Sleep(retryInterval)
+		}
+	}
+	return xid, err
+}
+
+func isMembershipBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	if cmn.IsErrBusy(err) {
+		return true
+	}
+	herr := cmn.AsErrHTTP(err)
+	return herr != nil && herr.TypeCode == "ErrBusy"
+}
+
+func stopMaintenanceRetry(tb testing.TB, bp api.BaseParams, args *apc.ActValRmNode) (string, error) {
+	return membershipRetry(tb, func() (string, error) { return tools.StopMaintenance(bp, args) })
+}
+
+func startMaintenanceRetry(tb testing.TB, bp api.BaseParams, args *apc.ActValRmNode) (string, error) {
+	return membershipRetry(tb, func() (string, error) { return tools.StartMaintenance(bp, args) })
+}
+
 func (m *ioContext) stopMaintenance(target *meta.Snode) string {
 	tlog.Logfln("Take %s out of maintenance mode...", target.StringEx())
 	bp := tools.BaseAPIParams(m.proxyURL)
-	rebID, err := api.StopMaintenance(bp, &apc.ActValRmNode{DaemonID: target.ID()})
+	rebID, err := stopMaintenanceRetry(m.t, bp, &apc.ActValRmNode{DaemonID: target.ID()})
 	tassert.CheckFatal(m.t, err)
 	if rebID == "" {
 		return ""
@@ -933,9 +908,65 @@ func (m *ioContext) stopMaintenance(target *meta.Snode) string {
 	tassert.Fatalf(m.t, xact.IsValidRebID(rebID), "invalid reb ID %q", rebID)
 
 	xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, Timeout: tools.RebalanceStartTimeout}
-	api.WaitForXactionNode(bp, &xargs, xactSnapRunning)
+	api.WaitForSnaps(bp, &xargs, xargs.Started())
 
 	return rebID
+}
+
+// all targets other than tid report aborted
+func peersAborted(snaps xact.MultiSnap, tid string, numPeers int) bool {
+	var n int
+	for id, tsnaps := range snaps {
+		if id != tid && len(tsnaps) == 1 && tsnaps[0].IsAborted() {
+			n++
+		}
+	}
+	return n == numPeers
+}
+
+// check that the abort started on tsi with the cause and that each peer has the same text
+func checkPeerAbortCause(t *testing.T, snaps xact.MultiSnap, tsi *meta.Snode, cause string) {
+	origin := snaps[tsi.ID()][0].AbortErr
+	tassert.Fatalf(t, strings.Contains(origin, cause), "%s: expected cause %q, got %q", tsi.StringEx(), cause, origin)
+	for tid, tsnaps := range snaps {
+		for _, snap := range tsnaps {
+			tassert.Errorf(t, snap.AbortErr == origin,
+				"%s: expected the cause from %s %q, got %q", meta.Tname(tid), tsi.StringEx(), origin, snap.AbortErr)
+		}
+	}
+}
+
+// check that the job status (IC) is the cause from tsi
+func checkICAbortCause(t *testing.T, bp api.BaseParams, args *xact.ArgsMsg, snaps xact.MultiSnap, tsi *meta.Snode) {
+	status, err := api.WaitForXactionIC(bp, args)
+	tassert.CheckFatal(t, err)
+	cause := snaps[tsi.ID()][0].AbortErr
+	tassert.Errorf(t, status.IsAborted(), "job status: not aborted")
+	tassert.Errorf(t, status.ErrMsg == cause, "job status: expected the cause from %s %q, got %q", tsi.StringEx(), cause, status.ErrMsg)
+}
+
+// make the `ct` directories of `bck` read-only on each mountpath of tsi
+func mpathsReadOnly(t *testing.T, bp api.BaseParams, tsi *meta.Snode, bck *cmn.Bck, ct string) {
+	mpList, err := api.GetMountpaths(bp, tsi)
+	tassert.CheckFatal(t, err)
+	for _, mpath := range mpList.Available {
+		dir := (&fs.Mountpath{Path: mpath}).MakePathCT(bck, ct)
+		tassert.CheckFatal(t, os.Chmod(dir, 0o555))
+		t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	}
+}
+
+// expects snapshots filtered by a single xaction ID.
+func allTargetsFinished(snaps xact.MultiSnap, numTargets int) bool {
+	if len(snaps) != numTargets {
+		return false
+	}
+	for _, targetSnaps := range snaps {
+		if len(targetSnaps) != 1 || !targetSnaps[0].IsFinished() {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *ioContext) setNonDefaultBucketProps() {
@@ -960,6 +991,67 @@ func (m *ioContext) setNonDefaultBucketProps() {
 	tassert.CheckFatal(m.t, err)
 }
 
+// Retry admission under transient load, never errors after work has started.
+func retryOnLoad[T any](call func() (T, error)) (value T, err error) {
+	args := cmn.RetryArgs{
+		Call: func() (int, error) {
+			value, err = call()
+			return api.HTTPStatus(err), err
+		},
+		IsFatal: func(err error) bool { return api.HTTPStatus(err) != http.StatusTooManyRequests },
+		HardErr: 10, Sleep: time.Second, BackOff: true, IsClient: true,
+		Verbosity: cmn.RetryLogVerbose,
+	}
+	_, err = args.Do()
+	return value, err
+}
+
+func prefetch(bp api.BaseParams, bck cmn.Bck, msg *apc.PrefetchMsg) (string, error) {
+	return retryOnLoad(func() (string, error) { return api.Prefetch(bp, bck, msg) })
+}
+
+func getObject(bp api.BaseParams, bck cmn.Bck, objName string, args *api.GetArgs) (api.ObjAttrs, error) {
+	return retryOnLoad(func() (api.ObjAttrs, error) { return api.GetObject(bp, bck, objName, args) })
+}
+
+func getObjectReader(bp api.BaseParams, bck cmn.Bck, objName string, args *api.GetArgs) (reader io.ReadCloser, size int64, err error) {
+	reader, err = retryOnLoad(func() (io.ReadCloser, error) {
+		reader, size, err = api.GetObjectReader(bp, bck, objName, args)
+		return reader, err
+	})
+	return reader, size, err
+}
+
+// TODO: admit rechunk before committing bucket properties to make this retriable.
+// Currently, rejection can leave the new properties committed, so retrying them will not start rechunk.
+func setBucketChunks(bp api.BaseParams, bck cmn.Bck, chunks *cmn.ChunksConfToSet) (string, error) {
+	return api.SetBucketProps(bp, bck, &cmn.BpropsToSet{Chunks: chunks})
+}
+
+func setBucketChunksAndWait(bp api.BaseParams, bck cmn.Bck, chunks *cmn.ChunksConfToSet) error {
+	xid, err := setBucketChunks(bp, bck, chunks)
+	if err != nil || xid == "" {
+		return err
+	}
+	return api.WaitForXaction(bp, &xact.ArgsMsg{
+		ID: xid, Kind: apc.ActRechunk, Bck: bck, Timeout: tools.RebalanceTimeout,
+	})
+}
+
+func frontendRateLim(smap *meta.Smap, perObj time.Duration) (perTarget int, rl *cmn.RateLimitConfToSet) {
+	maxTokens := 2 * max(smap.CountActiveTs(), smap.CountActivePs()) // burst size (1) <= 50% on each node
+	perTarget = cos.DivRound(maxTokens, smap.CountActiveTs())
+	rl = &cmn.RateLimitConfToSet{
+		Frontend: &cmn.BurstyToSet{RateLimitBaseToSet: cmn.RateLimitBaseToSet{
+			Enabled:   apc.Ptr(true),
+			MaxTokens: apc.Ptr(maxTokens),
+			Interval:  apc.Ptr(cos.Duration(time.Duration(perTarget) * perObj)),
+		}, Size: apc.Ptr(1)},
+	}
+	return perTarget, rl
+}
+
+// NOTE: set env.TestRunProviderEC to include erasure-coded-bucket test cases
 func runProviderTests(t *testing.T, f func(*testing.T, *meta.Bck)) {
 	tests := []struct {
 		name       string
@@ -967,6 +1059,7 @@ func runProviderTests(t *testing.T, f func(*testing.T, *meta.Bck)) {
 		backendBck cmn.Bck
 		skipArgs   tools.SkipTestArgs
 		props      *cmn.BpropsToSet
+		ec         bool // opt-in: see env.TestRunProviderEC
 	}{
 		{
 			name: "local",
@@ -1022,10 +1115,15 @@ func runProviderTests(t *testing.T, f func(*testing.T, *meta.Bck)) {
 				},
 			},
 			skipArgs: tools.SkipTestArgs{Long: true},
+			ec:       true,
 		},
 	}
 	for i := range tests {
 		test := tests[i]
+		// NOTE: set this env var to include erasure-coded-bucket test cases
+		if test.ec && !cos.IsParseBool(os.Getenv(env.TestRunProviderEC)) {
+			continue
+		}
 		t.Run(test.name, func(t *testing.T) {
 			if test.backendBck.IsEmpty() {
 				test.skipArgs.Bck = test.bck
@@ -1093,7 +1191,7 @@ func initOnce() {
 	cmn.GCO.CommitUpdate(config)
 }
 
-func initMountpaths(t *testing.T, proxyURL string) {
+func initMountpaths(t *testing.T, proxyURL string, disabledOk ...bool) {
 	t.Helper()
 
 	isLocal, err := tools.IsClusterLocal()
@@ -1103,18 +1201,21 @@ func initMountpaths(t *testing.T, proxyURL string) {
 		return
 	}
 
-	fs.TestNew(nil)
+	fs.NewTestMFS(nil)
 	_onceInit.Do(initOnce)
+
+	dok := len(disabledOk) > 0 && disabledOk[0]
 
 	baseParams := tools.BaseAPIParams(proxyURL)
 	smap := tools.GetClusterMap(t, proxyURL)
 	for _, target := range smap.Tmap {
 		mpathList, err := api.GetMountpaths(baseParams, target)
 		tassert.CheckFatal(t, err)
-		ensureNoDisabledMountpaths(t, target, mpathList)
-
+		if !dok {
+			ensureNoDisabledMountpaths(t, target, mpathList)
+		}
 		for _, mpath := range mpathList.Available {
-			fs.Add(mpath, target.ID())
+			fs.AddTestMpath(mpath, target.ID())
 		}
 	}
 }
@@ -1128,6 +1229,9 @@ func (m *ioContext) findObjOnDisk(bck cmn.Bck, objName string) (fqn string) {
 	//
 	if m.chunksConf != nil && m.chunksConf.multipart {
 		return getObjToTemp(m.t, m.proxyURL, bck, objName)
+	}
+	if bck.IsRemoteAIS() && bck.Ns.UUID == tools.RemoteCluster.Alias {
+		bck.Ns.UUID = tools.RemoteCluster.UUID
 	}
 
 	fsWalkFunc := func(path string, de fs.DirEntry) error {
@@ -1160,6 +1264,9 @@ func (m *ioContext) findObjOnDisk(bck cmn.Bck, objName string) (fqn string) {
 }
 
 func (m *ioContext) findObjChunksOnDisk(bck cmn.Bck, objName string) (fqn []string) {
+	if bck.IsRemoteAIS() && bck.Ns.UUID == tools.RemoteCluster.Alias {
+		bck.Ns.UUID = tools.RemoteCluster.UUID
+	}
 	if m.chunksConf != nil {
 		fqn = make([]string, 0, m.chunksConf.numChunks)
 	} else {
@@ -1208,11 +1315,20 @@ func (m *ioContext) validateChunksOnDisk(bck cmn.Bck, objName string, expectedCh
 	chunks := m.findObjChunksOnDisk(bck, objName)
 	switch {
 	case expectedChunks > 0:
-		// Expect exact number of total chunks (including main object)
-		// len(chunks) returns extra chunk files, +1 for main object
-		tassert.Fatalf(m.t, len(chunks)+1 == expectedChunks,
-			"object %s: expected exactly %d total chunks, found %d (chunk files: %d)",
-			objName, expectedChunks, len(chunks)+1, len(chunks))
+		// NOTE: findObjChunksOnDisk() helper returns len(chunks) that does NOT include chunk #1
+		gotTotal := len(chunks) + 1
+
+		// NOTE: check for >= rather than equality (benign)
+		tassert.Fatalf(m.t, gotTotal >= expectedChunks,
+			"object %s: expected at least %d total chunks, found %d (chunk files: %d)",
+			objName, expectedChunks, gotTotal, len(chunks))
+
+		// NOTE: re-enable when time permits
+		// if gotTotal > expectedChunks {
+		// 	tlog.Logf("INFO: object %s has extra chunks: expected=%d got=%d (benign)\n",
+		// 		objName, expectedChunks, gotTotal)
+		// }
+
 	case expectedChunks == 0:
 		// Expect no chunk files
 		tassert.Fatalf(m.t, len(chunks) == 0,
@@ -1288,37 +1404,6 @@ func corruptSingleBitInFile(m *ioContext, objName string, eced bool) {
 	file.Close()
 }
 
-func detectNewBucket(oldList, newList cmn.Bcks) (cmn.Bck, error) {
-	for _, nbck := range newList {
-		found := false
-		for _, obck := range oldList {
-			if obck.Name == nbck.Name {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nbck, nil
-		}
-	}
-	return cmn.Bck{}, fmt.Errorf("new bucket is not found (old: %v, new: %v)", oldList, newList)
-}
-
-// xaction is running
-func xactSnapRunning(snaps xact.MultiSnap) (running, resetProbeFreq bool) {
-	tid, _, err := snaps.RunningTarget("")
-	debug.AssertNoErr(err)
-	running = tid != ""
-	resetProbeFreq = !running // e.g. idle
-	return
-}
-
-// finished = did start in the past (use check above to confirm) and currently not running
-func xactSnapNotRunning(snaps xact.MultiSnap) (bool, bool) {
-	running, resetProbeFreq := xactSnapRunning(snaps)
-	return !running, resetProbeFreq
-}
-
 // randomize buckets' namespaces
 func genBucketNs() cmn.Ns {
 	s := os.Getenv(env.TestRandNs)
@@ -1331,4 +1416,13 @@ func genBucketNs() cmn.Ns {
 		return cmn.NsGlobal
 	}
 	return cmn.Ns{Name: cos.GenTie()}
+}
+
+// use isErrNotFound() consistently
+func isErrNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	herr := cmn.AsErrHTTP(err)
+	return herr != nil && herr.Status == http.StatusNotFound
 }

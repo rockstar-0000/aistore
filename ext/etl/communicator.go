@@ -1,6 +1,9 @@
+//go:build etl
+
 // Package etl provides utilities to initialize and use transformation pods.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package etl
 
@@ -12,7 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
@@ -28,39 +31,6 @@ import (
 )
 
 type (
-	CommStats interface {
-		ObjCount() int64
-		InBytes() int64
-		OutBytes() int64
-	}
-
-	// Communicator is responsible for managing communications with local ETL pod.
-	Communicator interface {
-		ETLName() string
-		getInitMsg() InitMsg
-
-		String() string
-
-		setupConnection(schema, podAddr string) (ecode int, err error)
-		setupXaction(xid string) error
-		stop() error
-		GetSecret() string
-		Xact() *XactETL // underlying `apc.ActETLInline` xaction (see xact/xs/etl.go)
-		CommStats       // only stats for `apc.ActETLInline` inline transform
-
-		// InlineTransform uses one of the two ETL container endpoints:
-		//  - Method "PUT", Path "/"
-		//  - Method "GET", Path "/bucket/object"
-		//  - Returns:
-		//    - size: the size of transformed object
-		//    - ecode: error code
-		//    - err: error encountered during transformation
-		InlineTransform(w http.ResponseWriter, r *http.Request, lom *core.LOM, args *InlineTransArgs) (size int64, ecode int, err error)
-
-		// ProcessDownloadJob extracts objects from job and routes them to ETL pod
-		ProcessDownloadJob(ctx *ETLObjDownloadCtx) (cos.ReadCloseSizer, int, error)
-	}
-
 	// httpCommunicator manages stateless communication to ETL pod through HTTP requests
 	httpCommunicator interface {
 		Communicator
@@ -74,13 +44,6 @@ type (
 		OfflineTransform(lom *core.LOM, latestVer, sync bool, args *core.ETLArgs) core.ReadResp
 	}
 
-	InlineTransArgs struct {
-		TransformArgs string
-		Pipeline      apc.ETLPipeline
-		LatestVer     bool
-		// TODO: add sync option
-	}
-
 	baseComm struct {
 		msg     InitMsg
 		config  *cmn.Config
@@ -88,11 +51,11 @@ type (
 		secret  string
 		podAddr string
 		podURI  string
+		client  *http.Client // ETL-specific client; cloned once from data client with obj_timeout
 		stopped atomic.Bool
 	}
 	pushComm struct {
 		baseComm
-		command []string
 	}
 	redirectComm struct {
 		baseComm
@@ -105,10 +68,15 @@ type (
 	retryer     struct {
 		client  *http.Client
 		reqArgs *cmn.HreqArgs
-		ctx     context.Context
 		resp    *http.Response
 		getBody getBodyFunc
 	}
+)
+
+const (
+	// retryConnSoftErr is the maximum number of retriable (soft) network errors
+	// (e.g. connection resets) that doWithTimeout will tolerate before giving up.
+	retryConnSoftErr = 10
 )
 
 // interface guard
@@ -123,7 +91,7 @@ var (
 
 func newCommunicator(msg InitMsg, secret string, config *cmn.Config) (Communicator, error) {
 	switch msg.CommType() {
-	case Hpush, HpushStdin:
+	case Hpush:
 		pc := &pushComm{}
 		pc.msg, pc.secret, pc.config = msg, secret, config
 		return pc, nil
@@ -138,7 +106,7 @@ func newCommunicator(msg InitMsg, secret string, config *cmn.Config) (Communicat
 		return ws, nil
 	}
 
-	debug.Assert(false, "unknown comm-type '"+msg.CommType()+"'")
+	debug.Func(func() { debug.Assert(false, "unknown comm-type '"+msg.CommType()+"'") })
 	return nil, fmt.Errorf("unknown comm-type %s", msg.CommType())
 }
 
@@ -158,7 +126,7 @@ func (c *baseComm) setupXaction(xid string) error {
 	}
 	xctn := rns.Entry.Get()
 	c.xctn = xctn.(*XactETL)
-	debug.Assertf(c.xctn.ID() == xid, "%s vs %s", c.xctn.ID(), xid)
+	debug.Func(func() { debug.Assertf(c.xctn.ID() == xid, "%s vs %s", c.xctn.ID(), xid) })
 	return nil
 }
 
@@ -173,6 +141,12 @@ func (c *baseComm) setupConnection(schema, podAddr string) (ecode int, err error
 	}
 
 	c.podURI = schema + c.podAddr
+
+	// Pre-construct an ETL-specific HTTP client: reuses the data client's Transport
+	// (connection pool, TLS) but sets Timeout = obj_timeout instead of client_long_timeout.
+	_, objTimeout := c.msg.Timeouts()
+	c.client = cmn.CloneClient(core.T.DataClient(), objTimeout.D())
+
 	if cmn.Rom.V(4, cos.ModETL) {
 		nlog.Infof("%s: setup connection to %s", c.msg.Cname(), c.podURI)
 	}
@@ -201,7 +175,8 @@ func (c *baseComm) dial() (int, error) {
 func (c *baseComm) call() (int, error) {
 	ctx := context.Background()
 	dialer := &net.Dialer{Timeout: cmn.Rom.MaxKeepalive()}
-	conn, err := dialer.DialContext(ctx, "tcp", c.podAddr)
+	netFam := cmn.AddrToNetworkFamily(c.podAddr)
+	conn, err := dialer.DialContext(ctx, netFam, c.podAddr)
 	if err != nil {
 		return 0, err
 	}
@@ -244,8 +219,7 @@ func (pc *pushComm) ProcessDownloadJob(ctx *ETLObjDownloadCtx) (cos.ReadCloseSiz
 		reqArgs.Query = query
 	}
 
-	_, objTimeout := pc.msg.Timeouts()
-	resp, ecode, err := doWithTimeout(reqArgs, nil, objTimeout.D())
+	resp, ecode, err := pc.doWithTimeout(reqArgs, nil)
 
 	if err != nil {
 		return nil, ecode, fmt.Errorf("failed to send object to ETL pod: %v", err)
@@ -273,7 +247,7 @@ func handleRespEcode(ecode int, oah cos.OAH, r cos.ReadOpenCloser, err error) co
 	case http.StatusNoContent:
 		// already delivered to destination target, no additional action needed
 		if r != nil {
-			cos.Close(r)
+			cmn.CloseRemote(r, "etl (no content)", 4, cos.ModETL)
 		}
 		return core.ReadResp{R: nil, OAH: oah, Err: cmn.ErrSkip, Ecode: http.StatusNoContent}
 	default:
@@ -284,45 +258,49 @@ func handleRespEcode(ecode int, oah cos.OAH, r cos.ReadOpenCloser, err error) co
 			debug.Assert(r != nil)
 			// error from ETL, retrieve the error message from the response body
 			e, err := cos.ReadAll(r)
+			cos.Close(r)
 			if err != nil {
 				err = fmt.Errorf("failed to read error message from ETL response: %v", err)
 			} else {
 				err = fmt.Errorf("ETL error: %s", e)
 			}
-			return core.ReadResp{R: r, OAH: oah, Err: err, Ecode: ecode}
+			return core.ReadResp{OAH: oah, Err: err, Ecode: ecode}
 		}
 	}
 	return core.ReadResp{R: r, OAH: oah, Err: err, Ecode: ecode}
 }
 
-func doWithTimeout(reqArgs *cmn.HreqArgs, getBody getBodyFunc, timeout time.Duration) (r cos.ReadCloseSizer, ecode int, err error) {
-	if timeout == 0 {
-		timeout = DefaultObjTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-
-	rtyr := &retryer{client: core.T.DataClient(), reqArgs: reqArgs, ctx: ctx, getBody: getBody}
+// doWithTimeout sends the ETL request using the pre-built ETL client (see setupConnection).
+// The client carries Timeout = obj_timeout, so every attempt gets the full configured budget of timeout.
+func (c *baseComm) doWithTimeout(reqArgs *cmn.HreqArgs, getBody getBodyFunc) (r cos.ReadCloseSizer, ecode int, err error) {
+	rtyr := &retryer{client: c.client, reqArgs: reqArgs, getBody: getBody}
 	args := &cmn.RetryArgs{
 		Call:      rtyr.call,
-		SoftErr:   10,
+		IsFatal:   cos.IsErrClientTimeout, // a timeout means obj_timeout was exceeded; caller's responsibility
+		SoftErr:   retryConnSoftErr,
 		Verbosity: cmn.RetryLogVerbose,
-		Sleep:     max(cmn.Rom.MaxKeepalive(), time.Second*5),
+		Sleep:     time.Second,
+		BackOff:   true,
 	}
-	ecode, err = args.Do()
-	if err != nil {
-		cancel()
+	if ecode, err = args.Do(); err != nil {
 		return nil, ecode, err
 	}
-
+	// Status-code handling (including >= 400) is the caller's responsibility.
+	size := rtyr.resp.ContentLength
+	if rtyr.resp.StatusCode == http.StatusNoContent {
+		// direct put: use the size reported by the ETL, if any
+		if n, ers := strconv.ParseInt(rtyr.resp.Header.Get(apc.HdrDirectPutLength), 10, 64); ers == nil && n >= 0 {
+			size = n
+		}
+	}
 	return &cos.ReaderWithArgs{
-		R:       rtyr.resp.Body,
-		Rsize:   rtyr.resp.ContentLength,
-		DeferCb: cancel,
+		R:     rtyr.resp.Body,
+		Rsize: size,
 	}, rtyr.resp.StatusCode, nil
 }
 
 //////////////
-// pushComm: implements (Hpush | HpushStdin)
+// pushComm: implements Hpush
 //////////////
 
 func (pc *pushComm) doRequest(lom *core.LOM, args *core.ETLArgs, latestVer, sync bool) core.ReadResp {
@@ -342,7 +320,7 @@ func (pc *pushComm) doRequest(lom *core.LOM, args *core.ETLArgs, latestVer, sync
 		// [TODO] to remove the following assert (and the corresponding limitation):
 		// - container must be ready to receive complete bucket name including namespace
 		// - see `bck.AddToQuery` and api/bucket.go for numerous examples
-		debug.Assert(lom.Bck().Ns.IsGlobal(), lom.Bck().Cname(""), " - bucket with namespace")
+		debug.Func(func() { debug.Assert(lom.Bck().Ns.IsGlobal(), lom.Bck().Cname(""), " - bucket with namespace") })
 		getBody = func() core.ReadResp { return lom.GetROC(latestVer, sync) }
 	default:
 		// default to FQN
@@ -350,10 +328,6 @@ func (pc *pushComm) doRequest(lom *core.LOM, args *core.ETLArgs, latestVer, sync
 			return core.ReadResp{Err: err, Ecode: ecode}
 		}
 		query.Set(apc.QparamETLFQN, url.PathEscape(lom.FQN))
-	}
-
-	if len(pc.command) != 0 { // HpushStdin case
-		query = url.Values{"command": []string{"bash", "-c", strings.Join(pc.command, " ")}}
 	}
 
 	reqArgs := &cmn.HreqArgs{
@@ -374,8 +348,7 @@ func (pc *pushComm) doRequest(lom *core.LOM, args *core.ETLArgs, latestVer, sync
 	}
 
 	// note: `Content-Length` header is set during `retryer.call()` below
-	_, objTimeout := pc.msg.Timeouts()
-	r, ecode, err := doWithTimeout(reqArgs, getBody, objTimeout.D())
+	r, ecode, err := pc.doWithTimeout(reqArgs, getBody)
 	if err != nil {
 		return core.ReadResp{Err: err, Ecode: ecode}
 	}
@@ -385,7 +358,7 @@ func (pc *pushComm) doRequest(lom *core.LOM, args *core.ETLArgs, latestVer, sync
 	}
 
 	oah.Size = r.Size()
-	return core.ReadResp{R: cos.NopOpener(r), OAH: oah, Err: err, Ecode: ecode}
+	return handleRespEcode(ecode, oah, cos.NopOpener(r), err)
 }
 
 func (pc *pushComm) InlineTransform(w http.ResponseWriter, _ *http.Request, lom *core.LOM, args *InlineTransArgs) (size int64, ecode int, err error) {
@@ -486,8 +459,7 @@ func (rc *redirectComm) OfflineTransform(lom *core.LOM, latestVer, _ bool, args 
 		reqArgs.Header.Add(apc.HdrNodeURL, args.Pipeline.Pack())
 	}
 
-	_, objTimeout := rc.msg.Timeouts()
-	r, ecode, err := doWithTimeout(reqArgs, nil, objTimeout.D())
+	r, ecode, err := rc.doWithTimeout(reqArgs, nil)
 	if err != nil {
 		return core.ReadResp{Err: err, Ecode: ecode}
 	}
@@ -510,6 +482,7 @@ func (*redirectComm) ProcessDownloadJob(_ *ETLObjDownloadCtx) (cos.ReadCloseSize
 func lomLoad(lom *core.LOM, xKind string) (ecode int, err error) {
 	if err = lom.Load(false /*cacheIt*/, false /*locked*/); err != nil {
 		if cos.IsNotExist(err) && lom.Bucket().IsRemote() {
+			// TODO: pass the job's BackendCtx so that abort interrupts backend token waits
 			return core.T.GetCold(context.Background(), lom, xKind, cmn.OwtGetLock)
 		}
 	}
@@ -537,7 +510,7 @@ func (rtyr *retryer) call() (status int, err error) {
 		size = src.OAH.Lsize()
 	}
 
-	req, err := http.NewRequestWithContext(rtyr.ctx, rtyr.reqArgs.Method, rtyr.reqArgs.URL(), body)
+	req, err := http.NewRequestWithContext(context.Background(), rtyr.reqArgs.Method, rtyr.reqArgs.URL(), body)
 	if err != nil {
 		return 0, err
 	}
@@ -548,6 +521,22 @@ func (rtyr *retryer) call() (status int, err error) {
 	rtyr.resp, err = rtyr.client.Do(req) //nolint:bodyclose // closed by a caller
 	if rtyr.resp != nil {
 		status = rtyr.resp.StatusCode
+		if err == nil && rtyr.isReplayable() {
+			cos.DrainReader(rtyr.resp.Body)
+			cos.Close(rtyr.resp.Body)
+			rtyr.resp = nil
+			return status, cos.NewRetriableSoftFromStatus(status)
+		}
 	}
 	return status, err
+}
+
+// ETL → AIS retry contract: 503 + `Ais-Etl-Retry-Reason: direct-put-transient`
+// signals the ETL bailed on a transient direct-put failure without trying
+// locally (one-shot body case). The body source here is LOM-backed and
+// replayable, so RetryArgs can replay the PUT against a fresh getBody().
+func (rtyr *retryer) isReplayable() bool {
+	return rtyr.getBody != nil &&
+		rtyr.resp.StatusCode == http.StatusServiceUnavailable &&
+		rtyr.resp.Header.Get(apc.HdrETLRetryReason) == apc.ETLRetryReasonDirectPutTransient
 }

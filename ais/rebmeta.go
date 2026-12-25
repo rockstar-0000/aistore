@@ -1,12 +1,15 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	ratomic "sync/atomic"
 
@@ -42,6 +45,7 @@ type (
 	// the targets. It is distributed when some kind of rebalance is required.
 	rebMD struct {
 		meta.RMD
+		doneSmapVer atomic.Int64 // primary only: Smap version covered by this (completed, full) rebalance
 	}
 
 	// rmdOwner is used to keep the information about the rebalances. Currently
@@ -63,11 +67,13 @@ type (
 		cur     *rebMD // CoW clone
 		p       *proxy
 		smapCtx *smapModifier
+		bck     *cmn.Bck // optional bucket scope for status queries
 
 		rebID string // cluster-wide rebalance ID, "g[uuid]" in the logs
 		cluID string // cluster ID (== smap.UUID) - never changes
 
-		wait bool
+		wait    bool
+		limited bool // cleanup mode or limited-scope (bucket[/prefix]) - not a full rebalance
 	}
 )
 
@@ -85,9 +91,7 @@ func (*rebMD) sgl() *memsys.SGL  { return nil }
 func (r *rebMD) inc() { r.Version++ }
 
 func (r *rebMD) clone() *rebMD {
-	dst := &rebMD{}
-	cos.CopyStruct(dst, r)
-	return dst
+	return &rebMD{RMD: r.RMD}
 }
 
 func (r *rebMD) String() string {
@@ -171,9 +175,7 @@ func (r *rmdOwner) do(ctx *rmdModifier) (clone *rebMD, err error) {
 	if r.cluID == "" {
 		r.cluID = ctx.cluID
 	}
-	if ctx.smapCtx == nil {
-		return
-	}
+	debug.Assert(ctx.smapCtx != nil)
 	if r.cluID == "" {
 		r.cluID = ctx.smapCtx.smap.UUID
 	} else if r.cluID != ctx.smapCtx.smap.UUID {
@@ -183,16 +185,18 @@ func (r *rmdOwner) do(ctx *rmdModifier) (clone *rebMD, err error) {
 
 	clone = ctx.prev.clone()
 	clone.TargetIDs = nil
+	clone.PlacementBMDVersion = 0
 	clone.CluID = r.cluID
-	debug.Assert(cos.IsValidUUID(clone.CluID), clone.CluID)
+	debug.AssertFunc(func() bool { return cos.IsValidUUID(clone.CluID) }, clone.CluID)
 	ctx.pre(ctx, clone) // `pre` callback
 
-	if err = r.persist(clone); err == nil {
-		r.put(clone)
+	if err = r.persist(clone); err != nil {
+		return nil, err // leave ctx (cur, rebID) unset
 	}
+	r.put(clone)
 	ctx.cur = clone
 	ctx.rebID = xact.RebID2S(clone.Version) // new rebID
-	return
+	return clone, nil
 }
 
 /////////////////
@@ -220,41 +224,167 @@ func rmdSync(m *rmdModifier, clone *rebMD) {
 	}
 }
 
-// see `receiveRMD` (upon termination, notify IC)
+// Admin-initiated membership-change serialization is based on two markers
+// that are intended to overlap:
+// - [ beginMembership .. endMembership ]
+//   - [ listen() ............... notifs.done ] => postRm
+//
+// The flow:
+// - with a single exception of self-join,
+//   listen() is called strictly from inside (beginMembership, endMembership) bracket
+// - it installs notification listener, that in turn
+// - will fail errRebRunning() when there's an attempt to start concurrent membership change
+// - with postRm() below - the final closing bracket
+//
+// See also:
+// - `receiveRMD` (upon termination, notify IC)
+//
+// TODO: listen() must gracefully terminate in two cases:
+// - a participating target removes itself (rmSelf, e.g. pod deletion), so its
+//   final rebalance notification may never arrive;
+// - a target self-joins (via restart or new start) while a membership change is in progress
+//   (leading to new Smap still carrying unresolved maintenance/decommission state)
+
 func (m *rmdModifier) listen(cb func(nl nl.Listener)) {
-	nl := xact.NewXactNL(m.rebID, apc.ActRebalance, &m.smapCtx.smap.Smap, nil)
-	nl = nl.WithCause(m.smapCtx.msg.Action)
+	var (
+		tsis meta.Nodes // case: apc.ActStopMaintenance
+		tids []string   // case: apc.ActSelfJoinTarget
+
+		nl        *xact.NotifXactListener
+		notifiers meta.NodeMap
+		action    = m.smapCtx.msg.Action
+	)
+
+	// left in maintenance w/out post-rebalance
+	maint := _bareMaint(m.smapCtx.smap)
+
+	switch action {
+	case apc.ActSelfJoinTarget:
+		// manually add joining target to notifiers
+		debug.Assert(m.smapCtx.nsi != nil) // ('n' for "new")
+		tids = m.cur.TargetIDs
+
+		debug.Func(func() {
+			debug.Assertf(len(tids) > 0 && slices.Contains(tids, m.smapCtx.nsi.ID()),
+				"expecting RMD/Smap consistency, got %v vs %q", tids, m.smapCtx.nsi.ID())
+		})
+
+		// expecting 'rebalanced-finished' notification from the joining target as well
+		notifiers = m.smapCtx.smap.Tmap.ActiveMap()
+		notifiers[m.smapCtx.nsi.ID()] = m.smapCtx.nsi
+
+	case apc.ActStopMaintenance:
+		// manually add (maintenance => active) targets to notifiers
+		notifiers = m.smapCtx.smap.Tmap.ActiveMap()
+		for _, sid := range m.smapCtx.nodeIDs() {
+			debug.Func(func() { debug.AssertNoErr(cos.ValidateDaemonID(sid)) })
+			si := m.smapCtx.smap.GetNode(sid)
+			debug.Func(func() {
+				debug.Assertf(si != nil, "%s: missing %s in %s", apc.ActStopMaintenance, sid, m.smapCtx.smap.StringEx())
+			})
+			if si != nil && si.IsTarget() {
+				// as far as rebalancing, proxy stop-maintenance is inconsequential
+				tsis = append(tsis, si)
+				notifiers[si.ID()] = si
+			}
+		}
+	}
+	if len(maint) > 0 {
+		if notifiers == nil {
+			notifiers = m.smapCtx.smap.Tmap.ActiveMap()
+		}
+		for _, tsi := range maint {
+			notifiers[tsi.ID()] = tsi
+		}
+	}
+
+	//
+	// construct notification listener and start listening (in prxnotif)
+	//
+	var bcks []*cmn.Bck
+	if m.bck != nil {
+		bcks = []*cmn.Bck{m.bck}
+	}
+	nl = xact.NewXactNL(m.rebID, apc.ActRebalance, &m.smapCtx.smap.Smap, notifiers, bcks...)
+	nl = nl.WithCause(action)
 	nl.SetOwner(equalIC)
 
-	nl.F = m.log
+	f := m.log
 	if cb != nil {
-		nl.F = cb
+		f = cb
+	}
+	if len(maint) != 0 {
+		f = m.withCompleteMaint(f, maint)
+	}
+	if !m.limited {
+		f = m.withRebDone(f)
+	}
+	nl.F = f
+
+	for _, tsi := range tsis {
+		// apc.ActStopMaintenance: the target is transitioning: maintenance => active
+		// - the target is excluded from nl.ActiveSrsc via NewNLB=>ActiveSrcs=>ActiveMap() construction
+		// - add it back
+		nl.ActiveSrcs[tsi.ID()] = tsi
+	}
+	for _, tsi := range maint {
+		nl.ActiveSrcs[tsi.ID()] = tsi // ditto
+	}
+	if cmn.Rom.V(4, cos.ModAIS) {
+		nlog.Infoln("rmd.listen:", action, "nodes:", m.smapCtx.nodeIDs(),
+			"reb:", m.rebID, "notifiers:", len(nl.Notifiers()), "active:", nl.ActiveCount())
 	}
 	err := m.p.notifs.add(nl)
 	debug.AssertNoErr(err)
 }
 
-// deactivate or remove node from the cluster (as per msg.Action)
-// called when rebalance is done
-func (m *rmdModifier) postRm(nl nl.Listener) {
-	var (
-		p     = m.p
-		tsi   = m.smapCtx.smap.GetNode(m.smapCtx.sid)
-		sname = tsi.StringEx()
-		xname = "rebalance[" + nl.UUID() + "]"
-		smap  = p.owner.smap.get()
-		ntsi  = smap.GetNode(m.smapCtx.sid) // with updated flags
-		warn  = "remove " + sname + " from the current "
-	)
-	if ntsi != nil && (ntsi.Flags.IsSet(meta.SnodeMaint) || ntsi.Flags.IsSet(meta.SnodeMaintPostReb)) {
-		warn = "mark " + sname + " for maintenance mode in the current "
+// record Smap version upon successful completion (see fast rejoin)
+func (m *rmdModifier) withRebDone(f func(nl.Listener)) func(nl.Listener) {
+	sver := m.smapCtx.nver
+	if sver == 0 {
+		sver = m.smapCtx.smap.Version
 	}
-	warn += smap.StringEx()
-	debug.Assert(nl.UUID() == m.rebID && tsi.IsTarget())
+	return func(l nl.Listener) {
+		if !l.IsAborted() && l.ErrCnt() == 0 {
+			m.cur.doneSmapVer.Store(sver)
+		}
+		f(l)
+	}
+}
+
+// called when rebalance is done:
+// deactivate or remove node from the cluster (as per msg.Action)
+func (m *rmdModifier) postRm(nl nl.Listener) {
+	if cmn.Rom.V(4, cos.ModAIS) {
+		nlog.Infoln("rmd.postRm:", m.smapCtx.msg.Action, "nodes:", m.smapCtx.nodeIDs(), "reb:", nl.UUID(), "errors:", nl.ErrCnt())
+	}
+	var (
+		p      = m.p
+		smap   = p.owner.smap.get()
+		sids   = m.smapCtx.nodeIDs()
+		nodes  = make(meta.Nodes, 0, len(sids))
+		snames = make([]string, 0, len(sids))
+		xname  = "rebalance[" + nl.UUID() + "]"
+		warn   string
+	)
+	for _, sid := range m.smapCtx.nodeIDs() {
+		si := m.smapCtx.smap.GetNode(sid)
+		debug.Func(func() { debug.Assertf(si != nil, "missing %s in %s", sid, m.smapCtx.smap.StringEx()) })
+		if si != nil {
+			nodes = append(nodes, si)
+			snames = append(snames, si.StringEx())
+		}
+	}
+	if m.smapCtx.msg.Action == apc.ActStartMaintenance || m.smapCtx.msg.Action == apc.ActShutdownNode {
+		warn = fmt.Sprintf("mark %v for maintenance mode in the current %s", snames, smap.StringEx())
+	} else {
+		warn = fmt.Sprintf("remove %v from the current %s", snames, smap.StringEx())
+	}
+	debug.AssertFunc(func() bool { return nl.UUID() == m.rebID })
 
 	if nl.ErrCnt() == 0 {
 		nlog.Infoln("post-rebalance commit:", warn)
-		if _, err := p.rmNodeFinal(m.smapCtx.msg, tsi, m.smapCtx); err != nil {
+		if _, err := p.rmNodesFinal(m.smapCtx.msg, nodes, snames, m.smapCtx); err != nil {
 			nlog.Errorln(err)
 		}
 		return
@@ -275,7 +405,7 @@ func (m *rmdModifier) postRm(nl nl.Listener) {
 
 	// go ahead to decommission anyway
 	nlog.Errorf("given %q operation and despite [%v] - proceeding to %s", m.smapCtx.msg.Action, nlerr, warn)
-	if _, err := p.rmNodeFinal(m.smapCtx.msg, tsi, m.smapCtx); err != nil {
+	if _, err := p.rmNodesFinal(m.smapCtx.msg, nodes, snames, m.smapCtx); err != nil {
 		nlog.Errorln(err)
 	}
 
@@ -284,8 +414,60 @@ func (m *rmdModifier) postRm(nl nl.Listener) {
 	//
 }
 
+// targets in maintenance mode w/out post-rebalance - transition interrupted:
+// - rebalance renewed or aborted, or
+// - completed w/ --no-rebalance
+// see: "Incomplete Transitions" in docs/lifecycle_node.md
+func _bareMaint(smap *smapX) (maint meta.Nodes) {
+	for _, tsi := range smap.Tmap {
+		if tsi.Flags.IsAnySet(meta.SnodeMaintPostReb | meta.SnodeDecomm) {
+			continue
+		}
+		if tsi.Flags.IsSet(meta.SnodeMaint) { // same as tsi.InMaint()
+			maint = append(maint, tsi)
+		}
+	}
+	return maint
+}
+
+func (m *rmdModifier) withCompleteMaint(f func(nl.Listener), maint meta.Nodes) func(nl.Listener) {
+	return func(nl nl.Listener) {
+		f(nl)
+		m.completeMaint(nl, maint)
+	}
+}
+
+// upon full and successful global rebalance (that is, not renewed, not aborted,
+// no errors, and not limited in scope): complete maintenance transition for all
+// participating bare-maintenance targets
+func (m *rmdModifier) completeMaint(nl nl.Listener, maint meta.Nodes) {
+	const tag = "complete-maint-post-reb:"
+	if m.limited || nl.ErrCnt() > 0 || nl.IsAborted() {
+		return
+	}
+	p := m.p
+	sids := make([]string, 0, len(maint))
+	for _, tsi := range maint {
+		sids = append(sids, tsi.ID())
+	}
+	msg := &apc.ActMsg{Action: apc.ActStartMaintenance}
+	val := &apc.ActValRmNode{}
+	val.SetIDs(sids...)
+	msg.Value = val
+
+	ctx := &smapModifier{
+		pre:   func(ctx *smapModifier, clone *smapX) error { return p._completeMaintPostReb(ctx, clone, m) },
+		final: p._syncFinal,
+		sids:  sids,
+		msg:   msg,
+	}
+	if err := p.owner.smap.modify(ctx); err != nil && !errors.Is(err, errSmapNoChange) {
+		nlog.Warningln(p.String(), tag, "rebalance["+nl.UUID()+"]", sids, err)
+	}
+}
+
 func (m *rmdModifier) log(nl nl.Listener) {
-	debug.Assert(nl.UUID() == m.rebID)
+	debug.AssertFunc(func() bool { return nl.UUID() == m.rebID })
 	var (
 		err  = nl.Err()
 		abrt = nl.IsAborted()
@@ -295,7 +477,7 @@ func (m *rmdModifier) log(nl nl.Listener) {
 	case err == nil && !abrt:
 		nlog.InfoDepth(1, name, "done")
 	case abrt:
-		debug.Assert(err != nil, nl.String()+" - aborted w/ no errors")
+		debug.Func(func() { debug.Assert(err != nil, nl.String()+" - aborted w/ no errors") })
 		nlog.ErrorDepth(1, name, err)
 	default:
 		nlog.ErrorDepth(1, name, "failed:", err)

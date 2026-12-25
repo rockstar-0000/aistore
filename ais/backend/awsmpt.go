@@ -2,7 +2,8 @@
 
 // Package backend contains core/backend interface implementations for supported backend providers.
 /*
- * Copyright (c) 2024-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package backend
 
@@ -25,12 +26,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
-func (*s3bp) StartMpt(lom *core.LOM, oreq *http.Request) (id string, ecode int, err error) {
+func (*s3bp) StartMpt(ctx context.Context, lom *core.LOM, oreq *http.Request) (id string, ecode int, err error) {
+	ctx = mptContext(ctx)
 	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		pts := aiss3.NewPresignedReq(oreq, lom, nil, oreq.URL.Query())
+		pts, ecode, err := newPresignedReq(oreq.WithContext(ctx), lom, nil)
+		if err != nil {
+			return "", ecode, err
+		}
 		resp, err := pts.Do(core.T.DataClient())
 		if err != nil {
-			return "", resp.StatusCode, err
+			return "", _awsPresignedStatus(resp), err
 		}
 		if resp != nil {
 			result, err := aiss3.DecodeXML[aiss3.InitiateMptUploadResult](resp.Body)
@@ -46,20 +51,21 @@ func (*s3bp) StartMpt(lom *core.LOM, oreq *http.Request) (id string, ecode int, 
 		metadata = cmn.BackendHelpers.Amazon.DecodeMetadata(oreq.Header)
 	}
 
-	var (
-		cloudBck = lom.Bck().RemoteBck()
-		sessConf = sessConf{bck: cloudBck}
-		input    = s3.CreateMultipartUploadInput{
-			Bucket:   aws.String(cloudBck.Name),
-			Key:      aws.String(lom.ObjName),
-			Metadata: metadata,
-		}
-	)
-	svc, errN := sessConf.s3client("[start_mpt]")
-	if errN != nil && cmn.Rom.V(5, cos.ModBackend) {
-		nlog.Warningln(errN)
+	cloudBck := lom.Bck().RemoteBck()
+	svc, errN := getS3Svc(cloudBck, "[start_mpt]")
+	if errN != nil {
+		return "", http.StatusInternalServerError, errN
 	}
-	out, err := svc.CreateMultipartUpload(context.Background(), &input)
+
+	input := s3.CreateMultipartUploadInput{
+		Bucket:   aws.String(cloudBck.Name),
+		Key:      aws.String(lom.ObjName),
+		Metadata: metadata,
+	}
+	if v, ok := lom.GetCustomKey(cos.HdrContentType); ok {
+		input.ContentType = aws.String(v)
+	}
+	out, err := svc.CreateMultipartUpload(ctx, &input, awsCallOpts(ctx)...)
 	if err == nil {
 		id = *out.UploadId
 	} else {
@@ -68,15 +74,19 @@ func (*s3bp) StartMpt(lom *core.LOM, oreq *http.Request) (id string, ecode int, 
 	return id, ecode, err
 }
 
-func (*s3bp) PutMptPart(lom *core.LOM, r io.ReadCloser, oreq *http.Request, uploadID string, size int64, partNum int32) (string, int, error) {
+func (*s3bp) PutMptPart(ctx context.Context, lom *core.LOM, r cos.ReadOpenCloser, oreq *http.Request, uploadID string, size int64, partNum int32) (string, int, error) {
+	ctx = mptContext(ctx)
 	h := cmn.BackendHelpers.Amazon
 
 	// presigned
 	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		pts := aiss3.NewPresignedReq(oreq, lom, r, oreq.URL.Query())
+		pts, ecode, err := newPresignedReq(oreq.WithContext(ctx), lom, r)
+		if err != nil {
+			return "", ecode, err
+		}
 		resp, err := pts.Do(core.T.DataClient())
 		if err != nil {
-			return "", resp.StatusCode, err
+			return "", _awsPresignedStatus(resp), err
 		}
 		if resp != nil {
 			etag, _ := h.EncodeETag(resp.Header.Get(cos.HdrETag))
@@ -85,42 +95,54 @@ func (*s3bp) PutMptPart(lom *core.LOM, r io.ReadCloser, oreq *http.Request, uplo
 	}
 
 	// regular
-	var (
-		cloudBck = lom.Bck().RemoteBck()
-		sessConf = sessConf{bck: cloudBck}
-		input    = s3.UploadPartInput{
-			Bucket:        aws.String(cloudBck.Name),
-			Key:           aws.String(lom.ObjName),
-			Body:          r,
-			UploadId:      aws.String(uploadID),
-			PartNumber:    &partNum,
-			ContentLength: &size,
-		}
-	)
-	svc, errN := sessConf.s3client("[put_mpt_part]")
-	if errN != nil && cmn.Rom.V(5, cos.ModBackend) {
-		nlog.Warningln(errN)
+	cloudBck := lom.Bck().RemoteBck()
+	svc, errN := getS3Svc(cloudBck, "[put_mpt_part]")
+	if errN != nil {
+		return "", http.StatusInternalServerError, errN
 	}
 
-	out, err := svc.UploadPart(context.Background(), &input)
+	input := s3.UploadPartInput{
+		Bucket:        aws.String(cloudBck.Name),
+		Key:           aws.String(lom.ObjName),
+		Body:          r,
+		UploadId:      aws.String(uploadID),
+		PartNumber:    &partNum,
+		ContentLength: &size,
+	}
+
+	// disable retries if the reader is not seekable (to avoid "failed to rewind transport stream for retry")
+	var (
+		_, seekable = r.(io.ReadSeeker)
+		out         *s3.UploadPartOutput
+		err         error
+	)
+	if seekable {
+		out, err = svc.UploadPart(ctx, &input, awsCallOpts(ctx)...)
+	} else {
+		out, err = svc.UploadPart(ctx, &input, s3NoRetryOpts...)
+	}
+
 	if err != nil {
 		ecode, errV := awsErrorToAISError(err, cloudBck, lom.ObjName)
 		return "", ecode, errV
 	}
-
 	etag, _ := h.EncodeETag(out.ETag)
 	return etag, 0, nil
 }
 
-func (*s3bp) CompleteMpt(lom *core.LOM, oreq *http.Request, uploadID string, obody []byte, parts apc.MptCompletedParts) (version, etag string, _ int, _ error) {
+func (*s3bp) CompleteMpt(ctx context.Context, lom *core.LOM, oreq *http.Request, uploadID string, obody []byte, parts apc.MptCompletedParts) (version, etag string, _ int, _ error) {
+	ctx = mptContext(ctx)
 	h := cmn.BackendHelpers.Amazon
 
 	// presigned
 	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		pts := aiss3.NewPresignedReq(oreq, lom, io.NopCloser(bytes.NewReader(obody)), oreq.URL.Query())
+		pts, ecode, err := newPresignedReq(oreq.WithContext(ctx), lom, io.NopCloser(bytes.NewReader(obody)))
+		if err != nil {
+			return "", "", ecode, err
+		}
 		resp, err := pts.Do(core.T.DataClient())
 		if err != nil {
-			return "", "", resp.StatusCode, err
+			return "", "", _awsPresignedStatus(resp), err
 		}
 		if resp != nil {
 			result, err := aiss3.DecodeXML[aiss3.CompleteMptUploadResult](resp.Body)
@@ -134,35 +156,42 @@ func (*s3bp) CompleteMpt(lom *core.LOM, oreq *http.Request, uploadID string, obo
 	}
 
 	// regular
+	cloudBck := lom.Bck().RemoteBck()
+	svc, errN := getS3Svc(cloudBck, "[complete_mpt]")
+	if errN != nil {
+		return "", "", http.StatusInternalServerError, errN
+	}
+	match, none, ecode, err := awsWriteConditions(oreq)
+	if err != nil {
+		return "", "", ecode, err
+	}
+
 	var (
-		cloudBck = lom.Bck().RemoteBck()
-		sessConf = sessConf{bck: cloudBck}
-		s3parts  types.CompletedMultipartUpload
-		input    = s3.CompleteMultipartUploadInput{
-			Bucket:   aws.String(cloudBck.Name),
-			Key:      aws.String(lom.ObjName),
-			UploadId: aws.String(uploadID),
+		s3parts types.CompletedMultipartUpload
+		input   = s3.CompleteMultipartUploadInput{
+			Bucket:      aws.String(cloudBck.Name),
+			Key:         aws.String(lom.ObjName),
+			UploadId:    aws.String(uploadID),
+			IfMatch:     match,
+			IfNoneMatch: none,
 		}
 	)
-	svc, errN := sessConf.s3client("[complete_mpt]")
-	if errN != nil && cmn.Rom.V(5, cos.ModBackend) {
-		nlog.Warningln(errN)
-	}
 
 	// Convert apc.MptCompletedParts to AWS types.CompletedPart
 	s3parts.Parts = make([]types.CompletedPart, len(parts))
-	for i, part := range parts {
-		pn := int32(part.PartNumber)
+	nums := make([]int32, len(parts))
+	for i := range parts {
+		nums[i] = int32(parts[i].PartNumber)
 		s3parts.Parts[i] = types.CompletedPart{
-			PartNumber: &pn,
-			ETag:       &part.ETag,
+			PartNumber: &nums[i],
+			ETag:       &parts[i].ETag,
 		}
 	}
 	input.MultipartUpload = &s3parts
 
-	out, err := svc.CompleteMultipartUpload(context.Background(), &input)
+	out, err := svc.CompleteMultipartUpload(ctx, &input, awsCallOpts(ctx)...)
 	if err != nil {
-		ecode, errV := awsErrorToAISError(err, cloudBck, lom.ObjName)
+		ecode, errV := awsWriteError(err, cloudBck, lom.ObjName, input.IfMatch != nil || input.IfNoneMatch != nil)
 		return "", "", ecode, errV
 	}
 
@@ -171,33 +200,46 @@ func (*s3bp) CompleteMpt(lom *core.LOM, oreq *http.Request, uploadID string, obo
 	return version, etag, 0, nil
 }
 
-func (*s3bp) AbortMpt(lom *core.LOM, oreq *http.Request, uploadID string) (ecode int, err error) {
+func (*s3bp) AbortMpt(ctx context.Context, lom *core.LOM, oreq *http.Request, uploadID string) (ecode int, err error) {
+	ctx = mptContext(ctx)
 	if lom.IsFeatureSet(feat.S3PresignedRequest) && oreq != nil {
-		pts := aiss3.NewPresignedReq(oreq, lom, oreq.Body, oreq.URL.Query())
+		pts, ecode, err := newPresignedReq(oreq.WithContext(ctx), lom, oreq.Body)
+		if err != nil {
+			return ecode, err
+		}
 		resp, err := pts.Do(core.T.DataClient())
 		if err != nil {
-			return resp.StatusCode, err
+			return _awsPresignedStatus(resp), err
 		}
 		if resp != nil {
 			return resp.StatusCode, nil
 		}
 	}
 
-	var (
-		cloudBck = lom.Bck().RemoteBck()
-		sessConf = sessConf{bck: cloudBck}
-		input    = s3.AbortMultipartUploadInput{
-			Bucket:   aws.String(cloudBck.Name),
-			Key:      aws.String(lom.ObjName),
-			UploadId: aws.String(uploadID),
-		}
-	)
-	svc, errN := sessConf.s3client("[abort_mpt]")
-	if errN != nil && cmn.Rom.V(5, cos.ModBackend) {
-		nlog.Warningln(errN)
+	cloudBck := lom.Bck().RemoteBck()
+	svc, errN := getS3Svc(cloudBck, "[abort_mpt]")
+	if errN != nil {
+		return http.StatusInternalServerError, errN
 	}
-	if _, err = svc.AbortMultipartUpload(context.Background(), &input); err != nil {
+	input := s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(cloudBck.Name),
+		Key:      aws.String(lom.ObjName),
+		UploadId: aws.String(uploadID),
+	}
+	if _, err = svc.AbortMultipartUpload(ctx, &input, awsCallOpts(ctx)...); err != nil {
 		ecode, err = awsErrorToAISError(err, cloudBck, lom.ObjName)
 	}
 	return ecode, err
+}
+
+func getS3Svc(bck *cmn.Bck, tag string) (*s3.Client, error) {
+	sc := sessConf{bck: bck}
+	svc, err := sc.s3client(tag)
+	if err != nil {
+		if cmn.Rom.V(5, cos.ModBackend) {
+			nlog.Warningln(tag, err)
+		}
+		return nil, err
+	}
+	return svc, nil
 }

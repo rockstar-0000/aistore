@@ -1,6 +1,7 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
@@ -10,18 +11,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"path"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
-	"github.com/NVIDIA/aistore/cmn/mono"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -35,16 +33,33 @@ import (
 // v1/cluster handlers
 //
 
-func (p *proxy) clusterHandler(w http.ResponseWriter, r *http.Request) {
+func (p *proxy) cluCtrlHandler(w http.ResponseWriter, r *http.Request) {
+	p._clu(w, r, false /*isPub*/)
+}
+
+func (p *proxy) cluPubHandler(w http.ResponseWriter, r *http.Request) {
+	p._clu(w, r, true /*isPub*/)
+}
+
+// access control is per-method - delegated to each httpclu*
+func (p *proxy) _clu(w http.ResponseWriter, r *http.Request, isPub bool) {
 	switch r.Method {
 	case http.MethodGet:
-		p.httpcluget(w, r)
+		p.httpcluget(w, r, isPub)
 	case http.MethodPost:
-		p.httpclupost(w, r)
+		p.httpclupost(w, r, isPub)
 	case http.MethodPut:
-		p.httpcluput(w, r)
+		if !p.ClusterStarted() {
+			// TODO: may require preventive return from assorted paths (see e.g. xstatusOne)
+			nlog.Warningln("cluster not started:", r.Method, r.URL.RawQuery)
+		}
+		p.httpcluput(w, r, isPub)
 	case http.MethodDelete:
-		p.httpcludel(w, r)
+		if !p.ClusterStarted() {
+			// TODO: ditto
+			nlog.Warningln("cluster not started:", r.Method, r.URL.RawQuery)
+		}
+		p.httpcludel(w, r, isPub)
 	default:
 		cmn.WriteErr405(w, r, http.MethodDelete, http.MethodGet, http.MethodPost, http.MethodPut)
 	}
@@ -53,19 +68,20 @@ func (p *proxy) clusterHandler(w http.ResponseWriter, r *http.Request) {
 // +gen:endpoint GET /v1/cluster[apc.QparamWhat=string]
 // Query cluster states, statistics, and information.
 // Supports various query types: node stats, system info, backends, remote AIS, mountpaths, etc.
-func (p *proxy) httpcluget(w http.ResponseWriter, r *http.Request) {
+func (p *proxy) httpcluget(w http.ResponseWriter, r *http.Request, isPub bool) {
 	var (
 		query = r.URL.Query()
 		what  = query.Get(apc.QparamWhat)
 	)
-	// always allow as the flow involves intra-cluster redirect
-	// (ref 1377 for more context)
+	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
+	if isPub {
+		if err := p.checkAccess(w, r, nil, apc.AceShowCluster); err != nil {
+			return
+		}
+	}
+	// execute via IC; public callers still need the same cluster visibility permission
 	if what == apc.WhatOneXactStatus {
 		p.ic.xstatusOne(w, r)
-		return
-	}
-
-	if err := p.checkAccess(w, r, nil, apc.AceShowCluster); err != nil {
 		return
 	}
 
@@ -76,6 +92,16 @@ func (p *proxy) httpcluget(w http.ResponseWriter, r *http.Request) {
 		p.xquery(w, r, what, query)
 	case apc.WhatAllRunningXacts:
 		p.xgetRunning(w, r, what, query)
+	case apc.WhatSoftVersion:
+		if p.forwardCP(w, r, nil, what) {
+			return
+		}
+		smap := p.owner.smap.get()
+		if !smap.isPrimary(p.si) {
+			p.writeErr(w, r, newErrNotPrimary(p.si, smap, what))
+			return
+		}
+		p.writeJSON(w, r, p.softVersions(smap), what)
 	case apc.WhatNodeStats:
 		p.qcluStats(w, r, what, query)
 	case apc.WhatSysInfo:
@@ -96,6 +122,8 @@ func (p *proxy) httpcluget(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.writeJSON(w, r, all, what)
+	case apc.WhatRemaisNodes:
+		p.qcluRemais(w, r, what)
 	case apc.WhatTargetIPs:
 		// Return comma-separated IPs of the targets.
 		// It can be used to easily fill the `--noproxy` parameter in cURL.
@@ -131,16 +159,35 @@ func (p *proxy) httpcluget(w http.ResponseWriter, r *http.Request) {
 
 // apc.WhatQueryXactStats (NOTE: may poll for quiescence)
 func (p *proxy) xquery(w http.ResponseWriter, r *http.Request, what string, query url.Values) {
+	if !p.ClusterStarted() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	var xactMsg xact.QueryMsg
-	if err := cmn.ReadJSON(w, r, &xactMsg); err != nil {
+	if err := p.readCtrlJSON(w, r, &xactMsg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	xactMsg.Kind, _ = xact.GetKindName(xactMsg.Kind) // convert display name => kind
+	if xactMsg.Bck.IsRemoteAIS() && p.remaisVersionFixup() {
+		xactMsg.Bck.Ns.UUID = p.a2u(xactMsg.Bck.Ns.UUID)
+	}
 	body := cos.MustMarshal(xactMsg)
 
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodGet, Path: apc.URLPathXactions.S, Body: body, Query: query}
-	args.to = core.Targets
+	if xactMsg.DaemonID == "" {
+		args.to = core.Targets
+	} else {
+		args.smap = p.owner.smap.get()
+		tsi := args.smap.GetTarget(xactMsg.DaemonID)
+		if tsi == nil {
+			err := &errNodeNotFound{si: p.si, smap: args.smap, msg: "cannot query " + xactMsg.String(), id: xactMsg.DaemonID}
+			freeBcArgs(args)
+			p.writeErr(w, r, err)
+			return
+		}
+		args._selected(tsi)
+	}
 
 	var (
 		config      = cmn.GCO.Get()
@@ -153,7 +200,7 @@ func (p *proxy) xquery(w http.ResponseWriter, r *http.Request, what string, quer
 
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
-	resRaw, erred := p._tresRaw(w, r, results)
+	resRaw, erred := p._rawResults(w, r, results)
 	if erred {
 		return
 	}
@@ -175,7 +222,7 @@ func (p *proxy) xquery(w http.ResponseWriter, r *http.Request, what string, quer
 // apc.WhatAllRunningXacts
 func (p *proxy) xgetRunning(w http.ResponseWriter, r *http.Request, what string, query url.Values) {
 	var xactMsg xact.QueryMsg
-	if err := cmn.ReadJSON(w, r, &xactMsg); err != nil {
+	if err := p.readCtrlJSON(w, r, &xactMsg, cmn.MaxCtrlBodySize); err != nil {
 		return
 	}
 	xactMsg.Kind, _ = xact.GetKindName(xactMsg.Kind) // convert display name => kind
@@ -232,40 +279,6 @@ func (p *proxy) qcluSysinfo(w http.ResponseWriter, r *http.Request, what string,
 	p.writeJSON(w, r, out, what)
 }
 
-func (p *proxy) getRemAisVec(refresh bool) (*meta.RemAisVec, error) {
-	smap := p.owner.smap.get()
-	si, errT := smap.GetRandTarget()
-	if errT != nil {
-		return nil, errT
-	}
-	q := url.Values{apc.QparamWhat: []string{apc.WhatRemoteAIS}}
-	if refresh {
-		q[apc.QparamClusterInfo] = []string{"true"} // handshake to check connectivity and get remote Smap
-	}
-	cargs := allocCargs()
-	{
-		cargs.si = si
-		cargs.req = cmn.HreqArgs{
-			Method: http.MethodGet,
-			Path:   apc.URLPathDae.S,
-			Query:  q,
-		}
-		cargs.timeout = cmn.Rom.MaxKeepalive()
-		cargs.cresv = cresjGeneric[meta.RemAisVec]{}
-	}
-	var (
-		v   *meta.RemAisVec
-		res = p.call(cargs, smap)
-		err = res.toErr()
-	)
-	if err == nil {
-		v = res.v.(*meta.RemAisVec)
-	}
-	freeCargs(cargs)
-	freeCR(res)
-	return v, err
-}
-
 func (p *proxy) _sysinfo(r *http.Request, timeout time.Duration, to int, query url.Values) (cos.JSONRawMsgs, error) {
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: r.Method, Path: apc.URLPathDae.S, Query: query}
@@ -299,11 +312,15 @@ func (p *proxy) qcluStats(w http.ResponseWriter, r *http.Request, what string, q
 }
 
 func (p *proxy) qcluMountpaths(w http.ResponseWriter, r *http.Request, what string, query url.Values) {
+	type clusterMountpathsRaw struct {
+		Targets cos.JSONRawMsgs `json:"targets"`
+	}
+
 	targetMountpaths, erred := p._queryTs(w, r, query)
 	if targetMountpaths == nil || erred {
 		return
 	}
-	out := &ClusterMountpathsRaw{}
+	out := &clusterMountpathsRaw{}
 	out.Targets = targetMountpaths
 	p.writeJSON(w, r, out, what)
 }
@@ -316,645 +333,80 @@ func (p *proxy) _queryTs(w http.ResponseWriter, r *http.Request, query url.Value
 		body []byte
 	)
 	if r.Body != nil {
-		body, err = cmn.ReadBytes(r)
+		body, err = p.readCtrlBody(w, r, cmn.MaxCtrlBodySize)
 		if err != nil {
-			p.writeErr(w, r, err)
 			return nil, true
 		}
 	}
+
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: r.Method, Path: apc.URLPathDae.S, Query: query, Body: body}
 	args.timeout = cmn.Rom.MaxKeepalive()
+
 	results := p.bcastGroup(args)
+	rawResults, terr, timedOut := _rawResWithTimeout(results)
+	if terr == nil {
+		freeBcArgs(args)
+		return rawResults, false
+	}
+
+	// on client timeout: retry just once with >= 2x timeout
+	if timedOut {
+		config := cmn.GCO.Get()
+		args.timeout = max(args.timeout*2, config.Client.Timeout.D())
+		nlog.Warningln(p.String(), "retrying control-plane timeout (query=", query.Encode(), "):", terr)
+
+		results = p.bcastGroup(args)
+		rawResults, terr, _ = _rawResWithTimeout(results)
+		if terr == nil {
+			freeBcArgs(args)
+			return rawResults, false
+		}
+	}
+
 	freeBcArgs(args)
-	return p._tresRaw(w, r, results)
+	p.writeErr(w, r, terr)
+	return nil, true
 }
 
-func (p *proxy) _tresRaw(w http.ResponseWriter, r *http.Request, results sliceResults) (tres cos.JSONRawMsgs, erred bool) {
-	tres = make(cos.JSONRawMsgs, len(results))
+//
+// TODO: refactor and consolidate: _rawResults() vs _rawResWithTimeout()
+//
+
+func (p *proxy) _rawResults(w http.ResponseWriter, r *http.Request, results sliceResults) (cos.JSONRawMsgs, bool) {
+	rawResults := make(cos.JSONRawMsgs, len(results))
 	for _, res := range results {
 		if res.status == http.StatusNotFound {
 			continue
 		}
 		if res.err != nil {
+			if cos.IsErrClientTimeout(res.err) {
+				nlog.Warningln(p.String(), "control-plane timeout calling", res.si.StringEx())
+			}
 			p.writeErr(w, r, res.toErr())
 			freeBcastRes(results)
-			tres, erred = nil, true
-			return
+			return nil, true
 		}
-		tres[res.si.ID()] = res.bytes
+		rawResults[res.si.ID()] = res.bytes
 	}
 	freeBcastRes(results)
-	return
+	return rawResults, false
 }
 
-// +gen:endpoint POST /v1/cluster/{operation}
-// Handle cluster join operations and node keepalives.
-func (p *proxy) httpclupost(w http.ResponseWriter, r *http.Request) {
-	apiItems, err := p.parseURL(w, r, apc.URLPathClu.L, 1, true)
-	if err != nil {
-		return
-	}
-	if p.forwardCP(w, r, nil, "httpclupost") {
-		return
-	}
-
-	var (
-		nsi    *meta.Snode
-		action string
-		regReq cluMeta
-		smap   = p.owner.smap.get()
-		config = cmn.GCO.Get()
-		apiOp  = apiItems[0]
-	)
-	if len(apiItems) > 1 && apiOp != apc.Keepalive {
-		p.writeErrURL(w, r)
-		return
-	}
-	if p.settingNewPrimary.Load() {
-		// ignore of fail
-		if apiOp != apc.Keepalive {
-			var s string
-			if apiOp == apc.AdminJoin {
-				s = " (retry in a few seconds)"
-			}
-			p.writeErr(w, r, errors.New("setting new primary - transitioning"+s), http.StatusServiceUnavailable)
+func _rawResWithTimeout(results sliceResults) (cos.JSONRawMsgs, error, bool /*timed out*/) {
+	rawResults := make(cos.JSONRawMsgs, len(results))
+	for _, res := range results {
+		if res.status == http.StatusNotFound {
+			continue
 		}
-		return
-	}
-
-	switch apiOp {
-	case apc.Keepalive:
-		// fast path
-		if len(apiItems) > 1 {
-			p.fastKaliveRsp(w, r, smap, config, apiItems[1] /*sid*/)
-			return
+		if res.err != nil {
+			freeBcastRes(results)
+			return nil, res.toErr(), cos.IsErrClientTimeout(res.err)
 		}
-
-		// slow path
-		if cmn.ReadJSON(w, r, &regReq) != nil {
-			return
-		}
-		nsi = regReq.SI
-	case apc.AdminJoin: // (administrative join)
-		if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
-			return
-		}
-		if cmn.ReadJSON(w, r, &regReq.SI) != nil {
-			return
-		}
-		nsi = regReq.SI
-		// must be reachable and must respond
-		si, err := p._getSI(nsi)
-		if err != nil {
-			p.writeErrf(w, r, "%s: failed to obtain node info from %s: %v", p.si, nsi.StringEx(), err)
-			return
-		}
-		// NOTE: node ID and 3-networks configuration is obtained from the node itself
-		*nsi = *si
-	case apc.SelfJoin: // (auto-join at node startup)
-		if cmn.ReadJSON(w, r, &regReq) != nil {
-			return
-		}
-		// NOTE: ditto
-		nsi = regReq.SI
-		if !p.ClusterStarted() {
-			p.reg.mu.Lock()
-			p.reg.pool = append(p.reg.pool, regReq)
-			p.reg.mu.Unlock()
-		}
-	default:
-		p.writeErrURL(w, r)
-		return
+		rawResults[res.si.ID()] = res.bytes
 	}
-
-	if err := nsi.Validate(); err != nil {
-		p.writeErr(w, r, err)
-		return
-	}
-	// given node and operation, set msg.Action
-	switch apiOp {
-	case apc.AdminJoin:
-		if nsi.IsProxy() {
-			action = apc.ActAdminJoinProxy
-		} else {
-			action = apc.ActAdminJoinTarget
-		}
-	case apc.SelfJoin:
-		if nsi.IsProxy() {
-			action = apc.ActSelfJoinProxy
-		} else {
-			action = apc.ActSelfJoinTarget
-		}
-	case apc.Keepalive:
-		action = apc.ActKeepaliveUpdate // (must be an extremely rare case)
-	}
-
-	// more validation && non-electability
-	if p.NodeStarted() {
-		bmd := p.owner.bmd.get()
-		if err := bmd.validateUUID(regReq.BMD, p.si, nsi, ""); err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-	}
-	if _, err := cmn.ParseHost2IP(nsi.PubNet.Hostname, false /*local*/); err != nil {
-		p.writeErrf(w, r, "%s: failed to %s %s: invalid hostname: %v", p.si, apiOp, nsi.StringEx(), err)
-		return
-	}
-
-	// node flags
-	if osi := smap.GetNode(nsi.ID()); osi != nil {
-		nsi.Flags = osi.Flags
-	}
-	if s := r.Header.Get(apc.HdrNodeFlags); s != "" {
-		fl, err := strconv.ParseUint(s, 10, 64)
-		if err != nil {
-			p.writeErrf(w, r, "%s joining %s: failed to parse %s: %v", p, nsi, apc.HdrNodeFlags, err)
-			return
-		}
-		flags := cos.BitFlags(fl)
-		if flags != 0 {
-			nsi.Flags = nsi.Flags.Set(meta.SnodeNonElectable)
-			// [NOTE]
-			// - limiting support to 'non-electability'
-			// - rest upon demand, including resetting non-electable -> electable
-			if !nsi.IsProxy() || flags != meta.SnodeNonElectable {
-				p.writeErrf(w, r, "%s joining %s: expecting only 'non-electable' bit (and only proxies), got %s=%s",
-					p, nsi, apc.HdrNodeFlags, nsi.Fl2S())
-				return
-			}
-		}
-	}
-
-	// handshake | check dup
-	switch apiOp {
-	case apc.AdminJoin:
-		// call the node with cluster-metadata included
-		includeCSK := config.Auth.CSKEnabled()
-		if ecode, err := p.adminJoinHandshake(smap, nsi, apiOp, includeCSK); err != nil {
-			p.writeErr(w, r, err, ecode)
-			return
-		}
-	case apc.SelfJoin:
-		//
-		// check for: a) different node, duplicate node ID, or b) same node, net-info change
-		//
-		if osi := smap.GetNode(nsi.ID()); osi != nil && !osi.Eq(nsi) {
-			ok, err := p._confirmSnode(osi, nsi) // handshake (expecting nsi in response)
-			if err != nil {
-				if !cos.IsErrRetriableConn(err) {
-					p.writeErrf(w, r, "failed to obtain node info: %v", err)
-					return
-				}
-				// starting up, not listening yet
-				// NOTE [ref0417]
-				// TODO: try to confirm asynchronously
-			} else if !ok {
-				p.writeErrf(w, r, "duplicate node ID %q (%s, %s)", nsi.ID(), osi.StringEx(), nsi.StringEx())
-				return
-			}
-			nlog.Warningf("%s: self-joining %s [err %v, confirmed %t]", p, nsi.StringEx(), err, ok)
-		}
-	}
-
-	if !config.Rebalance.Enabled {
-		regReq.Flags = regReq.Flags.Clear(cos.RebalanceInterrupted)
-		regReq.Flags = regReq.Flags.Clear(cos.NodeRestarted)
-	}
-	interrupted, restarted := regReq.Flags.IsSet(cos.RebalanceInterrupted), regReq.Flags.IsSet(cos.NodeRestarted)
-	if nsi.IsTarget() && (interrupted || restarted) {
-		if a, b := p.ClusterStarted(), p.owner.rmd.starting.Load(); !a || b {
-			// handle via rmd.starting + resumeReb
-			if p.owner.rmd.interrupted.CAS(false, true) {
-				nlog.Warningf("%s: will resume rebalance %s(%t, %t)", p, nsi.StringEx(), interrupted, restarted)
-			}
-		}
-	}
-	// when keepalive becomes a new join
-	if restarted && apiOp == apc.Keepalive {
-		apiOp = apc.SelfJoin
-	}
-
-	msg := &apc.ActMsg{Action: action, Name: nsi.ID()}
-
-	p.owner.smap.mu.Lock()
-	upd, err := p._joinKalive(nsi, regReq.Smap, apiOp, nsi.Flags, &regReq, msg)
-	p.owner.smap.mu.Unlock()
-	if err != nil {
-		p.writeErr(w, r, err)
-		return
-	}
-	if !upd {
-		if apiOp == apc.AdminJoin {
-			// TODO: respond !updated (NOP)
-			p.writeJSON(w, r, apc.JoinNodeResult{DaemonID: nsi.ID()}, "")
-		}
-		return
-	}
-
-	// go ahead to join
-	nlog.Infof("%s: %s(%q) %s (%s)", p, apiOp, action, nsi.StringEx(), regReq.Smap)
-
-	if apiOp == apc.AdminJoin {
-		rebID, err := p.mcastJoined(nsi, msg, nsi.Flags, &regReq)
-		if err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		p.writeJSON(w, r, apc.JoinNodeResult{DaemonID: nsi.ID(), RebalanceID: rebID}, "")
-		return
-	}
-
-	if apiOp == apc.SelfJoin {
-		// respond to the self-joining node with cluster-meta that does not include Smap
-		includeCSK := config.Auth.CSKEnabled()
-		md, err := p.cluMeta(cmetaFillOpt{skipSmap: true, includeCSK: includeCSK})
-		if err != nil {
-			p.writeErr(w, r, err)
-			return
-		}
-		p.writeJSON(w, r, md, path.Join(msg.Action, nsi.ID()))
-	}
-
-	go p.mcastJoined(nsi, msg, nsi.Flags, &regReq)
-}
-
-// respond to fastKalive from nodes
-func (p *proxy) fastKaliveRsp(w http.ResponseWriter, r *http.Request, smap *smapX, config *cmn.Config, sid string) {
-	fast := p.readyToFastKalive.Load()
-	if !fast {
-		var (
-			now       = mono.NanoTime()
-			cfg       = config.Keepalive
-			minUptime = max(cfg.Target.Interval.D(), cfg.Proxy.Interval.D()) << 1
-		)
-		if fast = p.keepalive.cluUptime(now) > minUptime; fast {
-			p.readyToFastKalive.Store(true) // not resetting upon a change of primary
-		}
-	}
-	if fast {
-		var (
-			senderID   = r.Header.Get(apc.HdrSenderID)
-			senderSver = r.Header.Get(apc.HdrSenderSmapVer)
-		)
-		if senderID == sid && senderSver != "" && senderSver == smap.vstr {
-			if si := smap.GetNode(sid); si != nil {
-				now := p.keepalive.heardFrom(sid)
-
-				// shared streams
-				if si.IsTarget() {
-					// (target kalive => primary)
-					p.ec.recvKalive(p, r.Header, now, p.ec.timeout())
-					p.dm.recvKalive(p, r.Header, now, p.dm.timeout())
-				} else {
-					// (primary kalive response => non-primary)
-					p.ec.respKalive(w.Header(), now, p.ec.timeout())
-					p.dm.respKalive(w.Header(), now, p.dm.timeout())
-				}
-				return
-			}
-		}
-	}
-	p.writeErr(w, r, errFastKalive, 0, Silent)
-}
-
-// when joining manually: update the node with cluster meta that does not include Smap
-// (the later gets finalized and metasync-ed upon success)
-func (p *proxy) adminJoinHandshake(smap *smapX, nsi *meta.Snode, apiOp string, includeCSK bool) (int, error) {
-	cm, err := p.cluMeta(cmetaFillOpt{skipSmap: true, includeCSK: includeCSK})
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-	nlog.Infof("%s: %s %s => (%s)", p, apiOp, nsi.StringEx(), p.owner.smap.get().StringEx())
-
-	cargs := allocCargs()
-	{
-		cargs.si = nsi
-		cargs.req = cmn.HreqArgs{Method: http.MethodPost, Path: apc.URLPathDaeAdminJoin.S, Body: cos.MustMarshal(cm)}
-		cargs.timeout = cmn.Rom.CplaneOperation()
-	}
-	res := p.call(cargs, smap)
-	err = res.err
-	status := res.status
-	if err != nil {
-		if cos.IsErrRetriableConn(res.err) {
-			err = fmt.Errorf("%s: failed to reach %s at %s:%s: %w",
-				p.si, nsi.StringEx(), nsi.PubNet.Hostname, nsi.PubNet.Port, res.err)
-		} else {
-			err = res.errorf("%s: failed to %s %s: %v", p.si, apiOp, nsi.StringEx(), res.err)
-		}
-	}
-	freeCargs(cargs)
-	freeCR(res)
-	return status, err
-}
-
-// executes under lock
-func (p *proxy) _joinKalive(nsi *meta.Snode, regSmap *smapX, apiOp string, flags cos.BitFlags, regReq *cluMeta, msg *apc.ActMsg) (upd bool, _ error) {
-	smap := p.owner.smap.get()
-	if !smap.isPrimary(p.si) {
-		return false, newErrNotPrimary(p.si, smap, "cannot "+apiOp+" "+nsi.StringEx())
-	}
-
-	var (
-		keepalive = apiOp == apc.Keepalive
-		osi       = smap.GetNode(nsi.ID())
-	)
-	if osi == nil {
-		if keepalive {
-			nlog.Warningln(p.String(), "keepalive", nsi.StringEx(), "- adding back to the", smap.StringEx())
-		}
-	} else {
-		if osi.Type() != nsi.Type() {
-			err := fmt.Errorf("unexpected node type: osi=%s, nsi=%s, %s (%t)",
-				osi.StringEx(), nsi.StringEx(), smap.StringEx(), keepalive)
-			debug.AssertNoErr(err)
-			return false, err
-		}
-		switch {
-		case keepalive:
-			upd = p.kalive(nsi, osi)
-		case regReq.Flags.IsSet(cos.NodeRestarted):
-			upd = true
-		default:
-			upd = p.rereg(nsi, osi)
-		}
-		if !upd {
-			return false, nil // ==> nothing to do
-		}
-	}
-	// check for cluster integrity errors (cie)
-	if err := smap.validateUUID(p.si, regSmap, nsi.StringEx(), 80 /* ciError */); err != nil {
-		return false, err
-	}
-
-	var (
-		err error
-	)
-	if keepalive {
-		// whether IP is in use by a different node
-		// (but only for keep-alive - the other two opcodes have been already checked via handshake)
-		if _, err = smap.IsDupNet(nsi); err != nil {
-			err = errors.New(p.String() + ": " + err.Error())
-		}
-	}
-	// when cluster's starting up
-	if a, b := p.ClusterStarted(), p.owner.rmd.starting.Load(); err == nil && (!a || b) {
-		clone := smap.clone()
-		// TODO [feature]: updated *nsi contents (e.g., different network) may not "survive" earlystart merge
-		clone.putNode(nsi, flags, false /*silent*/)
-		p.owner.smap.put(clone)
-		if a {
-			actMsgExt := p.newAmsg(msg, nil)
-			_ = p.metasyncer.sync(revsPair{clone, actMsgExt})
-		}
-		return false, nil
-	}
-
-	upd = err == nil
-	return upd, err
-}
-
-func (p *proxy) _confirmSnode(osi, nsi *meta.Snode) (bool, error) {
-	si, err := p._getSI(osi)
-	if err != nil {
-		return false, err
-	}
-	return nsi.Eq(si), nil
-}
-
-func (p *proxy) kalive(nsi, osi *meta.Snode) bool {
-	if !osi.Eq(nsi) {
-		ok, err := p._confirmSnode(osi, nsi)
-		if err != nil {
-			nlog.Errorf("%s: %s(%s) failed to obtain node info: %v", p, nsi.StringEx(), nsi.PubNet.URL, err)
-			return false
-		}
-		if !ok {
-			nlog.Errorf("%s: %s(%s) is trying to keepalive with duplicate ID", p, nsi.StringEx(), nsi.PubNet.URL)
-			return false
-		}
-		nlog.Warningf("%s: renewing registration %s (info changed!)", p, nsi.StringEx())
-		return true // NOTE: update cluster map
-	}
-
-	p.keepalive.heardFrom(nsi.ID())
-	return false
-}
-
-func (p *proxy) rereg(nsi, osi *meta.Snode) bool {
-	if !p.NodeStarted() {
-		return true
-	}
-	if osi.Eq(nsi) && osi.Flags == nsi.Flags {
-		nlog.Infoln(p.String(), "node", nsi.StringEx(), "is already _in_ - nothing to do")
-		return false
-	}
-
-	// NOTE: also ref0417 (ais/earlystart)
-	nlog.Warningf("%s: renewing %s(flags %s) => %s(flags %s)", p, osi.StringEx(), osi.Fl2S(), nsi.StringEx(), nsi.Fl2S())
-	return true
-}
-
-func (p *proxy) mcastJoined(nsi *meta.Snode, msg *apc.ActMsg, flags cos.BitFlags, regReq *cluMeta) (string, error) {
-	ctx := &smapModifier{
-		pre:         p._joinedPre,
-		post:        p._joinedPost,
-		final:       p._joinedFinal,
-		nsi:         nsi,
-		msg:         msg,
-		flags:       flags,
-		interrupted: regReq.Flags.IsSet(cos.RebalanceInterrupted),
-		restarted:   regReq.Flags.IsSet(cos.NodeRestarted),
-	}
-	if err := p._earlyGFN(ctx, ctx.nsi, msg.Action, true /*joining*/); err != nil {
-		return "", err
-	}
-	if err := p.owner.smap.modify(ctx); err != nil {
-		debug.AssertNoErr(err)
-		return "", err
-	}
-	// with rebalance
-	if ctx.rmdCtx != nil && ctx.rmdCtx.cur != nil {
-		debug.Assert(ctx.rmdCtx.rebID != "")
-		return ctx.rmdCtx.rebID, nil // xid
-	}
-
-	// [NOTE]
-	// one (arguably, cosmetic) side effect of not rebalancing is: markers and node state flags
-	// e.g. when a node crashes (and then rejoins back again) in a cluster with rebalance disabled
-	// the node's marker will state "restarted"
-	// and will remain such until the cluster gets eventually rebalanced
-
-	if ctx.gfn {
-		actMsgExt := p.newAmsgActVal(apc.ActStopGFN, nil) // "stop-gfn" timed
-		actMsgExt.UUID = ctx.nsi.ID()
-		revs := revsPair{&smapX{Smap: meta.Smap{Version: ctx.nver}}, actMsgExt}
-		_ = p.metasyncer.notify(false /*wait*/, revs) // async, failed-cnt always zero
-	}
-	return "", nil
-}
-
-func (p *proxy) _earlyGFN(ctx *smapModifier, si *meta.Snode, action string, joining bool) error {
-	smap := p.owner.smap.get()
-	if !smap.isPrimary(p.si) {
-		return newErrNotPrimary(p.si, smap, "cannot "+action+" "+si.StringEx())
-	}
-	if si.IsProxy() {
-		return nil
-	}
-	if err := p.canRebalance(); err != nil {
-		if err == errRebalanceDisabled {
-			err = nil
-		}
-		return err
-	}
-
-	if smap.CountActiveTs() == 0 {
-		return nil
-	}
-	if !joining && smap.CountActiveTs() == 1 {
-		return nil
-	}
-
-	// early-GFN notification with an empty (version-only and not yet updated) Smap and
-	// message(new target's ID)
-	msg := p.newAmsgActVal(apc.ActStartGFN, nil)
-	msg.UUID = si.ID()
-	revs := revsPair{&smapX{Smap: meta.Smap{Version: smap.Version}}, msg}
-	if fcnt := p.metasyncer.notify(true /*wait*/, revs); fcnt > 0 {
-		return fmt.Errorf("failed to notify early-gfn (%d)", fcnt)
-	}
-	ctx.gfn = true // to undo if need be
-	return nil
-}
-
-func (p *proxy) _joinedPre(ctx *smapModifier, clone *smapX) error {
-	if !clone.isPrimary(p.si) {
-		return newErrNotPrimary(p.si, clone, fmt.Sprintf("cannot add %s", ctx.nsi))
-	}
-	clone.putNode(ctx.nsi, ctx.flags, true /*silent*/)
-	if ctx.nsi.IsProxy() {
-		clone.staffIC()
-	}
-	return nil
-}
-
-// RMD is always transmitted to provide for its (RMD's) replication -
-// done under Smap lock to serialize with respect to new joins.
-func (p *proxy) _joinedPost(ctx *smapModifier, clone *smapX) {
-	if ctx.nsi.IsProxy() {
-		return
-	}
-	if err := p.canRebalance(); err != nil {
-		return
-	}
-	if !mustRebalance(ctx, clone) {
-		return
-	}
-	// new RMD
-	rmdCtx := &rmdModifier{
-		pre: func(_ *rmdModifier, clone *rebMD) {
-			clone.TargetIDs = []string{ctx.nsi.ID()}
-			clone.inc()
-		},
-		smapCtx: ctx,
-		p:       p,
-		wait:    true,
-	}
-	if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
-		debug.AssertNoErr(err)
-		return
-	}
-	rmdCtx.listen(nil)
-	ctx.rmdCtx = rmdCtx // smap modifier to reference the rmd one directly
-}
-
-func (p *proxy) _joinedFinal(ctx *smapModifier, clone *smapX) {
-	var (
-		tokens    = p.authn.revokedTokenList()
-		bmd       = p.owner.bmd.get()
-		etlMD     = p.owner.etl.get()
-		actMsgExt = p.newAmsg(ctx.msg, bmd)
-		pairs     = make([]revsPair, 0, 6)
-	)
-	// when targets join as well (redundant?, minor)
-	config, err := p.ensureConfigURLs()
-	if config == nil /*not updated*/ && err == nil {
-		config, err = p.owner.config.get()
-	}
-	if err != nil {
-		nlog.Errorln(err)
-		// proceed anyway
-	} else if config != nil {
-		pairs = append(pairs, revsPair{config, actMsgExt})
-		if config.Auth.CSKEnabled() {
-			k := p.owner.csk.load()
-			pairs = append(pairs, revsPair{k, actMsgExt})
-		}
-	}
-
-	pairs = append(pairs, revsPair{clone, actMsgExt}, revsPair{bmd, actMsgExt})
-	if etlMD != nil && etlMD.version() > 0 {
-		pairs = append(pairs, revsPair{etlMD, actMsgExt})
-	}
-
-	reb := ctx.rmdCtx != nil && ctx.rmdCtx.rebID != ""
-	if !reb {
-		// replicate RMD across (existing nodes will drop it upon version comparison)
-		rmd := p.owner.rmd.get()
-		pairs = append(pairs, revsPair{rmd, actMsgExt})
-	} else {
-		debug.Assert(ctx.rmdCtx.prev.version() < ctx.rmdCtx.cur.version())
-		actMsgExt.UUID = ctx.rmdCtx.rebID
-		pairs = append(pairs, revsPair{ctx.rmdCtx.cur, actMsgExt})
-	}
-
-	if tokens != nil {
-		pairs = append(pairs, revsPair{tokens, actMsgExt})
-	}
-	_ = p.metasyncer.sync(pairs...)
-	p.syncNewICOwners(ctx.smap, clone)
-}
-
-func (p *proxy) _syncFinal(ctx *smapModifier, clone *smapX) {
-	var (
-		actMsgExt = p.newAmsg(ctx.msg, nil)
-		pairs     = make([]revsPair, 0, 4)
-		reb       = ctx.rmdCtx != nil && ctx.rmdCtx.rebID != ""
-	)
-	pairs = append(pairs, revsPair{clone, actMsgExt})
-	if reb {
-		debug.Assert(ctx.rmdCtx.prev.version() < ctx.rmdCtx.cur.version())
-		actMsgExt.UUID = ctx.rmdCtx.rebID
-		pairs = append(pairs, revsPair{ctx.rmdCtx.cur, actMsgExt})
-	}
-	debug.Assert(clone._sgl != nil)
-
-	config, err := p.ensureConfigURLs()
-	if err != nil {
-		debug.Assert(nlog.Stopping(), err)
-		return
-	}
-	if config == nil /*not updated - including anyway*/ {
-		config, err = p.owner.config.get()
-		if err != nil {
-			debug.Assert(nlog.Stopping(), err)
-			return
-		}
-	}
-
-	pairs = append(pairs, revsPair{config, actMsgExt})
-	if config.Auth.CSKEnabled() {
-		k := p.owner.csk.load()
-		pairs = append(pairs, revsPair{k, actMsgExt})
-	}
-
-	wg := p.metasyncer.sync(pairs...)
-	if ctx.rmdCtx != nil && ctx.rmdCtx.wait {
-		wg.Wait()
-	}
+	freeBcastRes(results)
+	return rawResults, nil, false
 }
 
 /////////////////////
@@ -964,19 +416,41 @@ func (p *proxy) _syncFinal(ctx *smapModifier, clone *smapX) {
 // - cluster membership, including maintenance and decommission
 // - rebalance
 // - set-primary
-// +gen:endpoint PUT /v1/cluster[apc.QparamTransient=bool] action=[apc.ActSetConfig=cmn.ConfigToSet|apc.ActResetConfig=apc.ActMsg|apc.ActRotateLogs=apc.ActMsg|apc.ActShutdownCluster=apc.ActMsg|apc.ActDecommissionCluster=apc.ActValRmNode|apc.ActStartMaintenance=apc.ActValRmNode|apc.ActDecommissionNode=apc.ActValRmNode|apc.ActShutdownNode=apc.ActValRmNode|apc.ActRmNodeUnsafe=apc.ActValRmNode|apc.ActStopMaintenance=apc.ActMsg|apc.ActResetStats=apc.ActMsg|apc.ActClearLcache=apc.ActMsg|apc.ActXactStart=apc.ActMsg|apc.ActXactStop=apc.ActMsg|apc.ActReloadBackendCreds=apc.ActMsg|apc.ActBumpMetasync=apc.ActMsg]
-// +gen:payload apc.ActDecommissionCluster={"action": "decommission", "value": {"sid": "target_id", "skip_rebalance": false, "rm_user_data": true}}
+// +gen:endpoint PUT /v1/cluster[apc.QparamTransient=bool] \
+// action=[apc.ActSetPlacementWeights=apc.ActValPlacementWeights|\
+// apc.ActSetSoftVersion=apc.ActMsg|\
+// apc.ActSetConfig=cmn.ConfigToSet|\
+// apc.ActResetConfig=apc.ActMsg|\
+// apc.ActRotateLogs=apc.ActMsg|\
+// apc.ActShutdownCluster=apc.ActMsg|\
+// apc.ActDecommissionCluster=apc.ActValRmNode|\
+// apc.ActStartMaintenance=apc.ActValRmNode|\
+// apc.ActDecommissionNode=apc.ActValRmNode|\
+// apc.ActShutdownNode=apc.ActValRmNode|\
+// apc.ActRmNodeUnsafe=apc.ActValRmNode|\
+// apc.ActStopMaintenance=apc.ActValRmNode|\
+// apc.ActResetStats=apc.ActMsg|\
+// apc.ActClearLcache=apc.ActMsg|\
+// apc.ActXactStart=apc.ActMsg|\
+// apc.ActXactStop=apc.ActMsg|\
+// apc.ActReloadBackendCreds=apc.ActMsg|\
+// apc.ActBumpMetasync=apc.ActMsg]
+// +gen:payload apc.ActDecommissionCluster={"action": "decommission", "value": {"sid": "target_id", \
+// "skip_rebalance": false, "rm_user_data": true}}
 // +gen:payload apc.ActResetStats={"action": "reset-stats", "value": false}
 // Administrative cluster operations: configuration changes, node management, log rotation, shutdown/decommission operations.
-func (p *proxy) httpcluput(w http.ResponseWriter, r *http.Request) {
+func (p *proxy) httpcluput(w http.ResponseWriter, r *http.Request, isPub bool) {
 	apiItems, err := p.parseURL(w, r, apc.URLPathClu.L, 0, true)
 	if err != nil {
 		return
 	}
 
-	// admin access - all actions
-	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
-		return
+	// admin access via pub net - all actions
+	debug.AssertFunc(func() bool { return reqIsPub(r) == isPub })
+	if isPub {
+		if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
+			return
+		}
 	}
 
 	if nlog.Stopping() {
@@ -995,7 +469,7 @@ func (p *proxy) httpcluput(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
-	msg, err := p.readActionMsg(w, r)
+	msg, err := p.readCtrlMsg(w, r, cmn.MaxCtrlBodySize)
 	if err != nil {
 		return
 	}
@@ -1013,6 +487,14 @@ func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch msg.Action {
+	case apc.ActSetSoftVersion:
+		if msg.Name != "" || msg.Value != nil {
+			p.writeErrf(w, r, "%s takes no arguments", msg.Action)
+			return
+		}
+		p.forceSoftVersion(w, r)
+	case apc.ActSetPlacementWeights:
+		p.setPlacementWeights(w, r, msg)
 	case apc.ActSetConfig:
 		toUpdate := &cmn.ConfigToSet{}
 		if err := cos.MorphMarshal(msg.Value, toUpdate); err != nil {
@@ -1122,19 +604,26 @@ func (p *proxy) cluputMsg(w http.ResponseWriter, r *http.Request) {
 
 // +gen:payload apc.ActSetConfig={"action": "set-config", "value": {"timeout": {"send_file_time": "10m"}}}
 func (p *proxy) setCluCfgPersistent(w http.ResponseWriter, r *http.Request, toUpdate *cmn.ConfigToSet, msg *apc.ActMsg) {
+	on := rlBackendOnDemandUpdate(toUpdate)
 	ctx := &configModifier{
-		pre:      _setConfPre,
+		pre:      p._setConfPre,
 		final:    p._syncConfFinal,
 		msg:      msg,
 		toUpdate: toUpdate,
 		wait:     true,
+		lockSmap: on != nil && *on,
 	}
 	config := cmn.GCO.Get()
-	// NOTE: critical cluster-wide config updates requiring restart (of the cluster)
+
+	//
+	// assorted validations: 1 through 4
+	//
+
+	// 1. critical cluster-wide config updates require cluster restart
 	if toUpdate.Net != nil && toUpdate.Net.HTTP != nil {
 		from, _ := jsoniter.Marshal(config.Net.HTTP)
 		to, _ := jsoniter.Marshal(toUpdate.Net.HTTP)
-		whingeToUpdate("net.http", string(from), string(to))
+		_warnUpd("net.http", string(from), string(to))
 
 		// complementary
 		if toUpdate.Net.HTTP.UseHTTPS != nil {
@@ -1147,41 +636,100 @@ func (p *proxy) setCluCfgPersistent(w http.ResponseWriter, r *http.Request, toUp
 			}
 		}
 	}
-	if toUpdate.Auth != nil && toUpdate.Auth.Enabled != nil {
-		authEnabled := *toUpdate.Auth.Enabled
+	// 2. AuthN
+	if toUpdate.Auth != nil && toUpdate.Auth.ClientAuthRequired != nil {
+		clientAuthRequired := *toUpdate.Auth.ClientAuthRequired
 
-		if !config.Auth.Enabled && authEnabled {
-			// enabling auth - always validate
+		if !config.Auth.ClientAuthRequired && clientAuthRequired {
+			// requiring client authentication - always validate
 			clone := new(cmn.AuthConf)
 			cos.CopyStruct(clone, &config.Auth)
 			config.Auth.CopyTo(clone)
 
-			if ecode, err := p.validateEnableAuth(r, clone, toUpdate.Auth); err != nil {
+			if ecode, err := p.validateRequireClientAuth(r, clone, toUpdate.Auth); err != nil {
 				p.writeErr(w, r, err, ecode)
 				return
 			}
 		}
-		if config.Auth.Enabled != authEnabled {
-			whingeToUpdate("config.auth JWT/OIDC", strconv.FormatBool(config.Auth.Enabled), strconv.FormatBool(authEnabled))
-		}
-
-		if !config.Auth.CSKEnabled() && toUpdate.Auth.ClusterKey != nil {
-			cskEnabled := *toUpdate.Auth.ClusterKey.Enabled
-			if config.Auth.CSKEnabled() != cskEnabled {
-				whingeToUpdate("config.auth "+cskTag, strconv.FormatBool(config.Auth.CSKEnabled()), strconv.FormatBool(cskEnabled))
-			}
+		if config.Auth.ClientAuthRequired != clientAuthRequired {
+			_warnUpd("auth.client_auth_required", strconv.FormatBool(config.Auth.ClientAuthRequired), strconv.FormatBool(clientAuthRequired))
 		}
 	}
+	if toUpdate.Auth != nil && toUpdate.Auth.IntraCluster != nil {
+		if upd := toUpdate.Auth.IntraCluster.RequestAuth; upd != nil {
+			_warnIntraUpd("auth.intra_cluster.request_auth", config.Auth.IntraRequestAuthConfigured(), *upd)
+		}
+		if upd := toUpdate.Auth.IntraCluster.NodeJoinSecretPath; upd != nil {
+			_warnIntraUpdVal("auth.intra_cluster.node_join_secret_path", config.Auth.NodeJoinSecretPath(), *upd)
+		}
+	}
+	// 3. Tracing
 	if toUpdate.Tracing != nil {
 		from, _ := jsoniter.Marshal(config.Tracing)
 		to, _ := jsoniter.Marshal(toUpdate.Tracing)
-		whingeToUpdate("config.tracing", string(from), string(to))
+		_warnUpd("tracing", string(from), string(to))
+	}
+	// 4. config.Timeout section
+	if toUpdate.Timeout != nil {
+		if toUpdate.Timeout.CplaneOperation != nil &&
+			*toUpdate.Timeout.CplaneOperation != config.Timeout.CplaneOperation {
+			_warnUpd("timeout.cplane_operation", config.Timeout.CplaneOperation.String(), toUpdate.Timeout.CplaneOperation.String())
+		}
+		if toUpdate.Timeout.MaxKeepalive != nil &&
+			*toUpdate.Timeout.MaxKeepalive != config.Timeout.MaxKeepalive {
+			_warnUpd("timeout.max_keepalive", config.Timeout.MaxKeepalive.String(), toUpdate.Timeout.MaxKeepalive.String())
+		}
+	}
+	// 5. feature flags: the restart-required subset
+	if toUpdate.Features != nil {
+		if changed := (config.Features ^ *toUpdate.Features) & feat.RestartRequired; changed != 0 {
+			_warnUpdFeat(config.Features, *toUpdate.Features, changed)
+		}
+	}
+
+	// 6. cross-section: keepalivetracker.*.interval vs timeout.max_keepalive
+	if toUpdate.Keepalive != nil || (toUpdate.Timeout != nil && toUpdate.Timeout.MaxKeepalive != nil) {
+		if err := _checkKalive(config, toUpdate); err != nil {
+			p.writeErr(w, r, err, http.StatusBadRequest)
+			return
+		}
 	}
 
 	// do
-	if _, err := p.owner.config.modify(ctx); err != nil {
+	if _, err := p.modifyConfig(ctx); err != nil {
 		p.writeErr(w, r, err)
 	}
+}
+
+// apply the (keepalivetracker.*.interval >= timeout.max_keepalive)
+// rule to the effective post-merge values
+func _checkKalive(config *cmn.Config, toUpdate *cmn.ConfigToSet) error {
+	kalive := *config.Keepalive
+	maxKeepalive := config.Timeout.MaxKeepalive
+
+	if toUpdate.Timeout != nil && toUpdate.Timeout.MaxKeepalive != nil {
+		maxKeepalive = *toUpdate.Timeout.MaxKeepalive
+	}
+	if ka := toUpdate.Keepalive; ka != nil {
+		if ka.Proxy != nil && ka.Proxy.Interval != nil {
+			kalive.Proxy.Interval = *ka.Proxy.Interval
+		}
+		if ka.Target != nil && ka.Target.Interval != nil {
+			kalive.Target.Interval = *ka.Target.Interval
+		}
+		if err := kalive.Validate(); err != nil {
+			return err
+		}
+	}
+	if kalive.Proxy.Interval < maxKeepalive {
+		return fmt.Errorf("keepalivetracker.proxy.interval=%s should be >= timeout.max_keepalive=%s",
+			kalive.Proxy.Interval, maxKeepalive)
+	}
+	if kalive.Target.Interval < maxKeepalive {
+		return fmt.Errorf("keepalivetracker.target.interval=%s should be >= timeout.max_keepalive=%s",
+			kalive.Target.Interval, maxKeepalive)
+	}
+	return nil
 }
 
 // switch http => https, or vice versa
@@ -1204,10 +752,31 @@ func switchHTTPS(toCfg *cmn.ProxyConfToSet, fromCfg *cmn.ProxyConf, use bool) {
 	nlog.Errorln("Warning: _prior_ to restart make sure to remove all copies of cluster maps")
 }
 
-func whingeToUpdate(what, from, to string) {
+func _warnIntraUpd(knob string, cur, upd bool) {
+	_warnIntra(knob, strconv.FormatBool(cur), strconv.FormatBool(upd))
+}
+
+func _warnIntraUpdVal(knob, cur, upd string) {
+	_warnIntra(knob, "'"+cur+"'", "'"+upd+"'")
+}
+
+func _warnIntra(knob, cur, upd string) {
+	if cur == upd {
+		return
+	}
+	_warnUpd(knob, cur, upd)
+}
+
+func _warnUpd(what, from, to string) {
 	nlog.Warningf("Updating cluster %s configuration: setting %s", what, to)
 	nlog.Warningf("Prior-to-update %s values: %s", what, from)
 	nlog.Errorln("Warning: this update MAY require cluster restart")
+}
+
+func _warnUpdFeat(from, to, changed feat.Flags) {
+	nlog.Warningf("Updating cluster features: setting %v", to.Names())
+	nlog.Warningf("Prior-to-update features: %v", from.Names())
+	nlog.Errorf("Warning: restart required for %v to take effect", changed.Names())
 }
 
 func (p *proxy) resetCluCfgPersistent(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
@@ -1235,6 +804,19 @@ func (p *proxy) rotateLogs(w http.ResponseWriter, r *http.Request, msg *apc.ActM
 }
 
 func (p *proxy) setCluCfgTransient(w http.ResponseWriter, r *http.Request, toUpdate *cmn.ConfigToSet, msg *apc.ActMsg) {
+	if err := _checkTransient(toUpdate); err != nil {
+		p.writeErr(w, r, err) // cmn.ErrUnsupp => 501
+		return
+	}
+	msg.Value = toUpdate
+	args := allocBcArgs()
+	defer freeBcArgs(args)
+	args.req = cmn.HreqArgs{
+		Method: http.MethodPut,
+		Path:   apc.URLPathDae.S,
+		Body:   cos.MustMarshal(msg),
+		Query:  url.Values{apc.QparamTransient: []string{"true"}},
+	}
 	co := p.owner.config
 	co.Lock()
 	err := setConfig(toUpdate, true /* transient */)
@@ -1244,58 +826,245 @@ func (p *proxy) setCluCfgTransient(w http.ResponseWriter, r *http.Request, toUpd
 		return
 	}
 
-	msg.Value = toUpdate
-	args := allocBcArgs()
-	args.req = cmn.HreqArgs{
-		Method: http.MethodPut,
-		Path:   apc.URLPathDae.S,
-		Body:   cos.MustMarshal(msg),
-		Query:  url.Values{apc.QparamTransient: []string{"true"}},
-	}
 	args.to = core.AllNodes
 	p.bcastAndRespond(w, r, args)
-	freeBcArgs(args)
 }
 
-func _setConfPre(ctx *configModifier, clone *globalConfig) (updated bool, err error) {
-	if err = cmn.CopyProps(ctx.toUpdate, clone, apc.Cluster); err != nil {
+// Transient (in-memory, not persisted) updates do not go through setCluCfgPersistent
+// and therefore bypass its pre-flight validations. Hence, the limitations that entail:
+// - everything in cmn.ConfigRestartRequired (transient updates to restart-required knobs are meaningless)
+// - `auth` (requires validation when enabled)
+// - `keepalivetracker` (cross-section rule vs timeout.max_keepalive)
+// - `rate_limit.backend.on_demand` (requires a persistent update)
+func _checkTransient(toUpdate *cmn.ConfigToSet) error {
+	const action = "transiently update"
+	switch {
+	case toUpdate.Auth != nil:
+		return cmn.NewErrUnsupp(action, "config.auth")
+	case toUpdate.Net != nil:
+		return cmn.NewErrUnsupp(action, "config.net")
+	case toUpdate.Tracing != nil:
+		return cmn.NewErrUnsupp(action, "config.tracing")
+	case toUpdate.Memsys != nil:
+		return cmn.NewErrUnsupp(action, "config.memsys")
+	case toUpdate.Keepalive != nil:
+		return cmn.NewErrUnsupp(action, "config.keepalivetracker")
+	case toUpdate.Timeout != nil && toUpdate.Timeout.MaxKeepalive != nil:
+		return cmn.NewErrUnsupp(action, "timeout.max_keepalive")
+	case toUpdate.Timeout != nil && toUpdate.Timeout.CplaneOperation != nil:
+		return cmn.NewErrUnsupp(action, "timeout.cplane_operation")
+	case toUpdate.Features != nil:
+		return cmn.NewErrUnsupp(action, "config.features")
+	case rlBackendOnDemandUpdate(toUpdate) != nil:
+		return cmn.NewErrUnsupp(action, "config.rate_limit.backend.on_demand")
+	case toUpdate.FSP != nil:
+		return cmn.NewErrUnsupp(action, "fspaths")
+	}
+	return nil
+}
+
+// +gen:payload apc.ActSetPlacementWeights={"action": "set-placement-weights", "value": {"weights": {"t1": "1", \
+// "t2": "3", "t3": "6"}, "uuid": "cluster-uuid", "version": "42"}}
+// set all target weights at once (all zero clears them)
+// - same weights: no-op
+// - proportional weights: new Smap, no rebalance
+// - otherwise: new Smap and global rebalance
+func (p *proxy) setPlacementWeights(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
+	var value apc.ActValPlacementWeights
+	if err := cos.MorphMarshal(msg.Value, &value); err != nil {
+		p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
 		return
 	}
-	updated = true
-	return
-}
+	ratio, err := meta.CheckPlacementWeights(value.Weights)
+	if err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+	if ratio >= meta.PlacementWeightWarnRatio {
+		nlog.Warningln(p.String(), msg.Action, "- max/min placement weight ratio", ratio, ">=", meta.PlacementWeightWarnRatio)
+	}
+	if err := p.beginMembership(msg.Action); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+	defer p.endMembership()
 
-func (p *proxy) _syncConfFinal(ctx *configModifier, clone *globalConfig) {
-	var (
-		wg  *sync.WaitGroup
-		msg = p.newAmsg(ctx.msg, nil)
-	)
-	switch {
-	case clone.Auth.CSKEnabled():
-		var k *clusterKey
-		if ctx.oldConfig == nil || !ctx.oldConfig.Auth.CSKEnabled() {
-			k = p.owner.csk.gen(p.owner.smap.get().Version)
-		} else {
-			k = p.owner.csk.load()
-		}
-		wg = p.metasyncer.sync(revsPair{clone, msg}, revsPair{k, msg})
-	case ctx.oldConfig != nil && ctx.oldConfig.Auth.CSKEnabled():
-		// clear locally; usage gated by Rom.CSKEnabled()
-		p.owner.csk.reset()
-		fallthrough
-	default:
-		wg = p.metasyncer.sync(revsPair{clone, msg})
+	msg.Value = &value
+	ctx := &smapModifier{
+		pre:      p._placementWeightsRMDPre,
+		post:     _rebPost,
+		final:    p._syncFinal,
+		msg:      msg,
+		waitTout: metasyncWaitForever,
 	}
 
+	// preflight (repeated under lock)
+	ctx.smap = p.owner.smap.get()
+	preview := ctx.smap.clone()
+	if err := p._placementWeightsPre(ctx, preview); err != nil {
+		if !errors.Is(err, errSmapNoChange) {
+			p.writeErr(w, r, err, ctx.status)
+		}
+		return
+	}
+	if preview.IsWeighted() && preview.CountActiveTs() < 2 && cmn.Rom.V(4, cos.ModAIS) {
+		nlog.Warningln(p.String(), msg.Action, "with fewer than 2 active targets:", preview.StrPlacementWeights())
+	}
+	if !ctx.skipReb {
+		if err := p.notifyEarlyGFN(ctx, ctx.smap, "", nil); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+		defer p.stopEarlyGFN(ctx, "")
+	}
+
+	if err := p.owner.smap.modify(ctx); err != nil {
+		if !errors.Is(err, errSmapNoChange) {
+			if ctx.status == 0 {
+				ctx.status = http.StatusInternalServerError
+			}
+			p.writeErr(w, r, err, ctx.status)
+		}
+		return
+	}
+	nlog.Infoln(p.String(), msg.Action, preview.StringEx(), "placement weights:", preview.StrPlacementWeights())
+	if ctx.rmdCtx != nil {
+		writeXid(w, ctx.rmdCtx.rebID)
+	}
+}
+
+// validate again under the Smap lock, then persist RMD before committing the Smap
+// - RMD failure leaves weights unchanged; Smap persistence may still fail after RMD advances
+func (p *proxy) _placementWeightsRMDPre(ctx *smapModifier, clone *smapX) error {
+	if err := p._placementWeightsPre(ctx, clone); err != nil {
+		return err
+	}
+	if ctx.skipReb {
+		return nil
+	}
+	rmdCtx := &rmdModifier{pre: rmdInc, smapCtx: ctx, p: p, wait: true}
+	if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
+		return fmt.Errorf("failed to persist rebalance metadata (placement weights unchanged): %w", err)
+	}
+	ctx.rmdCtx = rmdCtx
+	return nil
+}
+
+// validate and apply weights to a private clone (preflight and locked commit)
+func (p *proxy) _placementWeightsPre(ctx *smapModifier, clone *smapX) error {
+	ctx.status = 0
+	if !p.ClusterStarted() || p.owner.rmd.starting.Load() {
+		ctx.status = http.StatusServiceUnavailable
+		return fmt.Errorf("%s: cannot update placement weights during cluster startup - retry when the cluster is ready", p)
+	}
+	if !clone.isPrimary(p.si) {
+		ctx.status = http.StatusBadRequest
+		return newErrNotPrimary(p.si, clone, "cannot set placement weights")
+	}
+
+	value := ctx.msg.Value.(*apc.ActValPlacementWeights)
+	if value.UUID != clone.UUID || value.Version != clone.Version {
+		ctx.status = http.StatusConflict
+		return fmt.Errorf("stale placement weight snapshot (%s v%d); fetch %s and retry", value.UUID, value.Version, clone)
+	}
+	if len(value.Weights) == 0 || len(value.Weights) != len(clone.Tmap) {
+		ctx.status = http.StatusBadRequest
+		return fmt.Errorf("placement weights must include all %d targets", len(clone.Tmap))
+	}
+
+	var changed bool
+	for id, weight := range value.Weights {
+		si := clone.GetTarget(id)
+		if si == nil {
+			ctx.status = http.StatusBadRequest
+			return fmt.Errorf("placement weight target %q is not in %s", id, clone)
+		}
+		if si.PlacementWeight() != weight {
+			si.SetPlacementWeight(weight)
+			changed = true
+		}
+	}
+	if !changed {
+		return errSmapNoChange
+	}
+
+	// repeat under lock: version records can change without Smap changes
+	if clone.IsWeighted() {
+		if len(clone.Tmap) < 2 {
+			ctx.status = http.StatusBadRequest
+			return fmt.Errorf("cannot set placement weights: %s has a single target", clone)
+		}
+		if err := p.checkMembersVer(ctx.smap, apc.ActSetPlacementWeights, "" /*same*/, meta.SnodeMaintDecomm); err != nil {
+			ctx.status = http.StatusConflict
+			return err
+		}
+	} else {
+		bmd := p.owner.bmd.get()
+		if bck := bmd.GetBucketWithPlacement(); bck != nil {
+			ctx.status = http.StatusConflict
+			return fmt.Errorf("cannot clear placement weights: bucket %s has %s=%q - reset it first",
+				bck.Cname(""), cmn.PropPlacementWeighting, bck.Props.Placement.Weighting)
+		}
+	}
+
+	ctx.skipReb = clone.SamePlacementWeights(&ctx.smap.Smap) || clone.CountActiveTs() < 2
+	if !ctx.skipReb {
+		if err := p.canRebalance(ctx.smap, false /*cleanup*/); err != nil {
+			ctx.status = http.StatusServiceUnavailable
+			return err
+		}
+		var ecErr error
+		p.owner.bmd.get().Range(nil, nil, func(bck *meta.Bck) bool {
+			if !_uniformPlacement(bck.Props) {
+				ecErr = checkECPlacement(bck, bck.Props, clone)
+			}
+			return ecErr != nil
+		})
+		if ecErr != nil {
+			ctx.status = http.StatusBadRequest
+			return ecErr
+		}
+	}
+
+	clone.Version++
+	return nil
+}
+
+// persistent set-config checks all members when enabling on-demand rate limiting
+// compare with the saved config since a daemon override may hide the setting
+func (p *proxy) _setConfPre(ctx *configModifier, clone *globalConfig) (bool, error) {
+	wasRLOnDemand := rlBackendOnDemand(clone.RateLimit)
+	if err := cmn.CopyProps(ctx.toUpdate, clone, apc.Cluster); err != nil {
+		return false, err
+	}
+	if !wasRLOnDemand && rlBackendOnDemand(clone.RateLimit) {
+		if err := p.checkRLOnDemandVer(p.owner.smap.get(), ctx.msg.Action); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// after set-config or remote AIS attach/detach, metasync and refresh remote AIS info as needed
+func (p *proxy) _syncConfFinal(ctx *configModifier, clone *globalConfig) {
+	msg := p.newAmsg(ctx.msg, nil)
+	wg := p.metasyncer.sync(revsPair{clone, msg})
 	if ctx.wait {
 		wg.Wait()
+	}
+	if ctx.msg.Action == apc.ActAttachRemAis || ctx.msg.Action == apc.ActDetachRemAis ||
+		!clone.Backend.EqualRemAIS(&ctx.oldConfig.Backend, p.String()) {
+		go p.remaisRefresh(&clone.ClusterConfig)
 	}
 }
 
 // xstart: rebalance, resilver, other "startables" (see xaction/api.go)
 // +gen:payload apc.ActXactStart={"action": "start-xaction", "name": "rebalance"}
 func (p *proxy) xstart(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
-	var xargs xact.ArgsMsg
+	var (
+		xargs        xact.ArgsMsg
+		singleTarget *meta.Snode
+	)
 	if msg.Value != nil {
 		if err := cos.MorphMarshal(msg.Value, &xargs); err != nil {
 			p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
@@ -1303,6 +1072,21 @@ func (p *proxy) xstart(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) 
 		}
 	}
 	xargs.Kind, _ = xact.GetKindName(xargs.Kind) // display name => kind
+	if xargs.Kind == apc.ActPrefetchObjects {
+		bck := meta.CloneBck(&xargs.Bck)
+		if err := bck.Init(p.owner.bmd); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+		msg := &apc.ActMsg{Action: apc.ActPrefetchObjects, Value: &apc.PrefetchMsg{}}
+		xid, err := p.prefetch(bck.Name, msg, bck.NewQuery())
+		if err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+		writeXid(w, xid)
+		return
+	}
 
 	// rebalance
 	if xargs.Kind == apc.ActRebalance {
@@ -1317,15 +1101,24 @@ func (p *proxy) xstart(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) 
 			p.writeErrf(w, r, "invalid limited-scope %q: (n/a bucket, %q prefix)", apc.ActRebalance, msg.Name)
 			return
 		}
-		p.rebalanceCluster(w, r, msg)
+
+		var cleanup bool
+		if xargs.Flags&xact.FlagRemoveMisplaced != 0 {
+			// special cleanup mode:
+			// piggy-back on the rebalance lifecycle (xreg, abort, status, rebID) to walk
+			// mountpaths and remove local copies of objects upon checking their respective
+			// expected locations
+			cleanup = true
+		}
+		p.rebalanceCluster(w, r, msg, cleanup, !xargs.Bck.IsEmpty())
 		return
 	}
 
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathXactions.S}
 
-	switch {
-	case xargs.Kind == apc.ActBlobDl:
+	switch xargs.Kind {
+	case apc.ActBlobDl:
 		// validate; select one target
 		args.smap = p.owner.smap.get()
 		tsi, err := p.blobdl(args.smap, &xargs, msg)
@@ -1336,14 +1129,23 @@ func (p *proxy) xstart(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) 
 		}
 		args._selected(tsi)
 		args.req.Body = cos.MustMarshal(apc.ActMsg{Action: msg.Action, Value: xargs, Name: msg.Name})
-	case xargs.Kind == apc.ActResilver && xargs.DaemonID != "":
+	case apc.ActResilver:
+		if xargs.DaemonID == "" {
+			freeBcArgs(args)
+			err := cmn.NewErrUnsupp("run resilver", "on all targets in the cluster")
+			p.writeErr(w, r, err, http.StatusNotImplemented)
+			return
+		}
 		args.smap = p.owner.smap.get()
 		tsi := args.smap.GetTarget(xargs.DaemonID)
 		if tsi == nil {
-			err := &errNodeNotFound{p.si, args.smap, "cannot resilver", xargs.DaemonID}
+			freeBcArgs(args)
+			err := &errNodeNotFound{si: p.si, smap: args.smap, msg: "cannot resilver", id: xargs.DaemonID}
 			p.writeErr(w, r, err)
 			return
 		}
+		singleTarget = tsi
+		xargs.ID = cos.GenUUID() // assign UUID
 		args._selected(tsi)
 		args.req.Body = cos.MustMarshal(apc.ActMsg{Action: msg.Action, Value: xargs})
 	default:
@@ -1357,23 +1159,29 @@ func (p *proxy) xstart(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) 
 	freeBcArgs(args)
 
 	for _, res := range results {
-		if res.err == nil {
-			if xargs.Kind == apc.ActResilver && xargs.DaemonID != "" {
-				// - UUID assigned by the selected target (see above)
-				// - not running notif listener for blob downloads - may reconsider
-				xargs.ID = string(res.bytes)
-			}
-			continue
+		if res.err != nil {
+			p.writeErr(w, r, res.toErr())
+			freeBcastRes(results)
+			return
 		}
-		p.writeErr(w, r, res.toErr())
-		freeBcastRes(results)
-		return
+		debug.Func(func() {
+			if xargs.Kind != apc.ActResilver {
+				return
+			}
+			xid := string(res.bytes)
+			debug.Assertf(xargs.ID == xid, "expecting proxy-assigned UUID %q, got %q", xargs.ID, xid)
+		})
 	}
 	freeBcastRes(results)
 
+	// IC to listen on
 	if xargs.ID != "" {
 		smap := p.owner.smap.get()
-		nl := xact.NewXactNL(xargs.ID, xargs.Kind, &smap.Smap, nil)
+		var srcs meta.NodeMap
+		if singleTarget != nil {
+			srcs = meta.NodeMap{singleTarget.ID(): singleTarget}
+		}
+		nl := xact.NewXactNL(xargs.ID, xargs.Kind, &smap.Smap, srcs)
 		p.ic.registerEqual(regIC{smap: smap, nl: nl})
 		writeXid(w, xargs.ID)
 	}
@@ -1395,7 +1203,7 @@ func (p *proxy) blobdl(smap *smapX, xargs *xact.ArgsMsg, msg *apc.ActMsg) (tsi *
 		return nil, err
 	}
 	objName := msg.Name
-	tsi, _, err = smap.HrwMultiHome(xargs.Bck.MakeUname(objName))
+	tsi, _, err = smap.HrwObjMultiHome(bck, objName)
 	return tsi, err
 }
 
@@ -1409,6 +1217,18 @@ func (p *proxy) xstop(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
 
 	xargs.Kind, _ = xact.GetKindName(xargs.Kind) // display name => kind
 
+	if !xargs.Bck.IsEmpty() {
+		np, err := cmn.NormalizeProvider(xargs.Bck.Provider)
+		if err != nil {
+			p.writeErrf(w, r, "%v: %s", err, xargs.String())
+			return
+		}
+		xargs.Bck.Provider = np
+		if xargs.Bck.IsRemoteAIS() {
+			xargs.Bck.Ns.UUID = p.a2u(xargs.Bck.Ns.UUID)
+		}
+	}
+
 	// note: of all xaction kinds only rebalance can have a "valid rebalance ID" (see `cos.GenUUID`)
 	// make an exception for rebalance: assign its kind to reinforce maintenance check below
 	if xargs.Kind == "" && xact.IsValidRebID(xargs.ID) {
@@ -1416,7 +1236,7 @@ func (p *proxy) xstop(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
 	}
 
 	// (lso + tco) special
-	p.lstca.abort(&xargs)
+	p.lstcoReg.abort(&xargs)
 
 	if xargs.Kind == apc.ActRebalance {
 		// unless forced:
@@ -1429,19 +1249,100 @@ func (p *proxy) xstop(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
 	}
 
 	body := cos.MustMarshal(apc.ActMsg{Action: msg.Action, Value: xargs})
+
 	args := allocBcArgs()
 	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathXactions.S, Body: body}
 	args.to = core.Targets
 	results := p.bcastGroup(args)
 	freeBcArgs(args)
 
+	var err error
 	for _, res := range results {
 		if res.err != nil {
-			p.writeErr(w, r, res.toErr())
+			err = res.toErr()
 			break
 		}
 	}
 	freeBcastRes(results)
+
+	if pgcStops(&xargs) {
+		if errP := p.pgcStop(&xargs, body); err == nil {
+			err = errP
+		}
+	}
+	if err != nil {
+		p.writeErr(w, r, err)
+	}
+}
+
+func (p *proxy) pgcStop(xargs *xact.ArgsMsg, body []byte) (err error) {
+	var (
+		owner string
+		smap  = p.owner.smap.get()
+	)
+	p.pagecache.abort(xargs)
+	if xargs.ID != "" {
+		psi, errV := smap.HrwProxyTask(xargs.ID)
+		if errV != nil {
+			return errV
+		}
+		owner = psi.ID()
+	}
+
+	results := p.pgcBcast(smap, body)
+	for _, res := range results {
+		if res.err == nil {
+			continue
+		}
+		if xargs.ID == "" || res.si.ID() == owner {
+			if err == nil {
+				err = res.toErr()
+			}
+		} else {
+			nlog.Warningln(p.String(), "failed to stop", xargs.String(), "on", res.si.StringEx()+":", res.err)
+		}
+	}
+	freeBcastRes(results)
+	return err
+}
+
+// terminate the cached listings of an inventory on all proxies
+func (p *proxy) pgcInvalidate(action string, bck *meta.Bck, invName string) (err error) {
+	p.pagecache.invalidate(action, bck.Bucket(), invName)
+
+	body := cos.MustMarshal(apc.ActMsg{Action: action, Name: invName, Value: bck.Bucket()})
+	results := p.pgcBcast(p.owner.smap.get(), body)
+	for _, res := range results {
+		if res.err != nil && err == nil {
+			err = res.toErr()
+		}
+	}
+	freeBcastRes(results)
+	return err
+}
+
+func (p *proxy) pgcBcast(smap *smapX, body []byte) sliceResults {
+	pr := p.primary()
+	var peers meta.Nodes
+	for id, si := range smap.Pmap {
+		if id == p.SID() || si.InMaintOrDecomm() {
+			continue
+		}
+		if ver := pr.nodeVer(si); ver != "" && !cos.VersionAtLeast(ver, cmn.Ver5_3) {
+			continue
+		}
+		peers = append(peers, si)
+	}
+	if len(peers) == 0 {
+		return nil
+	}
+	args := allocBcArgs()
+	args.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathDae.S, Body: body}
+	args.network = cmn.NetIntraControl
+	args.smap, args.selected, args.nodeCount = smap, peers, len(peers)
+	results := p.bcastSelected(args)
+	freeBcArgs(args)
+	return results
 }
 
 func (p *proxy) _checkMaint(xargs *xact.ArgsMsg) error {
@@ -1492,285 +1393,56 @@ func (p *proxy) reloadCreds(w http.ResponseWriter, r *http.Request, msg *apc.Act
 	nlog.Infoln("reloaded", tag)
 }
 
-func (p *proxy) rebalanceCluster(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
-	// note operational priority over config-disabled `errRebalanceDisabled`
-	if err := p.canRebalance(); err != nil && err != errRebalanceDisabled {
+// admin call
+func (p *proxy) rebalanceCluster(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg, cleanup, scoped bool) {
+	// disallow admin-initiated rebalance when membership change is in progress, and vice versa
+	action := apc.ActRebalance
+	if cleanup {
+		action += " --cleanup"
+	}
+	if err := p.beginMembership(action); err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
+	defer p.endMembership()
+
 	smap := p.owner.smap.get()
+	if err := p.canRebalance(smap, cleanup); err != nil {
+		p.writeErr(w, r, err)
+		return
+	}
+
+	// cleanup never preempts a running rebalance (targets refuse it) - refuse before writing xid
+	if cleanup {
+		if err := p.notifs.errRebRunning(action); err != nil {
+			p.writeErr(w, r, err)
+			return
+		}
+	}
 	if smap.CountTargets() < 2 {
 		p.writeErr(w, r, &errNotEnoughTargets{p.si, smap, 2})
 		return
 	}
-	if na := smap.CountActiveTs(); na < 2 {
-		nlog.Warningf("%s: not enough active targets (%d) - proceeding to rebalance anyway", p, na)
+	if nat := smap.CountActiveTs(); nat < 2 {
+		if cleanup {
+			p.writeErrf(w, r, "not enough active targets (%d, %s) - cannot run rebalance in cleanup mode", nat, smap.StringEx())
+			return
+		}
+		nlog.Warningf("%s: not enough active targets (%d) - proceeding to rebalance cluster anyway", p, nat)
 	}
+
 	rmdCtx := &rmdModifier{
 		pre:     rmdInc,
-		final:   rmdSync, // metasync new rmd instance
+		final:   rmdSync,
 		p:       p,
 		smapCtx: &smapModifier{smap: smap, msg: msg},
+		limited: cleanup || scoped,
 	}
-	_, err := p.owner.rmd.modify(rmdCtx)
-	if err != nil {
+	if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
 		p.writeErr(w, r, err)
 		return
 	}
 	writeXid(w, rmdCtx.rebID)
-}
-
-// gracefully remove node via apc.ActStartMaintenance, apc.ActDecommission, apc.ActShutdownNode
-// +gen:payload apc.ActStartMaintenance={"action": "start-maintenance", "value": {"sid": "target_id", "skip_rebalance": false}}
-// +gen:payload apc.ActDecommissionNode={"action": "decommission-node", "value": {"sid": "target_id", "skip_rebalance": false, "rm_user_data": true}}
-// +gen:payload apc.ActShutdownNode={"action": "shutdown-node", "value": {"sid": "target_id", "skip_rebalance": false}}
-// +gen:payload apc.ActRmNodeUnsafe={"action": "remove-node-unsafe", "value": {"sid": "target_id", "skip_rebalance": false}}
-func (p *proxy) rmNode(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
-	var (
-		opts apc.ActValRmNode
-		smap = p.owner.smap.get()
-	)
-	if err := cos.MorphMarshal(msg.Value, &opts); err != nil {
-		p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
-		return
-	}
-	si := smap.GetNode(opts.DaemonID)
-	if si == nil {
-		err := cos.NewErrNotFound(p, "node "+opts.DaemonID)
-		p.writeErr(w, r, err, http.StatusNotFound)
-		return
-	}
-	var inMaint bool
-	if smap.InMaintOrDecomm(si.ID()) {
-		// only (maintenance => decommission|shutdown) permitted
-		sname := si.StringEx()
-		switch msg.Action {
-		case apc.ActDecommissionNode, apc.ActDecommissionCluster,
-			apc.ActShutdownNode, apc.ActShutdownCluster, apc.ActRmNodeUnsafe:
-			onl := true
-			flt := nlFilter{Kind: apc.ActRebalance, OnlyRunning: &onl}
-			if nl := p.notifs.find(flt); nl != nil {
-				p.writeErrf(w, r, "rebalance[%s] is currently running, please try (%s %s) later",
-					nl.UUID(), msg.Action, si.StringEx())
-				return
-			}
-			if !smap.InMaint(si) {
-				nlog.Errorln("Warning: " + sname + " is currently being decommissioned")
-			}
-			inMaint = true
-			// proceeding anyway
-		default:
-			if smap.InMaint(si) {
-				p.writeErrMsg(w, r, sname+" is already in maintenance mode")
-			} else {
-				p.writeErrMsg(w, r, sname+" is currently being decommissioned")
-			}
-			return
-		}
-	}
-	if p.SID() == opts.DaemonID {
-		p.writeErrf(w, r, "%s is the current primary, cannot perform action %q on itself", p, msg.Action)
-		return
-	}
-
-	nlog.Infof("%s: %s(%s) opts=%v", p, msg.Action, si.StringEx(), opts)
-
-	switch {
-	case si.IsProxy():
-		if _, err := p.mcastMaint(msg, si, false /*reb*/, false /*maintPostReb*/); err != nil {
-			p.writeErr(w, r, cmn.NewErrFailedTo(p, msg.Action, si, err))
-			return
-		}
-		ecode, err := p.rmNodeFinal(msg, si, nil)
-		if err != nil {
-			p.writeErr(w, r, cmn.NewErrFailedTo(p, msg.Action, si, err), ecode)
-		}
-	case msg.Action == apc.ActRmNodeUnsafe: // target unsafe
-		if !opts.SkipRebalance {
-			err := errors.New("unsafe must be unsafe")
-			debug.AssertNoErr(err)
-			p.writeErr(w, r, err)
-			return
-		}
-		ecode, err := p.rmNodeFinal(msg, si, nil)
-		if err != nil {
-			p.writeErr(w, r, cmn.NewErrFailedTo(p, msg.Action, si, err), ecode)
-		}
-	default: // target // TODO: lookup RebalanceSkippedMarker and related comments
-		reb := !opts.SkipRebalance && cmn.GCO.Get().Rebalance.Enabled && !inMaint
-		nlog.Infof("%s: %s reb=%t", p, msg.Action, reb)
-		if reb {
-			if err := p.canRebalance(); err != nil {
-				p.writeErr(w, r, err)
-				return
-			}
-			if err := p.beginRmTarget(si, msg); err != nil {
-				p.writeErr(w, r, err)
-				return
-			}
-		}
-		rebID, err := p.rmTarget(si, msg, reb)
-		if err != nil {
-			p.writeErr(w, r, cmn.NewErrFailedTo(p, msg.Action, si, err))
-			return
-		}
-		if rebID != "" {
-			writeXid(w, rebID)
-		}
-	}
-}
-
-func (p *proxy) rmTarget(si *meta.Snode, msg *apc.ActMsg, reb bool) (rebID string, err error) {
-	var ctx *smapModifier
-	if ctx, err = p.mcastMaint(msg, si, reb, false /*maintPostReb*/); err != nil {
-		return
-	}
-	if !reb {
-		_, err = p.rmNodeFinal(msg, si, ctx)
-	} else if ctx.rmdCtx != nil {
-		rebID = ctx.rmdCtx.rebID
-		if rebID == "" && ctx.gfn { // stop early gfn
-			actMsgExt := p.newAmsgActVal(apc.ActStopGFN, nil)
-			actMsgExt.UUID = si.ID()
-			revs := revsPair{&smapX{Smap: meta.Smap{Version: ctx.nver}}, actMsgExt}
-			_ = p.metasyncer.notify(false /*wait*/, revs) // async, failed-cnt always zero
-		}
-	}
-	return
-}
-
-func (p *proxy) mcastMaint(msg *apc.ActMsg, si *meta.Snode, reb, maintPostReb bool) (*smapModifier, error) {
-	var flags cos.BitFlags
-	switch msg.Action {
-	case apc.ActDecommissionNode:
-		flags = meta.SnodeDecomm
-	case apc.ActShutdownNode, apc.ActStartMaintenance:
-		flags = meta.SnodeMaint
-		if maintPostReb {
-			debug.Assert(si.IsTarget())
-			flags |= meta.SnodeMaintPostReb
-		}
-	default:
-		err := fmt.Errorf(fmtErrInvaldAction, msg.Action,
-			[]string{apc.ActDecommissionNode, apc.ActStartMaintenance, apc.ActShutdownNode})
-		return nil, err
-	}
-
-	var (
-		dummy = meta.Snode{Flags: flags}
-	)
-	nlog.Infof("%s mcast-maint: %s, %s reb=(%t, %t), nflags=%s", p, msg, si.StringEx(), reb, maintPostReb, dummy.Fl2S())
-	ctx := &smapModifier{
-		pre:     p._markMaint,
-		post:    p._rebPostRm, // (rmdCtx.rmNode => p.rmNodeFinal when all done)
-		final:   p._syncFinal,
-		sid:     si.ID(),
-		flags:   flags,
-		msg:     msg,
-		skipReb: !reb,
-	}
-	if err := p._earlyGFN(ctx, si, msg.Action, false /*joining*/); err != nil {
-		return nil, err
-	}
-	err := p.owner.smap.modify(ctx)
-	debug.AssertNoErr(err)
-
-	return ctx, err
-}
-
-func (p *proxy) _markMaint(ctx *smapModifier, clone *smapX) error {
-	if !clone.isPrimary(p.si) {
-		return newErrNotPrimary(p.si, clone, fmt.Sprintf("cannot put %s in maintenance", ctx.sid))
-	}
-	clone.setNodeFlags(ctx.sid, ctx.flags)
-	clone.staffIC()
-	return nil
-}
-
-func (p *proxy) _rebPostRm(ctx *smapModifier, clone *smapX) {
-	if ctx.skipReb {
-		return
-	}
-	if !mustRebalance(ctx, clone) {
-		return
-	}
-	rmdCtx := &rmdModifier{
-		pre:     rmdInc,
-		p:       p,
-		smapCtx: ctx,
-		wait:    true,
-	}
-	if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
-		debug.AssertNoErr(err)
-		return
-	}
-	rmdCtx.listen(rmdCtx.postRm)
-	ctx.rmdCtx = rmdCtx
-}
-
-// +gen:payload apc.ActStopMaintenance={"action": "stop-maintenance", "value": {"sid": "target_id"}}
-func (p *proxy) stopMaintenance(w http.ResponseWriter, r *http.Request, msg *apc.ActMsg) {
-	const tag = "stop-maintenance:"
-	var (
-		opts apc.ActValRmNode
-		smap = p.owner.smap.get()
-	)
-	if err := cos.MorphMarshal(msg.Value, &opts); err != nil {
-		p.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, p.si, msg.Action, msg.Value, err)
-		return
-	}
-	si := smap.GetNode(opts.DaemonID)
-	if si == nil {
-		err := cos.NewErrNotFound(p, "node "+opts.DaemonID)
-		p.writeErr(w, r, err, http.StatusNotFound)
-		return
-	}
-
-	sname := si.StringEx()
-	pname := p.String()
-	nlog.Infoln(tag, pname, "[", msg.Action, sname, opts, "]")
-
-	if !smap.InMaint(si) {
-		p.writeErrf(w, r, "node %s is not in maintenance mode - nothing to do", si.StringEx())
-		return
-	}
-	tout := cmn.Rom.CplaneOperation()
-	if _, status, err := p.reqHealth(si, tout, nil, smap, false /*retry pub-addr*/); err != nil {
-		sleep, retries := tout/2, 4
-
-		time.Sleep(sleep)
-		for i := range retries { // retry
-			time.Sleep(sleep)
-			_, status, err = p.reqHealth(si, tout, nil, smap, true /*retry pub-addr*/)
-			if err == nil {
-				if i == 1 {
-					nlog.Infoln(tag, pname, "=>", sname, "OK after 1 attempt [", msg.Action, opts, "]")
-				} else {
-					nlog.Infoln(tag, pname, "=>", sname, "OK after", i, "attempts [", msg.Action, opts, "]")
-				}
-				break
-			}
-			if status != http.StatusServiceUnavailable {
-				p.writeErrf(w, r, "%s is unreachable: %v(%d)", sname, err, status)
-				return
-			}
-			sleep = min(sleep+time.Second, tout)
-		}
-		if err != nil {
-			debug.Assert(status == http.StatusServiceUnavailable)
-			nlog.Errorf("%s: node %s takes unusually long time to start: %v(%d) - proceeding anyway",
-				pname, sname, err, status)
-		}
-	}
-
-	rebID, err := p.mcastStopMaint(msg, &opts)
-	if err != nil {
-		p.writeErr(w, r, err)
-		return
-	}
-	if rebID != "" {
-		writeXid(w, rebID)
-	}
 }
 
 func (p *proxy) cluputItems(w http.ResponseWriter, r *http.Request, items []string) {
@@ -1812,6 +1484,11 @@ func (p *proxy) cluputItems(w http.ResponseWriter, r *http.Request, items []stri
 	case apc.ActDisableBackend:
 		p.actBackend(w, r, "disable", apc.URLPathDaeBendDisable, items)
 	case apc.LoadX509:
+		config := cmn.GCO.Get()
+		if !config.Net.HTTP.UseHTTPS {
+			p.writeErrMsg(w, r, "invalid request to reload X509 certs (running plain HTTP)")
+			return
+		}
 		if len(items) < 2 {
 			p.cluLoadX509(w, r)
 		} else if sid := items[1]; sid == p.SID() {
@@ -1820,51 +1497,12 @@ func (p *proxy) cluputItems(w http.ResponseWriter, r *http.Request, items []stri
 			smap := p.owner.smap.get()
 			node := smap.GetNode(sid)
 			if node == nil {
-				err := &errNodeNotFound{p.si, smap, "X.509 load failure:", sid}
+				err := &errNodeNotFound{si: p.si, smap: smap, msg: "X.509 load failure:", id: sid}
 				p.writeErr(w, r, err, http.StatusNotFound)
 				return
 			}
 			p.callLoadX509(w, r, node, smap)
 		}
-	}
-}
-
-func (p *proxy) actRemAis(w http.ResponseWriter, r *http.Request, action string, query url.Values) {
-	what := query.Get(apc.QparamWhat)
-	if what != apc.WhatRemoteAIS {
-		p.writeErr(w, r, fmt.Errorf(fmtUnknownQue, what))
-		return
-	}
-	if !p.ClusterStarted() {
-		const fmerr = "(config-backends modifying) remote cluster: (%t, %s)"
-		var timeout time.Duration
-		for {
-			time.Sleep(cmn.Rom.MaxKeepalive())
-			timeout += cmn.Rom.MaxKeepalive()
-			config := cmn.GCO.Get()
-			if p.ClusterStarted() {
-				break
-			}
-			if timeout > config.Timeout.Startup.D()/2 {
-				p.writeErr(w, r, fmt.Errorf("%s: failed to attach "+fmerr, p, p.ClusterStarted(), config))
-				return
-			}
-			nlog.Errorf("%s: waiting to attach "+fmerr, p, p.ClusterStarted(), config)
-		}
-	}
-	ctx := &configModifier{
-		pre:   p._remaisConf,
-		final: p._syncConfFinal,
-		msg:   &apc.ActMsg{Action: action},
-		query: query,
-		hdr:   r.Header,
-		wait:  true,
-	}
-	newConfig, err := p.owner.config.modify(ctx)
-	if err != nil {
-		p.writeErr(w, r, err)
-	} else if newConfig != nil {
-		go p._remais(&newConfig.ClusterConfig, false)
 	}
 }
 
@@ -1910,372 +1548,35 @@ func (p *proxy) actBackend(w http.ResponseWriter, r *http.Request, tag string, u
 	nlog.Infoln("done:", tag, provider)
 }
 
-// the flow: attach/detach remais => modify cluster config => _remaisConf as the pre phase
-// of the transaction
-func (p *proxy) _remaisConf(ctx *configModifier, config *globalConfig) (bool, error) {
-	var (
-		aisConf cmn.BackendConfAIS
-		action  = ctx.msg.Action
-		v       = config.Backend.Get(apc.AIS)
-	)
-	if v == nil {
-		if action == apc.ActDetachRemAis {
-			return false, fmt.Errorf("%s: remote cluster config is empty", p.si)
+// under the Smap lock, before each startup metasync; leave unknowns for re-registration
+func (p *proxy) recheckStartup(smap *smapX) (clone *smapX, msgs []string) {
+	clone = smap
+	minVer, what := p.joinReq(smap, p.owner.bmd.get())
+	if minVer == cmn.MinVerNodeJoin {
+		// an unpublished Smap may not have its weighted flag yet
+		if !smap.IsWeighted() {
+			return
 		}
-		aisConf = make(cmn.BackendConfAIS)
-	} else {
-		aisConf = cmn.BackendConfAIS{}
-		cos.MustMorphMarshal(v, &aisConf)
+		minVer, what = cmn.Ver5_2, "placement weights"
 	}
-
-	alias := ctx.hdr.Get(apc.HdrRemAisAlias)
-	if action == apc.ActDetachRemAis {
-		if _, ok := aisConf[alias]; !ok {
-			return false,
-				cmn.NewErrFailedTo(p, action, "remote cluster", errors.New("not found"), http.StatusNotFound)
-		}
-		delete(aisConf, alias)
-		if len(aisConf) == 0 {
-			aisConf = nil // unconfigure
-		}
-	} else {
-		debug.Assert(action == apc.ActAttachRemAis)
-		u := ctx.hdr.Get(apc.HdrRemAisURL)
-		detail := fmt.Sprintf("remote cluster [alias %s => %v]", alias, u)
-
-		// validation rules:
-		// rule #1: no two remote ais clusters can share the same alias (TODO: allow configuring multiple URLs per)
-		for a, urls := range aisConf {
-			if a != alias {
+	primary := p.primary()
+	for _, nodes := range []meta.NodeMap{smap.Tmap, smap.Pmap} {
+		for sid, si := range nodes {
+			ver := primary.nodeVer(si)
+			if ver == "" || sid == p.SID() || cos.VersionAtLeast(ver, minVer) {
 				continue
 			}
-			errmsg := fmt.Sprintf("%s: %s is already attached", p.si, detail)
-			if !slices.Contains(urls, u) {
-				return false, errors.New(errmsg)
+			if clone == smap {
+				clone = smap.clone()
 			}
-			nlog.Warningln(errmsg + " - proceeding anyway")
-		}
-		// rule #2: aliases and UUIDs are two distinct non-overlapping sets
-		p.remais.mu.RLock()
-		for _, remais := range p.remais.A {
-			debug.Assert(remais.Alias != alias)
-			if alias == remais.UUID {
-				p.remais.mu.RUnlock()
-				return false, fmt.Errorf("%s: alias %q cannot be equal UUID of an already attached cluster [%s => %s]",
-					p.si, alias, remais.Alias, remais.UUID)
+			msgs = append(msgs, fmt.Sprintf("%s removing %s version %s from %s - %s requires %s or later",
+				p, si.StringEx(), ver, smap.StringEx(), what, minVer))
+			if si.IsTarget() {
+				clone.delTarget(sid)
+			} else {
+				clone.delProxy(sid)
 			}
 		}
-		p.remais.mu.RUnlock()
-
-		parsed, err := url.ParseRequestURI(u)
-		if err != nil {
-			return false, cmn.NewErrFailedTo(p, action, detail, err)
-		}
-		if parsed.Scheme != "http" && parsed.Scheme != "https" {
-			return false, cmn.NewErrFailedTo(p, action, detail, errors.New("invalid URL scheme"))
-		}
-		nlog.Infof("%s: %s %s", p, action, detail)
-		aisConf[alias] = []string{u}
 	}
-	config.Backend.Set(apc.AIS, aisConf)
-
-	return true, nil
-}
-
-func (p *proxy) mcastStopMaint(msg *apc.ActMsg, opts *apc.ActValRmNode) (rebID string, err error) {
-	nlog.Infof("%s mcast-stopm: %s, %s, skip-reb=%t", p, msg, opts.DaemonID, opts.SkipRebalance)
-	ctx := &smapModifier{
-		pre:     p._stopMaintPre,
-		post:    p._stopMaintRMD,
-		final:   p._syncFinal,
-		sid:     opts.DaemonID,
-		skipReb: opts.SkipRebalance,
-		msg:     msg,
-		flags:   meta.SnodeMaint | meta.SnodeMaintPostReb, // to clear node flags
-	}
-	err = p.owner.smap.modify(ctx)
-	if ctx.rmdCtx != nil && ctx.rmdCtx.cur != nil {
-		debug.Assert(ctx.rmdCtx.cur.version() > ctx.rmdCtx.prev.version() && ctx.rmdCtx.rebID != "")
-		rebID = ctx.rmdCtx.rebID
-	}
-	return
-}
-
-func (p *proxy) _stopMaintPre(ctx *smapModifier, clone *smapX) error {
-	const efmt = "cannot take %s out of maintenance:"
-	if !clone.isPrimary(p.si) {
-		return newErrNotPrimary(p.si, clone, fmt.Sprintf(efmt, ctx.sid))
-	}
-	node := clone.GetNode(ctx.sid)
-	if node == nil {
-		ctx.status = http.StatusNotFound
-		return &errNodeNotFound{p.si, clone, fmt.Sprintf(efmt, ctx.sid), ctx.sid}
-	}
-	clone.clearNodeFlags(ctx.sid, ctx.flags)
-	if node.IsProxy() {
-		clone.staffIC()
-	}
-	return nil
-}
-
-func (p *proxy) _stopMaintRMD(ctx *smapModifier, clone *smapX) {
-	if ctx.skipReb {
-		nlog.Infoln("ctx.skip-reb", ctx.skipReb)
-		return
-	}
-	if !cmn.GCO.Get().Rebalance.Enabled {
-		return
-	}
-	if nlog.Stopping() {
-		return
-	}
-	if clone.CountActiveTs() < 2 {
-		return
-	}
-	rmdCtx := &rmdModifier{
-		pre:     rmdInc,
-		smapCtx: ctx,
-		p:       p,
-		wait:    true,
-	}
-	if _, err := p.owner.rmd.modify(rmdCtx); err != nil {
-		debug.AssertNoErr(err)
-		return
-	}
-	rmdCtx.listen(nil)
-	ctx.rmdCtx = rmdCtx
-}
-
-//////////////////////////////////////////
-// DELETE /v1/cluster - self-unregister //
-//////////////////////////////////////////
-
-// +gen:endpoint DELETE /v1/cluster/daemon/{daemon-id}
-// Remove a node from the cluster by daemon ID.
-// Used for self-initiated node removal (e.g., when a node loses all mountpaths).
-func (p *proxy) httpcludel(w http.ResponseWriter, r *http.Request) {
-	apiItems, err := p.parseURL(w, r, apc.URLPathCluDaemon.L, 1, false)
-	if err != nil {
-		return
-	}
-	var (
-		sid  = apiItems[0]
-		smap = p.owner.smap.get()
-		node = smap.GetNode(sid)
-	)
-	if node == nil {
-		err = &errNodeNotFound{p.si, smap, "cannot remove", sid}
-		p.writeErr(w, r, err, http.StatusNotFound)
-		return
-	}
-	if smap.IsPrimary(node) {
-		p.writeErrMsg(w, r, "cannot remove primary proxy", http.StatusBadRequest)
-		return
-	}
-	if p.forwardCP(w, r, nil, sid) {
-		return
-	}
-	if !p.NodeStarted() {
-		p.writeErrStatusf(w, r, http.StatusServiceUnavailable, "%s is not ready yet (starting up)", p)
-		return
-	}
-
-	// primary (and cluster) to start and finalize rebalancing status _prior_ to removing individual nodes
-	if err := p.pready(smap, true); err != nil {
-		p.writeErr(w, r, err, http.StatusServiceUnavailable)
-		return
-	}
-
-	if err := p.checkAccess(w, r, nil, apc.AceAdmin); err != nil {
-		return
-	}
-	if err := p.checkIntraCall(r.Header, false /*from primary*/); err != nil {
-		err = fmt.Errorf("%w (action %q)", err, apc.ActSelfRemove)
-		p.writeErr(w, r, err)
-		return
-	}
-
-	senderID := r.Header.Get(apc.HdrSenderID)
-	if senderID != sid {
-		err = fmt.Errorf("expecting %s by %s, got a wrong node ID (%s != %s)", apc.ActSelfRemove, node.StringEx(), senderID, sid)
-		p.writeErr(w, r, err)
-		return
-	}
-
-	if ecode, err := p.mcastUnreg(&apc.ActMsg{Action: apc.ActSelfRemove}, node); err != nil {
-		p.writeErr(w, r, err, ecode)
-	} else {
-		v := &p.rproxy.removed
-		v.mu.Lock()
-		if v.m == nil {
-			v.m = make(meta.NodeMap, 4)
-		}
-		v.m[node.ID()] = node
-		v.mu.Unlock()
-	}
-}
-
-// post-rebalance or post no-rebalance - last step removing a node
-// (with msg.Action defining semantics)
-func (p *proxy) rmNodeFinal(msg *apc.ActMsg, si *meta.Snode, ctx *smapModifier) (int, error) {
-	var (
-		smap    = p.owner.smap.get()
-		node    = smap.GetNode(si.ID())
-		timeout = cmn.Rom.CplaneOperation()
-	)
-	if node == nil {
-		txt := "cannot \"" + msg.Action + "\""
-		return http.StatusNotFound, &errNodeNotFound{p.si, smap, txt, si.ID()}
-	}
-
-	var (
-		err   error
-		ecode int
-		cargs = allocCargs()
-		body  = cos.MustMarshal(msg)
-		sname = node.StringEx()
-	)
-	cargs.si, cargs.timeout = node, timeout
-	switch msg.Action {
-	case apc.ActShutdownNode, apc.ActRmNodeUnsafe, apc.ActStartMaintenance, apc.ActDecommissionNode:
-		cargs.req = cmn.HreqArgs{Method: http.MethodPut, Path: apc.URLPathDae.S, Body: body}
-	default:
-		return 0, fmt.Errorf(fmtErrInvaldAction, msg.Action,
-			[]string{apc.ActShutdownNode, apc.ActStartMaintenance, apc.ActDecommissionNode, apc.ActRmNodeUnsafe})
-	}
-
-	nlog.InfoDepth(1, p.String(), msg.Action, sname)
-	res := p.call(cargs, smap)
-	err = res.unwrap()
-	freeCargs(cargs)
-	freeCR(res)
-
-	if err != nil {
-		emsg := fmt.Sprintf("%s: (%s %s) final: %v - proceeding anyway...", p, msg, sname, err)
-		switch msg.Action {
-		case apc.ActShutdownNode, apc.ActDecommissionNode: // expecting EOF
-			if !cos.IsAnyEOF(err) {
-				nlog.Errorln(emsg)
-			}
-		case apc.ActRmNodeUnsafe:
-			if cmn.Rom.V(4, cos.ModAIS) {
-				nlog.Errorln(emsg)
-			}
-		default:
-			nlog.Errorln(emsg)
-		}
-		err = nil // NOTE: proceeding anyway
-	}
-
-	switch msg.Action {
-	case apc.ActDecommissionNode, apc.ActRmNodeUnsafe:
-		ecode, err = p.mcastUnreg(msg, node)
-	case apc.ActStartMaintenance, apc.ActShutdownNode:
-		if ctx != nil && ctx.rmdCtx != nil && ctx.rmdCtx.rebID != "" {
-			// final step executing shutdown and start-maintenance transaction:
-			// setting si.Flags |= cluster.SnodeMaintPostReb
-			// (compare w/ rmTarget --> p.mcastMaint above)
-			_, err = p.mcastMaint(msg, node, false /*reb*/, true /*maintPostReb*/)
-		}
-	}
-	if err != nil {
-		nlog.Errorf("%s: (%s %s) FATAL: failed to update %s: %v", p, msg, sname, p.owner.smap.get(), err)
-	}
-	return ecode, err
-}
-
-func (p *proxy) mcastUnreg(msg *apc.ActMsg, si *meta.Snode) (ecode int, err error) {
-	nlog.Infof("%s mcast-unreg: %s, %s", p, msg, si.StringEx())
-	ctx := &smapModifier{
-		pre:     p._unregNodePre,
-		final:   p._syncFinal,
-		msg:     msg,
-		sid:     si.ID(),
-		skipReb: true,
-	}
-	err = p.owner.smap.modify(ctx)
-	return ctx.status, err
-}
-
-func (p *proxy) _unregNodePre(ctx *smapModifier, clone *smapX) error {
-	const verb = "remove"
-	sid := ctx.sid
-	if !clone.isPrimary(p.si) {
-		return newErrNotPrimary(p.si, clone, fmt.Sprintf("cannot cancel %s %s", verb, sid))
-	}
-	node := clone.GetNode(sid)
-	if node == nil {
-		ctx.status = http.StatusNotFound
-		return &errNodeNotFound{p.si, clone, "failed to " + verb, sid}
-	}
-	if node.IsProxy() {
-		clone.delProxy(sid)
-		nlog.Infof("%s %s (num proxies %d)", verb, node.StringEx(), clone.CountProxies())
-		clone.staffIC()
-	} else {
-		clone.delTarget(sid)
-		nlog.Infof("%s %s (num targets %d)", verb, node.StringEx(), clone.CountTargets())
-	}
-	p.rproxy.nodes.Delete(ctx.sid)
-	return nil
-}
-
-// rebalance's `can`: factors not including cluster map
-func (p *proxy) canRebalance() (err error) {
-	if nlog.Stopping() {
-		return p.errStopping()
-	}
-	smap := p.owner.smap.get()
-	if err = smap.validate(); err != nil {
-		return
-	}
-	if !smap.IsPrimary(p.si) {
-		err = newErrNotPrimary(p.si, smap)
-		debug.AssertNoErr(err)
-		return
-	}
-	// NOTE: cluster startup handles rebalance elsewhere (see p.resumeReb), and so
-	// all rebalance-triggering events (shutdown, decommission, maintenance, etc.)
-	// are not permitted and will fail during startup.
-	if err = p.pready(smap, true); err != nil {
-		return
-	}
-	if !cmn.GCO.Get().Rebalance.Enabled {
-		err = errRebalanceDisabled
-	}
-	return
-}
-
-// rebalance's `must`: compares previous and current (cloned, updated) Smap
-// TODO: bmd.num-buckets == 0 would be an easy one to check
-func mustRebalance(ctx *smapModifier, cur *smapX) bool {
-	if !cmn.GCO.Get().Rebalance.Enabled {
-		return false
-	}
-	if nlog.Stopping() {
-		return false
-	}
-	prev := ctx.smap
-	if prev.CountActiveTs() == 0 {
-		return false
-	}
-	if ctx.interrupted || ctx.restarted {
-		return true
-	}
-
-	// active <=> inactive transition
-	debug.Assert(prev.version() < cur.version())
-	for _, tsi := range cur.Tmap {
-		// added an active one or activated previously inactive
-		if !tsi.InMaintOrDecomm() && prev.GetActiveNode(tsi.ID()) == nil {
-			return true
-		}
-	}
-	for _, tsi := range prev.Tmap {
-		// removed an active one or deactivated previously active
-		if !tsi.InMaintOrDecomm() && cur.GetActiveNode(tsi.ID()) == nil {
-			return true
-		}
-	}
-	return false
+	return clone, msgs
 }

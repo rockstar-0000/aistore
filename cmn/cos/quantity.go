@@ -1,6 +1,7 @@
 // Package cos provides common low-level types and utilities for all aistore projects
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cos
 
@@ -41,12 +42,12 @@ func ParseQuantity(quantity string) (ParsedQuantity, error) {
 		idx     int
 		number  string
 		parsedQ ParsedQuantity
-		sb      strings.Builder
+		sb      SB
 	)
 	quantity = strings.ReplaceAll(quantity, " ", "")
-	sb.Grow(len(quantity)) // at most all digits
+	sb.Init(len(quantity)) // at most all digits
 	for ; idx < len(quantity) && unicode.IsDigit(rune(quantity[idx])); idx++ {
-		sb.WriteByte(quantity[idx])
+		sb.WriteUint8(quantity[idx])
 	}
 	number = sb.String()
 

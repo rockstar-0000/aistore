@@ -1,13 +1,16 @@
 // Package jsp (JSON persistence) provides utilities to store and load arbitrary
 // JSON-encoded structures with optional checksumming and compression.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package jsp
 
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"hash"
 	"io"
 
@@ -25,10 +28,14 @@ const (
 
 func Encode(ws cos.WriterAt, v any, opts Options) error {
 	var (
+		zw  *lz4.Writer
 		h   hash.Hash
 		w   io.Writer = ws
 		off int
 	)
+	//
+	// 1. header
+	//
 	if opts.Signature {
 		var (
 			prefix [prefLen]byte
@@ -52,19 +59,22 @@ func Encode(ws cos.WriterAt, v any, opts Options) error {
 		binary.BigEndian.PutUint32(prefix[off:], flags)
 		off += cos.SizeofI32
 
-		w.Write(prefix[:])
+		if _, err := w.Write(prefix[:]); err != nil {
+			return err
+		}
 		debug.Assert(off == prefLen)
 	}
 	if opts.Checksum {
 		var cksum [cos.SizeXXHash64]byte
-		w.Write(cksum[:]) // reserve for checksum
+		if _, err := w.Write(cksum[:]); err != nil { // reserve for checksum
+			return err
+		}
 	}
 	if opts.Compress {
-		zw := lz4.NewWriter(w)
+		zw = lz4.NewWriter(w)
 		errN := zw.Apply(lz4.BlockSizeOption(lz4BufferSize))
 		debug.AssertNoErr(errN)
 		w = zw
-		defer zw.Close()
 	}
 	if opts.Checksum {
 		h = onexxh.New64()
@@ -72,19 +82,35 @@ func Encode(ws cos.WriterAt, v any, opts Options) error {
 		w = io.MultiWriter(h, w)
 	}
 
-	encoder := cos.JSON.NewEncoder(w)
+	//
+	// 2. data
+	//
+	var (
+		encoder      = cos.JSON.NewEncoder(w)
+		errEn, errCl error
+	)
 	if opts.Indent {
 		encoder.SetIndent("", "  ")
 	}
-	if err := encoder.Encode(v); err != nil {
-		return err
+	errEn = encoder.Encode(v)
+	if zw != nil {
+		errCl = zw.Close()
 	}
+	if errEn != nil {
+		return errEn
+	}
+	if errCl != nil {
+		return errCl
+	}
+
+	//
+	// 3. checksum
+	//
 	if opts.Checksum {
 		if _, err := ws.WriteAt(h.Sum(nil), int64(off)); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
@@ -94,7 +120,7 @@ func Decode(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) {
 			prefix  [prefLen]byte
 			metaVer uint32
 		)
-		if _, err := r.Read(prefix[:]); err != nil {
+		if _, err := io.ReadFull(r, prefix[:]); err != nil {
 			return nil, err
 		}
 		l := len(signature)
@@ -122,8 +148,9 @@ func Decode(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) {
 	}
 
 	if opts.Checksum {
-		return _decksum(r, v, opts, tag)
+		return withChecksum(r, v, opts, tag)
 	}
+	// otherwise, decode without checksum
 	if opts.Compress {
 		r = lz4.NewReader(r)
 	}
@@ -134,9 +161,9 @@ func Decode(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) {
 	return nil, nil
 }
 
-func _decksum(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) {
+func withChecksum(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) {
 	var cksum [cos.SizeXXHash64]byte
-	if _, err := r.Read(cksum[:]); err != nil {
+	if _, err := io.ReadFull(r, cksum[:]); err != nil {
 		return nil, err
 	}
 
@@ -153,13 +180,9 @@ func _decksum(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) 
 		return nil, err
 	}
 
-	// We have already parsed `v` but there is still the possibility that `\n` remains
-	// not read. Read it to include into the final checksum.
-	b, err := cos.ReadAllN(rr, cos.ContentLengthUnknown)
-	if err != nil {
+	if err := drainEOL(rr); err != nil {
 		return nil, err
 	}
-	debug.Assert(len(b) == 0 || (len(b) == 1 && b[0] == '\n'), b)
 
 	actual := h.Sum(nil)
 	actualCksum := binary.BigEndian.Uint64(actual)
@@ -168,4 +191,28 @@ func _decksum(r io.Reader, v any, opts Options, tag string) (*cos.Cksum, error) 
 	}
 
 	return cos.NewCksum(cos.ChecksumOneXxh, hex.EncodeToString(actual)), nil
+}
+
+func drainEOL(r io.Reader) error {
+	var (
+		b      [1]byte
+		n, err = r.Read(b[:])
+	)
+	debug.AssertFunc(func() bool { return err == nil || cos.IsOkEOF(err) }, err)
+	if n == 0 {
+		return nil
+	}
+	switch b[0] {
+	case '\n':
+		return nil
+	case '\r':
+		n, err = r.Read(b[:])
+		debug.AssertFunc(func() bool { return err == nil || cos.IsOkEOF(err) }, err)
+		if n == 0 || b[0] == '\n' {
+			return nil
+		}
+		return fmt.Errorf("jsp: trailing garbage (%x, %b) after JSON", b[0], b[0])
+	default:
+		return errors.New("jsp: trailing garbage after JSON (expected optional newline)")
+	}
 }

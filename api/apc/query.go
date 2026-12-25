@@ -1,8 +1,15 @@
 // Package apc: API control messages and constants
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package apc
+
+import (
+	"fmt"
+
+	"github.com/NVIDIA/aistore/cmn/cos"
+)
 
 //
 // NOTE: when adding new (or changing existing) query parameters, see ais/dpq.go comment on _categories_.
@@ -13,6 +20,8 @@ const (
 	QparamWhat = "what" // "smap" | "bmd" | "config" | "stats" | "xaction" ... (enum below)
 
 	QparamProps = "props" // e.g. "checksum, size"|"atime, size"|"cached"|"bucket, size"| ...
+
+	QparamHeadProps = QparamProps // Comma-separated object properties (e.g. name,size or checksum,version). An empty value selects name and size.
 
 	QparamTransient = "transient" // transient - in-memory only
 
@@ -26,16 +35,13 @@ const (
 	QparamETLFQN           = "etl_fqn"
 	QparamETLSecret        = "etl_secret" // secret generated during ETL init to validate directly target access from trusted ETL
 
-	QparamRegex      = "regex"       // dsort: list regex
-	QparamOnlyActive = "only_active" // dsort: list only active
-
 	// remove existing custom keys and store new custom metadata
 	// NOTE: making an s/_/-/ naming exception because of the namesake CLI usage
 	QparamNewCustom = "set-new-custom"
 
 	// Main bucket query params.
-	QparamProvider  = "provider"  // Backend provider type (ais, s3, gcp, azure, etc.)
-	QparamNamespace = "namespace" // Namespace for remote buckets and cross-cluster operations
+	QparamProvider  = "provider"  // Backend provider: one of "ais", "aws", "gcp", "azure", "oci". Defaults to "ais".
+	QparamNamespace = "namespace" // Bucket namespace; used for remote buckets and cross-cluster operations. Leave empty for the default namespace.
 
 	// e.g., usage: copy bucket, copy object
 	QparamBckTo = "bck_to"    // Destination bucket for copy/move operations
@@ -46,7 +52,7 @@ const (
 	// By default, when existence of a remote buckets is confirmed the bucket's
 	// metadata gets automatically (and transactionally) added to the cluster's BMD.
 	// This query parameter can be used to override the default behavior.
-	QparamDontAddRemote = "dont_add_remote_bck_md" // Don't add remote bucket to cluster BMD
+	QparamDontAddRemote = "dont_add_remote_bck_md" // Skip auto-registering the remote bucket in cluster metadata (by default, remote buckets are registered on first access).
 
 	// Add remote bucket to BMD _unconditionally_ and without executing HEAD request
 	// (to check access and load the bucket's properties)
@@ -63,20 +69,20 @@ const (
 
 	// (api.GetBucketInfo)
 	// NOTE: non-empty value indicates api.GetBucketInfo; "true" value further requires "with remote obj-s"
-	QparamBinfoWithOrWithoutRemote = "bsumm_remote" // Include remote objects in bucket summary/info
+	QparamBinfoWithOrWithoutRemote = "bsumm_remote" // Request bucket info (any non-empty value); set to "true" to also include remote (out-of-cluster) objects in the summary.
 
 	// "presence" in a given cluster shall not be confused with "existence" (possibly, remote).
 	// See also:
 	// - Flt* enum below
 	// - ListObjsMsg flags, docs/providers.md (for terminology)
-	QparamFltPresence = "presence" // Filter bucket/object by presence state (FltExists, FltPresent, etc.)
+	QparamFltPresence = "presence" // Presence filter (integer code): 0 exists, 1 exists-no-props, 2 present, 3 present-no-props, 4 present-in-cluster, 5 exists-outside-cluster.
 
 	// APPEND(object) operation - QparamAppendType enum below
 	QparamAppendType   = "append_type"   // Type of append operation (append, flush)
 	QparamAppendHandle = "append_handle" // Handle for ongoing append operations
 
-	// HTTP bucket support.
-	QparamOrigURL = "original_url" // Original URL for HTTP bucket objects
+	// ETL webserver support.
+	QparamOrigURL = "original_url" // Original URL passed to ETL webservers
 
 	// Get logs
 	QparamLogSev  = "severity" // see { LogInfo, ...} enum
@@ -151,11 +157,31 @@ const (
 
 	// Request to restore an object
 	QparamECObject = "object"
+	// generation-qualified reads of pre-5.3 FNTL peers
+	QparamECLegacyBase = "ec_legacy_base"
+	QparamECGeneration = "ec_generation"
 
+	// AIS native multipart APIs use
+	// canonical S3 constants
 	QparamMptUploads  = "uploads"    // Start multipart upload
 	QparamMptUploadID = "uploadId"   // Complete, abort, or list parts of specific multipart upload
 	QparamMptPartNo   = "partNumber" // Part number for multipart upload
+
+	// GET and HEAD: requested object version - exact match only (no multi-versioning)
+	QparamVersionID = "versionId"
 )
+
+// validate a decoded versionId or uploadId; both are opaque
+func ValidateOpaqueID(key, id string) error {
+	const maxLen = cos.KiB
+	switch {
+	case id == "":
+		return fmt.Errorf("empty %s", key)
+	case len(id) > maxLen:
+		return fmt.Errorf("%s is too long (%d > %d bytes)", key, len(id), maxLen)
+	}
+	return nil
+}
 
 // QparamFltPresence enum.
 //
@@ -193,12 +219,12 @@ const (
 	FlushOp  = "flush"
 )
 
-// health
+// public health probes
+// (compare with "internal health protocol" below)
 const (
 	QparamHealthReadiness = "readiness" // used by external watchdogs (K8s)
 	QparamHealthReady     = QparamHealthReadiness + "=true"
 
-	QparamAskPrimary      = "apr" // true: the caller is directing health request to primary
 	QparamPrimaryReadyReb = "prr" // true: check whether primary is ready to start rebalancing cluster
 )
 
@@ -211,17 +237,19 @@ const (
 	QparamIsGFNRequest     = "gfn" // true if the request is a Get-From-Neighbor
 	QparamRebStatus        = "rbs" // true: get detailed rebalancing status
 	QparamRebData          = "rbd" // true: get EC rebalance data (pulling data if push way fails)
-	QparamClusterInfo      = "cii" // true: /Health to return `cos.NodeStateInfo` including cluster metadata versions and state flags
 	QparamOWT              = "owt" // object write transaction enum { OwtPut, ..., OwtGet* }
+	QparamPageBytes        = "pgb" // byte limit of a target's NBI page (owner proxy => target)
 
-	QparamTID = "tid" // designated target
+	//
+	// internal health protocol: bootstrap, elections, and peer discovery
+	//
+	QparamAskPrimary  = "apr" // require a primary responder; alone, does not wait for cluster startup
+	QparamClusterInfo = "cii" // return cos.NodeStateInfo, including metadata versions and state flags
+
+	// combines QparamClusterInfo and QparamAskPrimary: the responder must be primary and return NodeStateInfo
+	QparamPrimaryCii = QparamClusterInfo + "-" + QparamAskPrimary
 
 	QparamDontResilver = "dntres" // true: do not resilver data off of mountpaths that are being disabled/detached
-
-	// dsort
-	QparamTotalCompressedSize       = "tcs"
-	QparamTotalInputShardsExtracted = "tise"
-	QparamTotalUncompressedSize     = "tunc"
 
 	// 2PC transactions - control plane
 	QparamNetwTimeout  = "xnt" // [begin, start-commit] timeout
@@ -238,14 +266,24 @@ const (
 	// added in v4.1
 	QparamSmapVer = "vpams"
 	QparamNonce   = "x"
-	QparamHMAC    = "u"
+	QparamSig     = "u"
+
+	// GetBatch: designated target
+	// Prefetch: targets to run on, one value per target (tid=t1&tid=t2)
+	QparamTID   = "tid"
+	QparamColoc = "coloc" // colocation hint: enum { 0=ColocNone, 1=ColocOne, 2=ColocTwo }
+
+	// System
+	QparamSystem = "sys"
 )
 
-// QparamWhat enum.
+// public QparamWhat selectors; supported values depend on the endpoint
+// public node-level relays: see revPubWhat in ais/prxrev.go
 const (
 	// cluster metadata
-	WhatSmap = "smap"
-	WhatBMD  = "bmd"
+	WhatSoftVersion = "soft_version" // cluster: node software versions (primary)
+	WhatSmap        = "smap"
+	WhatBMD         = "bmd"
 
 	// config
 	WhatNodeConfig    = "config"         // query specific node for (cluster config + overrides, local config)
@@ -257,34 +295,41 @@ const (
 	// stats and status
 	WhatNodeStats          = "node_stats"  // redundant
 	WhatNodeStatsAndStatus = "node_status" // current
+	WhatSoftwareVersion    = "software_version"
 
 	WhatDiskRWUtilCap = "disk" // read/write stats, disk utilization, capacity
 
 	WhatMetricNames = "metrics"
 
 	// assorted
-	WhatMountpaths = "mountpaths"
-	WhatRemoteAIS  = "remote"
-	WhatSmapVote   = "smapvote"
-	WhatSysInfo    = "sysinfo"
-	WhatTargetIPs  = "target_ips" // comma-separated list of all target IPs (compare w/ GetWhatSnode)
+	WhatMountpaths  = "mountpaths"
+	WhatRemoteAIS   = "remote"
+	WhatRemaisNodes = "remote_nodes" // WhatRemoteAIS as currently seen by each node
+	WhatSysInfo     = "sysinfo"
+	WhatTargetIPs   = "target_ips" // comma-separated list of all target IPs (compare w/ GetWhatSnode)
 
 	// log
 	WhatLog = "log"
 
+	// node
+	WhatSnode = "snode"
+
 	// xactions
 	WhatOneXactStatus   = "status"      // IC status by uuid (returns a single matching xaction or none)
 	WhatAllXactStatus   = "status_all"  // ditto - all matching xactions
-	WhatXactStats       = "getxstats"   // stats: xaction by uuid
 	WhatQueryXactStats  = "qryxstats"   // stats: all matching xactions
 	WhatAllRunningXacts = "running_all" // e.g. e.g.: put-copies[D-ViE6HEL_j] list[H96Y7bhR2s] ...
 
-	// internal
-	WhatSnode    = "snode"
-	WhatICBundle = "ic_bundle"
-
 	// tls
 	WhatCertificate = "tls_certificate"
+)
+
+// intra-cluster QparamWhat (internal use)
+// excluded from public /v1/reverse/daemon
+const (
+	WhatXactStats = "getxstats" // stats: xaction by uuid
+	WhatICBundle  = "ic_bundle" // IC peer sync: Smap and xaction ownership table
+	WhatSmapVote  = "smapvote"  // primary startup, force-join
 )
 
 // QparamLogSev enum.

@@ -1,12 +1,13 @@
 // Package xact provides core functionality for the AIStore eXtended Actions (xactions).
 /*
- * Copyright (c) 2021-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package xs
 
 import (
-	"encoding/binary"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/NVIDIA/aistore/cmn"
@@ -17,96 +18,109 @@ import (
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
-	"github.com/NVIDIA/aistore/transport"
+	"github.com/NVIDIA/aistore/sys"
 	"github.com/NVIDIA/aistore/transport/bundle"
+	"github.com/NVIDIA/aistore/xact"
 )
 
-const apairDeleted int64 = -1
-
-type (
-	apair struct {
-		last     atomic.Int64 // last progress update
-		progress atomic.Int64 // num visited objects
+type sentinel struct {
+	r      core.Xact
+	base   *xact.Base
+	config *cmn.Config
+	smap   *meta.Smap
+	pend   struct {
+		mu   sync.Mutex
+		last map[string]int64 // pending peer => last reply
+		p    []string         // peers to poll (quiesce goroutine)
+		i    int64            // last poll interval
 	}
-	sentinel struct {
-		r    core.Xact
-		pend struct {
-			m map[string]*apair // map [tid => apair]
-			p []string          // reusable slice [tid]
-			i atomic.Int64      // periodic log & progress
-			n atomic.Int64      // current num running (<= `nat`)
-		}
-		nat int
-	}
-)
+	nat    int
+	txDone atomic.Bool // this target: all outbound data sent and received by peers
+}
 
-func (s *sentinel) init(r core.Xact, smap *meta.Smap, nat int) {
+func (s *sentinel) init(r core.Xact, base *xact.Base, dm *bundle.DM, config *cmn.Config, smap *meta.Smap, nat int) {
 	s.r = r
+	s.base = base
+	s.config = config
+	s.smap = smap
 	s.nat = nat
-	s.pend.n.Store(int64(nat - 1))
-	s.pend.m = make(map[string]*apair, nat-1)
+	if nat <= 1 {
+		return // single-target (no peers to coordinate with)
+	}
+	if dm == nil {
+		return
+	}
+	debug.Assert(config != nil)
+	s.pend.last = make(map[string]int64, nat-1)
 	for tid := range smap.Tmap {
 		if tid == core.T.SID() || smap.InMaintOrDecomm(tid) {
 			continue
 		}
-		s.pend.m[tid] = &apair{}
+		s.pend.last[tid] = 0
 	}
-	debug.Assert(nat > 1)
 }
 
 func (s *sentinel) cleanup() {
-	clear(s.pend.m)
-	s.pend.p = s.pend.p[:0]
+	s.pend.mu.Lock()
+	s.pend.last = nil
+	s.pend.mu.Unlock()
+	s.pend.p = nil
 }
 
-func (s *sentinel) bcast(uuid string, dm *bundle.DM, abortErr error) {
-	o := transport.AllocSend()
-	o.Hdr.Opcode = transport.OpcDone
-	if uuid != "" {
-		o.Hdr.Opaque = cos.UnsafeB(uuid)
-	}
-	if abortErr != nil {
-		if isErrRecvAbort(abortErr) {
-			return // do nothing
-		}
-		o.Hdr.Opcode = transport.OpcAbort
-		o.Hdr.ObjName = abortErr.Error() // (compare w/ sendTerm)
-	}
-
-	err := dm.Bcast(o, nil /*roc*/)
-
-	switch {
-	case abortErr != nil:
-		nlog.WarningDepth(1, s.r.Name(), "aborted [", abortErr, err, "]")
-	case err != nil:
-		nlog.WarningDepth(1, s.r.Name(), err)
-	default:
-		if cmn.Rom.V(4, cos.ModXs) {
-			nlog.Infoln(s.r.Name(), "done")
+// owner teardown (tco, archive):
+// drain outbound streams before notifying peers; keep receiving until all peers are done
+func (s *sentinel) closeDM(dm *bundle.DM) {
+	if err := dm.Close(s.base.AbortErr()); err != nil {
+		s.base.AbortByOwner(err)
+	} else if !s.base.IsAborted() {
+		s.txDone.Store(true)
+		s.base.BcastCtrl(s.smap, "", xact.OpcodeDone, nil)
+		s.initLast(mono.NanoTime())
+		if s.base.Quiesce(s.qival(), s.qcb) == core.QuiDone {
+			dm.SkipRxQuiesce()
 		}
 	}
+	dm.UnregRecv()
 }
 
 func (s *sentinel) initLast(now int64) {
-	for tid := range s.pend.m {
-		apair := s.pend.m[tid]
-		apair.last.CAS(0, now)
+	s.pend.mu.Lock()
+	for tid := range s.pend.last {
+		s.pend.last[tid] = now
 	}
+	s.pend.mu.Unlock()
 }
 
-func (s *sentinel) qcb(dm *bundle.DM, tot, ival, progressTimeout time.Duration, ecnt int) core.QuiRes {
+// Qival returns the quiesce check interval based on config
+func (s *sentinel) qival() time.Duration {
+	return cos.ClampDuration(s.config.Timeout.MaxHostBusy.D(), 10*time.Second, time.Minute)
+}
+
+func (s *sentinel) qcb(tot time.Duration) core.QuiRes {
+	s.pend.mu.Lock()
+	n := len(s.pend.last)
+	s.pend.mu.Unlock()
+	if n == 0 {
+		return core.QuiDone
+	}
+	// have "pending" targets
+	progressTimeout := max(s.config.Timeout.SendFile.D(), s.qival())
+	return s._qcb(tot, s.qival(), progressTimeout, s.r.ErrCnt())
+}
+
+func (s *sentinel) _qcb(tot, ival, progressTimeout time.Duration, ecnt int) core.QuiRes {
 	i := int64(tot / ival)
-	if i <= s.pend.i.Load() {
+	if i <= s.pend.i {
 		return core.QuiActive
 	}
-	s.pend.i.Store(i)
+	s.pend.i = i
 
 	// 1. log
 	s.pending()
 	if ecnt > 0 {
 		nlog.Warningln(s.r.Name(), "quiescing [", tot, "errs:", ecnt, "pending:", s.pend.p, "]")
 	} else {
-		nlog.Warningln(s.r.Name(), "quiescing [", tot, s.pend.p, "]")
+		nlog.Infoln(s.r.Name(), "quiescing [", tot, s.pend.p, "]")
 	}
 	if len(s.pend.p) == 0 {
 		return core.QuiDone
@@ -114,111 +128,137 @@ func (s *sentinel) qcb(dm *bundle.DM, tot, ival, progressTimeout time.Duration, 
 
 	// 2. check Smap; abort if membership changed
 	smap := core.T.Sowner().Get()
-	if err := s.checkSmap(smap, s.pend.p); err != nil {
+	if err := s.checkSmap(smap); err != nil {
+		// TODO: a target that started with a newer Smap does not detect the change (compare txn.smapVer)
+		s.base.SetClusterAbort()
 		return s._qabort(err)
 	}
 
-	// 3. check progress timeout
-	now := mono.NanoTime()
-	for tid := range s.pend.m {
-		apair := s.pend.m[tid]
-		if last := apair.last.Load(); last != apairDeleted {
-			debug.Assert(last != 0)
-			if since := time.Duration(now - last); since > progressTimeout {
-				err := fmt.Errorf("%s: timed out waiting for %s [ %v, %v, %v ]", s.r.Name(), meta.Tname(tid), since, tot, s.pend.p)
-				return s._qabort(err)
-			}
-		}
-	}
-
-	// 4. request progress
-	o := transport.AllocSend()
-	o.Hdr.Opcode = transport.OpcRequest
-
-	if err := dm.Bcast(o, nil); err != nil {
-		// (is it too harsh?)
-		nlog.Warningln(s.r.Name(), err)
+	// 3. poll status; abort if a target did not answer for longer than progressTimeout
+	if err := s.poll(progressTimeout); err != nil {
 		return s._qabort(err)
 	}
 	return core.QuiActive
 }
 
+// poll the targets that did not send 'done' (T2T status)
+func (s *sentinel) poll(progressTimeout time.Duration) error {
+	var (
+		errs = cos.NewErrs()
+		ecnt atomic.Int64
+		wg   = cos.NewClusterWaitGroup(sys.NumCPU(), len(s.pend.p))
+	)
+	for _, tid := range s.pend.p {
+		wg.Add(1)
+		go func() {
+			if err := s.status(tid, progressTimeout, &ecnt); err != nil {
+				errs.Add(err)
+			}
+			wg.Done()
+		}()
+	}
+	wg.Wait()
+	_, err := errs.JoinErr()
+	return err
+}
+
+func (s *sentinel) status(tid string, progressTimeout time.Duration, ecnt *atomic.Int64) error {
+	tsi := s.smap.GetTarget(tid)
+	rs, flags, cause, err := s.base.QueryStatus(tsi)
+	if err != nil {
+		cos.SparseWarn(cmn.Rom.V(5, cos.ModXs), ecnt.Inc(), s.r.Name(), xact.OpcodeStatus, tsi.StringEx(), err)
+		s.pend.mu.Lock()
+		last, pending := s.pend.last[tid]
+		s.pend.mu.Unlock()
+		if !pending {
+			return nil
+		}
+		debug.Assert(last != 0)
+		if since := time.Duration(mono.NanoTime() - last); since > progressTimeout {
+			return fmt.Errorf("%s: timed out waiting for %s [ %v, %v ]", s.r.Name(), meta.Tname(tid), since, s.pend.p)
+		}
+		return nil
+	}
+
+	s.onStatus(tid, rs, flags, cause)
+	return nil
+}
+
+// act on a peer's status reply
+func (s *sentinel) onStatus(tid string, rs core.RunState, flags xact.StatusFlags, cause string) {
+	doneSending := flags.IsSet(xact.StatusDoneSending)
+	if cmn.Rom.V(5, cos.ModXs) {
+		nlog.Infoln(s.r.Name(), "recv 'status' from:", meta.Tname(tid), rs, "done sending:", doneSending)
+	}
+	switch {
+	case rs == core.RunStateAborted:
+		nlog.Warningln(s.r.Name(), "peer", meta.Tname(tid), "aborted (status)")
+		s.base.RecvAbortByOwner(cause) // (Quiesce returns QuiAborted)
+	case rs == core.RunStateFinished || doneSending:
+		s.done(tid, "status") // its 'done' is late or lost
+	default: // running or idle
+		s.pend.mu.Lock()
+		if _, pending := s.pend.last[tid]; pending {
+			s.pend.last[tid] = mono.NanoTime()
+		}
+		s.pend.mu.Unlock()
+	}
+}
+
+// called by the quiesce owner before Finish (see "Ownership" in xact/README.md)
 func (s *sentinel) _qabort(err error) core.QuiRes {
 	nlog.ErrorDepth(1, err)
-	s.r.Abort(err)
+	s.base.AbortByOwner(err)
 	return core.QuiAborted
 }
 
-func (s *sentinel) checkSmap(smap *meta.Smap, pending []string) error {
-	if nat := smap.CountActiveTs(); nat != s.nat {
-		return cmn.NewErrMembershipChanges(fmt.Sprint(s.r.Name(), smap.String(), nat, s.nat))
-	}
-	for _, tid := range pending {
-		if smap.GetNode(tid) == nil || smap.InMaintOrDecomm(tid) {
-			return cmn.NewErrMembershipChanges(fmt.Sprint(s.r.Name(), smap.String(), tid))
-		}
-	}
-	return nil
+func (s *sentinel) checkSmap(smap *meta.Smap) error {
+	return s.smap.CheckSameTargets(smap, s.r.Name())
 }
 
 func (s *sentinel) pending() {
 	s.pend.p = s.pend.p[:0]
-	for tid := range s.pend.m {
-		apair := s.pend.m[tid]
-		if apair.last.Load() != apairDeleted {
-			s.pend.p = append(s.pend.p, tid)
-		}
+	s.pend.mu.Lock()
+	for tid := range s.pend.last {
+		s.pend.p = append(s.pend.p, tid)
 	}
+	s.pend.mu.Unlock()
 }
 
 //
 // receive
 //
 
-func (s *sentinel) rxDone(hdr *transport.ObjHdr) {
-	if s.r.IsAborted() || s.r.IsDone() {
-		return
+// T2T 'done' from a peer
+// (no run-state check: 'done' is idempotent, late push is benign)
+func (s *sentinel) recvDone(sid string) error {
+	if !s.isPeer(sid) {
+		return fmt.Errorf("%s: unexpected %s from %q", s.r.Name(), xact.OpcodeDone, sid)
 	}
-	apair := s.pend.m[hdr.SID]
-	if apair == nil { // unlikely
-		debug.Assert(false, "missing apair ", hdr.SID)
-		return
-	}
-	if prev := apair.last.Swap(apairDeleted); prev != apairDeleted {
-		s.pend.n.Dec()
-	}
+	s.done(sid, "recv 'done'")
+	return nil
+}
 
+// same selection as init: active target in the job's Smap, other than self
+func (s *sentinel) isPeer(tid string) bool {
+	return tid != core.T.SID() && s.smap.GetTarget(tid) != nil && !s.smap.InMaintOrDecomm(tid)
+}
+
+// OpcodeStatus reply flags (see xact.Peer)
+func (s *sentinel) statusFlags() (f xact.StatusFlags) {
+	if s.txDone.Load() {
+		f |= xact.StatusDoneSending
+	}
+	return f
+}
+
+// mark peer done (idempotent)
+func (s *sentinel) done(tid, tag string) {
+	s.pend.mu.Lock()
+	delete(s.pend.last, tid)
+	n := len(s.pend.last)
+	s.pend.mu.Unlock()
 	if cmn.Rom.V(4, cos.ModXs) {
-		nlog.InfoDepth(1, s.r.Name(), "recv 'done' from:", meta.Tname(hdr.SID), s.pend.n.Load())
-	}
-}
-
-func (s *sentinel) rxAbort(hdr *transport.ObjHdr) {
-	r := s.r
-	if r.IsAborted() || r.IsDone() {
-		return
-	}
-	err := newErrRecvAbort(r, hdr)
-	r.Abort(err)
-	nlog.WarningDepth(1, err)
-}
-
-func (s *sentinel) rxProgress(hdr *transport.ObjHdr) {
-	var (
-		numvis = int64(binary.BigEndian.Uint64(hdr.Opaque))
-		apair  = s.pend.m[hdr.SID]
-	)
-	if apair == nil { // unlikely
-		debug.Assert(false, "missing apair ", hdr.SID)
-		return
-	}
-	if prev := apair.progress.Swap(numvis); prev != numvis {
-		// target hdr.SID is making progress
-		debug.Assert(prev < numvis)
-		apair.last.Store(mono.NanoTime())
-	}
-
-	if cmn.Rom.V(5, cos.ModXs) {
-		nlog.InfoDepth(1, s.r.Name(), "recv 'progress'", numvis, "from:", meta.Tname(hdr.SID), "pending:", s.pend.n.Load())
+		nlog.InfoDepth(2, s.r.Name(), tag, "from:", meta.Tname(tid), n)
 	}
 }

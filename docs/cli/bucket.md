@@ -11,6 +11,8 @@ Every object a) belongs to exactly one bucket and b) is identified by a unique n
 
 Bucket [properties](/docs/bucket.md#bucket-properties) define data protection (checksums, mirroring, erasure coding), chunked representation, versioning and synchronization with remote sources, access control, backend linkage, feature flags, rate-limit settings, and more.
 
+Property assignments use the common [name/value syntax and escaping rules](/docs/cli.md#namevalue-arguments).
+
 > For types of supported buckets (AIS, Cloud, remote AIS, etc.), bucket identity, properties, lifecycle, and associated policies, storage services and usage examples, see the comprehensive:
 > * [AIS Buckets: Design and Operations](/docs/bucket.md)
 
@@ -50,6 +52,7 @@ rmb             bucket rm
 - [Show bucket properties](#show-bucket-properties)
 - [Set bucket properties](#set-bucket-properties)
 - [Archive multiple objects](#archive-multiple-objects)
+- [Build and summarize shard indexes](#build-and-summarize-shard-indexes)
 - [Show and set AWS-specific properties](#show-and-set-aws-specific-properties)
 - [Reset bucket properties to cluster defaults](#reset-bucket-properties-to-cluster-defaults)
 - [Show bucket metadata](#show-bucket-metadata)
@@ -80,8 +83,9 @@ NAME:
      - ais create s3://mybucket                                                                               - add existing cloud (S3) bucket; normally AIS would auto-add it on first access;
      - ais create s3://mybucket --props='extra.aws.profile=prod extra.aws.multipart_size=333M'                - add S3 bucket using a non-default cloud profile;
      - ais create s3://#myaccount/mybucket --props='extra.aws.profile=swift extra.aws.endpoint=$S3_ENDPOINT'  - attach S3-compatible bucket via namespace '#myaccount';
-     - ais create s3://mybucket --skip-lookup --props='extra.aws.profile=...'                                 - advanced: register bucket without verifying its existence/accessibility (use with care).
-
+     - ais create oc://#phx/mybucket --props='extra.oci.region=us-phoenix-1'                                  - add OCI bucket using a non-default region and namespace '#phx';
+     - ais create s3://mybucket --skip-lookup --props='extra.aws.profile=...'                                 - advanced: register bucket without verifying its existence/accessibility (use with care);
+     - ais create gs://mybucket --skip-lookup --props='extra.gcp.application_creds=/mnt/vault/sa.json'        - GCS bucket with per-bucket service-account credentials.
 
 USAGE:
    ais create BUCKET [BUCKET...] [command options]
@@ -92,7 +96,7 @@ OPTIONS:
    props         Create bucket with the specified (non-default) properties, e.g.:
                  * ais create ais://mmm --props="versioning.validate_warm_get=false versioning.synchronize=true"
                  * ais create ais://nnn --props='mirror.enabled=true mirror.copies=4 checksum.type=md5'
-                 * ais create s3://bbb --props='extra.cloud.profile=prod extra.cloud.endpoint=https://s3.example.com'
+                 * ais create s3://bbb --props='extra.aws.profile=prod extra.aws.endpoint=https://s3.example.com'
                  Tips:
                    1) Use '--props' to override properties that a new bucket would normally inherit from cluster config at creation time.
                    2) Use '--props' to set up an existing cloud bucket with a custom profile and/or custom endpoint/region.
@@ -159,13 +163,15 @@ $ ais create ais://@Bghort1l/bucket_name --props='{"versioning": {"enabled": tru
 
 ```console
 $ ais create aws://bucket_name
-Create bucket "aws://bucket_name" failed: creating a bucket for any of the cloud or HTTP providers is not supported
+Create bucket "aws://bucket_name" failed: creating a bucket for a cloud provider is not supported
 ```
 
 ### See also
 
 * [AIS Buckets: Design and Operations: Part II](/docs/bucket.md#part-ii-how-to)
 * [Blog: The Many Lives of a Dataset Called "data"](https://aistore.nvidia.com/blog/2025/12/15/s3-data-with-namespace)
+- [GCP Per-Bucket Credentials](/docs/cli/gcp_creds.md)
+- [AWS Profiles and S3 Endpoints](/docs/cli/aws_profile_endpoint.md)
 
 ## Delete bucket
 
@@ -242,6 +248,7 @@ NAME:
      * ais ls s3 --all                                     - list all s3 buckets (both in-cluster and remote).
    list archive contents:
      * ais ls ais://abc/sample.tar --archive   - list files inside a tar archive;
+     * ais ls ais://abc --in-arch-only         - list only the files inside all archives;
    list in pages (continues until '--max-pages', '--limit', Ctrl-C, or end of bucket):
      * ais ls s3://abc --paged --limit 1234000        - limited paged output (1234 pages), with default properties;
      * ais ls s3://abc --paged --limit 1234000 --nr   - same as above, non-recursively (skips nested directories);
@@ -352,6 +359,7 @@ NAME:
      * ais ls s3 --all                                     - list all s3 buckets (both in-cluster and remote).
    list archive contents:
      * ais ls ais://abc/sample.tar --archive   - list files inside a tar archive;
+     * ais ls ais://abc --in-arch-only         - list only the files inside all archives;
    list in pages (continues until '--max-pages', '--limit', Ctrl-C, or end of bucket):
      * ais ls s3://abc --paged --limit 1234000        - limited paged output (1234 pages), with default properties;
      * ais ls s3://abc --paged --limit 1234000 --nr   - same as above, non-recursively (skips nested directories);
@@ -398,6 +406,7 @@ OPTIONS:
                             - to prevent this from happening, either use this '--dont-add' flag or run 'ais evict' command later
    --dont-wait            When _summarizing_ buckets do not wait for the respective job to finish -
                           use the job's UUID to query the results interactively
+   --in-arch-only         List only the files in archives: no archives, no other objects, no virtual directories
    --inv-id value         Bucket inventory ID (optional; by default, we use bucket name as the bucket's inventory ID)
    --inv-name value       Bucket inventory name (optional; system default name is '.inventory')
    --inventory            List objects using _bucket inventory_ (docs/s3compat.md); requires s3:// backend; will provide significant performance
@@ -483,6 +492,7 @@ OPTIONS:
 | `--cached` | `bool` | list only those objects from a remote bucket that are present ("cached") | `false` |
 | `--skip-lookup` | `bool` | list public-access Cloud buckets that may disallow certain operations (e.g., `HEAD(bucket)`); use this option for performance _or_ to read Cloud buckets that allow _anonymous_ access | `false` |
 | `--archive` | `bool` | list archived content | `false` |
+| `--in-arch-only` | `bool` | list only the files in archives: no archives, no other objects, no virtual directories | `false` |
 | `--check-versions` | `bool` | check whether listed remote objects and their in-cluster copies are identical, ie., have the same versions; applies to remote backends that maintain at least some form of versioning information (e.g., version, checksum, ETag) | `false` |
 | `--summary` | `bool` | show bucket sizes and used capacity; by default, applies only to the buckets that are _present_ in the cluster (use '--all' option to override) | `false` |
 | `--bytes` | `bool` | show sizes in bytes (ie., do not convert to KiB, MiB, GiB, etc.) | `false` |
@@ -571,6 +581,7 @@ Page 29: 230 names in 130ms
 
 - When using `--paged` with remote buckets, the footer will show both page number and in-cluster object count when applicable
 - The `--diff` option requires remote backends supporting some form of versioning (e.g., object version, checksum, and/or ETag)
+- The `--diff` option cannot be combined with `--start-after`
 - For more information on working with archived content, see docs/archive.md
 - To fully synchronize in-cluster content with remote backend, see documentation on [out-of-band updates](/docs/out_of_band.md)
 
@@ -679,7 +690,7 @@ coco-train2014-seg-000005.tar    958.19MiB
 For starters, we archive all aistore docs:
 
 ```console
-$ ais put docs ais://A.tar --archive -r
+$ ais archive put docs ais://nnn/A.tar -r
 ```
 To list a certain virtual subdirectory _inside_ this newly created shard:
 
@@ -707,7 +718,7 @@ Listed: 4 names
 
 ## Evict remote bucket
 
-AIS supports multiple [storage backends](/docs/overview.md#backend-provider):
+AIS supports multiple [storage backends](/docs/terminology.md#backend-provider):
 
 | Type              | Description                          | Example Name                  |
 | ----------------- | ------------------------------------ | ----------------------------- |
@@ -716,7 +727,7 @@ AIS supports multiple [storage backends](/docs/overview.md#backend-provider):
 | Cloud Bucket      | Remote bucket (e.g., S3, GCS, Azure) | `s3://dataset`                |
 | Backend Bucket    | AIS bucket linked to a remote bucket | `ais://cachebucket → s3://x`  |
 
-> See [Unified Namespace](/docs/overview.md#unified-namespace) for details on remote AIS clusters.
+> See [Unified Namespace](/docs/terminology.md#unified-namespace) for details on remote AIS clusters.
 
 One major distinction between an AIS bucket (e.g., `ais://mybucket`) and a remote bucket (e.g., `ais://@cluster/mybucket`, `s3://dataset`, etc.) boils down to the fact that - [for a variety of real-life reasons](/docs/out_of_band.md) - **in-cluster** content of the remote bucket may be different from its remote content.
 
@@ -827,7 +838,7 @@ USAGE:
 
 OPTIONS:
    --all                  Copy all objects from a remote bucket including those that are not present (not cached) in cluster
-   --cont-on-err          Keep running archiving xaction (job) in presence of errors in a any given multi-object transaction
+   --cont-on-err          Continue processing after individual object failures
    --dry-run              Show total size of new objects without really creating them
    --force, -f            Force execution of the command (caution: advanced usage only)
    --latest               Check in-cluster metadata and, possibly, GET, download, prefetch, or otherwise copy the latest object version
@@ -990,7 +1001,7 @@ copying objects operation ("ais://bck1" => "ais://bck2") is in progress...
 copying objects operation succeeded.
 ```
 
-**Example 2.** Copy objects matching Bash brace-expansion `obj{2..4}, do not wait for the operation is done.
+**Example 2.** Copy objects matching Bash brace-expansion `obj{2..4}`, do not wait for the operation is done.
 
 ```console
 $ ais cp ais://bck1 ais://bck2 --template "obj{2..4}"
@@ -1035,7 +1046,7 @@ You can monitor the progress of the copy operation using the `ais show job copy`
 ```console
 $ ais show job copy --refresh 10
 
-copy-objects[tco-goDbhCxtf] (run options: s3://src-bucket=>ais://dst-bucket prefix:a, parallelism: w[6])
+copy-objects[tco-goDbhCxtf] (ctl: s3://src-bucket=>ais://dst-bucket prefix:a, parallelism: w[6])
 NODE             ID              KIND            SRC BUCKET      DST BUCKET      OBJECTS         BYTES           START           END     STATE
 KactABCD         tco-goDbhCxtf   copy-listrange  s3://src-bucket ais://dst-bucket 82              11.00MiB        18:04:15        -       Running
 XXytEFGH         tco-goDbhCxtf   copy-listrange  s3://src-bucket ais://dst-bucket 80              8.00MiB         18:04:15        -       Running
@@ -1120,16 +1131,120 @@ Notice a certain limitation (that also shows up as the last step #15):
 
 `ais bucket summary` - same as above.
 
+### Per-target content distribution
+
+Use `--per-target` to show how a bucket's in-cluster content is distributed:
+
+```console
+ais storage summary ais://mybucket --per-target
+ais bucket summary ais://mybucket --per-target
+ais ls ais://mybucket --summary --per-target
+```
+
+For example:
+
+```console
+$ ais storage summary ais://images --per-target
+NAME           OBJECTS (cached, remote)    OBJECT SIZES (min, avg, max)    TOTAL OBJECT SIZE (cached, remote)    USAGE(%)
+ais://images   3000 0                      1.00KiB  1.00KiB  1.00KiB       2.93MiB  0B                           0%
+
+NAME           TARGET        OBJECTS    OBJECT SHARE(%)    SIZE         SIZE SHARE(%)    USAGE(%)
+ais://images   t[aTkqMdrs]   1041       34.7               1.02MiB      34.7             0%
+ais://images   t[jZzIEhcs]   993        33.1               993.00KiB    33.1             0%
+ais://images   t[qXbvMwbg]   966        32.2               966.00KiB    32.2             0%
+```
+
+The output includes the bucket total followed by one row per active target, including
+targets with no objects. `OBJECT SHARE(%)` is the target's fraction of the reported
+object count; `SIZE SHARE(%)` is its fraction of the reported object bytes.
+`USAGE(%)` measures occupied disk capacity, a separate quantity. Shares are `-` when
+their total is zero. Rounding can make the displayed shares differ slightly from 100%.
+
+`--per-target` implies `--cached`: it measures content stored in AIStore and does not
+list the remote backend. Bucket/provider selectors and prefixes are supported:
+
+```console
+ais storage summary ais: --per-target
+ais storage summary s3://mybucket --prefix images/ --per-target
+ais ls ais://mybucket/images/ --summary --per-target
+```
+
+These are observed storage statistics, rather than the expected shares configured
+by [placement weights](/docs/placement.md). Misplaced objects left after rebalance
+can contribute on multiple targets until cleanup. Object counts exclude local mirror
+copies, while object bytes include them; EC slices are not additional objects.
+Consequently, object counts need not be proportional to object bytes. The scan is
+not an atomic snapshot: concurrent writes, deletes, or rebalances can change the
+results while it runs.
+
+To monitor distribution during ingestion, start an archive workload in one terminal:
+
+```console
+aisloader -bucket=ais://nnn -pctput=100 -arch.pct=100 -arch.num-files=10 \
+  -arch.minsize=1K -arch.maxsize=100K -duration=5m -cleanup=false
+```
+
+In another terminal, request five reports at two-second intervals:
+
+```console
+ais storage summary ais://nnn --per-target --refresh 2s --count 5
+```
+
+For example, one report from a two-target cluster showed:
+
+```text
+NAME         OBJECTS (cached, remote)    OBJECT SIZES (min, avg, max)       TOTAL OBJECT SIZE (cached, remote)    USAGE(%)
+ais://nnn    20738 0                     185.50KiB  514.37KiB  881.00KiB    10.17GiB 0B                           2%
+
+NAME         TARGET         OBJECTS    OBJECT SHARE(%)    SIZE       SIZE SHARE(%)    USAGE(%)
+ais://nnn    t[aTkqMdrs]    10252      49.4               5.03GiB    49.4             1%
+ais://nnn    t[jZzIEhcs]    10486      50.6               5.15GiB    50.6             1%
+```
+
+Each tar shard counts as one object, regardless of the ten files inside it.
+Here, both object counts and bytes are split approximately evenly across the two
+targets. Repeated reports let you observe the distribution as content arrives.
+
+For scripts, `-H` with `--per-target` prints only target rows, without progress
+text. JSON preserves the
+aggregate and a `per_target` map keyed by target ID:
+
+```console
+ais storage summary ais://mybucket --per-target --json |
+  jq '.[0].per_target | to_entries[] | {target: .key, objects: .value.ObjCount.obj_count_present, bytes: .value.TotalSize.size_all_present_objs}'
+```
+
+JSON counters tagged as strings in the API remain strings; use `tonumber` for
+arithmetic. JSON mode does not print progress text on stdout.
+When combined with `--refresh`, each report is a separate JSON value; use
+`jq -s` to collect a finite sequence of reports into an array.
+
+For asynchronous use, start with `--dont-wait` and poll the returned job ID using
+the same bucket/provider selector and prefix. A job ID requires `--dont-wait`:
+
+```console
+ais storage summary ais://mybucket --prefix images/ --per-target --dont-wait
+ais storage summary ais://mybucket JOB_ID --prefix images/ --per-target --dont-wait
+```
+
+In JSON mode, a pending job returns its ID as a JSON string. Once results are
+available, the command returns the summary array. Partial results are identified
+on stderr; omit `--dont-wait` to wait for a complete result. Per-target results
+require a v5.2 or newer proxy; the proxy does not forward the new option to targets.
+
 ### Options
 
 ```console
 $ ais storage summary --help
 
 NAME:
-   ais storage summary - Show bucket sizes and %% of used capacity on a per-bucket basis
+   ais storage summary - Show bucket object counts, sizes, and used capacity; optionally, break down by target.
+   e.g.:
+     - 'ais storage summary ais://bucket --per-target'                - show content distribution across targets;
+     - 'ais storage summary ais://bucket/prefix --per-target --json'  - summarize a prefix as JSON;
 
 USAGE:
-   ais storage summary [BUCKET[/PREFIX]] [PROVIDER] [command options]
+   ais storage summary [BUCKET[/PREFIX] | PROVIDER] [JOB_ID] [command options]
 
 OPTIONS:
    --cached          Only list in-cluster objects, i.e., objects from the respective remote bucket that are present ("cached") in the cluster
@@ -1137,7 +1252,12 @@ OPTIONS:
                       '--refresh 10 --count 5' - run 5 times with 10s interval (default: 0)
    --dont-wait       When _summarizing_ buckets do not wait for the respective job to finish -
                      use the job's UUID to query the results interactively
+   --json, -j        JSON input/output
    --no-headers, -H  Display tables without headers
+   --per-target      Also show per-target object counts, sizes, and their respective shares (implies '--cached');
+                     with 'ais ls', requires '--summary';
+                     includes misplaced objects awaiting cleanup after rebalance;
+                     with '--no-headers', show per-target rows only
    --prefix value    For each bucket, select only those objects (names) that start with the specified prefix, e.g.:
                      '--prefix a/b/c' - sum up sizes of the virtual directory a/b/c and objects from the virtual directory
                      a/b that have names (relative to this directory) starting with the letter c
@@ -1151,16 +1271,17 @@ OPTIONS:
    --help, -h        Show help
 ```
 
-If `BUCKET` is omitted, the command *applies* to all [AIS buckets](/docs/bucket.md).
+If `BUCKET` is omitted, the command applies to all buckets registered in the cluster.
+A provider selector such as `ais:` or `s3:` restricts the selection.
 
 The output includes the total number of objects in a bucket, the bucket's size (bytes, megabytes, etc.), and the percentage of the total capacity used by the bucket.
 
 A few additional words must be said about `--validate`. The option is provided to run integrity checks, namely: locations of objects, replicas, and EC slices in the bucket, the number of replicas (and whether this number agrees with the bucket configuration), and more.
 
-> Location of each stored object must at any point in time correspond to the current cluster map and, within each storage target, to the target's [mountpaths](/docs/overview.md#terminology). A failure to abide by location rules is called *misplacement*; misplaced objects - if any - must be migrated to their proper locations via automated processes called `global rebalance` and `resilver`:
+> Location of each stored object must at any point in time correspond to the current cluster map and, within each storage target, to the target's [mountpaths](/docs/terminology.md#mountpath). A failure to abide by location rules is called *misplacement*; misplaced objects - if any - must be migrated to their proper locations via automated processes called `global rebalance` and `resilver`:
 
 * [global rebalance and resilver](/docs/rebalance.md)
-* [resilvering selected targets: advanced usage](/docs/resourcesvanced.md)
+* [resilvering selected targets: advanced usage](/docs/cli/advanced.md#manual-resilvering)
 
 ### Notes
 
@@ -1325,16 +1446,19 @@ All options are required and must be greater than `0`.
 Overall, the topic called "bucket properties" is rather involved and includes sub-topics "bucket property inheritance" and "cluster-wide global defaults". For background, please first see:
 
 * [Bucket Properties](/docs/bucket.md#bucket-properties)
-* [Backend Provider](/docs/overview.md#backend-provider)
+* [Backend Provider](/docs/terminology.md#backend-provider)
 * [Global cluster-wide configuration](/docs/configuration.md#cluster-and-node-configuration).
 
 Now, as far as CLI, run the following to list [properties](/docs/bucket.md#bucket-properties) of the specified bucket.
 By default, a certain compact form of bucket props sections is presented.
 
-`ais bucket props show BUCKET [PROP_PREFIX] [command options]`
+`ais bucket props [show] BUCKET [PROP_PREFIX] [command options]`
 
 When `PROP_PREFIX` is set, only props that start with `PROP_PREFIX` will be displayed.
 Useful `PROP_PREFIX` are: `access, checksum, ec, lru, mirror, provider, versioning`.
+
+The `show` subcommand is optional: `ais bucket props BUCKET [PROP_PREFIX]` does the same.
+With `--json`, the output is JSON - for all properties or a section.
 
 > `ais bucket show` is an alias for `ais show bucket` - both can be used interchangeably.
 
@@ -1350,15 +1474,15 @@ USAGE:
    ais bucket props show BUCKET [PROP_PREFIX] [command options]
 
 OPTIONS:
-   --add             Add remote bucket to cluster's metadata
-                       - let's say, s3://abc is accessible but not present in the cluster (e.g., 'ais ls' returns error);
-                       - most of the time, there's no need to worry about it as aistore handles presence/non-presence
-                         transparently behind the scenes;
-                       - but if you do want to (explicltly) add the bucket, you could also use '--add' option
-   --compact, -c     Display properties grouped in human-readable mode
-   --json, -j        JSON input/output
-   --no-headers, -H  Display tables without headers
-   --help, -h        Show help
+   add           Add remote bucket to cluster's metadata
+                   - let's say, s3://abc is accessible but not present in the cluster (e.g., 'ais ls' returns error);
+                   - most of the time, there's no need to worry about it as aistore handles presence/non-presence
+                     transparently behind the scenes;
+                   - but if you do want to (explicltly) add the bucket, you could also use '--add' option
+   compact,c     Display properties grouped in human-readable mode
+   json,j        JSON input/output
+   no-headers,H  Display tables without headers
+   help, h       Show help
 ```
 
 ### Examples
@@ -1391,14 +1515,43 @@ lru.dont_evict_time	 2h0m
 lru.enabled		 true
 ```
 
+#### Show a section or a single property, without `show`
+
+```console
+$ ais bucket props ais://abc mirror
+PROPERTY		 VALUE
+mirror.burst_buffer	 512
+mirror.copies		 2
+mirror.enabled		 false
+
+$ ais bucket props ais://abc mirror --json
+{
+    "mirror": {
+        "burst_buffer": 512,
+        "enabled": false,
+        "copies": 2
+    }
+}
+
+$ ais bucket props ais://abc mirror.copies
+PROPERTY	 VALUE
+mirror.copies	 2
+```
+
 ## Set bucket properties
 
-`ais bucket props set [OPTIONS] BUCKET JSON_SPECIFICATION|KEY=VALUE [KEY=VALUE...]`
+`ais bucket props [set] [OPTIONS] BUCKET JSON_SPECIFICATION|NAME=VALUE [NAME=VALUE...]`
 
 Set bucket properties.
 For the available options, see [bucket-properties](/docs/bucket.md#bucket-properties).
 
-If JSON_SPECIFICATION is used, **all** properties of the bucket are set based on the values in the JSON object.
+The `set` subcommand is optional: `ais bucket props BUCKET NAME=VALUE [NAME=VALUE...]` does the same.
+Without `set`, a single argument after the bucket (e.g., `mirror` or `mirror.copies`) shows properties;
+anything else - one or more assignments, `NAME VALUE` pairs, or JSON - updates them.
+
+Either way, only the properties given (by name or in the JSON object) change; all other properties keep their values.
+Assignments follow the CLI-wide [name/value syntax](/docs/cli.md#namevalue-arguments): `name=value`, `name value`,
+quoting, escapes, and list values (e.g., `access="GET PUT HEAD-OBJECT"`).
 
 ### Options
 
@@ -1406,26 +1559,34 @@ If JSON_SPECIFICATION is used, **all** properties of the bucket are set based on
 $ ais bucket props set --help
 
 NAME:
-   ais bucket props set - Update bucket properties; the command accepts both JSON-formatted input and plain Name=Value pairs, e.g.:
+   ais bucket props set - Update bucket properties; the command accepts both JSON-formatted input and plain name=value pairs,
+     e.g.:
      * ais bucket props set ais://nnn backend_bck=s3://mmm
      * ais bucket props set ais://nnn backend_bck=none
      * ais bucket props set gs://vvv versioning.validate_warm_get=false versioning.synchronize=true
      * ais bucket props set gs://vvv mirror.enabled=true mirror.copies=4 checksum.type=md5
      * ais bucket props set s3://mmm ec.enabled true ec.data_slices 6 ec.parity_slices 4 --force
-     References:
+     * ais bucket props set ais://nnn chunks.chunk_size=16MiB chunks.objsize_limit=50MiB
+     * ais bucket props set ais://nnn extra.custom="owner:team-a; project:research"
+     * ais bucket props set ais://nnn access="GET PUT HEAD-OBJECT" checksum.type=md5
+     * ais bucket props set s3://mmm extra.aws.endpoint=""
+     * ais bucket props set ais://nnn '{"mirror":{"enabled":true,"copies":2}}'
+     Notes:
+     * a 'chunks' change that requires chunking monolithic objects (e.g., lowering 'chunks.objsize_limit') starts rechunk of those objects
      * for details and many more examples, see docs/cli/bucket.md
      * to show bucket properties (names and current values), use 'ais bucket show'
+     * 'extra.custom' is an opaque string (up to 128 characters) for per-bucket user-defined metadata
+   Name/value syntax (forms, quoting, escapes, lists, JSON): https://github.com/NVIDIA/aistore/blob/main/docs/cli.md#namevalue-arguments
 
 USAGE:
-   ais bucket props set BUCKET JSON-formatted-KEY-VALUE | KEY=VALUE [KEY=VALUE...] [command options]
+   ais bucket props set BUCKET JSON-formatted-NAME-VALUE | NAME=VALUE [NAME=VALUE...] [command options]
 
 OPTIONS:
-   --force, -f    Force execution of the command (caution: advanced usage only)
-   --skip-lookup  Do not execute HEAD(bucket) request to lookup remote bucket and its properties; possible usage scenarios include:
-                   1) adding remote bucket to aistore without first checking the bucket's accessibility
-                      (e.g., to configure the bucket's aistore properties with alternative security profile and/or endpoint)
-                   2) listing public-access Cloud buckets where certain operations (e.g., 'HEAD(bucket)') may be disallowed
-   --help, -h     Show help
+   compact,c     Display properties grouped in human-readable mode
+   force,f       Force execution of the command (caution: advanced usage only)
+   json,j        JSON input/output
+   no-headers,H  Display tables without headers
+   help, h       Show help
 ```
 
 When JSON specification is not used, some properties support user-friendly aliases:
@@ -1446,6 +1607,15 @@ Set the `mirror.enabled` and `mirror.copies` properties to `true` and `2` respec
 $ ais bucket props set ais://bucket_name 'mirror.enabled=true' 'mirror.copies=2'
 Bucket props successfully updated
 "mirror.enabled" set to:"true" (was:"false")
+```
+
+#### Update properties without `set`
+
+```console
+$ ais bucket props ais://abc mirror.enabled=true mirror.copies=2
+"mirror.enabled" set to: "true" (was: "false")
+
+Bucket props successfully updated.
 ```
 
 #### Make a bucket read-only
@@ -1505,6 +1675,8 @@ README.md        8.96KiB
 > Global `export S3_ENDPOINT=...` override is static and readonly. Use it with extreme caution as it applies to all buckets.
 
 > On the other hand, for any given `s3://bucket` its S3 endpoint can be set, unset, and otherwise changed at any time - at runtime. As shown above.
+
+Per-bucket endpoints are checked against their resolved addresses. Loopback, link-local, CGNAT, and other blocked ranges are rejected; private storage networks remain supported. To use a local S3-compatible endpoint, set the administrator-provided `S3_ENDPOINT` at node startup and leave `extra.aws.endpoint` empty. See [Configuring custom AWS S3 endpoints](/docs/cli/aws_profile_endpoint.md#configuring-custom-aws-s3-endpoint).
 
 #### Connect/Disconnect AIS bucket to/from cloud bucket
 
@@ -1586,7 +1758,8 @@ Bucket props successfully updated
 
 #### Set bucket properties with JSON
 
-Set **all** bucket properties for `bucket_name` bucket based on the provided JSON specification.
+Set bucket properties for `bucket_name` bucket based on the provided JSON specification.
+Only the properties present in the JSON object change; the output lists those whose values actually changed.
 
 ```bash
 $ ais bucket props set ais://bucket_name '{
@@ -1645,7 +1818,8 @@ provider	 ais
 versioning	 Enabled | Validate on WarmGET: no
 ```
 
-If not all properties are mentioned in the JSON, the missing ones are set to zero values (empty / `false` / `nil`):
+If not all properties are mentioned in the JSON, the missing ones keep their current values:
+
 
 ```bash
 $ ais bucket props set ais://bucket-name '{
@@ -1697,7 +1871,7 @@ USAGE:
 OPTIONS:
    append-or-put     Append to an existing destination object ("archive", "shard") iff exists; otherwise PUT a new archive (shard);
                      note that PUT (with subsequent overwrite if the destination exists) is the default behavior when the flag is omitted
-   cont-on-err       Keep running archiving xaction (job) in presence of errors in a any given multi-object transaction
+   cont-on-err       Continue processing after individual object failures
    dry-run           Preview the results without really running the action
    include-src-bck   Prefix the names of archived files with the source bucket name
    list              Comma-separated list of object or file names, e.g.:
@@ -1725,6 +1899,8 @@ OPTIONS:
               and similarly, when specifying files and directories:
               --template '/home/dir/subdir/'
               --template "/abc/prefix-{0010..9999..2}-suffix"
+   timeout    Maximum time to wait for a job to finish; if omitted: wait forever or until Ctrl-C;
+              valid time units: ns, us (or µs), ms, s (default), m, h
    wait       Wait for an asynchronous operation to finish (optionally, use '--timeout' to limit the waiting time)
    help, h    Show help
 ```
@@ -1733,6 +1909,37 @@ OPTIONS:
 
 * [Operations on Lists and Ranges (and entire buckets)](/docs/cli/object.md#operations-on-lists-and-ranges-and-entire-buckets) below.
 * [Disambiguating multi-object operation](/docs/cli/object.md#disambiguating-multi-object-operation)
+
+## Build and summarize shard indexes
+
+`ais bucket shard-index` builds and summarizes shard indexes for TAR objects. Indexes allow AIS to read archived files via direct lookup instead of scanning the TAR object.
+
+`ais job start shard-index` (or `ais start shard-index`) is equivalent to `ais bucket shard-index build` and accepts the same arguments and flags.
+
+For motivation, access semantics, and implementation details, see [Shard Index](/docs/shard_index.md).
+
+```console
+$ ais bucket shard-index build ais://mybucket --prefix shards/ --wait
+$ ais bucket shard-index summary ais://mybucket --prefix shards/
+BUCKET             TAR OBJECTS  TAR SIZE  SHARDS  SHARD SIZE  NOT INDEXED  ARCHIVED OBJECTS  STALE  INVALID
+ais://mybucket     100          600MiB    100     600MiB      0              409600            0      0
+```
+
+Use `--refresh` to print periodic progress while waiting:
+
+```console
+$ ais bucket shard-index summary ais://mybucket --refresh 1s
+ais://mybucket: 42/100 indexed (252MiB indexed, 600MiB total)
+```
+
+Use `--dont-wait` to start the summary job asynchronously, then poll with the returned job ID:
+
+```console
+$ ais bucket shard-index summary ais://mybucket --dont-wait
+Job shard-summary[abcDEF123] has started. To monitor, run 'ais bucket shard-index summary ais://mybucket abcDEF123 --dont-wait'
+
+$ ais bucket shard-index summary ais://mybucket abcDEF123 --dont-wait
+```
 
 ## Show and set AWS-specific properties
 
@@ -1749,7 +1956,7 @@ For background and usage examples, please see [AWS-specific bucket configuration
 
 `ais bucket props reset BUCKET`
 
-Reset bucket properties to [cluster defaults](/docs/resourcesnfig.md).
+Reset bucket properties to [cluster defaults](/docs/configuration.md).
 
 ### Examples
 

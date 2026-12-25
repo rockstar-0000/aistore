@@ -16,13 +16,15 @@ In future we are planning to expand our dataset module with several exciting fea
 
 - **Dataset Reader**: Enabling efficient reading and manipulation of datasets stored in AIStore directly through our Python SDK.
 - **ETL Operations**: Integrating [ETL](https://aistore.nvidia.com/docs/etl) capabilities to facilitate complex data transformations and processing, enhancing data preparation workflows.
-- **Dsort**: Implementing [Dsort](https://github.com/NVIDIA/aistore/blob/main/docs/dsort.md) to provide high-performance, scalable sorting solutions, optimizing data organization and retrieval processes within AIStore.
 
 ## Writing Datasets
 
 The `write_dataset` function enables writing datasets as shards directly into a bucket using the WebDataset `ShardWriter`. Here's how you can use the `write_dataset` function:
 
+Replace the image directory and define `your_class_lookup_fn(filename)` to return each sample's label.
+
 ```python
+import os
 from pathlib import Path
 from aistore.sdk import Client
 from aistore.sdk.dataset.dataset_config import DatasetConfig

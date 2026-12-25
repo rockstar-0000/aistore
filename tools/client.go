@@ -1,13 +1,15 @@
 // Package tools provides common tools and utilities for all unit and integration tests
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package tools
 
 import (
-	"errors"
+	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"path"
 	"strconv"
@@ -20,7 +22,9 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/atomic"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/debug"
 	"github.com/NVIDIA/aistore/core/meta"
+	"github.com/NVIDIA/aistore/nl"
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/tools/readers"
 	"github.com/NVIDIA/aistore/tools/tassert"
@@ -38,7 +42,7 @@ const (
 	// 	1. local instance (no docker) 	- works
 	//	2. local docker instance		- works
 	// 	3. AWS-deployed cluster 		- not tested (but runs mainly with Ansible)
-	MockDaemonID = "MOCK"
+	MockDaemonID = "MOCKNODE"
 )
 
 // times and timeouts
@@ -50,16 +54,17 @@ const (
 	CopyBucketTimeout     = 3 * time.Minute
 	MultiProxyTestTimeout = 3 * time.Minute
 
-	DsortFinishTimeout   = 6 * time.Minute
-	RebalanceTimeout     = 2 * time.Minute
-	EvictPrefetchTimeout = 2 * time.Minute
-	BucketCleanupTimeout = time.Minute
+	RebalanceTimeout        = 3 * time.Minute
+	EvictPrefetchTimeout    = 2 * time.Minute
+	BucketCleanupTimeout    = time.Minute
+	ListRemoteBucketTimeout = time.Minute
 
 	xactPollSleep     = time.Second
 	controlPlaneSleep = 2 * time.Second
 )
 
 type PutObjectsArgs struct {
+	Context            context.Context
 	ProxyURL           string
 	Bck                cmn.Bck
 	ObjPath            string
@@ -77,20 +82,15 @@ type PutObjectsArgs struct {
 	Reader             readers.Reader // optional reader for multipart uploads - when provided, uploads sequentially
 }
 
-// TODO: need to be replaced with a global syncPool of random objects:
-// - the `cos.NowRand()` might not be thread-safe, but is currently used across goroutines in several tests
-// - performance-wise, syncPool is much faster than creating a new random object for each call
-var fileSizeRnd = cos.NowRand()
-
 func GetRandSize(objSizeRange [2]uint64, objSize uint64, fixedSize bool) (size uint64) {
 	switch {
 	case objSizeRange[0] > 0 && objSizeRange[1] > 0:
 		// randomly sample a size within [args.ObjSizeRange[0], args.ObjSizeRange[1]]
-		size = objSizeRange[0] + fileSizeRnd.Uint64N(objSizeRange[1]-objSizeRange[0]+1)
+		size = objSizeRange[0] + rand.Uint64N(objSizeRange[1]-objSizeRange[0]+1)
 	case objSize == 0:
-		size = (fileSizeRnd.Uint64N(cos.KiB) + 1) * cos.KiB
+		size = (rand.Uint64N(cos.KiB) + 1) * cos.KiB
 	case !fixedSize:
-		size = objSize + fileSizeRnd.Uint64N(cos.KiB)
+		size = objSize + rand.Uint64N(cos.KiB)
 	default:
 		size = objSize
 	}
@@ -113,9 +113,10 @@ func Del(proxyURL string, bck cmn.Bck, object string, wg *sync.WaitGroup, errCh 
 }
 
 func CheckObjIsPresent(proxyURL string, bck cmn.Bck, objName string) bool {
+	// TODO: replace with api.CheckPresence once implemented
 	bp := BaseAPIParams(proxyURL)
-	hargs := api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}
-	_, err := api.HeadObject(bp, bck, objName, hargs)
+	hargs := api.HeadArgs{FltPresence: apc.FltPresentNoProps, Silent: true}
+	_, err := api.HeadObjectV2(bp, bck, objName, apc.GetPropsName, hargs)
 	return err == nil
 }
 
@@ -222,7 +223,12 @@ func GetProxyReadiness(proxyURL string) error {
 func CreateBucket(tb testing.TB, proxyURL string, bck cmn.Bck, props *cmn.BpropsToSet, cleanup bool) {
 	bp := BaseAPIParams(proxyURL)
 	if err := api.CreateBucket(bp, bck, props); err != nil {
-		tb.Fatalf("%v: %q", err, bck.String())
+		if herr := cmn.AsErrHTTP(err); herr != nil {
+			tb.Fatalf("create %s via %s: %v (status %d, %s %s)",
+				bck.Cname(""), proxyURL, err, herr.Status, herr.Method, herr.URLPath)
+			return
+		}
+		tb.Fatalf("create %s via %s: %v", bck.Cname(""), proxyURL, err)
 	}
 	if cleanup {
 		tb.Cleanup(func() {
@@ -242,8 +248,12 @@ func DestroyBucket(tb testing.TB, proxyURL string, bck cmn.Bck) {
 			return
 		}
 		herr := cmn.AsErrHTTP(err)
-		if herr == nil || herr.Status != http.StatusNotFound {
-			tassert.CheckFatal(tb, err)
+		switch {
+		case herr == nil:
+			tassert.Fatalf(tb, false, "destroy %s via %s: %v", bck.Cname(""), proxyURL, err)
+		case herr.Status != http.StatusNotFound:
+			tassert.Fatalf(tb, false, "destroy %s via %s: %v (status %d, %s %s)",
+				bck.Cname(""), proxyURL, err, herr.Status, herr.Method, herr.URLPath)
 		}
 	}
 }
@@ -298,7 +308,7 @@ func RmTargetSkipRebWait(t *testing.T, proxyURL string, smap *meta.Smap) (*meta.
 		origTgtCnt      = smap.CountActiveTs()
 		args            = &apc.ActValRmNode{DaemonID: removeTarget.ID(), SkipRebalance: true}
 	)
-	_, err := api.StartMaintenance(BaseAPIParams(proxyURL), args)
+	_, err := StartMaintenance(BaseAPIParams(proxyURL), args)
 	tassert.CheckFatal(t, err)
 	newSmap, err := WaitForClusterState(
 		proxyURL,
@@ -351,6 +361,10 @@ func EnsureObjectsExist(t *testing.T, params api.BaseParams, bck cmn.Bck, object
 
 func putMultipartObjectSequential(bp api.BaseParams, bck cmn.Bck, objName, uploadID string, size uint64, args *PutObjectsArgs) error {
 	partNumbers := make([]int, args.MultipartNumChunks)
+	mptArgs := api.MptArgs{Context: args.Context, BaseParams: bp, Bck: bck, ObjName: objName}
+	abortMptArgs := mptArgs
+	abortMptArgs.Context = context.Background()
+	abortArgs := &api.AbortMptArgs{MptArgs: abortMptArgs, UploadID: uploadID}
 
 	for i := range args.MultipartNumChunks {
 		var (
@@ -364,7 +378,7 @@ func putMultipartObjectSequential(bp api.BaseParams, bck cmn.Bck, objName, uploa
 		buf := make([]byte, partSize)
 		n, err := args.Reader.Read(buf)
 		if err != nil && err != io.EOF {
-			if abortErr := api.AbortMultipartUpload(bp, bck, objName, uploadID); abortErr != nil {
+			if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 				return fmt.Errorf("failed to read part %d and failed to abort %s: read error: %w, abort error: %v", partNum, objName, err, abortErr)
 			}
 			return fmt.Errorf("failed to read part %d of %s: %w", partNum, objName, err)
@@ -375,6 +389,7 @@ func putMultipartObjectSequential(bp api.BaseParams, bck cmn.Bck, objName, uploa
 
 		putPartArgs := &api.PutPartArgs{
 			PutArgs: api.PutArgs{
+				Context:    args.Context,
 				BaseParams: bp,
 				Bck:        bck,
 				ObjName:    objName,
@@ -388,7 +403,7 @@ func putMultipartObjectSequential(bp api.BaseParams, bck cmn.Bck, objName, uploa
 		}
 
 		if err := api.UploadPart(putPartArgs); err != nil {
-			if abortErr := api.AbortMultipartUpload(bp, bck, objName, uploadID); abortErr != nil {
+			if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 				return fmt.Errorf("failed to upload part %d and failed to abort %s: upload err: %w, abort err: %v",
 					partNum, objName, err, abortErr)
 			}
@@ -397,8 +412,11 @@ func putMultipartObjectSequential(bp api.BaseParams, bck cmn.Bck, objName, uploa
 		partNumbers[partNum-1] = partNum
 	}
 
-	if err := api.CompleteMultipartUpload(bp, bck, objName, uploadID, partNumbers); err != nil {
-		if abortErr := api.AbortMultipartUpload(bp, bck, objName, uploadID); abortErr != nil {
+	completeArgs := &api.CompleteMptArgs{
+		MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers,
+	}
+	if err := api.CompleteMultipartUpload(completeArgs); err != nil {
+		if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 			return fmt.Errorf("failed to complete multipart upload and failed to abort %s: complete err: %w, abort err: %v",
 				objName, err, abortErr)
 		}
@@ -422,6 +440,7 @@ func uploadPart(bp api.BaseParams, bck cmn.Bck, objName, uploadID string,
 
 	putPartArgs := &api.PutPartArgs{
 		PutArgs: api.PutArgs{
+			Context:    args.Context,
 			BaseParams: bp,
 			Bck:        bck,
 			ObjName:    objName,
@@ -446,7 +465,8 @@ func uploadPart(bp api.BaseParams, bck cmn.Bck, objName, uploadID string,
 }
 
 func PutMultipartObject(bp api.BaseParams, bck cmn.Bck, objName string, size uint64, args *PutObjectsArgs) error {
-	uploadID, err := api.CreateMultipartUpload(bp, bck, objName)
+	mptArgs := api.MptArgs{Context: args.Context, BaseParams: bp, Bck: bck, ObjName: objName}
+	uploadID, err := api.CreateMultipartUpload(&mptArgs)
 	if err != nil {
 		return fmt.Errorf("failed to create multipart upload for %s: %w", objName, err)
 	}
@@ -475,17 +495,24 @@ func PutMultipartObject(bp api.BaseParams, bck cmn.Bck, objName string, size uin
 		})
 	}
 
+	abortMptArgs := mptArgs
+	abortMptArgs.Context = context.Background()
+	abortArgs := &api.AbortMptArgs{MptArgs: abortMptArgs, UploadID: uploadID}
+
 	// Wait for all parts to complete
 	if err := group.Wait(); err != nil {
-		if abortErr := api.AbortMultipartUpload(bp, bck, objName, uploadID); abortErr != nil {
+		if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 			return fmt.Errorf("failed to upload parts and failed to abort upload %s: upload error: %w, abort error: %v", objName, err, abortErr)
 		}
 		return fmt.Errorf("failed to upload parts of %s: %w", objName, err)
 	}
 
 	// Complete multipart upload
-	if err := api.CompleteMultipartUpload(bp, bck, objName, uploadID, partNumbers); err != nil {
-		if abortErr := api.AbortMultipartUpload(bp, bck, objName, uploadID); abortErr != nil {
+	completeArgs := &api.CompleteMptArgs{
+		MptArgs: mptArgs, UploadID: uploadID, PartNumbers: partNumbers,
+	}
+	if err := api.CompleteMultipartUpload(completeArgs); err != nil {
+		if abortErr := api.AbortMultipartUpload(abortArgs); abortErr != nil {
 			return fmt.Errorf("failed to complete multipart upload and failed to abort %s: complete error: %w, abort error: %v", objName, err, abortErr)
 		}
 		return fmt.Errorf("failed to complete multipart upload for %s: %w", objName, err)
@@ -500,11 +527,21 @@ func PutRandObjs(args PutObjectsArgs) ([]string, int, error) {
 		putCnt = atomic.NewInt32(0)
 
 		workerCnt = 40 // Default worker count.
-		group     = &errgroup.Group{}
-		objNames  = make([]string, 0, args.ObjCnt)
-		bp        = BaseAPIParams(args.ProxyURL)
-	)
 
+		group *errgroup.Group
+		ctx   context.Context
+
+		objNames = make([]string, 0, args.ObjCnt)
+		bp       = BaseAPIParams(args.ProxyURL)
+	)
+	if args.IgnoreErr {
+		group, ctx = &errgroup.Group{}, args.Context // testing.Context
+	} else {
+		group, ctx = errgroup.WithContext(args.Context)
+	}
+	if args.CksumType == "" {
+		args.CksumType = cos.ChecksumNone
+	}
 	if args.WorkerCnt > 0 {
 		workerCnt = args.WorkerCnt
 	}
@@ -522,12 +559,12 @@ func PutRandObjs(args PutObjectsArgs) ([]string, int, error) {
 	for i := 0; i < len(objNames); i += chunkSize {
 		end := min(i+chunkSize, len(objNames))
 		group.Go(func() error {
-			return putObjectBatch(bp, objNames, i, end, &args, putCnt, errCnt)
+			return _putObjectBatch(ctx, bp, objNames, i, end, &args, putCnt, errCnt)
 		})
 	}
 
 	err := group.Wait()
-	cos.Assert(err != nil || len(objNames) == int(putCnt.Load()))
+	cos.Assert(err != nil || args.IgnoreErr || len(objNames) == int(putCnt.Load()))
 	return objNames, int(errCnt.Load()), err
 }
 
@@ -556,7 +593,6 @@ func putSingleObject(bp api.BaseParams, objName string, size uint64, args *PutOb
 		SkipVC:     args.SkipVC,
 	})
 
-	putCnt.Inc()
 	if err != nil {
 		if args.IgnoreErr {
 			errCnt.Inc()
@@ -564,22 +600,22 @@ func putSingleObject(bp api.BaseParams, objName string, size uint64, args *PutOb
 		}
 		return err
 	}
+	putCnt.Inc()
 	return nil
 }
 
-func putObjectBatch(bp api.BaseParams, objNames []string, start, end int,
+func _putObjectBatch(ctx context.Context, bp api.BaseParams, objNames []string, start, end int,
 	args *PutObjectsArgs, putCnt, errCnt *atomic.Int32) error {
 	for _, objName := range objNames[start:end] {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
 		size := GetRandSize(args.ObjSizeRange, args.ObjSize, args.FixedSize)
 
-		if args.CksumType == "" {
-			args.CksumType = cos.ChecksumNone
-		}
-
-		var err error
 		if args.MultipartNumChunks > 0 {
-			err = PutMultipartObject(bp, args.Bck, objName, size, args)
-			putCnt.Inc()
+			err := PutMultipartObject(bp, args.Bck, objName, size, args)
 			if err != nil {
 				if args.IgnoreErr {
 					errCnt.Inc()
@@ -587,6 +623,7 @@ func putObjectBatch(bp api.BaseParams, objNames []string, start, end int,
 				}
 				return err
 			}
+			putCnt.Inc()
 		} else {
 			if err := putSingleObject(bp, objName, size, args, putCnt, errCnt); err != nil {
 				return err
@@ -629,41 +666,6 @@ func GetObjectAtime(t *testing.T, bp api.BaseParams, bck cmn.Bck, object, timeFo
 	return time.Time{}, ""
 }
 
-// WaitForDsortToFinish waits until all dSorts jobs finished without failure or
-// all jobs abort.
-func WaitForDsortToFinish(proxyURL, managerUUID string) (allAborted bool, err error) {
-	tlog.Logfln("waiting for dsort[%s]", managerUUID)
-
-	bp := BaseAPIParams(proxyURL)
-	deadline := time.Now().Add(DsortFinishTimeout)
-	for time.Now().Before(deadline) {
-		all, err := api.MetricsDsort(bp, managerUUID)
-		if err != nil {
-			return false, err
-		}
-
-		allAborted := true
-		allFinished := true
-		for _, jmetrics := range all {
-			m := jmetrics.Metrics
-			allAborted = allAborted && m.Aborted.Load()
-			allFinished = allFinished &&
-				!m.Aborted.Load() &&
-				m.Extraction.Finished &&
-				m.Sorting.Finished &&
-				m.Creation.Finished
-		}
-		if allAborted {
-			return true, nil
-		}
-		if allFinished {
-			return false, nil
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	return false, errors.New("deadline exceeded")
-}
-
 func BaseAPIParams(urls ...string) api.BaseParams {
 	var u string
 	if len(urls) > 0 && urls[0] != "" {
@@ -672,6 +674,23 @@ func BaseAPIParams(urls ...string) api.BaseParams {
 		u = RandomProxyURL()
 	}
 	return api.BaseParams{Client: gctx.Client, URL: u, Token: LoggedUserToken, UA: "tools/test"}
+}
+
+// WaitForXactionErrors waits for args.ID to finish and returns its recorded error state.
+func WaitForXactionErrors(t testing.TB, bp api.BaseParams, args *xact.ArgsMsg) (aborted bool, errMsg, abortErr string) {
+	t.Helper()
+	tassert.Fatalf(t, args.ID != "", "missing xaction ID")
+	snaps, err := api.WaitForSnaps(bp, args, args.Finished())
+	tassert.CheckFatal(t, err)
+	aborted, _, _ = snaps.AggregateState(args.ID)
+	for _, targetSnaps := range snaps {
+		for _, snap := range targetSnaps {
+			if snap.ID == args.ID && (snap.Err != "" || snap.AbortErr != "") {
+				return aborted, snap.Err, snap.AbortErr
+			}
+		}
+	}
+	return aborted, "", ""
 }
 
 func EvictObjects(t *testing.T, proxyURL string, bck cmn.Bck, prefix string) {
@@ -689,123 +708,127 @@ func EvictObjects(t *testing.T, proxyURL string, bck cmn.Bck, prefix string) {
 	}
 }
 
-// TODO -- FIXME: revise and rewrite
-//
-// Waits for both resilver and rebalance to complete.
-// If they were not started, this function treats them as completed
-// and returns. If timeout set, if any of rebalances doesn't complete before timeout
-// the function ends with fatal.
 func WaitForRebalAndResil(t testing.TB, bp api.BaseParams, timeouts ...time.Duration) {
-	var (
-		wg    = &sync.WaitGroup{}
-		errCh = make(chan error, 2)
-	)
+	t.Helper()
 	smap, err := api.GetClusterMap(bp)
 	tassert.CheckFatal(t, err)
 
 	if nat := smap.CountActiveTs(); nat < 1 {
-		// NOTE in re nat == 1: single remaining target vs. graceful shutdown and such
 		s := "No targets"
 		tlog.Logfln("%s, %s - cannot rebalance", s, smap)
-		_waitResil(t, bp, controlPlaneSleep)
+		tassert.CheckFatal(t, _waitResil(bp, controlPlaneSleep))
 		return
 	}
 
-	_waitReToStart(bp)
 	timeout := RebalanceTimeout
 	if len(timeouts) > 0 {
 		timeout = timeouts[0]
 	}
-	tlog.Logfln("Waiting for rebalance and resilver to complete (timeout %v)", timeout)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	var group errgroup.Group
+	group.Go(func() error {
+		// query the primary: other proxies may not have the rebalance listener yet
+		params := bp
+		params.URL = smap.Primary.URL(cmn.NetPublic)
 		xargs := xact.ArgsMsg{Kind: apc.ActRebalance, OnlyRunning: true, Timeout: timeout}
-		if _, err := api.WaitForXactionIC(bp, &xargs); err != nil {
-			if cmn.IsStatusNotFound(err) {
-				return
-			}
-			errCh <- err
+		// avoid the single-status lookup's server-side retry when nothing is running
+		statuses, err := api.GetAllXactionStatus(params, &xargs)
+		if err == nil && len(statuses) == 0 {
+			return nil
 		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		xargs := xact.ArgsMsg{Kind: apc.ActResilver, OnlyRunning: true, Timeout: timeout}
-		if _, err := api.WaitForXactionIC(bp, &xargs); err != nil {
-			if cmn.IsStatusNotFound(err) {
-				return
-			}
-			errCh <- err
+		seen := make(cos.StrSet)
+		for _, status := range statuses {
+			logRebalanceStatus(&status, seen)
 		}
-	}()
-
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		tassert.CheckFatal(t, err)
-		return
-	}
+		// Wait for an empty running set (404), not just one finished rebalance.
+		_, err = api.WaitForStatus(params, &xargs, func(status *nl.Status) (bool, bool, error) {
+			logRebalanceStatus(status, seen)
+			return false, status.IsFinished(), nil
+		})
+		if cmn.IsStatusNotFound(err) {
+			return nil
+		}
+		return err
+	})
+	group.Go(func() error { return _waitResil(bp, timeout) })
+	tassert.CheckFatal(t, group.Wait())
 }
 
-// compare w/ `tools.WaitForResilvering`
-func _waitResil(t testing.TB, bp api.BaseParams, timeout time.Duration) {
+func _waitResil(bp api.BaseParams, timeout time.Duration) error {
 	xargs := xact.ArgsMsg{Kind: apc.ActResilver, OnlyRunning: true, Timeout: timeout}
-	_, err := api.WaitForXactionIC(bp, &xargs)
-	if err == nil {
-		return
-	}
-	if herr, ok := err.(*cmn.ErrHTTP); ok {
-		if herr.Status == http.StatusNotFound { // double check iff not found
-			time.Sleep(xactPollSleep)
-			_, err = api.WaitForXactionIC(bp, &xargs)
-		}
-	}
-	if err == nil {
-		return
-	}
-	if herr, ok := err.(*cmn.ErrHTTP); ok {
-		if herr.Status == http.StatusNotFound {
-			err = nil
-		}
-	}
-	tassert.CheckError(t, err)
+	_, err := api.WaitForSnaps(bp, &xargs, xargs.NotRunning())
+	return err
 }
 
-func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeouts ...time.Duration) {
+// log generation IDs returned by control APIs without changing their results
+func LogRebalanceID(id string, err error) (string, error) {
+	if err == nil && xact.IsValidRebID(id) {
+		tlog.Logfln("rebalance[%s]", id)
+	}
+	return id, err
+}
+
+// log rebalance ID, if any, along with the current cluster size
+func logRebID(bp api.BaseParams, id string, err error) (string, error) {
+	if err != nil || !xact.IsValidRebID(id) {
+		return id, err
+	}
+	smap, errV := api.GetClusterMap(bp)
+	if errV != nil {
+		tlog.Logfln("rebalance[%s]", id)
+		return id, nil
+	}
+	tlog.Logfln("rebalance[%s]: targets: %d, proxies: %d", id, smap.CountActiveTs(), smap.CountActivePs())
+	return id, nil
+}
+
+// log each observed generation and terminal status while waiting via IC
+// - return the final status (nil when no rebalance is running by kind)
+// - finished includes aborted: callers that require success check status.IsAborted()
+func WaitForRebalance(bp api.BaseParams, args *xact.ArgsMsg) (*nl.Status, error) {
+	debug.Assert(args.Kind == apc.ActRebalance)
+	if args.ID != "" {
+		tlog.Logfln("Wait for rebalance[%s]", args.ID)
+	}
+	seen := make(cos.StrSet)
+	status, err := api.WaitForStatus(bp, args, func(status *nl.Status) (bool, bool, error) {
+		logRebalanceStatus(status, seen)
+		return status.IsFinished(), false, nil
+	})
+	// same by-kind 404 handling as api.WaitForXactionIC
+	if args.OnlyRunning && args.ID == "" && cmn.IsStatusNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		tlog.Logfln("Wait for rebalance failed: %v", err)
+	}
+	return status, err
+}
+
+func logRebalanceStatus(status *nl.Status, seen cos.StrSet) {
+	msg := status.String()
+	if status.IsFinished() {
+		msg = "finished " + msg
+	}
+	if !seen.Contains(msg) {
+		seen.Add(msg)
+		tlog.Logfln("%s", msg)
+	}
+}
+
+// return the final status (nil when rebID is empty); see WaitForRebalance
+func WaitForRebalanceByID(t *testing.T, bp api.BaseParams, rebID string, timeouts ...time.Duration) *nl.Status {
 	if rebID == "" {
-		return
+		return nil
 	}
 	tassert.Fatalf(t, xact.IsValidRebID(rebID), "invalid reb ID %q", rebID)
 	timeout := RebalanceTimeout
 	if len(timeouts) > 0 {
 		timeout = timeouts[0]
 	}
-	tlog.Logfln("Wait for rebalance %s", rebID)
 	xargs := xact.ArgsMsg{ID: rebID, Kind: apc.ActRebalance, OnlyRunning: true, Timeout: timeout}
-	_, err := api.WaitForXactionIC(bp, &xargs)
+	status, err := WaitForRebalance(bp, &xargs)
 	tassert.CheckFatal(t, err)
-}
-
-func _waitReToStart(bp api.BaseParams) {
-	var (
-		kinds   = []string{apc.ActRebalance, apc.ActResilver}
-		timeout = max(10*xactPollSleep, MaxCplaneTimeout)
-		retries = int(timeout / xactPollSleep)
-	)
-	for range retries {
-		for _, kind := range kinds {
-			args := xact.ArgsMsg{Timeout: xactPollSleep, OnlyRunning: true, Kind: kind}
-			status, err := api.GetOneXactionStatus(bp, &args)
-			if err == nil {
-				if !status.IsFinished() {
-					return
-				}
-			}
-		}
-		time.Sleep(xactPollSleep)
-	}
-	tlog.Logfln("Warning: timed out (%v) waiting for rebalance or resilver to start", timeout)
+	return status
 }
 
 func GetClusterStats(t *testing.T, proxyURL string) stats.Cluster {
@@ -857,7 +880,7 @@ func SetClusterConfig(t *testing.T, nvs cos.StrKVs) {
 	proxyURL := GetPrimaryURL()
 	bp := BaseAPIParams(proxyURL)
 	err := api.SetClusterConfig(bp, nvs, false /*transient*/)
-	tassert.CheckError(t, err)
+	tassert.CheckFatal(t, err)
 }
 
 func SetClusterConfigUsingMsg(t *testing.T, toUpdate *cmn.ConfigToSet) {
@@ -878,12 +901,6 @@ func DisableRebalance(t *testing.T) {
 	proxyURL := GetPrimaryURL()
 	bp := BaseAPIParams(proxyURL)
 	err := api.DisableRebalance(bp)
-	tassert.CheckError(t, err)
-}
-
-func SetRemAisConfig(t *testing.T, nvs cos.StrKVs) {
-	remoteBP := BaseAPIParams(RemoteCluster.URL)
-	err := api.SetClusterConfig(remoteBP, nvs, false /*transient*/)
 	tassert.CheckError(t, err)
 }
 

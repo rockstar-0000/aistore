@@ -1,7 +1,8 @@
 // Package cmn provides common constants, types, and utilities for AIS clients
 // and AIStore.
 /*
- * Copyright (c) 2018-2024, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package cmn
 
@@ -60,6 +61,8 @@ func (owt OWT) String() (s string) {
 		s = "owt-transform"
 	case OwtCopy:
 		s = "owt-copy"
+	case OwtChunks:
+		s = "owt-chunks"
 	case OwtRebalance:
 		s = "owt-rebalance"
 	case OwtGetTryLock:

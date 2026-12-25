@@ -1,6 +1,9 @@
+//go:build etl
+
 // Package integration_test.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package integration_test
 
@@ -355,6 +358,15 @@ func checkETLStats(t *testing.T, xid string, expectedObjCnt int, expectedBytesCn
 		bytes, outBytes, inBytes)
 }
 
+func checkObjectSizes(t *testing.T, bp api.BaseParams, bck cmn.Bck, objNames []string, size int64) {
+	t.Helper()
+	for _, objName := range objNames {
+		oah, err := api.GetObjectWithValidation(bp, bck, objName, nil)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, oah.Size() == size, "%s: expected size %d, got %d", bck.Cname(objName), size, oah.Size())
+	}
+}
+
 func TestETLObject(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeK8s})
 	tetl.CheckNoRunningETLContainers(t, baseParams)
@@ -439,6 +451,7 @@ func TestETLInline(t *testing.T) {
 
 			tlog.Logln("PUT object")
 			objNames, _, err := tools.PutRandObjs(tools.PutObjectsArgs{
+				Context:  t.Context(),
 				ProxyURL: proxyURL,
 				Bck:      bck,
 				ObjCnt:   1,
@@ -797,6 +810,123 @@ func TestETLBucketDryRun(t *testing.T) {
 	checkETLStats(t, xid, m.num, uint64(m.num*int(m.fileSize)), false)
 }
 
+// Transformed objects destined for other targets are delivered by direct put;
+// the sending target counts them with the size reported by the ETL (`Ais-Direct-Put-Length`).
+func TestETLDirectPutStats(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeK8s, MinTargets: 2})
+	tetl.CheckNoRunningETLContainers(t, baseParams)
+
+	var (
+		proxyURL   = tools.RandomProxyURL(t)
+		baseParams = tools.BaseAPIParams(proxyURL)
+
+		bckFrom = cmn.Bck{Name: "etldp-" + trand.String(5), Provider: apc.AIS}
+		m       = ioContext{
+			t:         t,
+			num:       50,
+			fileSize:  cos.KiB,
+			fixedSize: true,
+			bck:       bckFrom,
+		}
+	)
+
+	tools.CreateBucket(t, proxyURL, bckFrom, nil, true /*cleanup*/)
+	m.init(true /*cleanup*/)
+	m.puts()
+
+	// MD5 output (hex digest) has the same size for any input
+	b, err := io.ReadAll(tetl.MD5Transform(bytes.NewReader(nil)))
+	tassert.CheckFatal(t, err)
+	md5Size := int64(len(b))
+
+	for _, commType := range []string{etl.Hpush, etl.Hpull} {
+		t.Run(strings.TrimSuffix(commType, "://"), func(t *testing.T) {
+			initMsg := tetl.InitSpec(t, baseParams, tetl.MD5, commType)
+			t.Cleanup(func() { tetl.StopAndDeleteETL(t, baseParams, initMsg.Name()) })
+
+			t.Run("bucket", func(t *testing.T) {
+				bckTo := cmn.Bck{Name: "etldp-out-" + trand.String(5), Provider: apc.AIS}
+				t.Cleanup(func() { tools.DestroyBucket(t, proxyURL, bckTo) })
+
+				msg := &apc.TCBMsg{
+					Transform:  apc.Transform{Name: initMsg.Name()},
+					CopyBckMsg: apc.CopyBckMsg{Force: true},
+				}
+				xid, err := api.ETLBucket(baseParams, bckFrom, bckTo, msg)
+				tassert.CheckFatal(t, err)
+				err = tetl.WaitForFinished(baseParams, xid, apc.ActETLBck, 2*time.Minute)
+				tassert.CheckFatal(t, err)
+
+				checkDirectPutStats(t, baseParams, xid, m.num, md5Size)
+			})
+
+			t.Run("multi-obj", func(t *testing.T) {
+				bckTo := cmn.Bck{Name: "etldp-out-" + trand.String(5), Provider: apc.AIS}
+				t.Cleanup(func() { tools.DestroyBucket(t, proxyURL, bckTo) })
+
+				msg := &cmn.TCOMsg{ToBck: bckTo}
+				msg.Transform.Name = initMsg.Name()
+				msg.ListRange.ObjNames = m.objNames
+				xid, err := api.ETLMultiObj(baseParams, bckFrom, msg)
+				tassert.CheckFatal(t, err)
+				err = tetl.WaitForFinished(baseParams, xid, apc.ActETLObjects, 2*time.Minute)
+				tassert.CheckFatal(t, err)
+
+				checkDirectPutStats(t, baseParams, xid, m.num, md5Size)
+			})
+		})
+	}
+}
+
+// check that objects were sent by direct put, and that sent bytes match
+// both the transformed size and the bytes received by the destination targets
+func checkDirectPutStats(t *testing.T, bp api.BaseParams, xid string, objCnt int, transformedSize int64) {
+	t.Helper()
+	snaps, err := api.QueryXactionSnaps(bp, &xact.ArgsMsg{ID: xid})
+	tassert.CheckFatal(t, err)
+
+	locObjs, outObjs, inObjs := snaps.ObjCounts(xid)
+	_, outBytes, inBytes := snaps.ByteCounts(xid)
+	tlog.Logfln("x-etl[%s]: local %d, sent %d (%d bytes), received %d (%d bytes)",
+		xid, locObjs, outObjs, outBytes, inObjs, inBytes)
+
+	tassert.Fatalf(t, locObjs > 0, "expected local transforms, got none (sent %d)", outObjs)
+	tassert.Fatalf(t, outObjs > 0, "expected direct put to other targets, got none (local %d)", locObjs)
+	tassert.Errorf(t, locObjs+outObjs == int64(objCnt), "expected %d objects, got local %d + sent %d", objCnt, locObjs, outObjs)
+	tassert.Errorf(t, inObjs == outObjs, "sent %d objects, received %d", outObjs, inObjs)
+	tassert.Errorf(t, outBytes == outObjs*transformedSize, "sent %d objects, expected %d bytes, got %d",
+		outObjs, outObjs*transformedSize, outBytes)
+	tassert.Errorf(t, outBytes == inBytes, "sent %d bytes, received %d", outBytes, inBytes)
+}
+
+func TestETLInspectBucket(t *testing.T) {
+	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeK8s})
+	tetl.CheckNoRunningETLContainers(t, baseParams)
+
+	var (
+		proxyURL   = tools.RandomProxyURL(t)
+		baseParams = tools.BaseAPIParams(proxyURL)
+		bck        = cmn.Bck{Name: "etl-inspect-" + trand.String(5), Provider: apc.AIS}
+		m          = ioContext{t: t, num: 10, fileSize: 512, fixedSize: true, bck: bck}
+	)
+
+	tools.CreateBucket(t, proxyURL, bck, nil, true /*cleanup*/)
+	m.init(true /*cleanup*/)
+	m.puts()
+
+	initMsg := tetl.InitSpec(t, baseParams, tetl.MD5, etl.Hpush)
+	t.Cleanup(func() { tetl.StopAndDeleteETL(t, baseParams, initMsg.Name()) })
+
+	msg := &apc.TCBMsg{Transform: apc.Transform{Name: initMsg.Name()}}
+	xid, err := api.ETLInspectBucket(baseParams, bck, msg)
+	tassert.CheckFatal(t, err)
+	tassert.Fatalf(t, !msg.DryRun && !msg.ContinueOnError, "inspect must not mutate caller message")
+
+	err = api.WaitForXaction(baseParams, &xact.ArgsMsg{ID: xid, Kind: apc.ActETLBck, Timeout: time.Minute})
+	tassert.CheckFatal(t, err)
+	checkObjectSizes(t, baseParams, bck, m.objNames, int64(m.fileSize))
+}
+
 func TestETLStopAndRestartETL(t *testing.T) {
 	tools.CheckSkip(t, &tools.SkipTestArgs{RequiredDeployment: tools.ClusterTypeK8s})
 	tetl.CheckNoRunningETLContainers(t, baseParams)
@@ -1057,7 +1187,8 @@ func TestETLPodWithResourcesConstraint(t *testing.T) {
 	tassert.Fatalf(t, pod.Spec.Containers[0].Resources.Limits.Memory().Value() == 512*cos.MiB, "expected memory limit to be 512Mi, got %d", pod.Spec.Containers[0].Resources.Limits.Memory().Value())
 	tassert.Fatalf(t, pod.Spec.Containers[0].Resources.Limits.Cpu().Value() == 1, "expected CPU limit to be 1, got %d", pod.Spec.Containers[0].Resources.Limits.Cpu().Value())
 }
-func TestETLPodInitSpecFailure(t *testing.T) {
+
+func TestETLRuntimeInitFailure(t *testing.T) {
 	var (
 		proxyURL           = tools.RandomProxyURL(t)
 		baseParams         = tools.BaseAPIParams(proxyURL)
@@ -1069,34 +1200,28 @@ func TestETLPodInitSpecFailure(t *testing.T) {
 
 	tests := []struct {
 		etlName      string
-		commType     string
+		image        string
 		cleanup      bool
 		expectedErrs []string
 	}{
-		{etlName: tetl.InvalidYaml, commType: etl.Hpull, cleanup: false, expectedErrs: []string{"could not find expected ':'"}},
-		{etlName: tetl.NonExistImage, commType: etl.Hpull, cleanup: true, expectedErrs: []string{"ErrImagePull", "ImagePullBackOff"}},
+		{etlName: "invalid-runtime", expectedErrs: []string{"runtime.image must be specified"}},
+		{etlName: "non-exist-image", image: "aistorage/non-exist-image:latest", cleanup: true, expectedErrs: []string{"ErrImagePull", "ImagePullBackOff", "context deadline exceeded"}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.etlName, func(t *testing.T) {
-			spec, err := tetl.GetTransformYaml(test.etlName)
-			tassert.CheckFatal(t, err)
-
-			msg := &etl.InitSpecMsg{
+			msg := &etl.ETLSpecMsg{
 				InitMsgBase: etl.InitMsgBase{
 					EtlName:     test.etlName,
-					CommTypeX:   test.commType,
+					CommTypeX:   etl.Hpull,
 					InitTimeout: failureTestTimeout,
 				},
-				Spec: spec,
+				Runtime: etl.RuntimeSpec{Image: test.image},
 			}
-			tassert.Fatalf(t, msg.Name() == test.etlName, "%q vs %q", msg.Name(), test.etlName)
-
-			_, err = api.ETLInit(baseParams, msg)
+			_, err := api.ETLInit(baseParams, msg)
 			if test.cleanup {
 				t.Cleanup(func() { tetl.StopAndDeleteETL(t, baseParams, test.etlName) })
 			}
-
 			testETLAnyErrors(t, err, test.expectedErrs...)
 		})
 	}

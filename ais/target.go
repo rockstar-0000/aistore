@@ -1,15 +1,16 @@
 // Package ais provides AIStore's proxy and target nodes.
 /*
- * Copyright (c) 2018-2025, NVIDIA CORPORATION. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2018-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: MIT
  */
 package ais
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"github.com/NVIDIA/aistore/ais/backend"
-	"github.com/NVIDIA/aistore/ais/s3"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/archive"
@@ -34,7 +34,6 @@ import (
 	"github.com/NVIDIA/aistore/core/meta"
 	"github.com/NVIDIA/aistore/ec"
 	"github.com/NVIDIA/aistore/ext/dload"
-	"github.com/NVIDIA/aistore/ext/dsort"
 	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/fs/health"
@@ -45,7 +44,6 @@ import (
 	"github.com/NVIDIA/aistore/res"
 	"github.com/NVIDIA/aistore/stats"
 	"github.com/NVIDIA/aistore/transport"
-	"github.com/NVIDIA/aistore/transport/bundle"
 	"github.com/NVIDIA/aistore/volume"
 	"github.com/NVIDIA/aistore/xact"
 	"github.com/NVIDIA/aistore/xact/xreg"
@@ -56,11 +54,12 @@ const dbName = "ais.db"
 
 const clusterClockDrift = 5 * time.Millisecond // is expected to be bounded by
 
+const badBlobRequest = "bad blob-download request"
+
 type (
 	regstate struct {
 		mu       sync.Mutex  // serialize metasync Rx, shutdown, transition to standby; enable/disable backend
 		disabled atomic.Bool // true: standing by
-		prevbmd  atomic.Bool // special
 	}
 	backends   map[string]core.Backend
 	rlbackends map[string]*rlbackend
@@ -72,19 +71,17 @@ type (
 		reb      *reb.Reb
 		res      *res.Res
 		fsprg    fsprungroup
+		hdb      hdbLoad // head-batch receiver load
 		txns     txns
 		ups      ups
 		htrun    // common w/ proxy
 		regstate regstate
+		boot     struct {
+			prevBMD atomic.Bool // loaded previous BMD, until a newer version is applied
+			newVol  bool        // persist fspaths once joined
+		}
 	}
 )
-
-type redial struct {
-	t         *target
-	inUse     string
-	dialTout  time.Duration
-	totalTout time.Duration
-}
 
 // interface guard
 var (
@@ -93,6 +90,7 @@ var (
 	_ xs.COI      = (*target)(nil)
 	_ core.Target = (*target)(nil)
 	_ fs.HC       = (*target)(nil)
+	_ joiner      = (*target)(nil)
 )
 
 func (*target) Name() string { return apc.Target } // as cos.Runner
@@ -104,9 +102,44 @@ func (*target) interruptedRestarted() (i, r bool) {
 	return i, r
 }
 
+// request fast-rejoin at startup self-join (not standby => admin-join; see recvCluMeta)
+func (t *target) canFastRejoin() bool {
+	return !t.NodeStarted() && !daemon.cli.target.standby && !t.boot.newVol &&
+		!daemon.cli.target.startWithLostMountpath && !daemon.resilver.required && !fs.MarkerExists(fname.ResilverMarker)
+}
+
+// Backend initialization and resolution ===============================================
 //
-// backends
+// Each backend provider (aws, gcp, azure, oci) goes through a 3-way classification
+// at startup:
+//   - configured + built:          enabled, fully operational
+//   - configured + not built:      FATAL (ErrInitBackend/ErrMissingBackend)
+//   - not configured + built:      disabled - present in binary but not in config
+//   - not configured + not built:  mock/dummy backend (ErrInitBackend)
 //
+// Backend credentials initialization is lazy: NewGCP, NewAWS, etc. register the
+// provider and set up lightweight state but defer credential validation
+// and client creation to first use.
+// A misconfigured global credential (e.g., bad GOOGLE_APPLICATION_CREDENTIALS)
+// will not prevent target (or cluster) startup.
+//
+// Per-bucket credentials (e.g., `extra.aws.profile`, `extra.gcp.application_creds`)
+// bypass global defaults entirely and are resolved independently on demand.
+//
+// The same initBuiltTagged logic runs via `ais advanced enable-backend`
+// and `ais advanced disable-backend` CLI/API, allowing runtime (re)configuration
+// of backends without cluster restart.
+//
+// Backend() helper below resolves the correct backend for a given bucket:
+//
+// 1) remote AIS buckets always use the AIS backend
+// 2) for cloud buckets, the provider is determined from bucket props
+//    (which may differ from bck.Provider when backend_bck is set)
+// 3) if the provider is configured, return the real backend (with optional
+//    rate-limiting wrapper); if configured but nil - the provider was in
+//    the config but not linked into the binary
+// 4) fallback: Dummy backend that returns descriptive errors
+// =====================================================================================
 
 func (t *target) Backend(bck *meta.Bck) core.Backend { // as core.Target
 	if bck.IsRemoteAIS() {
@@ -115,7 +148,13 @@ func (t *target) Backend(bck *meta.Bck) core.Backend { // as core.Target
 	}
 	provider := bck.Provider
 	if bck.Props != nil {
-		provider = bck.RemoteBck().Provider
+		rbck := bck.RemoteBck()
+		if rbck == nil {
+			// ais:// bucket without backend
+			dummy, _ := backend.NewDummyBackend(t, nil)
+			return dummy
+		}
+		provider = rbck.Provider
 	}
 	config := cmn.GCO.Get()
 	if _, ok := config.Backend.Providers[provider]; ok {
@@ -131,7 +170,7 @@ func (t *target) Backend(bck *meta.Bck) core.Backend { // as core.Target
 }
 
 func (t *target) _rlbp(bp core.Backend, bprops *cmn.Bprops, provider string) core.Backend {
-	if bprops == nil || !bprops.RateLimit.Backend.Enabled {
+	if bprops == nil || !bprops.RateLimit.Backend.On() {
 		return bp
 	}
 	// with rate limit
@@ -148,9 +187,9 @@ func (t *target) initBackends() {
 
 	if aisConf := config.Backend.Get(apc.AIS); aisConf != nil {
 		if err := aisbp.Apply(aisConf, "init", &config.ClusterConfig); err != nil {
-			nlog.Errorln(t.String()+":", err, "- proceeding to start anyway")
+			nlog.Errorln(t.String(), err, "- proceeding to start anyway")
 		} else {
-			nlog.Infoln(t.String()+": remote-ais", aisConf)
+			nlog.Infoln(t.String(), "remote-ais", aisConf)
 		}
 	}
 
@@ -169,7 +208,7 @@ func (t *target) initBackends() {
 func (t *target) initBuiltTagged(config *cmn.Config, startingUp bool) error {
 	const (
 		fmtErrUnknown = "%s: unknown backend provider %q"
-		fmtErrFailed  = "%s: failed to initialize [%s] backend, err: %w"
+		fmtErrFailed  = "%s: failed to initialize %s [%s] backend, err: %w"
 	)
 	var (
 		enabled   []string
@@ -191,8 +230,6 @@ func (t *target) initBuiltTagged(config *cmn.Config, startingUp bool) error {
 			bp, err = backend.NewAzure(t, tstats, startingUp)
 		case apc.OCI:
 			bp, err = backend.NewOCI(t, tstats, startingUp)
-		case apc.HT:
-			bp, err = backend.NewHT(t, config, tstats, startingUp)
 		case apc.AIS:
 			continue
 		default:
@@ -200,6 +237,7 @@ func (t *target) initBuiltTagged(config *cmn.Config, startingUp bool) error {
 		}
 		t.bps[provider] = bp
 
+		// handle all 2x2 cases
 		configured := config.Backend.Get(provider) != nil
 		switch {
 		case err == nil && configured:
@@ -207,15 +245,25 @@ func (t *target) initBuiltTagged(config *cmn.Config, startingUp bool) error {
 		case err == nil && !configured:
 			disabled = append(disabled, provider)
 		case err != nil && configured:
+			// the place to maybe introduce and support a less-strict policy
+			// (to allow startup when a given configured backend fails to initialize)
+
 			if !cmn.IsErrInitMissingBackend(err) {
 				// as is
-				return fmt.Errorf(fmtErrFailed, t, provider, err)
+				return fmt.Errorf(fmtErrFailed, t, "configured", provider, err)
 			}
 			notlinked = append(notlinked, provider)
 		case err != nil && !configured:
 			_, ok := err.(*cmn.ErrInitBackend) // error type to indicate a _mock_ backend
-			if !ok {
-				return fmt.Errorf(fmtErrFailed, t, provider, err)
+			switch {
+			case ok:
+				// do nothing
+			case provider == apc.OCI:
+				// TODO: temporary OCI-specific exception (requires numerous config knobs, performs multiple validations)
+				disabled = append(disabled, provider)
+				nlog.Errorf("%s: ignoring failure to initialize not configured [%s] backend: %v", t, provider, err)
+			default:
+				return fmt.Errorf(fmtErrFailed, t, "not configured", provider, err)
 			}
 		}
 	}
@@ -254,23 +302,24 @@ func (t *target) aisbp() *backend.AISbp {
 //
 
 func (t *target) init(config *cmn.Config) {
-	t.initSnode(config)
+	t.initPhase1(config)
 
 	// (a) get node ID from command-line or env var (see envDaemonID())
-	// (b) load existing node ID (replicated xattr at roots of respective mountpaths)
-	// (c) generate a new one (genDaemonID())
+	// (b) load existing node ID (mountpath xattrs, then VMD recovery)
+	// (c) derive node ID from K8s pod identity, when requested and nothing's persisted (see podDaemonID())
+	// (d) generate a new one (genDaemonID())
 	// - in that exact sequence
-	tid, generated := initTID(config)
-	if generated && len(config.FSP.Paths) > 0 {
-		var recovered bool
-		// in an unlikely event when losing all mountpath-stored IDs but still having a volume
-		tid, recovered = volume.RecoverTID(tid, config.FSP.Paths)
-		generated = !recovered
+	// - persisted ID takes precedence over (c) and (d)
+	tid := initTID(config)
+	// TODO: a generated ID will not sit well with loading a local Smap that lacks this target
 
-		// TODO: generated == true will not sit well with loading a local copy of Smap
-		// later on during startup sequence - and not finding _this_ target in it
-	}
-	t.si.Init(tid, apc.Target)
+	keyPair := t.newKeyPair(tid, apc.Target)
+	t.si.Init(tid, apc.Target, keyPair.VerifyingKey)
+
+	// offload TLS transmit on public HTTPS listeners (also enables sendfile)
+	// - default since v5.2; feat.DisableKTLS (reserved, temporary) disables it
+	g.netServ.pub.ktlsTx = ktlsPlatform &&
+		config.Net.HTTP.UseHTTPS && !config.Features.IsSet(feat.DisableKTLS)
 
 	debug.Assert(t.si.IDDigest != 0)
 	cos.InitShortID(t.si.IDDigest)
@@ -281,10 +330,11 @@ func (t *target) init(config *cmn.Config) {
 	vini := volume.IniCtx{
 		UseLoopbacks:  daemon.cli.target.useLoopbackDevs,
 		IgnoreMissing: daemon.cli.target.startWithLostMountpath,
-		RandomTID:     generated,
 	}
 	newVol := volume.Init(t, config, vini)
-	fs.ComputeDiskSize()
+	if err := fs.SetVolSizeMedia(); err != nil {
+		nlog.Errorln(err) // TODO: standby
+	}
 
 	t.initHostIP(config)
 	daemon.rg.add(t)
@@ -293,15 +343,17 @@ func (t *target) init(config *cmn.Config) {
 	startedUp := ts.Init()    // reg common metrics (see also: "begin target metrics" below)
 	daemon.rg.add(ts)
 	t.statsT = ts
+	ts.RmDeleted = t.rmDeleted
 
 	k := newTalive(t, ts, startedUp)
 	daemon.rg.add(k)
 	t.keepalive = k
 
-	t.fsprg.init(t, newVol) // subgroup of the daemon.rg rungroup
+	t.boot.newVol = newVol
+	t.fsprg.init(t) // subgroup of the daemon.rg rungroup
 
-	sc := transport.Init(ts) // init transport sub-system
-	daemon.rg.add(sc)        // new stream collector
+	sc := transport.Init(ts, t.streamSign, t.streamVerify, g.netServ.data.useIPv6) // init transport sub-system
+	daemon.rg.add(sc)                                                              // new stream collector
 
 	t.fshc = health.NewFSHC(t)
 
@@ -326,43 +378,47 @@ func (t *target) initHostIP(config *cmn.Config) {
 	}
 	t.si.PubNet.Hostname = extAddr.String()
 	t.si.PubNet.Port = strconv.Itoa(extPort)
-	t.si.PubNet.URL = fmt.Sprintf("%s://%s:%d", config.Net.HTTP.Proto, extAddr.String(), extPort)
+	ep := cmn.HostPort(t.si.PubNet.Hostname, t.si.PubNet.Port)
+	t.si.PubNet.URL = cmn.ProtoEndpoint(config.Net.HTTP.Proto, ep)
 
 	nlog.Infoln("AIS_HOST_IP:", hostIP, "pub:", t.si.URL(cmn.NetPublic))
 
-	// applies to intra-cluster networks unless separately defined
-	if !config.HostNet.UseIntraControl {
-		t.si.ControlNet = t.si.PubNet
-	}
+	debug.Assert(config.HostNet.UseIntraControl, "see LocalConfig.Validate()")
 	if !config.HostNet.UseIntraData {
-		t.si.DataNet = t.si.PubNet
+		// when intra-data is not separately configured, intra-data traffic uses
+		// the intra-control endpoint
+		t.si.DataNet = t.si.ControlNet
 	}
 }
 
-func initTID(config *cmn.Config) (tid string, generated bool) {
+func initTID(config *cmn.Config) (tid string) {
 	if tid = envDaemonID(apc.Target); tid != "" {
 		if err := cos.ValidateDaemonID(tid); err != nil {
 			cos.ExitLog(err) // FATAL
 		}
 		nlog.Infoln("initialized tid", meta.Tname(tid), "from env")
-		return tid, false
+		return tid
 	}
 
 	var err error
-	tid, err = fs.LoadNodeID(config.FSP.Paths)
-	switch {
-	case err != nil:
+	tid, err = fs.LoadNodeID(config.FSP.Paths, daemon.cli.target.startWithLostMountpath)
+	if err != nil {
 		cos.ExitLog(err) // FATAL
-	case tid != "":
-		nlog.Infof("loaded tid %s", meta.Tname(tid))
-	default:
-		tid = genDaemonID(apc.Target, config)
-		err = cos.ValidateDaemonID(tid)
-		debug.AssertNoErr(err)
-		nlog.Infoln("generated tid", meta.Tname(tid))
-		generated = true
 	}
-	return tid, generated
+	if tid == "" {
+		tid, _ = volume.RecoverTID("", config.FSP.Paths)
+	}
+	if tid != "" {
+		nlog.Infof("loaded tid %s", meta.Tname(tid))
+		return tid
+	}
+	if tid = podDaemonID(apc.Target); tid != "" {
+		return tid
+	}
+	tid = genDaemonID(apc.Target, config)
+	debug.AssertNoErr(cos.ValidateDaemonID(tid))
+	nlog.Infoln("generated tid", meta.Tname(tid))
+	return tid
 }
 
 func regDiskMetrics(node *meta.Snode, tstats *stats.Trunner, mpi fs.MPI) {
@@ -378,14 +434,15 @@ func (t *target) Run() error {
 		cos.ExitLog(err)
 	}
 	config := cmn.GCO.Get()
-	t.htrun.init(config)
-	t.setusr1()
+	t.htrun.initPhase2(config)
 
 	core.Tinit(t, config, true /*run hk*/)
 
-	bundle.InitSDM(config, apc.CompressNever) // shared streams; requires certloader when use-https
-
-	fatalErr, writeErr := t.checkRestarted(config)
+	// NOTE 5.1+ invariant:
+	// When `auth.intra_cluster.request_auth`, restarted node must _not_ originate signed traffic to a peer
+	// until that peer has received an (updated version of) Smap containing the node's (current)
+	// verifying key.
+	fatalErr, writeErr := t.checkStartupMarkers(config)
 	if fatalErr != nil {
 		cos.ExitLog(fatalErr)
 	}
@@ -399,7 +456,7 @@ func (t *target) Run() error {
 
 	// Init meta-owners and load local instances
 	if prev := t.owner.bmd.init(); prev {
-		t.regstate.prevbmd.Store(true)
+		t.boot.prevBMD.Store(true)
 	}
 	t.owner.etl.init()
 
@@ -442,6 +499,7 @@ func (t *target) Run() error {
 	tstats.RegMetrics(t.si)
 
 	t.initBackends() // (+ reg backend metrics)
+	stats.RegSmapMetrics(t.owner.smap)
 	// end target metrics -----------------------
 
 	// probe xattrs
@@ -461,7 +519,7 @@ func (t *target) Run() error {
 	// register storage target's handler(s) and start listening
 	t.initRecvHandlers()
 
-	ec.Init()
+	ec.Init(t.setIntraHdrs)
 	mirror.Init()
 
 	xreg.RegWithHK()
@@ -472,8 +530,7 @@ func (t *target) Run() error {
 	}
 
 	etl.Tinit()
-	dsort.Tinit(db, config)
-	dload.Init(db, &config.Client)
+	dload.Init(db, config.Client)
 
 	err = t.htrun.run(config)
 
@@ -486,26 +543,15 @@ func (t *target) Run() error {
 	return err
 }
 
-// apart from minor (albeit subtle) differences between `t.joinCluster` vs `p.joinCluster`
-// this method is otherwise identical to t.gojoin (TODO: unify)
 func (t *target) gojoin(config *cmn.Config) {
-	smap := t.owner.smap.get()
-	nsti := t.pollClusterStarted(config, smap.Primary)
+	poll := newStartupPoll(&t.htrun, t, config)
+	poll.run()
 	if nlog.Stopping() {
 		return
 	}
-
-	if nsti != nil {
-		// (primary changed)
-		primary := nsti.Smap.Primary
-		if status, err := t.joinCluster(apc.ActSelfJoinTarget, primary.CtrlURL, primary.PubURL); err != nil {
-			nlog.Errorf(fmtFailedRejoin, t, err, status)
-			return
-		}
-	}
 	t.markClusterStarted()
 
-	if t.fsprg.newVol && !config.TestingEnv() {
+	if t.boot.newVol && !config.TestingEnv() {
 		config := cmn.GCO.BeginUpdate()
 		fspathsSave(config)
 	}
@@ -522,17 +568,30 @@ func (t *target) goresilver(config *cmn.Config, interrupted bool) {
 }
 
 func (t *target) runResilver(args *res.Args) {
-	// [convention] Non-empty UUID means admin–initiated job
-	// (with AIS proxy then generating cluster-wide UUID);
-	// the WG barrier ensures all targets become visible at the same time.
-	debug.Assert(args.UUID == "" || args.WG != nil)
-
-	// with no cluster-wide UUID it's a local run
+	// expecting proxy to assign UUID when called via API
+	debug.Assert(args.UUID != "" || !args.AdminAPI)
 	if args.UUID == "" {
 		args.UUID = cos.GenUUID()
+	}
+
+	if !args.AdminAPI {
+		// when triggered by mountpath event:
+		// - register with IC (to make the job is visible/queryable)
+		// - set up _finished_ notification
+		// (in the admin path, proxy does both)
 		regMsg := xactRegMsg{UUID: args.UUID, Kind: apc.ActResilver, Srcs: []string{t.SID()}}
 		msg := t.newAmsgActVal(apc.ActRegGlobalXaction, regMsg)
 		t.bcastAsyncIC(msg)
+
+		if args.Notif == nil { // (currently, always true)
+			args.Notif = &xact.NotifXact{
+				Base: nl.Base{
+					When: core.UponTerm,
+					Dsts: []string{equalIC},
+					F:    t.notifyTerm,
+				},
+			}
+		}
 	}
 
 	debug.Assert(args.Custom.Config != nil)
@@ -555,95 +614,73 @@ func (t *target) endStartupStandby() (err error) {
 	nlog.Infof("%s enabled and joined (%s)", t, smap.StringEx())
 
 	config := cmn.GCO.Get()
-	if t.fsprg.newVol && !config.TestingEnv() {
+	if t.boot.newVol && !config.TestingEnv() {
 		config = cmn.GCO.BeginUpdate()
 		fspathsSave(config)
 	}
 	return
 }
 
+// register API handlers
 func (t *target) initRecvHandlers() {
-	networkHandlers := []networkHandler{
-		{r: apc.Buckets, h: t.bucketHandler, net: accessNetAll},
-		{r: apc.Objects, h: t.objectHandler, net: accessNetAll},
-		{r: apc.Daemon, h: t.daemonHandler, net: accessNetPublicControl},
-		{r: apc.Metasync, h: t.metasyncHandler, net: accessNetIntraControl},
-		{r: apc.Health, h: t.healthHandler, net: accessNetPublicControl},
-		{r: apc.Xactions, h: t.xactHandler, net: accessNetIntraControl},
-		{r: apc.EC, h: t.ecHandler, net: accessNetIntraControl},
-		{r: apc.Vote, h: t.voteHandler, net: accessNetIntraControl},
-		{r: apc.Txn, h: t.txnHandler, net: accessNetIntraControl},
-		{r: apc.ObjStream, h: transport.RxAnyStream, net: accessControlData},
+	networkHandlers := make([]networkHandler, 0, 18)
+	networkHandlers = append(networkHandlers,
+		networkHandler{r: apc.Buckets, h: t.bucketHandler, net: accessNetAll},
+		networkHandler{r: apc.Objects, h: t.objectHandler, net: accessNetAll},
 
-		{r: apc.Download, h: t.downloadHandler, net: accessNetIntraControl},
-		{r: apc.Sort, h: dsort.TargetHandler, net: accessControlData},
-		{r: apc.ETL, h: t.etlHandler, net: accessNetAll},
+		// (pub + control): apc.Daemon
+		networkHandler{r: apc.Daemon, h: t.daePubHandler, net: accessNetPublic},
+		networkHandler{r: apc.Daemon, h: t.daeCtrlHandler, net: accessNetIntraControl},
+
+		networkHandler{r: apc.Metasync, h: t.metasyncHandler, net: accessNetIntraControl},
+
+		networkHandler{r: apc.Health, h: t.healthPubHandler, net: accessNetPublic},
+		networkHandler{r: apc.Health, h: t.healthCtrlHandler, net: accessNetIntraControl},
+
+		networkHandler{r: apc.Xactions, h: t.xactHandler, net: accessNetIntraControl},
+		networkHandler{r: apc.EC, h: t.ecHandler, net: accessNetIntraControl},
+		networkHandler{r: apc.Vote, h: t.voteHandler, net: accessNetIntraControl},
+		networkHandler{r: apc.Txn, h: t.txnHandler, net: accessNetIntraControl},
+
+		// (control + data): transport performs its own per-stream authentication
+		// based on (trname, session-ID)
+		networkHandler{r: apc.ObjStream, h: transport.RxAnyStream, net: accessControlData},
+
+		networkHandler{r: apc.Download, h: t.downloadHandler, net: accessNetIntraControl},
+
+		networkHandler{r: apc.ETL, h: t.etlHandler, net: accessNetIntraControl},                // control-plane; management
+		networkHandler{r: apc.URLPathETLObject.S, h: t.etlObjHandler, net: accessNetIntraData}, // _object datapath
 
 		// machine learning
-		{r: apc.ML, h: t.mlHandler, net: accessNetPublicControl},
+		networkHandler{r: apc.ML, h: t.mlHandler, net: accessNetPublicControl},
 
-		{r: "/" + apc.S3, h: t.s3Handler, net: accessNetPublicData},
-		{r: "/", h: t.errURL, net: accessNetAll},
+		networkHandler{r: "/" + apc.S3, h: t.s3Handler, net: accessNetPublicData},
+		networkHandler{r: "/", h: t.errURL, net: accessNetAll},
 
 		// plus, PromHandler() at "/metrics" (see ais/htrun)
-	}
+	)
 	t.regNetHandlers(networkHandlers)
 }
 
-func (t *target) checkRestarted(config *cmn.Config) (fatalErr, writeErr error) {
+func (t *target) checkStartupMarkers(config *cmn.Config) (fatalErr, writeErr error) {
 	if fs.MarkerExists(fname.NodeRestartedMarker) {
-		red := redial{t: t, dialTout: config.Timeout.CplaneOperation.D(), totalTout: config.Timeout.MaxKeepalive.D()}
-		if red.acked() {
-			fatalErr = fmt.Errorf("%s: %q is in use (duplicate or overlapping run?)", t, red.inUse)
+		// check for local listener conflicts (overlapping run)
+		if ep := t.epsInUse(config); ep != "" {
+			fatalErr = fmt.Errorf("%s: %q is in use (duplicate or overlapping run?)", t, ep)
 			return
 		}
 		t.statsT.SetFlag(cos.NodeAlerts, cos.NodeRestarted)
 		fs.PersistMarker(fname.NodeRestartedPrev, false /*quiet*/)
 	}
+
+	if fs.MarkerExists(fname.RebalanceMarker) {
+		t.statsT.SetFlag(cos.NodeAlerts, cos.RebalanceInterrupted)
+	}
+	if fs.MarkerExists(fname.ResilverMarker) {
+		t.statsT.SetFlag(cos.NodeAlerts, cos.ResilverInterrupted)
+	}
 	fatalErr, writeErr = fs.PersistMarker(fname.NodeRestartedMarker, false /*quiet*/)
 	return
-}
-
-// NOTE in re 'node-restarted' scenario: the risk of "overlapping" aisnode run -
-// which'll fail shortly with "bind: address already in use" but not before
-// triggering (`NodeRestartedPrev` => GFN) sequence and stealing nlog symlinks
-// - this risk exists, and that's why we go extra length
-func (red *redial) acked() bool {
-	var (
-		err   error
-		tsi   = red.t.si
-		sleep = cos.ProbingFrequency(red.totalTout)
-		addrs = []string{tsi.PubNet.TCPEndpoint()}
-		once  bool
-	)
-	if ep := red.t.si.DataNet.TCPEndpoint(); ep != addrs[0] {
-		addrs = append(addrs, ep)
-	} else if ep := red.t.si.ControlNet.TCPEndpoint(); ep != addrs[0] {
-		addrs = append(addrs, ep)
-	}
-	for _, addr := range addrs {
-		for elapsed := time.Duration(0); elapsed < red.totalTout; elapsed += sleep {
-			ctx := context.Background()
-			dialer := &net.Dialer{Timeout: red.dialTout}
-			if _, err = dialer.DialContext(ctx, "tcp4", addr); err != nil {
-				break
-			}
-			once = true
-			time.Sleep(sleep)
-			// could be shutting down
-		}
-		if !once {
-			return false
-		}
-		if err == nil {
-			if red.inUse == "" {
-				red.inUse = addr
-			}
-			return true
-		}
-		time.Sleep(sleep)
-	}
-	return false // got tcp synack at least once but not (getting it) any longer
 }
 
 //
@@ -681,15 +718,15 @@ func (t *target) bucketHandler(w http.ResponseWriter, r *http.Request) {
 		t.httpbckget(w, r, dpq)
 		dpqFree(dpq)
 	case http.MethodDelete:
-		apireq := apiReqAlloc(1, apc.URLPathBuckets.L, false)
+		apireq := apiReqAlloc(1, apc.URLPathBuckets.L, true)
 		t.httpbckdelete(w, r, apireq)
 		apiReqFree(apireq)
 	case http.MethodPost:
-		apireq := apiReqAlloc(1, apc.URLPathBuckets.L, false)
+		apireq := apiReqAlloc(1, apc.URLPathBuckets.L, true)
 		t.httpbckpost(w, r, apireq)
 		apiReqFree(apireq)
 	case http.MethodHead:
-		apireq := apiReqAlloc(1, apc.URLPathBuckets.L, false)
+		apireq := apiReqAlloc(1, apc.URLPathBuckets.L, true)
 		t.httpbckhead(w, r, apireq)
 		apiReqFree(apireq)
 	default:
@@ -701,23 +738,28 @@ func (t *target) bucketHandler(w http.ResponseWriter, r *http.Request) {
 func (t *target) objectHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		apireq := apiReqAlloc(2, apc.URLPathObjects.L, true /*dpq*/)
+		apireq := apiReqAlloc(2, apc.URLPathObjects.L, true /*dpq*/) // dpq true here and elsewhere - further used in verifyObjVerb()
 		t.httpobjget(w, r, apireq)
 		apiReqFree(apireq)
 	case http.MethodHead:
-		apireq := apiReqAlloc(2, apc.URLPathObjects.L, false)
+		apireq := apiReqAlloc(2, apc.URLPathObjects.L, true /*dpq*/)
 		t.httpobjhead(w, r, apireq)
 		apiReqFree(apireq)
 	case http.MethodPut:
 		apireq := apiReqAlloc(2, apc.URLPathObjects.L, true /*dpq*/)
 		if err := t.parseReq(w, r, apireq); err == nil {
-			lom := core.AllocLOM(apireq.items[1])
-			t.httpobjput(w, r, apireq, lom)
-			core.FreeLOM(lom)
+			objName := apireq.items[1]
+			if err := cos.ValidateWname(objName); err != nil {
+				t.writeErr(w, r, err)
+			} else {
+				lom := core.AllocLOM(objName)
+				t.httpobjput(w, r, apireq, lom)
+				core.FreeLOM(lom)
+			}
 		}
 		apiReqFree(apireq)
 	case http.MethodDelete:
-		apireq := apiReqAlloc(2, apc.URLPathObjects.L, false)
+		apireq := apiReqAlloc(2, apc.URLPathObjects.L, true)
 		t.httpobjdelete(w, r, apireq)
 		apiReqFree(apireq)
 	case http.MethodPost:
@@ -725,13 +767,126 @@ func (t *target) objectHandler(w http.ResponseWriter, r *http.Request) {
 		t.httpobjpost(w, r, apireq)
 		apiReqFree(apireq)
 	case http.MethodPatch:
-		apireq := apiReqAlloc(2, apc.URLPathObjects.L, false)
+		apireq := apiReqAlloc(2, apc.URLPathObjects.L, true)
 		t.httpobjpatch(w, r, apireq)
 		apiReqFree(apireq)
 	default:
 		cmn.WriteErr405(w, r, http.MethodDelete, http.MethodGet, http.MethodHead,
 			http.MethodPost, http.MethodPut)
 	}
+}
+
+// verify signature if auth.intra_control enabled
+// applies to object-level (httpobj*) verbs
+func (t *target) verifyObjVerb(w http.ResponseWriter, r *http.Request, dpq *dpq) bool /*ok*/ {
+	ecode, err := t.checkObjVerb(r, dpq)
+	if err == nil {
+		return true
+	}
+	t.writeErr(w, r, err, ecode)
+	return false
+}
+
+func (t *target) checkObjVerb(r *http.Request, dpq *dpq) (ecode int, err error) {
+	debug.Assert(dpq != nil)
+
+	// arrived via one of the 3 nets
+	net := _reqNet(r)
+
+	// 1. unsigned
+	if !cmn.Rom.SignVerifyEnabled() {
+		return t._verifyUnsigned(r, dpq, net)
+	}
+
+	// 2. redirect may arrive on all 3 nets - see p.redurl() (decides the appropriate destination network)
+	if hasRedirectMarker(dpq) {
+		return t._verifySigned(r, dpq)
+	}
+
+	// 3. unmarked on the public net: neither a redirect nor T2T
+	if net == reqNetPub {
+		return http.StatusForbidden, errDirectTargetAccess
+	}
+
+	// 4. signed T2T
+	debug.AssertFunc(func() bool { return !hasRedirectMarker(dpq) })
+
+	return t.checkIntra(r, nil /*smap*/, false /*only primary*/, net)
+}
+
+func (t *target) _verifyUnsigned(r *http.Request, dpq *dpq, net reqNet) (ecode int, err error) {
+	// An unsigned redirect marker (pid + utm) is a routing hint, not a credential:
+	// it consists entirely of query parameters that any client can set.
+	// RequiresProxyMediation rejects unmarked direct requests; it cannot authenticate
+	// the marker itself. See AuthConf.RequiresProxyMediation and docs/auth_validation.md.
+	if hasRedirectMarker(dpq) {
+		return 0, nil
+	}
+
+	if net == reqNetPub {
+		// Starting with v5.0, direct target access is rejected when either AuthN
+		// or intra-cluster request signing is configured: both require proxy mediation.
+		if cmn.Rom.RequiresProxyMediation() {
+			return http.StatusForbidden, errDirectTargetAccess
+		}
+
+		// Some S3 clients rebuild redirected requests from XML <Endpoint>,
+		// dropping AIS redirect query parameters. At the target, the resulting
+		// request is indistinguishable from direct public S3 access.
+		if dpq.isS3 && cmn.Rom.Features().IsSet(feat.S3RedirectRebuild) {
+			return 0, nil
+		}
+
+		switch r.Method {
+		case http.MethodPut, http.MethodDelete, http.MethodPost, http.MethodPatch:
+			err = fmt.Errorf("%s: %s(obj) is expected to be redirected", t.si, r.Method)
+			return http.StatusBadRequest, err
+		case http.MethodHead:
+			// same as gateway (see p.httpobjhead)
+			if !dpq.isS3 && !dpq.has(apc.QparamHeadProps) {
+				return http.StatusBadRequest, errHeadNoProps(t.si)
+			}
+		}
+		return 0, nil // legacy direct read access (GET, HEAD)
+	}
+
+	// ditto (see above)
+	if ecode, err = t.checkIntra(r, nil /*smap*/, false /*only primary*/, net); err != nil {
+		err = fmt.Errorf(fmtErrInvIntraObj, t.si, r.Method, r.RemoteAddr, err)
+	}
+	return ecode, err
+}
+
+func (t *target) verifyRedirect(r *http.Request, dpq *dpq) (ecode int, err error) {
+	if !hasRedirectMarker(dpq) {
+		return http.StatusUnauthorized, errDirectTargetAccess
+	}
+	return t._verifySigned(r, dpq)
+}
+
+func (t *target) _verifySigned(r *http.Request, dpq *dpq) (ecode int, err error) {
+	var (
+		svgrp *svgrp
+		pid   = dpq.sys.pid
+		smap  = t.owner.smap.get()
+	)
+	// target's Smap is never nil; there _may_ be a very narrow startup window
+	// when it's invalid but then we just fail a signed request (unlikely)
+	debug.AssertFunc(func() bool { return smap.isValid() })
+
+	if dpq.sv.sig != "" {
+		svgrp = &dpq.sv
+	}
+	if svgrp != nil || t.svs.strict() {
+		var sv *svReq
+		if xval := svBindCopy(r, dpq); xval != "" {
+			sv = newVerifierExt(r, &t.htrun, svgrp, xval)
+		} else {
+			sv = newVerifier(r, &t.htrun, svgrp)
+		}
+		return sv.verify(pid, smap.GetNode(pid), smap)
+	}
+	return 0, nil
 }
 
 //
@@ -747,66 +902,60 @@ func (t *target) objectHandler(w http.ResponseWriter, r *http.Request) {
 // If the bucket is in the Cloud one and ValidateWarmGet is enabled there is an extra
 // check whether the object exists locally. Version is checked as well if configured.
 func (t *target) httpobjget(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
-	err := t.parseReq(w, r, apireq)
-	if err != nil {
+	if err := t.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	err = apireq.dpq.parse(r.URL.RawQuery)
-	if err != nil {
-		debug.AssertNoErr(err)
+	if !t.verifyObjVerb(w, r, apireq.dpq) {
+		return
+	}
+
+	objName := apireq.items[1]
+	if err := cos.ValidateWname(objName); err != nil {
 		t.writeErr(w, r, err)
 		return
 	}
-	if cmn.Rom.Features().IsSet(feat.EnforceIntraClusterAccess) {
-		if apireq.dpq.sys.ptime == "" /*isRedirect*/ && t.checkIntraCall(r.Header, false /*from primary*/) != nil {
-			t.writeErrf(w, r, "%s: %s(obj) is expected to be redirected (remaddr=%s)",
-				t.si, r.Method, r.RemoteAddr)
-			return
-		}
-	}
 
-	lom := core.AllocLOM(apireq.items[1])
-	lom, err = t.getObject(w, r, apireq.dpq, apireq.bck, lom)
+	var (
+		lom   = core.AllocLOM(objName)
+		ecode int
+		err   error
+	)
+	lom, ecode, err = t.getObject(w, r, apireq.dpq, apireq.bck, lom)
 	if err != nil {
-		t._erris(w, r, err, 0, apireq.dpq.silent)
+		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
 	core.FreeLOM(lom)
 }
 
-func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck *meta.Bck, lom *core.LOM) (*core.LOM, error) {
+func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck *meta.Bck, lom *core.LOM) (*core.LOM, int, error) {
 	if err := lom.InitBck(bck); err != nil {
 		if cmn.IsErrRemoteBckNotFound(err) {
 			t.BMDVersionFixup(r)
 			err = lom.InitBck(bck)
 		}
 		if err != nil {
-			return lom, err
+			return lom, 0, err
 		}
 	}
 
-	// two special flows
-	switch {
-	case dpq.get(apc.QparamETLName) != "":
+	var (
+		blobDownload = cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload))
+		thresholdStr = r.Header.Get(apc.HdrBlobThreshold)
+	)
+	if dpq.get(apc.QparamETLName) != "" {
+		if versionID := dpq.get(apc.QparamVersionID); versionID != "" {
+			return lom, http.StatusNotImplemented, errVersionNA(versionID)
+		}
 		t.inlineETL(w, r, dpq, lom)
-		return lom, nil
-	case cos.IsParseBool(r.Header.Get(apc.HdrBlobDownload)):
-		var msg apc.BlobMsg
-		if err := msg.FromHeader(r.Header); err != nil {
-			return lom, err
-		}
+		return lom, 0, nil
+	}
 
-		args := &core.BlobParams{
-			RespWriter: w, // NOTE: make a blocking call
-			Lom:        lom,
-			Msg:        &msg,
+	hasS3Conds := dpq.s3conds(r.Header)
+	if (blobDownload || thresholdStr != "") && !dpq.has(apc.QparamVersionID) && !hasS3Conds {
+		// regular GET handles S3 preconditions and version selection
+		if done, ecode, err := t.getBlob(w, r, dpq, lom, blobDownload, thresholdStr); done {
+			return lom, ecode, err
 		}
-		xid, _, err := t.blobdl(args, nil /*oa*/, w.Header())
-		if err != nil && xid != "" {
-			// (for the same reason as cmn.ErrGetTxBenign)
-			nlog.Warningln("GET", lom.Cname(), "via blob-download["+xid+"]:", err)
-			err = nil
-		}
-		return lom, err
 	}
 
 	// GET: regular | archive | range
@@ -825,16 +974,21 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		goi.t = t
 		goi.lom = lom
 		goi.dpq = dpq
+		goi.hasS3Conds = hasS3Conds
 		goi.req = r
 		goi.w = w
 		goi.ctx = context.Background()
+		if g.netServ.pub.ktlsTx {
+			goi.ktls = ktlsFrom(r.Context()) // live connection state; cache the context lookup
+		}
 		goi.ranges = byteRanges{Range: r.Header.Get(cos.HdrRange), Size: 0}
 		goi.latestVer = _validateWarmGet(goi.lom, dpq.latestVer) // apc.QparamLatestVer || versioning.*_warm_get
 	}
 	if dpq.isArch() {
 		if goi.ranges.Range != "" {
 			details := fmt.Sprintf("range: %s, arch query: %s", goi.ranges.Range, goi.dpq._archstr())
-			return lom, cmn.NewErrUnsupp("range-read archived content", details)
+			freeGOI(goi)
+			return lom, http.StatusBadRequest, cmn.NewErrUnsupp("range-read archived content", details)
 		}
 		if dpq.arch.path != "" {
 			if strings.HasPrefix(dpq.arch.path, lom.ObjName) {
@@ -845,39 +999,14 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 		}
 	}
 
-	// apc.QparamOrigURL
-	if bck.IsHT() {
-		originalURL := dpq.sys.origURL
-		goi.ctx = context.WithValue(goi.ctx, cos.CtxOriginalURL, originalURL)
-	}
-
 	// do
 	if ecode, err := goi.getObject(); err != nil {
-		// stats
-		vlabs := map[string]string{stats.VlabBucket: bck.Cname("")}
-		if goi.isIOErr {
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-			t.statsT.IncWith(stats.IOErrGetCount, vlabs)
-			if cmn.Rom.V(4, cos.ModAIS) {
-				nlog.Warningln("io-error [", err, "]", goi.lom.String())
-			}
-		} else {
-			t.statsT.IncWith(stats.ErrGetCount, vlabs)
-		}
-
-		// handle right here, return nil
-		if err != cmn.ErrGetTxBenign && !isErrGetTxSevere(err) {
-			goi.lom.UncacheDel()
-			if dpq.isS3 {
-				s3.WriteErr(w, r, err, ecode)
-			} else {
-				t._erris(w, r, err, ecode, !goi.isIOErr /*silent*/)
-			}
-		}
+		goi.statsErr(err, ecode)
+		goi.writeErr(err, ecode)
 	}
 	lom = goi.lom
 	freeGOI(goi)
-	return lom, nil
+	return lom, 0, nil
 }
 
 func _validateWarmGet(lom *core.LOM, latestVer bool /*apc.QparamLatestVer*/) bool {
@@ -885,14 +1014,16 @@ func _validateWarmGet(lom *core.LOM, latestVer bool /*apc.QparamLatestVer*/) boo
 	case !lom.Bck().IsCloud() && !lom.Bck().IsRemoteAIS():
 		return false
 	case !latestVer:
-		return lom.VersionConf().ValidateWarmGet || lom.VersionConf().Sync // bucket prop
+		conf := lom.VersionConf()
+		return conf.ValidateWarmGet || conf.Sync
 	default:
 		return true
 	}
 }
 
-func (t *target) _erris(w http.ResponseWriter, r *http.Request, err error, code int, silent bool) {
-	if silent /*e.g,. apc.QparamSilent*/ || code == http.StatusNotFound {
+// write error; do not log when requested (e.g., apc.QparamSilent) or 404
+func (t *target) writeErrSilentIf(w http.ResponseWriter, r *http.Request, err error, code int, silent bool) {
+	if silent || code == http.StatusNotFound {
 		t.writeErr(w, r, err, code, Silent)
 	} else {
 		t.writeErr(w, r, err, code)
@@ -905,20 +1036,15 @@ func (t *target) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiR
 	var (
 		config  = cmn.GCO.Get()
 		started = time.Now().UnixNano()
-		t2tput  = isT2TPut(r.Header)
 	)
-	if apireq.dpq.sys.ptime == "" && !t2tput {
-		t.writeErrf(w, r, "%s: %s(obj) is expected to be redirected or replicated", t.si, r.Method)
+	if !t.verifyObjVerb(w, r, apireq.dpq) {
 		return
 	}
-	cs := fs.Cap()
-	if errCap := cs.Err(); errCap != nil || cs.PctMax > int32(config.Space.CleanupWM) {
-		cs = t.oos(config)
-		if cs.IsOOS() {
-			// fail this write
-			t.writeErr(w, r, errCap, http.StatusInsufficientStorage)
-			return
-		}
+
+	if cs := fs.Cap(); cs.IsOOS() {
+		// fail this write
+		t.writeErr(w, r, cs.Err(), http.StatusInsufficientStorage)
+		return
 	}
 
 	// init
@@ -1010,7 +1136,7 @@ func (t *target) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiR
 		vlabs := map[string]string{stats.VlabBucket: lom.Bck().Cname("")}
 		t.statsT.IncWith(stats.ErrAppendCount, vlabs)
 	default:
-		ecode, err = t.putObject(w, r, dpq, lom, t2tput, config)
+		ecode, err = t.putObject(w, r, dpq, lom, config)
 	}
 	if err != nil {
 		t.FSHC(err, lom.Mountpath(), "") // TODO: removed from the place where happened, fqn missing...
@@ -1019,7 +1145,7 @@ func (t *target) httpobjput(w http.ResponseWriter, r *http.Request, apireq *apiR
 }
 
 // NOTE: lom bucket needs to be initialized before calling this method
-func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom *core.LOM, t2t bool, config *cmn.Config) (ecode int, err error) {
+func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom *core.LOM, config *cmn.Config) (ecode int, err error) {
 	skipVC := lom.IsFeatureSet(feat.SkipVC) || dpq.skipVC
 	if !skipVC {
 		_ = lom.Load(false, false)
@@ -1038,7 +1164,7 @@ func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom
 		poi.config = config
 		poi.skipVC = skipVC // feat.SkipVC || apc.QparamSkipVC
 		poi.restful = true
-		poi.t2t = t2t
+		poi.t2t = reqIsIntraData(r)
 	}
 	ecode, err = poi.do(w.Header(), r, dpq)
 	freePOI(poi)
@@ -1047,16 +1173,26 @@ func (t *target) putObject(w http.ResponseWriter, r *http.Request, dpq *dpq, lom
 
 // DELETE [ { action } ] /v1/objects/bucket-name/object-name
 func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
+	if err := t.parseReq(w, r, apireq); err != nil {
+		return
+	}
+	if !t.verifyObjVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
+	// - redirected DELETE carries no body; a client may still replay it with one (chunked: signed as zero length)
+	// - relayed DELETE: body already limited by the proxy
+	if err := cmn.LimitCtrlBody(w, r, cmn.MaxCtrlBodySize); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
 	var msg actMsgExt
 	if err := readJSON(w, r, &msg); err != nil {
 		return
 	}
-	if err := t.parseReq(w, r, apireq); err != nil {
-		return
-	}
+
 	objName := apireq.items[1]
-	if isRedirect(apireq.query) == "" {
-		t.writeErrf(w, r, "%s: %s(obj) is expected to be redirected", t.si, r.Method)
+	if err := cos.ValidateWname(objName); err != nil {
+		t.writeErr(w, r, err)
 		return
 	}
 
@@ -1066,7 +1202,8 @@ func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *a
 			t.writeErr(w, r, err)
 			return
 		}
-		if ecode, err := t.ups.abort(r, lom, apireq.query.Get(apc.QparamMptUploadID)); err != nil {
+		uploadID := apireq.dpq.get(apc.QparamMptUploadID)
+		if ecode, err := t.ups.abort(r, lom, uploadID, false /*force*/, false /*skipBackend*/, false /*locked*/); err != nil {
 			t.writeErr(w, r, err, ecode)
 		}
 		return
@@ -1096,6 +1233,17 @@ func (t *target) httpobjdelete(w http.ResponseWriter, r *http.Request, apireq *a
 
 // POST /v1/objects/bucket-name/object-name
 func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
+	if r.URL.Path == apc.URLPathObjects.S { // head-batch: no bucket in the URL
+		t.httpobjhdb(w, r, apireq.dpq)
+		return
+	}
+	if err := apireq.dpq.parse(r.URL.RawQuery); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
+	if !t.verifyObjVerb(w, r, apireq.dpq) { // (verify the caller before reading the body)
+		return
+	}
 	msg, err := t.readActionMsg(w, r)
 	if err != nil {
 		return
@@ -1103,11 +1251,11 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 	if msg.Action == apc.ActBlobDl {
 		apireq.after = 1
 	}
-	if t.parseReq(w, r, apireq) != nil {
+	if t.parseReqNoQuery(w, r, apireq) != nil {
 		return
 	}
-	if apireq.dpq.isRedirect() == "" {
-		t.writeErrf(w, r, "%s: %s-%s(obj) is expected to be redirected", t.si, r.Method, msg.Action)
+	if err := validateObjPostName(msg, apireq); err != nil {
+		t.writeErr(w, r, err)
 		return
 	}
 
@@ -1139,12 +1287,16 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 			break
 		}
 		args := &core.BlobParams{
-			Lom: lom, // eventually freed by x-blob
-			Msg: &blobMsg,
+			Lom:    lom,              // not pooled (x-blob keeps the reference)
+			Msg:    &blobMsg,         // apc.BlobMsg
+			Parent: xs.BlobParentAPI, // directly via the dedicated object API
 		}
-		if xid, _, err = t.blobdl(args, nil /*oa*/, nil /*object headers*/); xid != "" {
+		if xid, _, err = t.blobdlBackground(args, nil /*oa*/); xid != "" {
 			debug.AssertNoErr(err)
 			writeXid(w, xid)
+		} else if xs.IsErrBlobDlAdmission(err) {
+			ecode = http.StatusTooManyRequests // (explicit ecode: WriteErr skips type-based status)
+			err = cmn.NewErrTooManyRequests(err, ecode)
 		}
 	case apc.ActMptUpload:
 		lom := &core.LOM{ObjName: apireq.items[1]}
@@ -1157,8 +1309,16 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 				break
 			}
 		}
+		// keep object Content-Type separate from the JSON request type
+		oah := lom.ObjAttrs()
+		if err = oah.CustomMDFromHeader(r.Header); err != nil {
+			break
+		}
+		if v, ok := oah.GetCustomKey(cos.HdrContentType); ok && !lom.Bck().IsRemoteGCP() {
+			oah.SetContentType(v)
+		}
 		var uploadID string
-		if uploadID, err = t.ups.start(r, lom, false /*coldGET*/); err == nil {
+		if uploadID, err = t.ups.start(r, lom, false /*skipBackend*/); err == nil {
 			writeXid(w, uploadID)
 		}
 	case apc.ActMptComplete:
@@ -1180,13 +1340,19 @@ func (t *target) httpobjpost(w http.ResponseWriter, r *http.Request, apireq *api
 				break
 			}
 		}
-		_, ecode, err = t.ups.complete(&completeArgs{
+		cargs := completeArgs{
 			r:        r,
 			lom:      lom,
 			uploadID: uploadID,
 			body:     nil,
 			parts:    mptCompletedParts,
-		})
+			locked:   false,
+		}
+		_, ecode, err = t.ups.complete(&cargs)
+		if err != nil && cargs.uploadClosed {
+			e := cargs.closedErr(err)
+			err = errors.New(e.Error()) // special: ecode here takes precedence over "%w"
+		}
 	case apc.ActCheckLock:
 		t._checkLocked(w, r, apireq.bck, apireq.items[1])
 	default:
@@ -1227,175 +1393,30 @@ func (t *target) _checkLocked(w http.ResponseWriter, r *http.Request, bck *meta.
 	w.WriteHeader(ecode)
 }
 
-// HEAD /v1/objects/<bucket-name>/<object-name>
+// Native HEAD /v1/objects/<bucket-name>/<object-name>
+//
+// `props` is required by the gateway and by direct target access (see _verifyUnsigned);
+// intra-cluster probes may omit it
 func (t *target) httpobjhead(w http.ResponseWriter, r *http.Request, apireq *apiRequest) {
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	query, bck, objName := apireq.query, apireq.bck, apireq.items[1]
-	if cmn.Rom.Features().IsSet(feat.EnforceIntraClusterAccess) {
-		// validates that the request is internal (by a node in the same cluster)
-		if isRedirect(query) == "" && t.checkIntraCall(r.Header, false) != nil {
-			t.writeErrf(w, r, "%s: %s(obj) is expected to be redirected (remaddr=%s)",
-				t.si, r.Method, r.RemoteAddr)
-			return
-		}
+	if !t.verifyObjVerb(w, r, apireq.dpq) {
+		return
 	}
+
+	objName := apireq.items[1]
+	if err := cos.ValidateRname(objName); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
+
 	lom := core.AllocLOM(objName)
-	ecode, err := t.objHead(r, w.Header(), query, bck, lom)
+	ecode, err := t.objHeadV2(r, w.Header(), apireq.dpq, apireq.bck, lom)
 	core.FreeLOM(lom)
 	if err != nil {
-		t._erris(w, r, err, ecode, cos.IsParseBool(query.Get(apc.QparamSilent)))
+		t.writeErrSilentIf(w, r, err, ecode, apireq.dpq.silent)
 	}
-}
-
-// NOTE: sets whdr.ContentLength = obj-size, with no response body
-//
-// Returns non-standard HTTP status codes:
-// - 409 (Conflict): local and remote object metadata mismatch when latest=true
-// - 410 (Gone): remote backend returned 404 when latest=true (object was deleted remotely)
-// - 429 (TooManyRequests): remote backend is throttling requests
-// - 503 (ServiceUnavailable): remote backend is temporarily unavailable
-func (t *target) objHead(r *http.Request, whdr http.Header, q url.Values, bck *meta.Bck, lom *core.LOM) (int, error) {
-	var (
-		started     = mono.NanoTime()
-		fltPresence int
-		exists      bool
-		err         error
-	)
-	if tmp := q.Get(apc.QparamFltPresence); tmp != "" {
-		var erp error
-		fltPresence, erp = strconv.Atoi(tmp)
-		debug.AssertNoErr(erp)
-	}
-
-	// 1. initialize bucket and load LOM
-	if err = lom.InitBck(bck); err != nil {
-		if cmn.IsErrBucketNought(err) {
-			return http.StatusNotFound, err
-		}
-		return 0, err
-	}
-
-	err = lom.Load(true /*cache it*/, false /*locked*/)
-	switch {
-	case err == nil:
-		exists = true
-		if fltPresence == apc.FltExistsOutside {
-			return 0, fmt.Errorf(fmtOutside, lom.Cname(), fltPresence)
-		}
-		if apc.IsFltNoProps(fltPresence) {
-			return 0, nil // early return: found locally, no props needed
-		}
-	case cmn.IsErrObjNought(err):
-		// object not found locally - try restore if requested
-		if fltPresence == apc.FltPresentCluster {
-			// try to fix local placement if present-on-this-node-but-misplaced
-			exists = lom.RestoreToLocation()
-		}
-	default:
-		return 0, err
-	}
-
-	// 2. handle not-found-locally for AIS buckets or presence-required filters
-	if !exists && (bck.IsAIS() || apc.IsFltPresent(fltPresence)) {
-		return http.StatusNotFound, cos.NewErrNotFound(t, lom.Cname())
-	}
-
-	// 3. build object properties from local data
-	var (
-		op    = cmn.ObjectProps{Name: lom.ObjName, Bck: *lom.Bucket(), Present: exists}
-		hasEC bool
-	)
-	if exists {
-		op.ObjAttrs = *lom.ObjAttrs()
-
-		// TODO: in `HeadObjectV2`, include location, mirror copies, and EC metadata only if user explicitly requested them
-		op.Location = lom.Location()
-		op.Mirror.Copies = lom.NumCopies()
-		op.Mirror.Paths = lom.MirrorPaths()
-		if lom.ECEnabled() {
-			if md, err := ec.ObjectMetadata(lom.Bck(), lom.ObjName); err == nil {
-				hasEC = true
-				op.EC.DataSlices = md.Data
-				op.EC.ParitySlices = md.Parity
-				op.EC.IsECCopy = md.IsCopy
-				op.EC.Generation = md.Generation
-			}
-		}
-	}
-
-	// 4. Cold HEAD: check remote backend if object not found locally or if latest version requested
-	latest := cos.IsParseBool(q.Get(apc.QparamLatestVer))
-	if !exists || latest {
-		oa, ecode, err := t.HeadCold(lom, r)
-		if err != nil {
-			switch {
-			case ecode == http.StatusTooManyRequests || ecode == http.StatusServiceUnavailable:
-				debug.Assertf(cmn.IsErrTooManyRequests(err), "expecting err-remote-retriable, got %T", err)
-			case ecode != http.StatusNotFound:
-				err = cmn.NewErrFailedTo(t, "HEAD", lom.Cname(), err)
-			case latest:
-				ecode = http.StatusGone
-			}
-			return ecode, err
-		}
-		if apc.IsFltNoProps(fltPresence) {
-			return 0, nil // early return: found remotely, no props needed
-		}
-
-		// reconcile local vs remote attrs
-		switch {
-		case exists && latest:
-			// verify local matches remote (compare with lom.CheckRemoteMD)
-			if e := op.ObjAttrs.CheckEq(oa); e != nil {
-				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
-			}
-		case !exists:
-			// NOTE: Present stays false after cold HEAD (not cached locally)
-			op.ObjAttrs = *oa // use remote attrs
-			op.ObjAttrs.Atime = 0
-		}
-	}
-
-	// 5. serialize to response headers
-	objPropsToHeader(&op, whdr, hasEC)
-
-	// 6. stats
-	delta := mono.SinceNano(started)
-	vlabs := bvlabs(bck)
-	t.statsT.IncWith(stats.HeadCount, vlabs)
-	t.statsT.AddWith(
-		cos.NamedVal64{Name: stats.HeadLatencyTotal, Value: delta, VarLabs: vlabs},
-	)
-	return 0, nil
-}
-
-// objPropsToHeader serializes ObjectProps to HTTP response headers for HEAD object
-func objPropsToHeader(op *cmn.ObjectProps, hdr http.Header, hasEC bool) {
-	cmn.ToHeader(&op.ObjAttrs, hdr, op.ObjAttrs.Size)
-	if op.ObjAttrs.Cksum == nil {
-		// cos.Cksum does not have default nil/zero value (reflection)
-		op.ObjAttrs.Cksum = cos.NoneCksum
-	}
-	errIter := cmn.IterFields(op, func(tag string, field cmn.IterField) (error, bool) {
-		// TODO: remove in `HeadObjectV2` - must be able to avoid reflection unless user is asking for
-		if !hasEC && strings.HasPrefix(tag, "ec.") {
-			return nil, false
-		}
-		// NOTE: op.ObjAttrs were already added via cmn.ToHeader
-		if tag[0] == '.' {
-			return nil, false
-		}
-		v := field.String()
-		if v == "" {
-			return nil, false
-		}
-		name := cmn.PropToHeader(tag)
-		hdr.Set(name, v)
-		return nil, false
-	})
-	debug.AssertNoErr(errIter)
 }
 
 // PATCH /v1/objects/<bucket-name>/<object-name>
@@ -1405,12 +1426,8 @@ func (t *target) httpobjpatch(w http.ResponseWriter, r *http.Request, apireq *ap
 	if err := t.parseReq(w, r, apireq); err != nil {
 		return
 	}
-	if cmn.Rom.Features().IsSet(feat.EnforceIntraClusterAccess) {
-		if isRedirect(apireq.query) == "" && t.checkIntraCall(r.Header, false) != nil {
-			t.writeErrf(w, r, "%s: %s(obj) is expected to be redirected (remaddr=%s)",
-				t.si, r.Method, r.RemoteAddr)
-			return
-		}
+	if !t.verifyObjVerb(w, r, apireq.dpq) {
+		return
 	}
 
 	msg, err := t.readActionMsg(w, r)
@@ -1422,14 +1439,35 @@ func (t *target) httpobjpatch(w http.ResponseWriter, r *http.Request, apireq *ap
 		t.writeErrf(w, r, cmn.FmtErrMorphUnmarshal, t.si, "set-custom", msg.Value, err)
 		return
 	}
+	objName := apireq.items[1]
+	if err := cos.ValidateWname(objName); err != nil {
+		t.writeErr(w, r, err)
+		return
+	}
 
-	lom := core.AllocLOM(apireq.items[1] /*objName*/)
+	lom := core.AllocLOM(objName)
 	defer core.FreeLOM(lom)
+
 	if err := lom.InitBck(apireq.bck); err != nil {
 		t.writeErr(w, r, err)
 		return
 	}
-	if err := lom.Load(true /*cache it*/, false /*locked*/); err != nil {
+	// (merge mode validates the merged result below)
+	delOldSetNew := cos.IsParseBool(apireq.dpq.get(apc.QparamNewCustom))
+	if delOldSetNew {
+		err := cmn.CheckCustReserved(custom)
+		if err == nil {
+			err = cmn.CheckCustMD(custom)
+		}
+		if err != nil {
+			t.writeErrf(w, r, "%s: %v", lom.Cname(), err)
+			return
+		}
+	}
+
+	lom.Lock(true)
+	if err := lom.Load(true /*cache it*/, true /*locked*/); err != nil {
+		lom.Unlock(true)
 		if cos.IsNotExist(err) {
 			t.writeErr(w, r, err, http.StatusNotFound)
 		} else {
@@ -1437,15 +1475,23 @@ func (t *target) httpobjpatch(w http.ResponseWriter, r *http.Request, apireq *ap
 		}
 		return
 	}
-	delOldSetNew := cos.IsParseBool(apireq.query.Get(apc.QparamNewCustom))
 	if delOldSetNew {
+		cmn.CopyReservedCust(lom.GetCustomMD() /*from*/, custom /*to*/)
 		lom.SetCustomMD(custom)
 	} else {
-		for key, val := range custom {
-			lom.SetCustomKey(key, val)
+		lom.OwnCustomMD(false /*rlock*/) // already wlocked
+		if err := lom.ObjAttrs().AddCustomMD(custom); err != nil {
+			lom.Unlock(true)
+			t.writeErrf(w, r, "%s: %v", lom.Cname(), err)
+			return
 		}
 	}
-	lom.Persist()
+
+	err = lom.Persist()
+	lom.Unlock(true)
+	if err != nil {
+		t.writeErr(w, r, err)
+	}
 }
 
 // called under lock
@@ -1505,15 +1551,13 @@ func (t *target) DeleteObject(lom *core.LOM, evict bool) (code int, err error) {
 	code, err, isback = t.delobj(lom, evict)
 	lom.Unlock(true)
 
-	// special corner-case retry (quote):
-	// - googleapi: "Error 503: We encountered an internal error. Please try again."
-	// - aws-error[InternalError: We encountered an internal error. Please try again.]
-	if err != nil && isback {
-		if code == http.StatusServiceUnavailable || strings.Contains(err.Error(), "try again") {
+	// retry a backend 503 once if the rate limiter has not exhausted its budget
+	if err != nil && isback && code == http.StatusServiceUnavailable {
+		if _, exhausted := errors.AsType[*cmn.ErrBackendRetry](err); !exhausted {
 			nlog.Errorf("failed to delete %s: %v(%d) - retrying...", lom, err, code)
 			time.Sleep(time.Second)
 			bp := t.Backend(lom.Bck())
-			code, err = bp.DeleteObj(context.Background(), lom)
+			code, err = bp.DeleteObj(cmn.WithNoRetry(context.Background()), lom)
 		}
 	}
 
@@ -1640,7 +1684,7 @@ func (t *target) delobj(lom *core.LOM, evict bool) (int, error, bool) {
 			}
 			debug.Assert(aisErr == nil) // expecting lom.RemoveObj() to return nil when IsNotExist
 		} else if evict {
-			debug.Assert(lom.Bck().IsRemote())
+			debug.AssertFunc(func() bool { return lom.Bck().IsRemote() })
 			t.statsT.Inc(stats.LruEvictCount)
 			t.statsT.Add(stats.LruEvictSize, size)
 		}
@@ -1654,6 +1698,12 @@ func (t *target) delobj(lom *core.LOM, evict bool) (int, error, bool) {
 // rename obj
 // TODO: (copy, delete) under a single wlock
 func (t *target) objMv(lom *core.LOM, msg *apc.ActMsg) error {
+	if err := cos.ValidateWname(lom.ObjName); err != nil {
+		return err
+	}
+	if err := cos.ValidateOname(msg.Name); err != nil {
+		return err
+	}
 	if lom.Bck().IsRemote() {
 		return fmt.Errorf("%s: cannot rename object %s from remote bucket", t.si, lom)
 	}
@@ -1688,84 +1738,4 @@ func (t *target) objMv(lom *core.LOM, msg *apc.ActMsg) error {
 	}
 	lom.Unlock(true)
 	return nil
-}
-
-// compare running the same via (generic) t.xstart
-func (t *target) blobdl(params *core.BlobParams, oa *cmn.ObjAttrs, whdr http.Header) (string, *xs.XactBlobDl, error) {
-	// cap
-	cs := fs.Cap()
-	if errCap := cs.Err(); errCap != nil {
-		cs = t.oos(cmn.GCO.Get())
-		if err := cs.Err(); err != nil {
-			return "", nil, err
-		}
-	}
-
-	if oa != nil {
-		// write HTTP headers before starting blob download
-		cmn.ToHeader(oa, whdr, oa.Size)
-		return t._blobdl(params, oa)
-	}
-
-	// - try-lock (above) to load, check availability
-	// - unlock right away
-	// - subsequently, use cmn.OwtGetPrefetchLock to finalize
-	// - there's a single x-blob-download per object (see WhenPrevIsRunning)
-	lom, latestVer := params.Lom, params.Msg.LatestVer
-	if !lom.TryLock(false) {
-		return "", nil, cmn.NewErrBusy("blob", lom.Cname())
-	}
-
-	oa, deleted, err := lom.LoadLatest(latestVer)
-	lom.Unlock(false)
-
-	// w/ assorted returns
-	switch {
-	case deleted: // remotely
-		debug.Assert(latestVer && err != nil)
-		return "", nil, err
-	case oa != nil:
-		debug.Assert(latestVer && err == nil)
-		// not latest
-	case err == nil:
-		// TODO: return http.StatusNoContent
-		return "", nil, nil // nothing to do
-	case !cmn.IsErrObjNought(err):
-		return "", nil, err
-	}
-
-	if oa == nil {
-		oa, _, err = t.HeadCold(lom, nil /*origReq*/)
-		if err != nil {
-			return "", nil, err
-		}
-	}
-	// write HTTP headers before starting blob download
-	cmn.ToHeader(oa, whdr, oa.Size)
-	// handle: (not-present || latest-not-eq)
-	return t._blobdl(params, oa)
-}
-
-// returns an empty xid ("") if nothing to do
-func (t *target) _blobdl(params *core.BlobParams, oa *cmn.ObjAttrs) (string, *xs.XactBlobDl, error) {
-	xid := cos.GenUUID()
-	rns := xs.RenewBlobDl(xid, params, oa)
-	if rns.Err != nil || rns.IsRunning() { // cmn.IsErrXactUsePrev(rns.Err): single blob-downloader per blob
-		return "", nil, rns.Err
-	}
-
-	xblob := rns.Entry.Get().(*xs.XactBlobDl)
-	notif := &xact.NotifXact{
-		Base: nl.Base{When: core.UponTerm, Dsts: []string{equalIC}, F: t.notifyTerm},
-		Xact: xblob,
-	}
-	xblob.AddNotif(notif)
-	// a) via x-start, x-blob-download
-	if params.RespWriter == nil {
-		xact.GoRunW(xblob)
-		return xblob.ID(), xblob, nil
-	}
-	// b) via GET (blocking w/ simultaneous transmission)
-	xblob.Run(nil)
-	return xblob.ID(), nil, xblob.AbortErr()
 }
